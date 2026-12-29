@@ -13,11 +13,11 @@ labels: bug
 
 ## Environment
 
-- Gabara Z0 Node version (`run/app-version`, e.g. `2.0.0-rc1 (10)`):
+- Gabara Z0 Node version (`run/app-version`, e.g. `2.2.0-rc11 (28)`):
 - Upstream versions shown in the dashboard (`z0 v…`):
-- Tablet model / Android version / RAM:
-- Storage free (dashboard "Storage free"):
-- Pruning enabled (`data/z0d.json` present)? yes/no:
+- Device model / Android version / RAM:
+- Free storage (dashboard "Available storage" under Node & Storage → Storage):
+- Storage Saver (Settings → Storage): ON/OFF, and the status shown (Active / Waiting for initial sync / Activation pending / Disabled / Error):
 - Network: Wi-Fi / Ethernet / other:
 
 ## Steps to reproduce

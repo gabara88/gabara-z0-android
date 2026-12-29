@@ -28,7 +28,7 @@
 //! Usage:
 //!   z0-updater [--out run/updates.json] [--installed data/installed-releases.json]
 //!   z0-updater --app [--out run/app-updates.json] [--source-file run/app-update-source.txt]
-//!             [--version-file run/app-version] [--source OWNER/REPO] [--current 2.2.0-rc5]
+//!             [--version-file run/app-version] [--source OWNER/REPO] [--current 2.2.0-rc11]
 
 use serde_json::{json, Value};
 use std::cmp::Ordering;

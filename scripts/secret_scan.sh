@@ -100,7 +100,7 @@ PAT_SRC_ENV='AppData[\\/](Roaming|Local)'
 # Shipped sources are pristine upstream code, so the source check keeps the narrow literal set.
 PAT_CRED='-----BEGIN [A-Z ]*PRIVATE KEY-----|storePassword|keyPassword|release-keystore\.password|\.z0node-signing|z0dash=[0-9a-fA-F]{32,}'
 # Binaries/APKs additionally match JSON token literals, GitHub-style tokens and snake/kebab-case
-# password/secret assignments (tested to give 0 hits on the clean rc10.3 and rc10.2 binaries).
+# password/secret assignments (tested to give 0 hits on the clean v2.2.0-rc11 binaries).
 PAT_CRED_BIN="$PAT_CRED"'|"(token|password|passwd|secret|api_key|apiKey)"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{32,}"|gh[pousr]_[A-Za-z0-9]{36,}|[A-Za-z0-9_-]*(secret|password|passwd|api_key|api-key|apikey)[[:space:]]*=[[:space:]]*[A-Za-z0-9+/=_-]{6,}[^A-Za-z0-9+/=_.:(-]'
 # File names that must never appear inside an APK, a binaries directory or a nested archive.
 secret_name_find() { # <dir> [extra find options such as -maxdepth 1]
@@ -127,7 +127,7 @@ terms_raw_match() { # <target> [dir-flag: -r] -> echoes "T1 T3" for matching ter
   [ "$TERMS_N" -gt 0 ] || return 0
   for t in "${TERMS[@]}"; do
     if [ "$mode" = "dir" ]; then
-      if grep -r -a -q -i -F --exclude-dir=.git --exclude-dir=target --exclude-dir=tools --exclude-dir=dist --exclude-dir=logs --exclude-dir=validation --exclude-dir=node_modules -e "$t" "$target" 2>/dev/null; then out="$out T$i"; fi
+      if grep -r -a -q -i -F --exclude-dir=.git --exclude-dir=target --exclude-dir=tools --exclude-dir=dist --exclude-dir=logs --exclude-dir=node_modules -e "$t" "$target" 2>/dev/null; then out="$out T$i"; fi
     else
       if grep -a -q -i -F -e "$t" "$target" 2>/dev/null; then out="$out T$i"; fi
     fi
@@ -224,8 +224,8 @@ if git grep -I -l -E -- 'z0dash=[0-9a-fA-F]{32,}|"token"[[:space:]]*:[[:space:]]
   echo "     files:"; git grep -I -l -E -- 'z0dash=[0-9a-fA-F]{32,}|"token"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{32,}"' -- . ':!tests' | head -5
   hit "token-shaped literal in tracked files"
 else ok "no 'z0dash=<hex>' / token literal in tracked sources or docs (tests excluded: fake fixture values only)"; fi
-# shipped source directories must not hard-code a personal profile/home path (docs/reports are
-# internal notes and are not part of the app or its build)
+# shipped source directories must not hard-code a personal profile/home path (documentation is
+# not part of the app or its build)
 # (the scanner itself is excluded: it necessarily contains the detection patterns as text)
 ship_src="$(git grep -I -l -E -- "$PAT_USER|$PAT_GEN_WIN|$PAT_GEN_POSIX|$PAT_SRC_ENV" -- app dashboard scripts config patches native tests/host tests/punchtest tests/locktest ':!scripts/secret_scan.sh' 2>/dev/null || true)"
 if [ -n "$ship_src" ]; then hit "personal profile/home path hard-coded in shipped sources: $(echo "$ship_src" | tr '\n' ' ')"; else ok "no personal profile/home path in app, dashboard, scripts, config, patches, native or shipped tests"; fi
@@ -246,7 +246,7 @@ if [ "$TERMS_N" -gt 0 ]; then
   if [ -n "$commits_all" ]; then
     th=""; for ((k = 1; k <= TERMS_N; k++)); do :; done
     i=1; for t in "${TERMS[@]}"; do
-      if git grep -q -I -i -F -e "$t" $commits_all -- . ':!native' ':!dist' ':!screenshots' ':!design' ':!validation' ':!logs' >/dev/null 2>&1; then th="$th T$i"; fi
+      if git grep -q -I -i -F -e "$t" $commits_all -- . ':!native' ':!dist' ':!screenshots' ':!logs' >/dev/null 2>&1; then th="$th T$i"; fi
       i=$((i + 1))
     done
     if [ -n "$th" ]; then hit "personal term(s)${th} found in Git history"; else ok "no personal term from the terms file in any Git commit"; fi

@@ -1,21 +1,23 @@
 # Device compatibility matrix
 
 **Honest status: compatibility beyond the reference device is not yet validated.** The app was
-developed and tested on one ARM64 Android 16 tablet (a mainstream 11-inch tablet). The same
-ARM64 binaries and Android APIs are used on other devices, but other phones/tablets, Android
-versions and vendor skins have not been acceptance-tested. Do not assume "runs on any Android
-device" without trying it.
+developed and tested on one reference device, a Samsung Galaxy Tab A11+ (ARM64, Android 16,
+8 CPU cores, 5.6 GB RAM, 11-inch tablet). The same ARM64 binaries and Android APIs are used on
+other devices, but other phones/tablets, Android versions and vendor skins have not been
+acceptance-tested. Do not assume "runs on any Android device" without trying it.
 
-The app's **System → Device & Compatibility** page detects the device at runtime (manufacturer,
-model, Android version/API, ABIs, CPU cores, RAM, storage, screen size/density, WebView version)
-and shows per-feature verdicts; it refuses to start the node on a non-ARM64 CPU (the bundled
+The app's **System → Device** page (Device Detection, Feature Compatibility, Storage Sizing and
+Background Reliability cards) detects the device at runtime (manufacturer, model, Android
+version/API, ABIs, CPU cores, RAM total/available, storage free, filesystem/hole-punch support,
+battery/thermal, live window size, pixel ratio and orientation, WebView version) and shows
+per-feature verdicts; it refuses to start the node on a non-ARM64 CPU (the bundled
 `z0d`/wallet/prover binaries are AArch64 ELF executables in `assets/bin/`).
 
 ## Device classes
 
 | Device class | ABI | Android | Status | Notes |
 |---|---|---|---|---|
-| Reference ARM64 tablet | arm64-v8a | 16 (API 36) | **Tested** (development device) | Node, voter, dashboard, wallet/staking, mining, storage saver, updates, backup tested here |
+| Reference tablet: Samsung Galaxy Tab A11+ | arm64-v8a | 16 (API 36) | **Tested** (development device) | Node, voter, dashboard, wallet/staking, mining, storage saver, updates, backup tested here |
 | Other ARM64 phones/tablets (Samsung, Google Tensor, Qualcomm Snapdragon, MediaTek, Exynos) | arm64-v8a | 9–16 | **Untested** | Expected to work (same ARM64 binaries, minSdk 28); manufacturer background-reliability steps differ per vendor — see [MANUFACTURER_GUIDES.md](MANUFACTURER_GUIDES.md) |
 | Android 16+ | arm64-v8a | 16+ | **Partially tested** | Only the reference tablet's Android 16 build was exercised |
 | 32-bit-only (`armeabi-v7a`/`armeabi`) | — | — | **Unsupported** | No 32-bit binaries; the app shows an unsupported-CPU notice and does not start the node |
@@ -33,19 +35,19 @@ small screens (< 360 px wide) and foldables are untested.
 
 | Feature | Requirement | Notes |
 |---|---|---|
-| Full node (`z0d`) + finality voter | arm64-v8a, ≥ 1 GB free RAM, several GB free storage, stable network, battery-optimisation exemption | Needs background reliability; on Android 12+ allow notifications and exempt the app from battery optimisation |
+| Full node (`z0d`) + finality voter | arm64-v8a, Android 9+ (API 28+), 4 GB RAM minimum (6 GB recommended), 30–50 GB free internal storage recommended for an unpruned node, stable network, battery-optimisation exemption | Unpruned growth ≈ 6–6.5 GB/day; the app warns at 30 / 20 / 10 / 5 GiB free and stops the node gracefully below 5 GiB; on Android 12+ allow notifications and exempt the app from battery optimisation |
 | Dashboard (loopback WebView) | Android System WebView (Chromium) | No external fonts/scripts/images; loopback only |
 | Wallet / staking | arm64-v8a | Proving is CPU-heavy and on the main thread of the wallet processes; a mid-range device is slow but works |
-| Pool miner (optional, off by default) | arm64-v8a, CPU | Pauses at thermal status ≥ 3 or battery temperature limits |
+| Pool miner (optional, off by default) | arm64-v8a, CPU | Pauses at Android thermal status ≥ 3, at the battery temperature limit (30–70 °C configurable, hard ceiling 45 °C), or when charging-only is on and the device is not on USB/AC power |
 | Storage Saver (pruning + bounded cache) | filesystem with hole punching for space reclamation (F2FS/ext4 on Android) | Where punching is unsupported the card reports it and the store is not rewritten; bounded statements cache works regardless |
 | External storage (microSD/USB) | — | **Not implemented** (chain data stays in app-private internal storage) |
 | App backup / restore | Android Storage Access Framework | Restore is offered on a fresh installation only |
-| In-app app updates | Android 6+ PackageInstaller session | Verifies checksum, package name, versionCode and signer before installation |
+| In-app app updates | Android 9+ app (built-in PackageInstaller session; `REQUEST_INSTALL_PACKAGES`, user confirms) | Verifies the SHA-256 checksum, package name, versionCode and signer before installation |
 
 ## How to test on another device
 
 1. Build or install the APK (see [INSTALLATION.md](INSTALLATION.md) and [BUILD_GUIDE.md](BUILD_GUIDE.md)).
-2. Open the app, complete the first-run wizard, and check **System → Device & Compatibility**.
+2. Open the app, complete the first-run wizard, and check **System → Device**.
 3. Let the node sync and watch the native startup screen for height/peers/temperature.
 4. Send a bug report with the manufacturer, model, Android version and what failed (never include
    tokens, keys, addresses or personal data).

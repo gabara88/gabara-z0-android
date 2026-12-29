@@ -284,7 +284,7 @@ public class NodeService extends Service {
         }
     }
 
-    /** "versionName (versionCode)" of the installed app, e.g. "2.0.0-rc1 (10)". */
+    /** "versionName (versionCode)" of the installed app, e.g. "2.2.0-rc11 (28)". */
     private String readAppVersion() {
         try {
             android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
@@ -1082,8 +1082,8 @@ public class NodeService extends Service {
     }
 
     /**
-     * Device / hardware / OS details for the dashboard's Device &amp; Compatibility page (Phase
-     * 21). Read from the Android SDK only — nothing is hardcoded to a specific manufacturer.
+     * Device / hardware / OS details for the dashboard's System → Device page (Phase 21).
+     * Read from the Android SDK only — nothing is hardcoded to a specific manufacturer.
      */
     private JSONObject deviceInfo() {
         JSONObject d = new JSONObject();

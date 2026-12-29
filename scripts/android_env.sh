@@ -4,7 +4,7 @@
 #
 # Tools are looked up in this order:
 #   1. environment variables you set (ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN, ANDROID_API)
-#   2. <repo>/tools/...  (the layout the project author used; see docs/BUILD_GUIDE.md)
+#   2. <repo>/tools/...  (optional local tool folders; see docs/BUILD_GUIDE.md)
 #
 # Tested with: Android NDK r28c, Android API level 26 (minSdk 28), Rust 1.96.0.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

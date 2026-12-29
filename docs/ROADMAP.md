@@ -1,7 +1,7 @@
 # Roadmap
 
 Status: **v2.2.0-rc11** (versionCode 28) is the current release candidate. It runs on ARM64
-Android 9+; the reference environment is an Android 16 tablet.
+Android 9+; the reference environment is a Samsung Galaxy Tab A11+ (Android 16).
 
 ## Done in the current candidate
 

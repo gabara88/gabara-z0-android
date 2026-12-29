@@ -3216,8 +3216,8 @@ fn write_miner_config(root: &Path, j: &J) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------
 
 /// Gabara brand emblem for the Settings → About (About the Developer) section: a 720×405 JPEG
-/// compiled into the binary so the page never needs the network (master artwork lives in
-/// `design/branding/gabara-logo-original.png`; the served copy is `dashboard/src/ui_logo.jpg`).
+/// compiled into the binary so the page never needs the network (served from
+/// `dashboard/src/ui_logo.jpg`).
 const LOGO_JPG: &[u8] = include_bytes!("ui_logo.jpg");
 
 const LOGIN_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">

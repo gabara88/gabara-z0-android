@@ -1,5 +1,5 @@
 #!/usr/bin/env perl
-# UTF-16 text helper for scripts/secret_scan.sh (Phase 31).
+# UTF-16 text helper for scripts/secret_scan.sh.
 #
 #   perl scripts/utf16_extract.pl --strings <file-or-dir>
 #       Prints text that is hidden from a plain byte grep:

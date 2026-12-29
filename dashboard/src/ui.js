@@ -6356,7 +6356,7 @@ function settingsPerformance() {
   </div>`;
 }
 
-/* ---- System → Device & Compatibility (Phase 21) ---- */
+/* ---- System → Device (Phase 21) ---- */
 const BG_GUIDES = {
   samsung: { name: "Samsung (One UI)", match: /samsung/i, steps: [
     "Settings → Battery → Background usage limits → make sure Gabara Z0 Node is NOT in \"Sleeping apps\"; add it to \"Never sleeping apps\".",

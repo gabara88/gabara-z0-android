@@ -23,7 +23,9 @@
 ## What proof pruning does
 
 `blocks.z0` holds one record per block. At typical mainnet activity a block record averages a few
-MiB (whole proof records dominate); an unpruned node grows **≈ 6–6.5 GB/day (≈ 2.3 TB/year)**.
+MiB (about 2.2 MB per block at the time of testing; whole proof records dominate). In testing,
+an unpruned node grew **≈ 6–6.5 GB/day (≈ 2.3 TB/year)** at the time of measurement; growth
+depends on network activity.
 Proof pruning releases storage by rewriting old whole-block records as small **digest records**
 (the block hash/state commitment, without the full proof bodies) and punching holes in the file
 where the filesystem supports it (Linux gnu, F2FS/ext4 on Android).
@@ -47,6 +49,10 @@ where the filesystem supports it (Linux gnu, F2FS/ext4 on Android).
 - Trade-off: peers cannot fetch the pruned gap as whole blocks from this node. With finality
   inactive there is no network-finality guarantee for the dropped proofs — they can be
   re-verified only from a backup or a peer that still has them.
+- With network finality inactive, stock pruning (and `prune_depth` alone) is capped at the
+  compiled assume-valid checkpoint (28,700 blocks in z0 v2.0.0): it releases that initial span
+  and then nothing usable as the chain grows. Storage Saver's `prune_without_finality` lifts
+  that cap and uses the depth and reorg-base rule above.
 
 ### The prune journal and recovery
 
@@ -75,23 +81,57 @@ reached the store and is dropped. A later pass first completes any journal batch
 - **Lock fallbacks (`android-lock-fallbacks.patch`):** file-lock fallbacks for Android used by
   the voter/wallet.
 
-## Validation summary (isolated tests, not on a live wallet)
+## Measured results and projections
+
+Keep these three groups apart: what was measured on the test tablet, what was measured in
+isolated validation runs, and what is only a model projection.
+
+### Measured on the test tablet (v2.2.0-rc10 activation, 2026-12-29)
+
+- **At activation: 2,764 MiB (≈ 2.70 GiB)** of physical storage was reclaimed in the app data
+  directory (allocated 48,080 → 45,316 MiB; free space +2,762 MiB). Two changes happened then:
+  - a one-time startup statements-cache compaction: 1,354,316,926 → 201,578,757 B (≈ 1.07 GiB
+    logical; 192.2 MiB remains, 75% of the 256 MiB cap);
+  - the first prune pass: 467 blocks, 1,677 MiB logged.
+  This 2.70 GiB is the overall measured drop in allocated storage; the dashboard card keeps
+  punched space, prune-log bytes and the cache as separate figures and never adds them together.
+- **The following hour (a single-hour observation, not a daily rate):** 6 more prune passes
+  (53 blocks, 150 MiB logged; cumulative logged 1,677 → 1,827 MiB). `blocks.z0` grew +311 MiB
+  in length (45,135 → 45,446 MiB) while its allocated size grew only +158 MiB (43,502 →
+  43,659 MiB, rounded). That +158 MiB includes the prune passes and active proving and is far
+  below the unpruned ≈ 6–6.5 GB/day (measured pre-pruning on the tablet: ≈ 6.0–6.3 GB/day), but
+  one hour **cannot** be read as a daily rate; no multi-day series was measured.
+
+### Isolated validation (v2.2.0-rc8, disposable store copies — not a live-wallet run)
 
 The storage stack was validated on disposable mainnet store copies and synthetic fixtures:
 
 - **Reclamation:** experimental pruning on a mainnet store copy rewrote 134 old records to digest
-  form and reclaimed **487,628,800 B (465 MiB)** of physical allocation from a single catch-up
+  form and reclaimed **487,628,800 B (465.0 MiB)** of physical allocation from a single catch-up
   pass, with the store scan clean afterwards (record count and checksums valid).
 - **Interrupted pruning:** two SIGKILLs with pending journals; each restart recovered the journal
   before reading records, kept the cursor and finished the next pass without redo or skip.
 - **Replay parity:** an unmodified official node replayed the pruned store from genesis with
   identical block ids/state/statements; a patched node replayed from the checkpoint identically;
   the official binary rebuilt a deleted statements index from the pruned store.
-- **Bounded cache:** a 256 MiB cap compacted a 1.3 GB index to ≈ 201 MB; evicted ranges were
-  rebuilt on read and answered identically to the official node.
-- **Projection:** digest records plus statements grow ≈ 209 MiB/day in the steady state (about
-  180–190 days from ≈ 50 GB free above the 5 GiB stop reserve) versus 6–8 days unpruned.
-  This is a model projection from measured record sizes, not a multi-day measurement.
+- **Bounded cache:** a 256 MiB cap compacted a 1,325,448,861 B (1.3 GB) index to ≈ 201 MB;
+  evicted ranges were rebuilt on read and answered identically to the official node.
+
+### Model projections (not measured)
+
+These figures come from a model built on measured record sizes and are labelled projections in
+the dashboard. They are not multi-day measurements and can change with network activity.
+
+- **Steady-state growth after pruning:** digest records plus statements ≈ 209 MiB/day
+  (0.21–0.23 GB/day).
+- **Lifespan:** about 180–190 days from ≈ 50 GB free above the 5 GiB stop reserve, versus
+  about 6–8 days unpruned.
+- **Fixed retained window:** the latest 20,160 blocks kept as whole proofs are about
+  20,160 × 2.2 MB ≈ 44.4 GB that pruning does not shrink.
+- **Dashboard model (`model_optimised`):** the dashboard's own projection has shown
+  156.48 MB/day and ≈ 258 days; it is explicitly a model projection, not a measurement.
+- **Earlier estimates:** previous rough figures (≈ 0.23 GB/day, 6–8 months on a 128 GB tablet)
+  were model projections too, not measurements.
 
 ## How to enable
 
@@ -139,8 +179,10 @@ restarts), plus paused/stopped handling.
   are never added together.
 - During the initial sync measured growth and lifespan show **“Calculating after
   synchronisation”** (“Waiting for node” when offline); afterwards only measured physical
-  (allocated) samples are used. Insufficient samples show “Collecting samples” or “Growth
-  varies”. The former hardcoded 6,500 MB/day estimate was removed in v2.2.0-rc11.
+  (allocated) samples are used. Too few samples show “Collecting samples”; a trend that is too
+  variable shows “Growth varies”, a flat or shrinking allocation “Not growing” and an
+  unavailable reading “Unavailable”. The former hardcoded 6,500 MB/day estimate was removed in
+  v2.2.0-rc11.
 - The expandable **How pruning affects recovery** section restates the irreversibility, the exact
   flags/keys, eligible height, filesystem/punch support, prune events/errors, the upstream
   distinction and the backup/peer requirement.
@@ -158,6 +200,16 @@ restarts), plus paused/stopped handling.
 - `archive` — `true` keeps every block with its proofs; pruning is refused.
 - `peers`, `seeds`, `proxy`, `dandelion`, `discovery`, `outbound`, `advertise`, `upnp` — upstream
   node options accepted in the same file; other keys are rejected by `z0d`.
+
+## External storage (microSD / USB) — not supported in this build
+
+The app keeps all chain data in its private internal storage. Moving the data directory to a
+microSD card or USB drive is **not implemented**: external cards are usually exFAT (or FAT),
+which cannot punch holes, so Storage Saver could not release space there — and external storage
+is not executable, so the bundled binaries would stay on internal storage anyway. The
+dashboard's External Storage card reads "Not implemented in this build".
+`scripts/move_data_to_sdcard.sh` is an untested, unsupported experimental draft; it is not run
+by the app or the build.
 
 ## One-way caveat — read before enabling
 

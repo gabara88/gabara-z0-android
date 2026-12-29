@@ -50,8 +50,7 @@ bash scripts/build_android.sh
 Z0_JDK_BIN=... Z0_BUILD_TOOLS_DIR=... Z0_ANDROID_JAR=... bash scripts/build_apk.sh
 
 # 4. privacy scan before sharing any build
-bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt \
-     --apk dist/apk/z0node.apk --apk dist/apk/z0node-release.apk
+bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
 See [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) for toolchain versions and environment variables.

@@ -1,6 +1,6 @@
 #!/usr/bin/env perl
 # Lists archive files under a directory (or one file) by extension or by magic bytes.
-# Used by scripts/secret_scan.sh (Phase 31): ZIP/JAR/AAR/APK (PK\x03\x04), TAR ("ustar" at 257),
+# Used by scripts/secret_scan.sh: ZIP/JAR/AAR/APK (PK\x03\x04), TAR ("ustar" at 257),
 # GZIP (\x1f\x8b), XZ (\xfd7zXZ\x00) and BZIP2 ("BZh") — whatever the file is called.
 #   perl scripts/find_archives.pl <dir-or-file>
 # One path per line. Exit 0 (also when nothing matches), 2 on usage errors.

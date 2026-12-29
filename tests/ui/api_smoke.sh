@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 18: host smoke test of the real z0-dashboard backend (Windows/Linux/macOS host build).
+# Host smoke test of the real z0-dashboard backend (Windows/Linux/macOS host build).
 # Exercises the new security controls and endpoints without a tablet, wallet or node:
 # session login, CSRF header, Origin check, logout invalidation, legacy bridge cookie,
 # history/logs/addressbook endpoints, reauth/consent refusals, /classic CSRF injection.
@@ -8,11 +8,11 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT/dashboard"
 echo "== cargo build (host)"
-cargo build --quiet 2>&1 | tail -5
+cargo build --quiet --locked 2>&1 | tail -5
 BIN="$ROOT/dashboard/target/debug/z0-dashboard.exe"
 [ -x "$BIN" ] || BIN="$ROOT/dashboard/target/debug/z0-dashboard"
 [ -x "$BIN" ] || { echo "FAIL: dashboard binary not built"; exit 1; }
-(cd "$ROOT/dashboard/updater" && cargo build --quiet --release 2>&1 | tail -3)
+(cd "$ROOT/dashboard/updater" && cargo build --quiet --locked --release 2>&1 | tail -3)
 UPD="$ROOT/dashboard/updater/target/release/z0-updater.exe"
 [ -f "$UPD" ] || UPD="$ROOT/dashboard/updater/target/release/z0-updater"
 BASE="$ROOT/logs/api-smoke-$$"
@@ -29,12 +29,12 @@ trap 'kill $PID 2>/dev/null; command -v taskkill >/dev/null 2>&1 && taskkill //F
 for i in $(seq 1 40); do curl -s -o /dev/null -m 2 "$URL/api/status" && break; sleep 0.2; done
 TOKEN="$(tr -d '\r\n' < "$BASE/run/dashboard-token")"
 PASS=0; FAIL=0
-# fresh installation token: 256-bit (64 hex chars), never the legacy 32-char value
-if [ ${#TOKEN} -eq 64 ] && printf '%s' "$TOKEN" | grep -qE '^[0-9a-f]{64}$'; then ok "fresh installation token is 256-bit (64 hex chars)"; else bad "fresh token length" "${#TOKEN} chars"; fi
 ok() { PASS=$((PASS+1)); echo "ok   - $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL - $1 :: $2"; }
 check() { if [ "$2" = "$1" ]; then ok "$3"; else bad "$3" "expected [$1] got [$2]"; fi; }
 contains() { if [[ "$1" == *"$2"* ]]; then ok "$3"; else bad "$3" "missing [$2]"; fi; }
+# fresh installation token: 256-bit (64 hex chars), never the legacy 32-char value
+if [ ${#TOKEN} -eq 64 ] && printf '%s' "$TOKEN" | grep -qE '^[0-9a-f]{64}$'; then ok "fresh installation token is 256-bit (64 hex chars)"; else bad "fresh token length" "${#TOKEN} chars"; fi
 H="$BASE/h"; H2="$BASE/h2"; H3="$BASE/h3"; C="$BASE/cookies"
 
 # 1. unauthenticated API refused, page shows login
@@ -146,7 +146,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: z0dash=$TOKEN" -d '{"a
 curl -s -H "Cookie: $COOKIE" "$URL/classic" -o "$BASE/classic.html"
 contains "$(cat "$BASE/classic.html")" "const CSRF=\"$CSRF\"" "classic page gets the CSRF token"
 
-# 11b. Phase 21: branding logo + performance profiles API
+# 11b. Branding logo + performance profiles API
 code=$(curl -s -o "$BASE/logo.jpg" -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/brand/logo.jpg"); check 200 "$code" "brand logo served"
 ct=$(curl -s -o /dev/null -w '%{content_type}' -H "Cookie: $COOKIE" "$URL/brand/logo.jpg"); contains "$ct" 'image/jpeg' "brand logo content-type"
 sz=$(wc -c < "$BASE/logo.jpg"); [ "$sz" -gt 10000 ] && ok "brand logo body non-empty ($sz bytes)" || bad "brand logo body non-empty" "only $sz bytes"
@@ -161,7 +161,7 @@ curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"profile":"turbo"}' "$UR
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"profile":"custom","poll_secs":1}' "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'poll_secs must be' "POST /api/perf rejects out-of-range poll_secs"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"perf":{"profile":"custom","poll_secs":12,"reduce_anim":true,"miner_max_workers":2}' "status exposes current perf profile"
 
-# 11c. Phase 22: token API, device-lock setting, app-update state, stop-all control
+# 11c. Token API, device-lock setting, app-update state, stop-all control
 code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/auth/token"); check 401 "$code" "GET /api/auth/token requires auth"
 curl -s -H "Cookie: $COOKIE" "$URL/api/auth/token" -o "$BASE/tok.json"
 contains "$(cat "$BASE/tok.json")" "\"token\":\"$TOKEN\"" "GET /api/auth/token returns the device token to an authenticated session"

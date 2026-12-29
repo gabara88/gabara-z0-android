@@ -8,7 +8,10 @@ name: android-build
 #
 # Trigger: manual, or push a tag like android-v*.
 # Signing: repository secrets KEYSTORE_B64 (base64 of a keystore), KEYSTORE_PASS, KEY_PASS,
-# KEY_ALIAS; without them the build uses a throw-away debug keystore generated locally.
+# KEY_ALIAS. With them the workflow builds the non-debuggable release APK (Z0_RELEASE=1 ->
+# dist/apk/z0node-release.apk) signed with that keystore. Without KEYSTORE_B64 it builds a
+# debuggable test APK (dist/apk/z0node.apk) with a throw-away debug keystore generated locally;
+# do not distribute that build.
 
 on:
   workflow_dispatch:
@@ -70,6 +73,7 @@ jobs:
         run: bash scripts/build_android.sh
 
       - name: Prepare optional release signing key
+        id: signing
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
@@ -78,12 +82,18 @@ jobs:
         run: |
           if [ -n "${KEYSTORE_B64:-}" ]; then
             printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/z0.keystore"
+            test -s "$RUNNER_TEMP/z0.keystore"
+            test -n "${KEY_ALIAS:-}" || { echo 'KEY_ALIAS secret is required for release signing' >&2; exit 1; }
             {
-              echo "Z0_KEYSTORE=$RUNNER_TEMP/z0.keystore"
-              echo "Z0_KS_PASS=$KEYSTORE_PASS"
-              echo "Z0_KEY_PASS=$KEY_PASS"
-              echo "Z0_KS_ALIAS=$KEY_ALIAS"
+              printf 'Z0_RELEASE=1\n'
+              printf 'Z0_KEYSTORE=%s\n' "$RUNNER_TEMP/z0.keystore"
+              printf 'Z0_KS_PASS=%s\n' "$KEYSTORE_PASS"
+              printf 'Z0_KEY_PASS=%s\n' "$KEY_PASS"
+              printf 'Z0_KS_ALIAS=%s\n' "$KEY_ALIAS"
             } >> "$GITHUB_ENV"
+            echo 'Signing: non-debuggable release build -> dist/apk/z0node-release.apk'
+          else
+            echo 'Signing: no KEYSTORE_B64 secret -> debuggable test build with a throw-away debug keystore (do not distribute)'
           fi
 
       - name: Build APK (scripts/build_apk.sh)
@@ -91,8 +101,11 @@ jobs:
 
       - name: Collect artifacts
         run: |
-          cat dist/apk/z0node.apk.sha256
+          mkdir -p dist/checksums
           cp dist/android-arm64/SHA256SUMS dist/checksums/android-arm64-SHA256SUMS
+          ls -la dist/apk
+          cat dist/apk/z0node*.apk.sha256
+          (cd dist/apk && sha256sum -c z0node*.apk.sha256)
 
       - name: Upload ARM64 binaries + APK
         uses: actions/upload-artifact@v4
@@ -100,7 +113,7 @@ jobs:
           name: gabara-z0-node-android-arm64
           if-no-files-found: error
           path: |
-            dist/apk/z0node.apk
-            dist/apk/z0node.apk.sha256
+            dist/apk/z0node*.apk
+            dist/apk/z0node*.apk.sha256
             dist/android-arm64/
-            dist/checksums/android-arm64-SHA256SUMS
+            dist/checksums/

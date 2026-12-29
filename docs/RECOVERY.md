@@ -35,6 +35,10 @@ guarantee whole proofs for that early range — keep an archive node if you need
 Everything else can be recreated (the chain by syncing), but the **voter key** is the identity of
 this voter and should be backed up.
 
+> These `adb run-as` commands need the debuggable RC/sideload build (`dist/apk/z0node.apk`). The
+> non-debuggable release-signed APK refuses `run-as`; on it, use **Settings → Backup & recovery →
+> Export app backup** (it includes the voter key and vote journal).
+
 ```bash
 # on the PC, into a private folder that never goes into any repository
 adb exec-out run-as com.gabara.z0node tar -cf - files/z0/data/voter \
@@ -89,8 +93,9 @@ adb shell run-as com.gabara.z0node pidof z0d z0-voter z0-dashboard   # expect on
 # 3. move the old store aside — do not delete it until the new node is healthy
 cd files/z0/data 2>/dev/null || cd .
 adb shell run-as com.gabara.z0node sh -c 'cd files/z0/data && mkdir -p store-old && mv blocks.z0 blocks.z0.statements blocks.z0.prune checkpoint.z0 store-old/ 2>/dev/null; ls -la'
-#    optional, rebuildable caches can also be moved: verifier-cache epoch-roots witness archive
-#    keep: genesis.json, voter/, rpc-token, p2p-identity, peers.txt, installed-releases.json
+#    optional, rebuildable caches can also be moved: verifier-cache witness archive
+#    keep: genesis.json, voter/, rpc-token, p2p-identity, peers.txt, installed-releases.json,
+#          epoch-roots/, payment-suites/, stake-suites/
 
 # 4. start again through the control channel
 adb shell run-as com.gabara.z0node sh -c 'echo start > files/z0/run/ctl'
@@ -119,7 +124,7 @@ adb shell run-as com.gabara.z0node sh -c 'echo stop > files/z0/run/ctl'
 sleep 8
 # push the backup tar and extract only the voter directory into the app's data dir
 adb push z0node-backup-YYYYMMDD.tar /data/local/tmp/z0bak.tar
-adb shell run-as com.gabara.z0node sh -c 'cd files/z0 && tar -xf /data/local/tmp/z0bak.tar data/voter data/genesis.json'
+adb shell run-as com.gabara.z0node sh -c 'tar -xf /data/local/tmp/z0bak.tar files/z0/data/voter files/z0/data/genesis.json'
 adb shell run-as com.gabara.z0node sh -c 'chmod 600 files/z0/data/voter/voter.key files/z0/data/voter/votes files/z0/data/voter/voter.json'
 adb shell run-as com.gabara.z0node sha256sum files/z0/data/voter/voter.key     # compare with the backup hash
 adb shell run-as com.gabara.z0node sh -c 'echo start > files/z0/run/ctl'
@@ -151,7 +156,7 @@ Argon2id + AES-256-GCM) plus, if paired, `files/z0/data/wallet/z0-wallet.voter` 
 is useless without the passphrase; still treat it as sensitive. Nothing in the app can recover a
 lost passphrase or a lost file on its own.
 
-**Make backups (Wallet tab → Backup & keys, wallet unlocked):**
+**Make backups (Wallet tab → More → Export backup + recovery key, or Settings → Backup & recovery; wallet unlocked):**
 
 - **Export backup + recovery key** produces two separate things: an encrypted backup file and a
   32-byte recovery key (hex). **Both** are needed to restore; they are shown once, deleted from
@@ -168,7 +173,7 @@ lost passphrase or a lost file on its own.
 
 **Restore after a lost tablet, uninstall or data wipe:**
 
-1. Install the app, open the control panel, **Settings → Wallet mode → Full local wallet**.
+1. Install the app, open the dashboard, **Settings → Wallet security → Wallet Mode → Full local wallet**.
 2. Wallet tab → **Import an existing wallet**:
    - *From the 24-word recovery phrase*: paste the 24 words, set the **birthday height** to the
      block height when the wallet was first funded (0 scans from genesis — slower), choose a new

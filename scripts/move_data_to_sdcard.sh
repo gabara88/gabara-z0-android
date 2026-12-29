@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# move_data_to_sdcard.sh — DRAFT, NEVER RUN WITHOUT THE OWNER'S APPROVAL.
+# move_data_to_sdcard.sh — DRAFT, NOT RUN BY THE BUILD OR THE APP (manual, experimental procedure).
+# External storage (microSD/USB) is NOT supported by the app for the chain database: this script
+# has never been executed and is kept only as a starting point for a future, tested feature.
 #
-# Relocates the node's data dir (files/z0/data, ~41 GB) onto the microSD card, into the app's
-# own external files dir (/storage/<card-uuid>/Android/data/com.gabara.z0node/files/z0/data),
+# Relocates the node's data dir (files/z0/data, about 46 GB in one test) onto the microSD card,
+# into the app's own external files dir (/storage/<card-uuid>/Android/data/com.gabara.z0node/files/z0/data),
 # and leaves a symlink at files/z0/data, so NodeService / z0d / z0-voter keep working unchanged.
 # No root needed. The binaries stay on internal storage (external storage is not executable).
 #
 # Requirements:
 #   * exFAT microSD card in the tablet (NOT FAT32: blocks.z0 is far larger than the 4 GB limit),
-#     free space >= data size + 2 GB, use a high-endurance card (the node writes ~7 GB/day);
+#     free space >= data size + 2 GB, use a high-endurance card (an unpruned node writes about
+#     6–6.5 GB/day; exFAT has no hole punching, so Storage Saver cannot release space there);
 #   * Z0 Node app v1.8+ on the tablet (writes run/volumes.txt on start);
-#   * the 24 h / 72 h stability test is finished or paused by the owner (this stops the node);
+#   * the 24 h / 72 h stability test is finished or paused (this stops the node);
 #   * this script has NEVER been executed — it is the prepared, reviewed procedure.
 #
 #   bash scripts/move_data_to_sdcard.sh            # show the plan, change nothing

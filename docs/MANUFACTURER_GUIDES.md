@@ -1,4 +1,4 @@
-# Manufacturer Background-Reliability Guides (Phase 21)
+# Manufacturer Background-Reliability Guides
 
 A 24/7 Z0 node lives or dies by the Android background-execution rules. The app does its part
 independently of the manufacturer:

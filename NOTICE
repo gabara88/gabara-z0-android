@@ -10,8 +10,11 @@ native/, app/libs/ and apply to the corresponding files and binaries:
       MIT License — Copyright (c) 2026 th0rigin
       See native/z0/LICENSE. Third-party components bundled inside the z0 source tree are
       listed in native/z0/THIRD_PARTY_NOTICES.md with their own licenses.
-      Bundled binaries: z0d (patched with patches/android-prune-punch.patch), z0-voter (with
-      patches/android-lock-fallbacks.patch), z0-wallet, z0-wallet-rpc, pa2-prover, sa2-prover.
+      Bundled binaries: z0d, z0-voter, z0-wallet, z0-wallet-rpc, pa2-prover, sa2-prover - built
+      from this source tree with the patches in patches/ applied by scripts/build_android.sh
+      (android-lock-fallbacks, android-prune-punch, android-prune-hardening,
+      android-statements-cache, upstream-wallet-rpc-owner-binder, upstream-wallet-dry-run-safety;
+      per-binary notes in docs/BUILD_GUIDE.md).
 
   z0-Wallet reference clone                  native/z0-Wallet/
       MIT License — Copyright (c) 2026 th0rigin (see native/z0-Wallet/LICENSE)
@@ -44,21 +47,25 @@ native/, app/libs/ and apply to the corresponding files and binaries:
       (bin/network/) and shipped so that a fresh install can start a mainnet node. Not our
       original work; it is the network's canonical public bootstrap data.
 
-  Dashboard, updater, punchtest              dashboard/, tests/punchtest/
-      Pure Rust; the dashboard depends only on qrcodegen (MIT) and the Rust standard library.
-      punchtest links the system C library (libc crate, MIT OR Apache-2.0).
+  Dashboard, updater, punchtest              dashboard/, dashboard/updater/, tests/punchtest/
+      Pure Rust. The dashboard depends only on qrcodegen 1.8.0 (MIT) and the Rust standard
+      library. The updater (z0-updater) depends on ureq 2.12.1 (MIT OR Apache-2.0), serde_json
+      1.0.157 (MIT OR Apache-2.0) and the transitive crates pinned in
+      dashboard/updater/Cargo.lock (for example rustls, ring, webpki-roots and the ICU/Unicode
+      crates), all under permissive licenses. punchtest links the system C library (libc crate,
+      MIT OR Apache-2.0).
 
-Dependency notices for Rust crates fetched by Cargo are available with each crate and in the
-upstream repositories named above. Upstream project pages:
+Dependency notices for Rust crates fetched by Cargo from crates.io are available with each crate
+and are pinned in the Cargo.lock files. Upstream project pages:
 
   https://github.com/z0-Network/z0
   https://github.com/z0-Network/z0-Wallet
   https://github.com/z0-Network/z0-Voter
   https://github.com/z0-Network/z0-Miner
 
-The MIT-licensed parts are compatible with this project's MIT license. The Apache-2.0 licensed
-components (z0-Miner binary, ZXing core) are distributed under their own licenses and their
-license/notice texts are preserved in the repository as described above.
+The MIT-licensed parts are compatible with this project's MIT license. The other licensed
+components (z0-Miner binary, ZXing core and the Rust crates listed above) are distributed under
+their own permissive licenses and their license/notice texts are preserved as described above.
 
 "Z0" and the names of the upstream projects belong to their respective authors. This project
 is an independent community packaging effort and is not an official Z0 release.

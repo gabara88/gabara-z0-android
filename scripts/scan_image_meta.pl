@@ -1,5 +1,5 @@
 #!/usr/bin/env perl
-# Image metadata reader for scripts/secret_scan.sh (Phase 31).
+# Image metadata reader for scripts/secret_scan.sh.
 # Reads PNG, JPEG, WebP, GIF and TIFF metadata without external libraries (core Perl only;
 # Compress::Zlib is used to inflate PNG zTXt/iTXt text chunks).
 #

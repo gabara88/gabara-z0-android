@@ -6,9 +6,10 @@ target/
 app/build/
 app/gen/
 app/assets/bin/
-# ARM64 binaries built by scripts/build_android.sh (large build output; the release APK in
-# dist/apk/ already contains them and dist/checksums/SHA256SUMS pins their hashes)
+# ARM64 binaries built by scripts/build_android.sh (large build output; the APK in dist/apk/
+# already contains them; the CI workflow copies their SHA256SUMS to dist/checksums/)
 dist/android-arm64/
+dist/checksums/
 
 # Build logs (local only)
 logs/
@@ -23,10 +24,11 @@ tools/
 *.pfx
 *.idsig
 app/debug.keystore
+.z0node-signing/
+release-keystore.password
 
 # Local device data / private backups
 backups/
-*.apk.sha256.tmp
 dist/apk/backups/
 dist/apk/test/
 dist/apk/update-history.log
@@ -39,11 +41,13 @@ Thumbs.db
 *.iml
 .vscode/
 
-# Phase 18 UI test harness build outputs (rebuild with rustc, see tests/ui/README.md)
+# UI test harness build outputs (rebuild with rustc, see tests/ui/README.md)
+tests/ui/fixture_server
 tests/ui/fixture_server.exe
 tests/ui/fixture_server.pdb
 
-# Build outputs published under dist/apk/GabaraZ0Node-<version>*.apk (kept locally, not tracked)
-dist/apk/z0node.apk
-dist/apk/z0node-release.apk
+# APK build outputs from scripts/build_apk.sh (kept locally, not tracked; publish them as
+# release assets together with their .sha256 sidecars)
+dist/apk/*.apk
+dist/apk/*.apk.sha256
 

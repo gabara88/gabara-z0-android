@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupZip).
+# Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupZip, StoragePolicy):
+# JavaHelpersTest (56 checks) and StoragePolicyTest (57 checks).
 # These classes have no Android imports, so they compile and run on a normal JDK 17.
 # Usage: bash tests/host/run_java_tests.sh   (needs Z0_JDK_BIN or tools/android/ext/jdk-*/bin)
 set -euo pipefail
@@ -20,6 +21,7 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/app/src/com/gabara/z0node/BackupZip.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/StoragePolicy.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/JavaHelpersTest.java")" \
-  "$(W "$ROOT/tests/host/com/gabara/z0node/StoragePolicyTest.java")" 2>&1 | grep -v "warning: \[options\]" || true
+  "$(W "$ROOT/tests/host/com/gabara/z0node/StoragePolicyTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
+grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.JavaHelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.StoragePolicyTest

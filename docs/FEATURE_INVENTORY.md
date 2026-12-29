@@ -3,7 +3,7 @@
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
 in the v2.2.0-rc1 dashboard (v7, 8 sections) and lists what is new. Each row was checked against
 the UI source (`dashboard/src/ui.js`), the API smoke test (`tests/ui/api_smoke.sh`) and the UI
-self-test (`tests/ui/selftest.js`, 160 steps).
+self-test (`tests/ui/selftest.js`, 300 steps).
 
 **Nothing was removed.** Endpoints, wallet modes, confirmations and safety rules are unchanged;
 new requirements (CSRF header, fresh re-authentication for value-moving actions, explicit consent
@@ -22,9 +22,9 @@ for the staking daemon) are added on sensitive actions only.
 | Node | **Node & Storage** | Node |
 | Storage & Pruning | **Node & Storage** | Storage · Pruning |
 | Updates | **Node & Storage** | Updates (also Settings → Updates) |
-| System | **System** | Resources · Services · Diagnostics |
+| System | **System** | Resources · Services · Diagnostics & Logs · Device |
 | Logs | **System** | Diagnostics (searchable viewer); also Staking → Advanced |
-| Settings | **Settings** | Wallet & security · Staking automation · Node · Storage · Mining · Appearance · Alerts · Updates · Backup & recovery · Advanced |
+| Settings | **Settings** | Wallet security · Access & security · Staking automation · Node · Storage · Mining · Appearance · Alerts · Updates · Backup & recovery · Advanced · Performance · About (13 sub-tabs) |
 
 On screens ≤ 1023 px wide the eight sections are also in the fixed bottom navigation bar. The
 desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui` cookie.
@@ -35,16 +35,16 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Capability | v7 location |
 |---|---|
 | Node/KPI cards (height, sync, peers, uptime, storage, battery) | Topbar status chip + Overview KPI cards + Network & Epoch card |
-| Total balance / wallet summary | Overview hero "Total verified holdings" with accounting breakdown + Wallet |
+| Total balance / wallet summary | Overview hero "Verified Holdings" with accounting breakdown + Wallet |
 | Storage warning | Overview storage warnings card + Node & Storage → Storage |
-| — (new) | Quick actions: Send · Receive · Stake · Manage Voting · More |
+| — (new) | Quick actions: Receive Z0 · Send Z0 · Stake Z0 · Manage Voting |
 | — (new) | Charts: staking rewards per epoch, storage growth, system health (real history, "Collecting data" when empty) |
 | — (new) | Recent activity from transfer history |
 
 ### Wallet (v6) → Wallet (v7)
 | Capability (v6 function) | v7 location |
 |---|---|
-| Wallet mode states (voting-only / full / external / no wallet) (`renderWallet`) | Wallet page contextual hero; Settings → Wallet & security |
+| Wallet mode states (voting-only / full / external / no wallet) (`renderWallet`) | Wallet page contextual hero; Settings → Wallet security |
 | Unlock with passphrase (`doUnlock`, `deviceUnlock`) | Wallet → Unlock wallet (modal) + device-lock unseal via native bridge |
 | Lock (`doLock`) | Wallet → Lock (now locks spending only when restricted mode is active; full lock otherwise via Staking → Stop daemon / Lock) |
 | Balance (`get_balance`: unlocked/immature/staking/miner) | Wallet hero: spendable, immature, staking active; Overview breakdown |
@@ -52,7 +52,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Payment-request QR (`makeRequestQr`) | Wallet → Receive → Request QR |
 | Address shortening/copy (`copyText`) | Wallet → address chip (short + Copy + Expand modal with full 2873-char address) |
 | Subaddresses list / new address (`newAddress`) | Wallet → New address flow; My addresses card |
-| Transfer history (`get_transfers`) | Wallet → Transactions: filters (all/received/sent/staking/mining), search, amount range, detail modal (new) |
+| Transfer history (`get_transfers`) | Wallet → Transaction History: filters (All / Received / Sent / Rewards / Staking), search, time range (All time / Last 24 h / Last 7 days), Refresh, detail modal (new) |
 | Send: preview → confirm → proof job (`previewSend`, `confirmSend`, `pollJob`) | Wallet → Send modal (same flow + fresh-auth step) |
 | Backup export (`doBackup`) | Wallet → More → Backup; Settings → Backup & recovery |
 | Show recovery phrase (`doShowPhrase`) | Wallet → More → Show recovery phrase (confirm + fresh-auth) |
@@ -60,7 +60,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Create wallet (`doCreate`) | Wallet → Create wallet (no-wallet state) |
 | Restore from phrase (`doRestorePhrase`) / backup (`doRestoreBackup`) | Wallet → Restore wallet → phrase or backup+recovery key |
 | Watch-only import (`doCreateWatch`) | Wallet → Import view key (external mode) |
-| Keystore vault: remember / forget passphrase (`forgetSealed`) | Unlock modal "Remember passphrase"; Settings → Wallet & security vault status + Forget |
+| Keystore vault: remember / forget passphrase (`forgetSealed`) | Unlock modal "Remember passphrase"; Settings → Wallet security vault status + Forget |
 | Camera QR scan (`handleScan`, `scanTo`) | Send modal → Scan QR code (native bridge) |
 | — (new) | Address book (server-side, validated): Wallet → Address book |
 | — (new) | Fresh re-authentication modal for sensitive actions (passphrase or device lock) |
@@ -113,22 +113,22 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Capability (v6) | v7 location |
 |---|---|
 | Logical DB size, allocated, reclaimed, free space, growth rate (`renderStorage`) | Node & Storage → Storage: capacity bar, logical vs physical, reclaimed, growth chart, forecast |
-| Days to threshold / exhaustion (`storage_est`) | Storage → forecast card: days to safe-stop and days to full disk (labelled) |
+| Days to safe-stop (`storage_est`, StoragePolicy v2) | Node & Storage → Storage: the Storage Forecast & Safe-Stop card and the Storage Saver card show **Estimated remaining lifespan** — days to the 5 GiB safe-stop reserve from measured physical (allocated) growth (labelled estimate; "Calculating after synchronisation" / "Collecting samples" instead of a number) |
 | Filesystem + hole punch | Storage → filesystem compatibility card |
-| Pruning status OFF, readiness, why not enabled | Node & Storage → Pruning (readiness checklist; no enable control) |
+| Pruning status and Storage Saver readiness | Node & Storage → Pruning: the Gabara Storage Saver card (five states, permanent ON/OFF switch with confirmation and irreversible-removal warning), policy details and "How pruning affects recovery" (rc11; see §3b) |
 | — (new) | External storage (microSD/USB) card: explicitly "Not implemented in this build" |
 
 ### System (v6) → System (v7)
 | Capability (v6) | v7 location |
 |---|---|
 | System metrics (CPU, RAM, battery, thermal, uptime) | System → Resources (current cards + history charts) |
-| — (new) | Charts for CPU, RAM, available memory, battery temperature, battery charge, storage usage, service uptime, network interruptions, process restarts; Android-unavailable metrics explicitly marked |
+| — (new) | Charts for CPU, available memory, battery temperature, battery charge and storage free (real history, "Collecting data" until enough samples), a Reliability (last 24 h) card for RPC/voter/keeper/network downtime and z0d restarts, and an "Unavailable on Android" list naming the metrics the app sandbox cannot read |
 | Service processes and controls | System → Services (centralised controls) |
 
-### Logs (v6) → System → Diagnostics (v7)
+### Logs (v6) → System → Diagnostics & Logs (v7)
 | Capability (v6) | v7 location |
 |---|---|
-| Log viewers (`renderLogs`, `loadWalletLogs`: dashboard, service, z0d, wallet, daemon logs) | System → Diagnostics: file selector (same whitelisted logs), level filter, search, limit, refresh |
+| Log viewers (`renderLogs`, `loadWalletLogs`: dashboard, service, z0d, wallet, daemon logs) | System → Diagnostics & Logs: file selector (same whitelisted logs), level filter, search, limit, refresh |
 | — (new) | Search highlighting, total/matched counts, jump to Diagnostics from Staking → Advanced |
 
 ### Updates (v6) → Node & Storage → Updates (v7)
@@ -139,27 +139,27 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 ### Settings (v6) → Settings (v7)
 | Capability (v6) | v7 location (sub-tab) |
 |---|---|
-| Wallet mode (`setMode`) | Settings → Wallet & security (confirm dialog; refused while wallet/daemon active as before) |
-| Auto-lock minutes (`saveLockMinutes`) | Settings → Wallet & security (now also applies while the staking daemon runs — locks spending only) |
-| Keystore vault status / Forget | Settings → Wallet & security |
-| QR scanner info | Settings → Wallet & security |
+| Wallet mode (`setMode`) | Settings → Wallet security (confirm dialog: the wallet session and staking daemon are stopped first; refused only while a wallet operation is in progress) |
+| Auto-lock minutes (`saveLockMinutes`) | Settings → Wallet security (now also applies while the staking daemon runs — locks spending only) |
+| Keystore vault status / Forget | Settings → Wallet security |
+| QR scanner | Send Z0 → Scan QR code button (in-app only; CAMERA permission requested on first use; no dedicated Settings sub-tab) |
 | Onboarding wizard reset / rerun (`startWizard`) | Settings → Advanced → Run setup wizard |
-| About / version | Settings → Advanced + sidebar footer + topbar |
-| — (new) | Appearance (dark/light theme, sidebar collapse), Alerts (toggles), Backup & recovery (last backup time), Node, Storage, Mining, Staking automation (info), Updates |
+| About / version | Settings → About (About the Developer, donation) + Settings → Advanced + sidebar footer + topbar |
+| — (new) | Access & security (token, device-lock protection, Stop all services), Appearance (dark/light theme, sidebar collapse), Alerts (toggles), Backup & recovery (last backup time), Node, Storage, Mining, Staking automation (info), Updates, Performance (six profiles), About |
 
 ## 3. New capabilities in v2.2.0-rc1
 
 | Feature | Where |
 |---|---|
 | Minute-resolution telemetry history (`logs/history.jsonl`, seeded from `soak.jsonl`; `/api/history`) | Overview, System, Mining, Node & Storage charts |
-| Searchable log viewer API and UI (`/api/logs`) | System → Diagnostics |
+| Searchable log viewer API and UI (`/api/logs`) | System → Diagnostics & Logs |
 | Address book (`/api/addressbook`) | Wallet → Address book |
 | Bonds cache (`/api/wallet/bonds`, `run/wallet.bonds.json`) | Staking → My Bonds / Overview |
 | Session login, logout, idle/absolute expiry, login throttle | Dashboard auth |
 | CSRF token + Origin check on every non-GET API call (also on `/classic`) | All API clients |
 | Fresh passphrase re-authentication (120 s window, `/api/auth/fresh`) | Send, stake, unstake, withdraw, claim, backup, phrase, view key, pairing, daemon start |
 | Restricted signing: daemon start with explicit consent; once running the spending session is locked (wallet-rpc stopped, passphrase wiped: `staking_locked: true`) | Staking → Overview daemon card, Wallet hero, status API |
-| Auto-lock while the staking daemon runs (locks spending only) | Settings → Wallet & security; backend `tick_locked` |
+| Auto-lock while the staking daemon runs (locks spending only) | Settings → Wallet security; backend `tick_locked` |
 | `last_backup_at`, `fresh_secs_left`, `daemon_starting`, `system.restarts_z0d`, `system.network_up`, `system.storage_est`, `node.genesis_time`, `node.block_target_seconds` in `/api/status` | Status API / Overview / Settings |
 | Light theme, collapsible sidebar, mobile bottom nav, responsive layouts, reduced-motion support | Appearance / all sections |
 | `Z0_RELEASE=1` non-debuggable APK build path | `scripts/build_apk.sh`, `docs/BUILD_GUIDE.md` |
@@ -180,8 +180,10 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 - Pruning was disabled with no UI control in rc1; superseded by rc10.2 storage controls and rc11's permanent switch + fresh-install automatic mode (see §3b).
 - Mining remains **off by default**; solo mining unsupported on Android.
 - External storage relocation remains **not implemented in the app**.
-- No automatic claiming, no automatic staking/unstaking without confirmation, no automatic voter
-  pairing.
-- Wallet modes, official binaries, network bundle, Android service/watchdog, update pipeline and
-  voter key/journal handling are unchanged.
+- No automatic claiming outside the explicitly opted-in staking daemon (it attests and claims for
+  active bonds while it runs); no automatic staking/unstaking without confirmation; no automatic
+  voter pairing.
+- Wallet modes, network bundle, Android service/watchdog, update pipeline and voter key/journal
+  handling are unchanged by the v7 redesign (official binaries are built from the pristine
+  upstream snapshots plus the patches listed in docs/ARCHITECTURE.md).
 - The legacy v5 page remains at `/classic`.

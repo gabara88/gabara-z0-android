@@ -25,7 +25,7 @@
 #            sideloading; every build with a fresh keystore gets a new signing identity)
 #   release: Z0_KEYSTORE=/path/to/your.keystore Z0_KS_PASS=... Z0_KEY_PASS=... [Z0_KS_ALIAS=...]
 #
-# Release-candidate vs public release build (Phase 18):
+# Release-candidate (sideload) vs public release build:
 #   default        : android:debuggable="true" as in app/AndroidManifest.xml, signed with
 #                    Z0_KEYSTORE (the upgrade-compatible RC key) -> dist/apk/z0node.apk
 #   Z0_RELEASE=1   : a non-debuggable manifest is generated (android:debuggable="false") and the

@@ -62,16 +62,20 @@ for significant funds.
   storage configuration. Pruning is irreversible; see [docs/PRUNING.md](docs/PRUNING.md).
 - **Network exposure.** Dashboard (`127.0.0.1:8080`), JSON-RPC (`127.0.0.1:9930`), wallet RPC
   (`127.0.0.1:9940`, while unlocked) and the voter endpoint (`127.0.0.1:39771`) listen on
-  loopback only. The P2P port (`9931`) is the only listener on the device's network interfaces.
+  loopback only. By default the P2P port (`9931`) is the only listener on the device's network
+  interfaces; if the owner sets `run/voter.addr` to the tablet's LAN address, `z0-voter`
+  additionally listens on `0.0.0.0:39771` (opt-in; see `config/voter.addr.example`).
   The dashboard's node-RPC proxy is a read-only whitelist (no explorer methods such as
   `getblockinfo`). PC access goes through `adb forward` (USB) or a browser on the device.
 - **Secrets in app-private storage.** `data/rpc-token`, `run/dashboard-token`,
   `run/wallet-rpc-token`, `data/p2p-identity` and the voter/wallet files are created with
   restrictive permissions. Tokens are never written to logs, URLs or release files; the native
   node screen does not print the token.
-- **Update pipeline.** `scripts/update_android.sh` verifies the APK SHA-256 sidecar and the
-  signature before installing, backs up the running APK, snapshots voter key/journal hashes and
-  restores the previous APK automatically when the node does not come up healthy. Android itself
+- **Update pipeline.** `scripts/update_android.sh` verifies the APK signature and, when the
+  `.sha256` sidecar is present, the APK's SHA-256 before installing (a mismatch refuses; a
+  missing sidecar only prints the computed hash); it backs up the running APK, snapshots voter
+  key/journal hashes and restores the previous APK automatically when the node does not come up
+  healthy. Android itself
   refuses upgrades signed with a different key. Gabara app updates (Settings → Updates) use the
   configured GitHub Releases repository only ("Update source not configured." until set): the
   updater only reads release metadata; the app downloads the APK only over https from GitHub

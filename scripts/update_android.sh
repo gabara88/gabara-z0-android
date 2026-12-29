@@ -27,7 +27,6 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLED="$ROOT/config/installed-releases.json"
-PATCH="$ROOT/patches/android-lock-fallbacks.patch"
 PKG="com.gabara.z0node"
 export MSYS_NO_PATHCONV=1
 ADB="${ADB:-}"

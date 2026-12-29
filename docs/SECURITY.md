@@ -11,7 +11,7 @@ describes the threat model, the key handling and the protections in the source.
 | Spending keys / wallet file | Official `z0-wallet` encryption (Argon2id + AES-256-GCM); passphrase never stored in plaintext, never logged, never returned by status; memory-only while the spending session is unlocked; zeroized on lock; fresh re-authentication (120 s) before signing, export or daemon start |
 | Staking hot key (restricted signer) | The official `staking-daemon` uses a restricted keystore key that can attest but not spend; starting it requires explicit consent and a fresh passphrase; the bridge then stops `z0-wallet-rpc` and wipes the passphrase |
 | Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API |
-| Dashboard/RPC/wallet-RPC tokens | Random 256-bit tokens in app-private files (0600); cookies are hashed in memory/disk; tokens are never printed by the UI, logs or APIs |
+| Dashboard/RPC/wallet-RPC tokens | Random tokens in app-private files (0600): 256-bit dashboard token, 192-bit node RPC token (upstream z0d), 128-bit wallet-RPC token; session cookies are hashed in memory/disk; tokens are never printed by the UI, logs or APIs |
 | Paired wallet / voter pairing secret | App-private files; pairing output is shown once during pairing and not re-exposed |
 | Chain database | App-private storage; pruning is irreversible and only acts on old whole blocks as configured |
 
@@ -45,8 +45,10 @@ for significant funds.
 ## Dashboard and API security
 
 - **Loopback only.** The dashboard binds `127.0.0.1:8080`, node RPC `127.0.0.1:9930`, wallet RPC
-  `127.0.0.1:9940` (only while unlocked) and the voter endpoint `127.0.0.1:39771`. The P2P port
-  `9931` is the only network-facing listener. Do not expose the dashboard port to the internet.
+  `127.0.0.1:9940` (only while unlocked) and the voter endpoint `127.0.0.1:39771`. By default
+  the P2P port `9931` is the only network-facing listener; if the owner sets `run/voter.addr` to
+  the tablet's LAN address, `z0-voter` additionally listens on `0.0.0.0:39771` (opt-in; see
+  `config/voter.addr.example`). Do not expose the dashboard port to the internet.
 - **Login and sessions.** The device token (256-bit for fresh installs; an existing valid token
   is preserved) is exchanged at `POST /login` for a random session cookie (`HttpOnly`,
   `SameSite=Strict`; idle 12 h, absolute 24 h; logout invalidates; login failures throttled).
@@ -100,8 +102,9 @@ screenshot. Logs redact tokens; the dashboard does not write tokens to logs or U
 
 ## Update and backup security
 
-- **PC-side deployment** (`scripts/update_android.sh --deploy`): verifies the `.sha256` sidecar
-  and APK signature, backs up the installed APK, snapshots voter key/journal hashes, optionally
+- **PC-side deployment** (`scripts/update_android.sh --deploy`): verifies the APK signature and,
+  when the `.sha256` sidecar is present, the APK's SHA-256 (a mismatch refuses; a missing
+  sidecar only prints the computed hash); backs up the installed APK, snapshots voter key/journal hashes, optionally
   stops the node gracefully, runs `pm install -r`, checks the node comes back healthy (RPC,
   height not regressed, voter files unchanged) and rolls back to the backup APK on failure.
 - **In-app updates:** the updater only reads release metadata; the app downloads an APK only over

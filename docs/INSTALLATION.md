@@ -1,15 +1,19 @@
 # Installation Guide
 
 This guide installs **Gabara Z0 Node** on an ARM64 Android tablet or phone (Android 9+, tested
-on an Android 16 tablet). For the architecture and security model see
+on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and security model see
 [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
 
 ## Requirements
 
 - An **ARM64 (arm64-v8a)** device running Android 9+ (API 28+). 32-bit-only devices and x86
   emulators are not supported — the node, voter, wallet, prover and miner binaries are AArch64.
-- At least ~2 GB RAM and several GB of free storage; the chain database lives in the app's
-  private storage and grows with the chain (see [PRUNING.md](PRUNING.md)).
+- At least **4 GB RAM** (6 GB or more recommended; the node and verifier cache peaked around
+  2–3 GB in testing) and **30–50 GB of free internal storage** recommended for an unpruned
+  mainnet node. The chain database lives in the app's private storage and grows about
+  6–6.5 GB/day without pruning (the block file alone used about 46 GB in one test; see
+  [PRUNING.md](PRUNING.md)).
+- External storage (microSD card or USB drive) is not supported for the chain database.
 - A stable network connection. The node listens on the P2P port and talks to the Z0 mainnet.
 - For 24/7 operation: keep the device on power, allow notifications and exempt the app from
   battery optimisation (the app and the first-run wizard link to the system dialogs).
@@ -30,7 +34,7 @@ asked). The package name is `com.gabara.z0node`; the launcher label is **Gabara 
 - Upgrades keep app data when the APK is signed with the same key and has a higher
   `versionCode`. A build signed with a different key cannot install over an existing one
   (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); use the app's encrypted backup
-  (Settings → Backup & recovery → Export app backup → uninstall → install → Restore from backup)
+  (Settings → Backup & recovery → Export app backup → uninstall → install → Restore app backup)
   to move to a build signed with a different key.
 - The app requests: `INTERNET`, `ACCESS_NETWORK_STATE`, `WAKE_LOCK`, `FOREGROUND_SERVICE`,
   `RECEIVE_BOOT_COMPLETED`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `POST_NOTIFICATIONS`,
@@ -39,8 +43,8 @@ asked). The package name is `com.gabara.z0node`; the launcher label is **Gabara 
 
 ### Build it yourself
 
-See [BUILD_GUIDE.md](BUILD_GUIDE.md). In short, from the repository root on a Linux/macOS/WSL
-host (or Git Bash on Windows) with Rust, the Android NDK r28c and JDK 17:
+See [BUILD_GUIDE.md](BUILD_GUIDE.md). In short, from the repository root on a Linux/WSL host
+(or Git Bash on Windows) with Rust, the Android NDK r28c and JDK 17:
 
 ```bash
 bash scripts/build_android.sh     # cross-compiles the nine ARM64 binaries into dist/android-arm64/
@@ -64,8 +68,9 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
 4. **Voting.** The app generates a voting-only voter key on the device and runs `z0-voter` with
    it. Voting becomes meaningful when the network's finality parameters are active; the
    dashboard reports the network state honestly and never asks you to paste a spending key.
-5. **Wallet (optional).** Wallet modes are off by default (voting-only). Settings → Wallet mode
-   can switch to a full local wallet (official `z0-wallet` encryption; create or import with the
+5. **Wallet (optional).** Wallet modes are off by default (voting-only). Settings → Wallet
+   security → Wallet Mode can switch to a full local wallet (official `z0-wallet` encryption;
+   create or import with the
    24-word recovery phrase — the phrase and passphrase are never written to disk in plaintext,
    never logged and never returned by the API) or to external watch-only signing.
 6. **Storage Saver (automatic on fresh installs since v2.2.0-rc11).** After setup the Storage

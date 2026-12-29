@@ -6,7 +6,8 @@
 #                  + patches/android-statements-cache.patch (bounded statements cache,
 #                  --statements-cache-mb N; off by default)
 #   z0-voter       finality voter (from the z0 repo, with patches/android-lock-fallbacks.patch)
-#   z0-wallet, z0-wallet-rpc   official wallet CLI + hot-wallet JSON-RPC (bundled, app v2.1+)
+#   z0-wallet, z0-wallet-rpc   official wallet CLI + hot-wallet JSON-RPC (bundled, app v2.1+;
+#                  same z0-wallet crate with patches/android-lock-fallbacks.patch)
 #                  + patches/upstream-wallet-rpc-owner-binder.patch (RC10: attach the d2 owner
 #                  binder when the RPC opens a hot wallet, so incoming payments alongside
 #                  staking claim notes are received; upstream-compatible, separate patch)
@@ -120,7 +121,7 @@ echo "== z0-dashboard (Z0_BUILD_VERSION=$Z0_BUILD_VERSION)"
 (cd "$ROOT/dashboard" && Z0_BUILD_VERSION="$Z0_BUILD_VERSION" cargo build --release --locked --target $T) 2>&1 | tee "$ROOT/logs/build-dashboard-android.log" | tail -2
 
 echo "== z0-updater"
-(cd "$ROOT/dashboard/updater" && cargo build --release --target $T) 2>&1 | tee "$ROOT/logs/build-updater-android.log" | tail -2
+(cd "$ROOT/dashboard/updater" && cargo build --release --locked --target $T) 2>&1 | tee "$ROOT/logs/build-updater-android.log" | tail -2
 
 echo "== sa2-prover"
 (cd "$ROOT/native/z0/circuits/stake-air/pqzk" && cargo build --release --locked -p stake-air-pqzk --bin sa2-prover --target $T) 2>&1 | tee "$ROOT/logs/build-sa2-prover-android.log" | tail -2

@@ -8,10 +8,10 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 
 | Output | Source | Notes |
 |---|---|---|
-| `z0d` | `native/z0` (official z0 v2.0.0) + `patches/android-lock-fallbacks.patch` + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | node with the Android hole-punch pruning backend and bounded statements cache |
+| `z0d` | `native/z0` (official z0 v2.0.0) + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | node with the Android hole-punch pruning backend and bounded statements cache |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + lock patch; `z0-wallet` / `z0-wallet-rpc` also get `patches/upstream-wallet-rpc-owner-binder.patch` and `patches/upstream-wallet-dry-run-safety.patch` | finality voter, wallet CLI, hot-wallet JSON-RPC |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
-| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `ui.js` + bundled assets). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `2.2.0-rc11` |
+| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `2.2.0-rc11` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
 | APK | `app/` + the nine binaries in `app/assets/bin/` + `config/installed-releases.json` + `app/assets/network/` + `app/libs/zxing-core-3.5.3.jar` + `app/res/` | `dist/apk/z0node.apk` |
@@ -29,10 +29,13 @@ applies the patches to `native/z0` automatically (idempotent) before building.
 | Android build-tools | 37.0.0 | `aapt2`, `zipalign`, `lib/d8.jar`, `lib/apksigner.jar` (`Z0_BUILD_TOOLS_DIR`) |
 | JDK | 17 | `java`, `javac`, `jar`, `keytool` (`Z0_JDK_BIN`) |
 | Android platform | API 36 (`android.jar`) | `Z0_ANDROID_JAR` |
-| Host tools | bash, `tar`, `unzip`, `zip`, `gzip`/`xz`/`bzip2`, `iconv`, Perl 5 (core `Compress::Zlib`) | for the build scripts and the privacy scanner helpers |
+| Host tools | bash, `git`, coreutils (`sha256sum`), `tar`, `unzip`, `zip`, `gzip`/`xz`/`bzip2`, `iconv`, Perl 5 (core `Compress::Zlib`) | for the build scripts and the privacy scanner helpers |
 
-Tested on Linux/WSL and Windows Git Bash (with MSYS paths). The tools are looked up in
-`<repo>/tools/android/ext/` if the environment variables are not set.
+Tested on Linux/WSL and Windows Git Bash (with MSYS paths). If the environment variables are not
+set, the scripts fall back to `<repo>/tools/`: the NDK at `tools/ndk/android-ndk-r28c`
+(`scripts/android_env.sh`), the JDK, build-tools and `android.jar` under `tools/android/ext/`
+(`scripts/build_apk.sh`, `scripts/update_android.sh`) and `adb` at `tools/platform-tools/adb`
+(`scripts/update_android.sh`, `scripts/secret_scan.sh`).
 
 ## Build the ARM64 binaries
 
@@ -42,7 +45,8 @@ export RUSTUP_TOOLCHAIN=1.96.0
 bash scripts/build_android.sh
 ```
 
-Environment overrides: `ANDROID_NDK_HOME`, `ANDROID_API` (default 26), `RUSTUP_TOOLCHAIN`
+Environment overrides: `ANDROID_NDK_HOME`, `ANDROID_API` (default 26 — the NDK API level the
+native binaries link against; the APK itself is minSdk 28 / Android 9), `RUSTUP_TOOLCHAIN`
 (default 1.96.0), `Z0_BUILD_VERSION` (default `2.2.0-rc11`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
 Cargo fetches crates from crates.io into the normal cargo cache; the `Cargo.lock` files pin
 versions.
@@ -58,7 +62,7 @@ What the script does:
 3. Cross-compiles the nine binaries for `aarch64-linux-android` (logs in `logs/build-*.log`).
 4. Copies them to `dist/android-arm64/`, runs `llvm-strip --strip-all --remove-section=.comment`
    on each, and runs a privacy guard that **refuses to finish** if a binary still contains a
-   Windows user-profile path, a POSIX home path, `%USERPROFILE%` or a personal workspace name.
+   Windows user-profile path, a POSIX home path or `%USERPROFILE%`.
 5. Writes `dist/android-arm64/SHA256SUMS`.
 
 ## Build the APK
@@ -101,20 +105,25 @@ What the script does:
   keystore (never the debug one, and passwords must not be the debug password):
 
   ```bash
-  keytool -genkeypair -keystore z0node-release.jks -alias z0release -keyalg RSA -keysize 4096 \
-          -validity 10000 -dname "CN=Gabara Z0 Node, O=Gabara, C=AU"
+  keytool -genkeypair -keystore /secure/path/z0node-release.jks -alias z0release -keyalg RSA \
+          -keysize 4096 -validity 10000 -dname "CN=Gabara Z0 Node, O=Gabara, C=AU"
   export Z0_RELEASE=1 Z0_KEYSTORE=/secure/path/z0node-release.jks Z0_KS_ALIAS=z0release
   export Z0_KS_PASS=... Z0_KEY_PASS=...
   bash scripts/build_apk.sh     # -> dist/apk/z0node-release.apk (.sha256)
   ```
 
-  Passwords are passed to `apksigner` through environment variables and are never printed.
+  Keep the keystore path outside the repository everywhere (as above). `keytool` asks for the
+  keystore and key passwords: use the same values you export as `Z0_KS_PASS` and `Z0_KEY_PASS`
+  (not empty and not `android`). Passwords are passed to `apksigner` through environment
+  variables and are never printed.
   A release-signed APK has a different signing identity from the debug/RC line: it installs on
   fresh devices and upgrades only future builds signed with the same release key. Moving an
   existing installation requires the app's encrypted backup (Export app backup → uninstall →
-  install → Restore from backup).
+  install → Restore app backup).
 - **Never commit** a keystore, `.jks`, password file or exported key. `scripts/secret_scan.sh`
-  fails if credential files are tracked, packaged or left in the tree.
+  fails if credential files are tracked, sit untracked in the repository, or are packaged in an
+  APK or binaries directory. A keystore or password file left in a git-ignored location must
+  still be removed by hand before sharing the folder.
 
 ## Tests
 
@@ -130,7 +139,7 @@ bash tests/host/test_update_health.sh                              # 18 checks
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
-bash tests/ui/api_smoke.sh               # 173 checks against the real host dashboard binary
+bash tests/ui/api_smoke.sh               # 174 checks against the real host dashboard binary
 # self-test (300 steps) and screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome)
 ```
@@ -143,8 +152,7 @@ build).
 ## Privacy scan (before sharing any build)
 
 ```bash
-bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt \
-     --apk dist/apk/z0node.apk --apk dist/apk/z0node-release.apk
+bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
 - Default mode checks the Git tree and history, `dist/android-arm64/` and the current APKs.
@@ -158,8 +166,9 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt \
   ZIP/JAR/AAR/APK, TAR, TAR.GZ/TGZ, GZ, XZ and BZ2 archives with nesting to any depth;
   image metadata (PNG tEXt/zTXt/iTXt/eXIf/tIME/caBX/JUMBF, JPEG EXIF/XMP/IPTC/COM/JUMBF, WebP
   EXIF/XMP, GIF comments, TIFF); UTF-16LE/BE text in files, binaries, archives and metadata; the
-  whole Git history for terms; the `--adb` option compares against a connected device's live
-  secrets read-only.
+  Git history for terms (paths under `native/`, `dist/`, `screenshots/` and `logs/` are excluded
+  from the history search; the current tree is still checked); the `--adb` option compares
+  against a connected device's live secrets read-only.
 - Helpers: `scripts/scan_image_meta.pl`, `scripts/utf16_extract.pl`, `scripts/find_archives.pl`
   (Perl core only; `Compress::Zlib` for PNG compressed text chunks).
 - If the scanner reports a hit, remove the file or rephrase the content — never pass a personal

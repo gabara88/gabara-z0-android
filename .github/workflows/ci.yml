@@ -1,7 +1,9 @@
 name: ci
 
 # Host-side checks that need no Android device: dashboard and updater unit tests, the hole-punch
-# test tool on an ext4 runner directory and on tmpfs, and the secret scan of the source tree.
+# test tool on an ext4 runner directory and on tmpfs, a private-key / keystore check of the
+# source tree, patch applicability and a shell syntax check. (The full privacy scan is
+# scripts/secret_scan.sh.)
 # Authored 2026-12-28 — not yet executed on a GitHub runner.
 
 
@@ -27,11 +29,14 @@ jobs:
           rustc +1.96.0 --version
 
       - name: Dashboard unit tests
-        run: (cd dashboard && cargo +1.96.0 test)
+        run: (cd dashboard && cargo +1.96.0 test --locked)
+
+      - name: Updater unit tests
+        run: (cd dashboard/updater && cargo +1.96.0 test --locked)
 
       - name: Hole-punch test tool — build and run (ext4 work dir)
         run: |
-          (cd tests/punchtest && cargo +1.96.0 build --release)
+          (cd tests/punchtest && cargo +1.96.0 build --release --locked)
           mkdir -p "$RUNNER_TEMP/punchtest-work"
           tests/punchtest/target/release/punchtest --dir "$RUNNER_TEMP/punchtest-work"
           test ! -e "$RUNNER_TEMP/punchtest-work" || ls -la "$RUNNER_TEMP/punchtest-work"
@@ -39,7 +44,10 @@ jobs:
       - name: Hole-punch test tool — run on tmpfs (/dev/shm)
         run: |
           mkdir -p /dev/shm/punchtest-work
-          tests/punchtest/target/release/punchtest --dir /dev/shm/punchtest-work
+          rc=0
+          tests/punchtest/target/release/punchtest --dir /dev/shm/punchtest-work || rc=$?
+          # tmpfs may legitimately report UNSUPPORTED (exit 3); 0 (PASS) is also fine
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]
 
       - name: Patches apply to pristine upstream z0 (sequential stack check on a copy)
         run: |

@@ -33,8 +33,10 @@ described in [RECOVERY.md](RECOVERY.md) and never mix them into a database resto
 
 ## Copying the store safely (read-only, no device root required)
 
-The release-candidate APK is debuggable, so on a development device an owner copy can be read
-with `adb exec-out run-as com.gabara.z0node …`. For a consistent copy either stop the service
+The default RC/sideload APK is debuggable, so on a development device an owner copy can be read
+with `adb exec-out run-as com.gabara.z0node …`. The non-debuggable release-signed APK refuses
+`run-as`; there, use the in-app Settings → Backup & recovery and the read-only storage figures
+on the dashboard. For a consistent copy either stop the service
 first, or record `blocks.z0`'s size first and copy exactly that many bytes. `checkpoint.z0` is
 atomically replaced, so a copy of it is either the old or the new one. Copy only database files:
 `blocks.z0`, `checkpoint.z0`, `blocks.z0.statements`, `archive/`, `witness/`, the network config

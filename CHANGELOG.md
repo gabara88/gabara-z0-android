@@ -43,8 +43,15 @@ given as year-month and are the local build dates of each candidate.
 - **Privacy tooling:** `scripts/secret_scan.sh` extended with TAR/TAR.GZ/GZ/XZ/BZ2 and nested
   archives, image metadata, UTF-16 text, personal-term lists and whole-project (`--all-files`)
   scanning; helpers `scan_image_meta.pl`, `utf16_extract.pl`, `find_archives.pl`.
-- Tests: dashboard Rust 45, UI self-test 300, API smoke 173, host Java helpers 56 + StoragePolicy
+- Tests: dashboard Rust 45, UI self-test 300, API smoke 174, host Java helpers 56 + StoragePolicy
   57, update-health 18, updater 3; screenshots and layout checks from fictitious fixtures.
+- **Documentation, CI and licensing cleanup (final RC11 publication pass):** corrected the
+  RAM/storage requirements across the docs (4 GB minimum, 6 GB recommended; 30–50 GB free
+  recommended; ≈ 6–6.5 GB/day unpruned), recorded the measured tablet results separately from
+  model projections in `docs/PRUNING.md`, replaced the README Storage Saver example with the
+  rc11 screenshot (ON/OFF switch, Active), refreshed stale architecture/feature/build/
+  troubleshooting statements and test counts, added the updater's Rust crate licences to
+  `NOTICE`, fixed the GitHub build/CI workflows and made the privacy scanner public-ready.
 
 ## [2.2.0-rc10.3] — 2026-12
 
@@ -109,7 +116,7 @@ given as year-month and are the local build dates of each candidate.
 - rc6: Wallet → My address modal — Copy full address, Copy short address, full QR code view.
 - rc7: Available balance strip in the Send Z0 and Stake Z0 dialogs.
 - rc4: About the Developer (“Made by Gabara”, public donation address), header brand “Gabara z0
-  Node”, hardware detection, System → Device & Compatibility page, manufacturer background
+  Node”, hardware detection, System → Device page, manufacturer background
   guides, Settings → Performance profiles; sub-tabs wrap on narrow screens.
 
 ## [2.2.0-rc1 … rc3] — 2026-12
