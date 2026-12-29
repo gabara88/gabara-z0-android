@@ -24,8 +24,8 @@ tools/
 *.pfx
 *.idsig
 app/debug.keystore
-.z0node-signing/
-release-keystore.password
+.z0node-*/
+*.password
 
 # Local device data / private backups
 backups/
