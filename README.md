@@ -1,137 +1,94 @@
-<p align="center"><img src="assets/icon.png" width="120" alt="Gabara Z0 Node"></p>
+# Gabara Z0 Node for Android
 
-# Gabara Z0 Node
+> [!WARNING]
+> **Experimental · Testers and forks welcome**
+>
+> Tested on a Samsung Galaxy Tab A11+. Try it on a spare device and skip wallet setup for your first test.
 
-**An autonomous Z0 full node, finality voter, wallet, staking and mining console that runs on an
-Android tablet or phone — 24/7, without root, without Termux and without a PC.**
+Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wallet, staking, voting and optional pool mining in one dashboard.
 
-Gabara Z0 Node is an Android application (`com.gabara.z0node`, launcher name **Gabara Z0**) that
-starts on boot, keeps running as a foreground service, and supervises the official
-[z0](https://github.com/z0-Network/z0) node (`z0d`, which in turn runs the `z0-voter` finality
-daemon) together with a loopback-only control panel. A storage guard watches free space,
-forecasts exhaustion and stops the node gracefully before the disk fills. The app also includes
-an **Android-native proof-pruning backend** (hole punching on F2FS/ext4) and a bounded statements
-cache — presented as **Gabara Storage Saver**.
+![The white G sits above a closed eye when spending is locked. The eye opens when spending is unlocked.](docs/images/gabara/wallet-eye.gif)
 
-> **Status: `v2.2.0-rc11` (versionCode 28) — release candidate.** Built and tested on the host
-> with fictitious fixtures; tested on one ARM64 Android 16 tablet during development. See
-> [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) for honest compatibility status
-> and [docs/ROADMAP.md](docs/ROADMAP.md) for what is next. This is an independent community
-> project, not an official Z0 release.
+*An open eye means spending is unlocked. Staking can continue with the eye closed.*
 
-## Highlights
+## Will the APK work on my device?
 
-- **Node & voter:** official `z0d` v2.0.0 (with Android storage patches) and `z0-voter`, started
-  by an Android foreground service with watchdog, boot restart, thermal/power and storage guards.
-- **Dashboard v7:** dark-first premium theme with optional light theme, eight sections (Overview,
-  Wallet, Staking & Voting, Rewards, Mining, Node & Storage, System, Settings), charts from real
-  one-minute telemetry, searchable log viewer, address book; responsive from phone to desktop
-  (mobile settings navigation list, tablet/desktop pill row).
-- **Native startup screen:** dark cards for node status, synchronisation, storage (including the
-  Storage Saver status and “Calculating after synchronisation” during the initial sync), battery
-  temperature and background operation; a collapsed Advanced section holds device, PIDs, RPC,
-  loopback URL, `adb forward` and log paths.
-- **Gabara Storage Saver (v2.2.0-rc11):** on a fresh installation it is ON by default, waits for
-  the initial sync, verifies a sustained caught-up sync, saves
-  `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}` and performs
-  one controlled graceful restart when no wallet operation or voting duty is active. A permanent
-  ON/OFF switch with five statuses (🟢 Active, 🔵 Waiting for initial sync, 🟡 Activation pending,
-  ⚪ Disabled, 🔴 Error) lives in Settings → Storage and Node & Storage → Storage / Pruning.
-  Existing installations and custom configurations are never changed automatically; a user
-  disable is permanent. **Older proofs may be permanently removed; disabling cannot restore
-  them** — read [docs/PRUNING.md](docs/PRUNING.md).
-- **Honest storage figures:** measured physical (allocated) growth and estimated lifespan after
-  the sync, “Calculating after synchronisation” during it, projections labelled as projections;
-  the old hardcoded growth fallback is gone.
-- **Wallet & security:** voting-only by default; optional full local wallet (official
-  `z0-wallet` encryption) or external watch-only signing; restricted-signing automatic
-  attestation daemon (staking key only, spending locked while it runs); fresh passphrase
-  re-authentication for sensitive actions; loopback-only dashboard with token login, hashed
-  sessions, CSRF/Origin checks and device-lock protection; encrypted full-app backup/restore;
-  verified in-app updates.
-- **First-run wizard** (5 steps, skippable, remembered, no flicker while the dashboard refreshes)
-  and **About the Developer — Made by Gabara** in Settings → About.
-- **Privacy:** build paths remapped and stripped from binaries, privacy guards in the build, and
-  an extended `scripts/secret_scan.sh` (archives, nested archives, image metadata, UTF-16,
-  personal-term lists, whole-project scan). Screenshots and tests use fictitious fixture wallets
-  and a fictional demo device only.
+| Requirement | What to check |
+| --- | --- |
+| Device | Android 9 or newer on a 64-bit ARM phone or tablet (`arm64-v8a`). No root required. |
+| Memory | At least 4 GB RAM. 6 GB or more recommended. |
+| Storage | The block file alone used about 46 GB in one test. Leave extra internal space for growth. |
 
-## Screenshots
+This build doesn’t support 32-bit ARM or x86 devices. It can’t store the chain on a microSD card or USB drive.
 
-Sanitized screenshots captured from the fixture server (fictitious demonstration wallets and
-sample balances) are in [`screenshots/v2.2.0-rc11/`](screenshots/v2.2.0-rc11/):
+## Get started
 
-| Preview | File |
-|---|---|
-| Overview (active Storage Saver) | `01-overview-active-desktop-dark.png` |
-| Storage Saver card — Active, measured physical figures | `05-storage-active-desktop-dark.png` |
-| Storage Saver — Waiting for initial sync | `07-storage-waiting-desktop-dark.png` |
-| Storage Saver — Activation pending | `08-storage-pending-desktop-dark.png` |
-| Storage Saver — Error | `09-storage-error-desktop-dark.png` |
-| Storage Saver — Disabled by the user | `10-storage-disabled-user-desktop-dark.png` |
-| Enable confirmation (irreversible-removal warning) | `16-storage-switch-confirm-phone-dark.png` |
-| Settings → Storage (phone) | `22-settings-storage-phone-portrait-dark.png` |
-| Mobile Settings navigation list | `23-settings-nav-mobile-390-dark.png` |
-| First-install wizard (phone, step 2) | `31-wizard-fresh-step2-phone-dark.png` |
-| Launcher icon geometry preview | `34-icon-adaptive-preview.png` |
+1. **Verify the APK.** Download from a trusted source and check the SHA-256 against the release checksum.
+2. **Open the app on Wi-Fi.** Follow setup and review background permissions under **System → Device**.
+3. **Check sync.** Under **Node & Storage → Node**, look for peers and a block height approaching the [latest block](https://explorer.z0.network/).
 
-The full set of 69 application screens (wallet, staking, voting, rewards, mining, node, system,
-settings, modals, phone/tablet/desktop viewports, wizard steps) is in
-[`screenshots/v2.2.0-rc11/app/`](screenshots/v2.2.0-rc11/app/). All screenshots are captured
-from the fixture server with fictitious demo data.
+## How Storage Saver works
 
-## Install
+The first sync downloads older blocks in a burst. Wait for it to finish before judging daily growth. In **Node & Storage → Storage**, watch **free space** and **physical allocation** (the space actually used on disk).
 
-Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install
-it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
+**Fresh installations turn it on automatically.** Since v2.2.0-rc11, a new installation starts with **Storage Saver** on and the status **Waiting for initial sync**. Once the node is genuinely caught up — running, answering, with peers and new blocks arriving — and stays that way, the app saves its settings and performs **one controlled graceful restart** when no wallet operation or voting duty is active. The status becomes **Active** once the node is running with those settings; network finality is not required.
+
+**The ON/OFF switch is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending**, **Disabled** and **Error**. Turning it off is permanent — automatic mode never turns it back on. Installations made before v2.2.0-rc11 are not switched on automatically, and custom `z0d.json` storage settings are never overwritten; use the switch.
+
+When active, **Storage Saver** keeps the latest **20,160 blocks** in full. It can replace eligible older blocks with summaries and free space on supported devices. It limits the statements cache to **256 MiB** and rebuilds older entries as needed.
+
+> [!IMPORTANT]
+> **Pruning can permanently remove older proofs before network finality.** Turning Storage Saver off won’t bring them back. You’ll need a backup or another node that still has those proofs.
+
+<details>
+<summary><strong>Tablet results and Windows comparison</strong></summary>
+
+On the test tablet, pruning and a one-time cache reduction freed **2.70 GiB** at activation. Over the next hour the block file grew by 311 MiB in length and used 158 MiB of additional disk space. One hour can’t establish a daily savings rate.
+
+The [official Windows wallet v2.1.0](https://github.com/z0-Network/z0-Wallet/releases/tag/v2.1.0) can download compact history. Its [bundled node](https://github.com/z0-Network/z0/blob/20fab195effe76dfc430fc8752f24ac05197c03a/crates/z0-node/src/store.rs#L224-L243) leaves the space allocated when it rewrites older blocks on Windows. Gabara can release those gaps on supported Android storage. No Windows benchmark was run.
+
+</details>
+
+## Security and safe testing
+
+- **Keep your dashboard token private.** Manage it in **Settings → Access & security**. Your wallet has a separate passphrase.
+- **Use an empty test wallet.** Never import a funded wallet. Keep your [24 recovery words](https://z0.network/docs/) private and offline.
+- **Verify your backup** before clearing data or [uninstalling](https://developer.android.com/training/data-storage/app-specific). Both remove local app files.
+- **Use one active voter per identity.** Never run a duplicate or roll back the voting journal.
+- **Before sharing screenshots or logs**, hide balances, addresses, QR codes, tokens and personal details.
+
+<details>
+<summary><strong>See the storage and staking screens</strong></summary>
+
+**Storage Saver** shows the running profile, free space and cache usage. This example uses demo figures.
+
+![Gabara Storage Saver with its active status, physical storage and cache readings](docs/images/gabara/storage-saver.png)
+
+**Automatic attestations** have their own status. Here, spending is unlocked and the staking daemon is stopped.
+
+![The staking daemon is stopped and the wallet is unlocked for spending](docs/images/gabara/attestations.webp)
+
+</details>
+
+## Install and build from source
+
+**Current source: `v2.2.0-rc11` (versionCode 28, release candidate).** Built and tested on the host with fictitious fixtures and on one ARM64 Android 16 tablet during development. This is an independent community project, not an official Z0 release.
+
+Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
-export Z0_JDK_BIN=/path/to/jdk-17/bin Z0_BUILD_TOOLS_DIR=/path/to/build-tools/37.0.0 Z0_ANDROID_JAR=/path/to/android-36/android.jar
+export RUSTUP_TOOLCHAIN=1.96.0
+export Z0_JDK_BIN=/path/to/jdk-17/bin Z0_BUILD_TOOLS_DIR=/path/to/build-tools/37.0.0 Z0_ANDROID_JAR=/path/to/platforms/android-36/android.jar
 bash scripts/build_android.sh     # nine ARM64 binaries -> dist/android-arm64/
 bash scripts/build_apk.sh         # -> dist/apk/z0node.apk (+ .sha256)
 ```
 
-- The app needs an **ARM64 (arm64-v8a)** device; 32-bit devices and x86 emulators are not
-  supported.
-- For a fresh installation, Storage Saver starts in “Waiting for initial sync” and activates once
-  the node is genuinely caught up. On an existing installation use the switch.
-- The first-run wizard guides through permissions, wallet mode and services; the dashboard is
-  reachable in-app and at `http://127.0.0.1:8080/` on the device (from a PC:
-  `adb forward tcp:18080 tcp:8080`).
+For a non-debuggable, release-signed build for distribution (`Z0_RELEASE=1` with your own keystore) and signing details, see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md#signing).
 
-## Repository layout
-
-```text
-app/                 Android app: manifest, res/ (adaptive launcher icon, AppTheme), Java sources
-                     (NodeService, MainActivity, DashboardActivity, StoragePolicy, BackupZip, ...),
-                     libs/ (ZXing core 3.5.3 + licenses, checksums), assets/network/ (official
-                     mainnet network bundle: genesis.json, payment-suites, stake-suites, epoch-roots)
-dashboard/           z0-dashboard (Rust std + qrcodegen): main.rs (HTTP API, status, Storage Saver
-                     backend), wallet.rs, insights.rs, sha256.rs, ui.html, ui.css, ui.js,
-                     ui_icons.svg, gabara-wallet-eye.js, ui_logo.jpg
-dashboard/updater/   z0-updater: upstream release checker + --app app-update check
-native/              pristine upstream snapshots: z0 v2.0.0, z0-Miner v1.0.0, z0-Wallet v2.1.0,
-                     z0-Voter (MIT / Apache-2.0 — see NOTICE)
-patches/             Android storage patches (lock fallbacks, prune punch, prune hardening,
-                     statements cache) and upstream wallet patches (owner binder, dry-run safety)
-scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java, update_android.sh,
-                     secret_scan.sh (+ scan_image_meta.pl, utf16_extract.pl, find_archives.pl),
-                     storage_measure.sh, move_data_to_sdcard.sh (draft)
-config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
-                     installed-releases.json)
-tests/host/          pure-Java helper tests (56 checks) and update-health tests (18 checks)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 300-step self-test,
-                     API smoke test, screenshot/layout capture scripts (see tests/ui/README.md)
-tests/punchtest/     standalone hole-punch filesystem test tool (Rust + libc)
-tests/locktest/      Rust file-lock probe (historical)
-docs/                installation, build, user, architecture, pruning, security, recovery,
-                     database recovery, troubleshooting, roadmap, compatibility, manufacturer
-                     guides, feature inventory, protocol investigation
-screenshots/         sanitized screenshots captured from the fictitious fixture server
-assets/              project icon
-.github/             CI workflow (Android build) and issue templates — not yet executed
-```
+- The app needs an **ARM64 (arm64-v8a)** device; 32-bit devices and x86 emulators are not supported.
+- For a fresh installation, Storage Saver starts in “Waiting for initial sync” and activates once the node is genuinely caught up. On an existing installation use the switch.
+- The first-run wizard guides through permissions, wallet mode and services; the dashboard is reachable in-app and at `http://127.0.0.1:8080/` on the device (from a PC: `adb forward tcp:18080 tcp:8080`).
 
 ## Documentation
 
@@ -140,7 +97,7 @@ assets/              project icon
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | requirements, install, first run, 24/7 operation, backups, updates |
 | [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) | toolchain, build steps, patches, signing (incl. release builds), tests, privacy scan |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | dashboard sections, native startup screen, wallet/staking/voting/rewards/mining, Storage Saver, configuration files |
-| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — eligibility, hole-punch backend, statistics cache, automatic activation, expectations and the one-way caveat |
+| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — eligibility, hole-punch backend, statements cache, automatic activation, expectations and the one-way caveat |
 | [docs/SECURITY.md](docs/SECURITY.md) | threat model, key handling, dashboard/API security, permissions, secrets layout, privacy and release hygiene |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, supervision, data layout, wallet bridge, Storage Saver backend, telemetry |
 | [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety |
@@ -156,6 +113,59 @@ assets/              project icon
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ground rules and where changes go |
 | [tests/ui/README.md](tests/ui/README.md) | UI/API test harness |
 
+## Screenshots
+
+Sanitized screenshots captured from the fixture server (fictitious demonstration wallets and sample balances) are in [`screenshots/v2.2.0-rc11/`](screenshots/v2.2.0-rc11/):
+
+| Preview | File |
+|---|---|
+| Overview (active Storage Saver) | `01-overview-active-desktop-dark.png` |
+| Storage Saver card — Active, measured physical figures | `05-storage-active-desktop-dark.png` |
+| Storage Saver — Waiting for initial sync | `07-storage-waiting-desktop-dark.png` |
+| Storage Saver — Activation pending | `08-storage-pending-desktop-dark.png` |
+| Storage Saver — Error | `09-storage-error-desktop-dark.png` |
+| Storage Saver — Disabled by the user | `10-storage-disabled-user-desktop-dark.png` |
+| Enable confirmation (irreversible-removal warning) | `16-storage-switch-confirm-phone-dark.png` |
+| Settings → Storage (phone) | `22-settings-storage-phone-portrait-dark.png` |
+| Mobile Settings navigation list | `23-settings-nav-mobile-390-dark.png` |
+| First-install wizard (phone, step 2) | `31-wizard-fresh-step2-phone-dark.png` |
+| Launcher icon geometry preview | `34-icon-adaptive-preview.png` |
+
+The full set of 69 application screens (wallet, staking, voting, rewards, mining, node, system, settings, modals, phone/tablet/desktop viewports, wizard steps) is in [`screenshots/v2.2.0-rc11/app/`](screenshots/v2.2.0-rc11/app/). All screenshots are captured from the fixture server with fictitious demo data; the launcher icon preview is a geometry render of the vector icon paths, not a device screenshot; the example screens in this README use demo figures too.
+
+## Repository layout
+
+```text
+app/                 Android app: manifest, res/ (adaptive launcher icon, AppTheme), Java sources
+                     (NodeService, MainActivity, DashboardActivity, StoragePolicy, BackupZip, ...),
+                     libs/ (ZXing core 3.5.3 + licenses, checksums), assets/network/ (official
+                     mainnet network bundle: genesis.json, payment-suites, stake-suites, epoch-roots)
+dashboard/           z0-dashboard (Rust std + qrcodegen): main.rs (HTTP API, status, Storage Saver
+                     backend), wallet.rs, insights.rs, sha256.rs, ui.html, ui.css, ui.js,
+                     ui_icons.svg, gabara-wallet-eye.js, ui_logo.jpg
+dashboard/updater/   z0-updater: upstream release checker + --app app-update check
+native/              pristine upstream snapshots: z0 v2.0.0, z0-Miner v1.0.0, z0-Wallet v2.1.0,
+                     z0-Voter (z0 is MIT; z0-Miner is Apache-2.0 — see NOTICE)
+patches/             Android storage patches (lock fallbacks, prune punch, prune hardening,
+                     statements cache) and upstream wallet patches (owner binder, dry-run safety)
+scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java, update_android.sh,
+                     secret_scan.sh (+ scan_image_meta.pl, utf16_extract.pl, find_archives.pl),
+                     storage_measure.sh, move_data_to_sdcard.sh (draft)
+config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
+                     installed-releases.json)
+tests/host/          pure-Java helper tests (56 checks) + StoragePolicy tests (57 checks); update-health tests (18 checks)
+tests/ui/            UI harness: fixture server + fictitious fixtures, 300-step self-test,
+                     API smoke test, screenshot/layout capture scripts (see tests/ui/README.md)
+tests/punchtest/     standalone hole-punch filesystem test tool (Rust + libc)
+tests/locktest/      Rust file-lock probe (historical)
+docs/                installation, build, user, architecture, pruning, security, recovery,
+                     database recovery, troubleshooting, roadmap, compatibility, manufacturer
+                     guides, feature inventory, protocol investigation
+screenshots/         sanitized screenshots captured from the fictitious fixture server
+assets/              project icon
+.github/             CI workflows (Android build, checks) and issue templates — not yet executed
+```
+
 ## Testing and privacy scan
 
 ```bash
@@ -167,24 +177,21 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt \
      --apk dist/apk/z0node.apk --apk dist/apk/z0node-release.apk
 ```
 
-The UI self-test (300 steps), API smoke test (173 checks) and screenshot/layout capture run
-against a fixture server with fictitious wallets and a fictional demo device; see
-[tests/ui/README.md](tests/ui/README.md).
+The UI self-test (300 steps), API smoke test (173 checks) and screenshot/layout capture run against a fixture server with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md).
 
-## About the Developer — Made by Gabara
+## Support my work
 
-This project is designed, built and maintained by **Gabara**, an independent developer and Z0
-enthusiast. The app keeps the **Made by Gabara** branding and an About the Developer section in
-Settings → About.
+If you enjoy using the app and would like to support my work, here is my Z0 address. Thank you for your support! :)
 
-- Public donation address (Z0): `z01zrpa7cchh9pwrjaj8nwt0hvjuyfk68fty9jxwgms80fp8qmxxgcf5ld2cfc`
-  (the same 62-character address shown in Settings → About → Support my work). It is the only
-  wallet address this project publishes; donations are optional.
+Donations are optional. All features are available to everyone.
+
+**Z0 mainnet · Short address**  
+You can also check this address in **Settings → About → Support my work**.
+
+```text
+z01zrpa7cchh9pwrjaj8nwt0hvjuyfk68fty9jxwgms80fp8qmxxgcf5ld2cfc
+```
 
 ## License and credits
 
-MIT License (see [LICENSE](LICENSE)). This project packages and patches third-party open-source
-software — official z0, z0-Wallet, z0-Voter, z0-Miner, ZXing core and the qrcodegen crate — whose
-licenses and notices are preserved in their source directories and summarised in [NOTICE](NOTICE).
-"Z0" and the names of the upstream projects belong to their respective authors. This project is
-an independent community packaging effort and is not an official Z0 release.
+MIT License (see [LICENSE](LICENSE)). This project packages and patches third-party open-source software — official z0, z0-Wallet, z0-Voter, z0-Miner, ZXing core and the qrcodegen crate — whose licenses and notices are preserved in their source directories or crate metadata and summarised in [NOTICE](NOTICE). "Z0" and the names of the upstream projects belong to their respective authors. This project is an independent community packaging effort and is not an official Z0 release.
