@@ -1,0 +1,61 @@
+name: ci
+
+# Host-side checks that need no Android device: dashboard and updater unit tests, the hole-punch
+# test tool on an ext4 runner directory and on tmpfs, and the secret scan of the source tree.
+# Authored 2026-12-28 — not yet executed on a GitHub runner.
+
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust 1.96.0
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustc +1.96.0 --version
+
+      - name: Dashboard unit tests
+        run: (cd dashboard && cargo +1.96.0 test)
+
+      - name: Hole-punch test tool — build and run (ext4 work dir)
+        run: |
+          (cd tests/punchtest && cargo +1.96.0 build --release)
+          mkdir -p "$RUNNER_TEMP/punchtest-work"
+          tests/punchtest/target/release/punchtest --dir "$RUNNER_TEMP/punchtest-work"
+          test ! -e "$RUNNER_TEMP/punchtest-work" || ls -la "$RUNNER_TEMP/punchtest-work"
+
+      - name: Hole-punch test tool — run on tmpfs (/dev/shm)
+        run: |
+          mkdir -p /dev/shm/punchtest-work
+          tests/punchtest/target/release/punchtest --dir /dev/shm/punchtest-work
+
+      - name: Patches apply to pristine upstream z0 (sequential stack check on a copy)
+        run: |
+          rm -rf "$RUNNER_TEMP/z0-patchcheck"
+          cp -R native/z0 "$RUNNER_TEMP/z0-patchcheck"
+          cd "$RUNNER_TEMP/z0-patchcheck"
+          for p in android-lock-fallbacks android-prune-punch android-prune-hardening android-statements-cache upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety; do
+            git apply --check "$GITHUB_WORKSPACE/patches/$p.patch"
+            git apply "$GITHUB_WORKSPACE/patches/$p.patch"
+            echo "ok $p"
+          done
+
+      - name: No secrets in the tree
+        run: |
+          ! grep -rInE --exclude-dir=.git --exclude-dir=native -- '-----BEGIN [A-Z ]+PRIVATE KEY-----' .
+          test -z "$(find . -path ./.git -prune -o \( -name '*.keystore' -o -name '*.jks' -o -name '*.p12' \) -print)"
+
+      - name: Shell syntax check
+        run: for f in scripts/*.sh; do bash -n "$f"; done

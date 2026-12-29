@@ -1,0 +1,391 @@
+ restart rate limit reached — waiting
+2026-12-28 17:52:22 z0d restart rate limit reached — waiting
+2026-12-28 17:52:24 z0d restart rate limit reached — waiting
+2026-12-28 17:52:26 z0d restart rate limit reached — waiting
+2026-12-28 17:52:28 z0d restart rate limit reached — waiting
+2026-12-28 17:52:30 z0d restart rate limit reached — waiting
+2026-12-28 17:52:32 z0d restart rate limit reached — waiting
+2026-12-28 17:52:34 z0d restart rate limit reached — waiting
+2026-12-28 17:52:36 z0d restart rate limit reached — waiting
+2026-12-28 17:52:38 z0d restart rate limit reached — waiting
+2026-12-28 17:52:40 z0d restart rate limit reached — waiting
+2026-12-28 17:52:42 z0d restart rate limit reached — waiting
+2026-12-28 17:52:44 z0d restart rate limit reached — waiting
+2026-12-28 17:52:46 z0d restart rate limit reached — waiting
+2026-12-28 17:52:48 z0d restart rate limit reached — waiting
+2026-12-28 17:52:50 z0d restart rate limit reached — waiting
+2026-12-28 17:52:52 z0d restart rate limit reached — waiting
+2026-12-28 17:52:54 z0d restart rate limit reached — waiting
+2026-12-28 17:52:56 z0d restart rate limit reached — waiting
+2026-12-28 17:52:58 z0d restart rate limit reached — waiting
+2026-12-28 17:53:00 started z0d
+2026-12-28 17:53:02 started z0d
+2026-12-28 17:53:04 started z0d
+2026-12-28 17:53:07 started z0d
+2026-12-28 17:53:09 started z0d
+2026-12-28 17:53:11 z0d restart rate limit reached — waiting
+2026-12-28 17:53:13 z0d restart rate limit reached — waiting
+2026-12-28 17:53:15 z0d restart rate limit reached — waiting
+2026-12-28 17:53:17 z0d restart rate limit reached — waiting
+2026-12-28 17:53:19 z0d restart rate limit reached — waiting
+2026-12-28 17:53:21 z0d restart rate limit reached — waiting
+2026-12-28 17:53:23 z0d restart rate limit reached — waiting
+2026-12-28 17:53:25 z0d restart rate limit reached — waiting
+2026-12-28 17:53:27 z0d restart rate limit reached — waiting
+2026-12-28 17:53:29 z0d restart rate limit reached — waiting
+2026-12-28 17:53:31 z0d restart rate limit reached — waiting
+2026-12-28 17:53:33 z0d restart rate limit reached — waiting
+2026-12-28 17:53:35 z0d restart rate limit reached — waiting
+2026-12-28 17:53:37 z0d restart rate limit reached — waiting
+2026-12-28 17:53:39 z0d restart rate limit reached — waiting
+2026-12-28 17:53:41 z0d restart rate limit reached — waiting
+2026-12-28 17:53:43 z0d restart rate limit reached — waiting
+2026-12-28 17:53:45 z0d restart rate limit reached — waiting
+2026-12-28 17:53:47 z0d restart rate limit reached — waiting
+2026-12-28 17:53:49 z0d restart rate limit reached — waiting
+2026-12-28 17:53:51 z0d restart rate limit reached — waiting
+2026-12-28 17:53:53 z0d restart rate limit reached — waiting
+2026-12-28 17:53:55 z0d restart rate limit reached — waiting
+2026-12-28 17:53:57 z0d restart rate limit reached — waiting
+2026-12-28 17:53:59 network available
+2026-12-28 17:53:59 assets extracted (stamp 1798440839023)
+2026-12-28 17:53:59 service created (z0 app 36)
+2026-12-28 17:53:59 started z0d
+2026-12-28 17:53:59 started z0-dashboard
+2026-12-28 17:54:01 z0d running pid 13985
+2026-12-28 17:54:01 thermal status 0
+2026-12-28 17:55:19 network available
+2026-12-28 17:55:19 assets extracted (stamp 1798440919053)
+2026-12-28 17:55:19 service created (z0 app 36)
+2026-12-28 17:55:19 started z0d
+2026-12-28 17:55:19 started z0-dashboard
+2026-12-28 17:55:21 started z0d
+2026-12-28 17:55:21 thermal status 0
+2026-12-28 17:55:23 started z0d
+2026-12-28 17:55:25 started z0d
+2026-12-28 17:55:27 started z0d
+2026-12-28 17:55:29 z0d restart rate limit reached — waiting
+2026-12-28 17:55:31 z0d restart rate limit reached — waiting
+2026-12-28 17:55:33 z0d restart rate limit reached — waiting
+2026-12-28 17:55:35 z0d restart rate limit reached — waiting
+2026-12-28 17:55:38 z0d restart rate limit reached — waiting
+2026-12-28 17:55:40 z0d restart rate limit reached — waiting
+2026-12-28 17:55:42 z0d restart rate limit reached — waiting
+2026-12-28 17:55:44 network available
+2026-12-28 17:55:44 assets extracted (stamp 1798440943463)
+2026-12-28 17:55:44 service created (z0 app 36)
+2026-12-28 17:55:44 started z0d
+2026-12-28 17:55:44 started z0-dashboard
+2026-12-28 17:55:46 z0d running pid 14861
+2026-12-28 17:55:46 thermal status 0
+2026-12-28 17:56:00 duplicate z0d pid 14949 killed
+2026-12-28 17:56:37 network available
+2026-12-28 17:56:37 assets extracted (stamp 1798440997225)
+2026-12-28 17:56:37 service created (z0 app 36)
+2026-12-28 17:56:37 started z0d
+2026-12-28 17:56:37 started z0-dashboard
+2026-12-28 17:56:39 started z0d
+2026-12-28 17:56:39 thermal status 0
+2026-12-28 17:56:41 started z0d
+2026-12-28 17:56:43 started z0d
+2026-12-28 17:56:45 started z0d
+2026-12-28 17:56:47 z0d restart rate limit reached — waiting
+2026-12-28 17:56:49 z0d restart rate limit reached — waiting
+2026-12-28 17:56:51 z0d restart rate limit reached — waiting
+2026-12-28 17:56:54 z0d restart rate limit reached — waiting
+2026-12-28 17:56:56 z0d restart rate limit reached — waiting
+2026-12-28 17:56:58 z0d restart rate limit reached — waiting
+2026-12-28 17:57:00 z0d restart rate limit reached — waiting
+2026-12-28 17:57:02 z0d restart rate limit reached — waiting
+2026-12-28 17:57:04 z0d restart rate limit reached — waiting
+2026-12-28 17:57:06 z0d restart rate limit reached — waiting
+2026-12-28 17:57:08 z0d restart rate limit reached — waiting
+2026-12-28 17:57:10 z0d restart rate limit reached — waiting
+2026-12-28 17:57:12 z0d restart rate limit reached — waiting
+2026-12-28 17:57:14 z0d restart rate limit reached — waiting
+2026-12-28 17:57:16 z0d restart rate limit reached — waiting
+2026-12-28 17:57:18 z0d restart rate limit reached — waiting
+2026-12-28 17:57:20 z0d restart rate limit reached — waiting
+2026-12-28 17:57:22 z0d restart rate limit reached — waiting
+2026-12-28 17:57:24 network available
+2026-12-28 17:57:24 assets extracted (stamp 1798441044054)
+2026-12-28 17:57:24 service created (z0 app 36)
+2026-12-28 17:57:24 started z0d
+2026-12-28 17:57:24 started z0-dashboard
+2026-12-28 17:57:26 z0d running pid 15472
+2026-12-28 17:57:26 thermal status 0
+2026-12-28 17:58:48 network available
+2026-12-28 17:58:48 assets extracted (stamp 1798441127718)
+2026-12-28 17:58:48 service created (z0 app 36)
+2026-12-28 17:58:48 started z0d
+2026-12-28 17:58:48 started z0-dashboard
+2026-12-28 17:58:50 z0d running pid 16033
+2026-12-28 17:58:50 thermal status 0
+2026-12-28 18:00:49 network available
+2026-12-28 18:00:50 assets extracted (stamp 1798441249169)
+2026-12-28 18:00:50 service created (z0 app 36)
+2026-12-28 18:00:50 started z0d
+2026-12-28 18:00:50 started z0-dashboard
+2026-12-28 18:00:52 z0d running pid 16958
+2026-12-28 18:00:52 thermal status 0
+2026-12-28 18:01:32 ctl: stop
+2026-12-28 18:01:56 ctl: start
+2026-12-28 18:01:56 started z0d
+2026-12-28 18:01:58 z0d running pid 17263
+2026-12-28 18:02:48 ctl: restart
+2026-12-28 18:02:50 started z0d
+2026-12-28 18:02:52 z0d running pid 17445
+2026-12-28 18:04:23 network available
+2026-12-28 18:04:24 assets extracted (stamp 1798441463115)
+2026-12-28 18:04:24 service created (z0 app 36)
+2026-12-28 18:04:24 started z0d
+2026-12-28 18:04:24 started z0-dashboard
+2026-12-28 18:04:26 z0d running pid 17874
+2026-12-28 18:04:26 thermal status 0
+2026-12-28 18:07:53 network available
+2026-12-28 18:07:53 assets extracted (stamp 1798441672940)
+2026-12-28 18:07:53 service created (z0 app 36)
+2026-12-28 18:07:53 started z0d
+2026-12-28 18:07:53 started z0-dashboard
+2026-12-28 18:07:55 z0d running pid 18741
+2026-12-28 18:07:55 thermal status 0
+2026-12-28 19:34:52 ctl: stop
+2026-12-28 19:35:05 network available
+2026-12-28 19:35:05 assets extracted (stamp 1798446904398)
+2026-12-28 19:35:05 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:35:05 ctl: start
+2026-12-28 19:35:05 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:35:05 started z0d
+2026-12-28 19:35:05 started z0-dashboard
+2026-12-28 19:35:07 z0d running pid 32473
+2026-12-28 19:35:07 storage simulation cleared: using the real free-space reading
+2026-12-28 19:35:07 thermal status 0
+2026-12-28 19:36:36 ctl: stop
+2026-12-28 19:36:41 network available
+2026-12-28 19:36:41 assets extracted (stamp 1798447000744)
+2026-12-28 19:36:41 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:36:41 ctl: start
+2026-12-28 19:36:41 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:36:41 started z0d
+2026-12-28 19:36:41 started z0-dashboard
+2026-12-28 19:36:43 z0d running pid 1211
+2026-12-28 19:36:43 thermal status 0
+2026-12-28 19:38:16 ctl: stop
+2026-12-28 19:38:23 network available
+2026-12-28 19:38:23 assets extracted (stamp 1798447103254)
+2026-12-28 19:38:23 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:38:23 ctl: start
+2026-12-28 19:38:23 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:38:23 started z0d
+2026-12-28 19:38:23 started z0-dashboard
+2026-12-28 19:38:25 z0d running pid 2321
+2026-12-28 19:38:25 thermal status 0
+2026-12-28 19:40:18 ctl: stop
+2026-12-28 19:40:24 network available
+2026-12-28 19:40:24 assets extracted (stamp 1798447223981)
+2026-12-28 19:40:24 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:40:24 ctl: start
+2026-12-28 19:40:24 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:40:24 started z0d
+2026-12-28 19:40:24 started z0-dashboard
+2026-12-28 19:40:26 z0d running pid 3781
+2026-12-28 19:40:26 thermal status 0
+2026-12-28 19:42:31 ctl: stop
+2026-12-28 19:42:36 network available
+2026-12-28 19:42:36 assets extracted (stamp 1798447356269)
+2026-12-28 19:42:36 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:42:36 ctl: start
+2026-12-28 19:42:36 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:42:36 started z0d
+2026-12-28 19:42:36 started z0-dashboard
+2026-12-28 19:42:38 z0d running pid 4810
+2026-12-28 19:42:39 thermal status 0
+2026-12-28 19:44:21 ctl: stop
+2026-12-28 19:44:29 ctl: start
+2026-12-28 19:44:29 started z0d
+2026-12-28 19:44:31 z0d running pid 5488
+2026-12-28 19:44:57 ctl: restart
+2026-12-28 19:45:00 started z0d
+2026-12-28 19:45:02 z0d running pid 5629
+2026-12-28 19:45:36 started z0d
+2026-12-28 19:45:38 z0d running pid 5770
+2026-12-28 19:47:16 started z0-dashboard
+2026-12-28 19:47:45 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:47:45 network available
+2026-12-28 19:47:46 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:47:46 started z0d
+2026-12-28 19:47:46 started z0-dashboard
+2026-12-28 19:47:48 z0d running pid 6359
+2026-12-28 19:47:48 thermal status 0
+2026-12-28 19:49:16 network lost
+2026-12-28 19:49:29 network available
+2026-12-28 19:51:19 storage simulation active: free 25000 MB (run/storage.sim-mb, test hook)
+2026-12-28 19:51:19 STORAGE WARNING: free 25000 MB is below the 30 GB threshold (30720 MB)
+2026-12-28 19:51:49 storage simulation active: free 15000 MB (run/storage.sim-mb, test hook)
+2026-12-28 19:51:49 STORAGE WARNING: free 15000 MB is below the 20 GB threshold (20480 MB)
+2026-12-28 19:52:20 storage simulation active: free 9000 MB (run/storage.sim-mb, test hook)
+2026-12-28 19:52:20 STORAGE WARNING: free 9000 MB is below the 10 GB threshold (10240 MB)
+2026-12-28 19:52:50 storage simulation active: free 4000 MB (run/storage.sim-mb, test hook)
+2026-12-28 19:52:50 STORAGE WARNING: free 4000 MB is below the 5 GB threshold (5120 MB)
+2026-12-28 19:52:50 LOW STORAGE SHUTDOWN: free 4000 MB < 5120 MB — stopping z0d gracefully (SIGTERM); it stays down until free >= 8192 MB
+2026-12-28 19:52:50 low-storage stop: SIGTERM sent to z0d pid 6359
+2026-12-28 19:52:52 low-storage hold: z0d stays stopped (free 4000 MB < 8192 MB resume threshold)
+2026-12-28 19:53:44 storage simulation active: free 9000 MB (run/storage.sim-mb, test hook)
+2026-12-28 19:53:44 low-storage hold cleared: free 9000 MB >= 8192 MB — z0d may start again
+2026-12-28 19:53:44 started z0d
+2026-12-28 19:53:46 z0d running pid 7424
+2026-12-28 19:53:50 storage recovered above 5 GB (free 9000 MB)
+2026-12-28 19:54:20 storage simulation cleared: using the real free-space reading
+2026-12-28 19:54:20 storage recovered above 30 GB (free 49763 MB)
+2026-12-28 19:54:20 storage recovered above 20 GB (free 49763 MB)
+2026-12-28 19:54:20 storage recovered above 10 GB (free 49763 MB)
+2026-12-28 19:55:53 ctl: stop
+2026-12-28 19:56:06 network available
+2026-12-28 19:56:06 assets extracted (stamp 1798448166206)
+2026-12-28 19:56:06 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:56:07 ctl: start
+2026-12-28 19:56:07 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:56:07 started z0d
+2026-12-28 19:56:07 started z0-dashboard
+2026-12-28 19:56:09 started z0d
+2026-12-28 19:56:09 thermal status 0
+2026-12-28 19:56:11 started z0d
+2026-12-28 19:56:13 started z0d
+2026-12-28 19:56:15 started z0d
+2026-12-28 19:56:17 z0d restart rate limit reached — waiting
+2026-12-28 19:56:19 z0d restart rate limit reached — waiting
+2026-12-28 19:56:20 network available
+2026-12-28 19:56:20 assets extracted (stamp 1798448179764)
+2026-12-28 19:56:20 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:56:20 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:56:20 started z0d
+2026-12-28 19:56:20 started z0-dashboard
+2026-12-28 19:56:22 z0d running pid 8439
+2026-12-28 19:56:22 thermal status 0
+2026-12-28 19:58:15 ctl: stop
+2026-12-28 19:58:22 network available
+2026-12-28 19:58:22 assets extracted (stamp 1798448301629)
+2026-12-28 19:58:22 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:58:22 ctl: start
+2026-12-28 19:58:22 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:58:22 started z0d
+2026-12-28 19:58:22 started z0-dashboard
+2026-12-28 19:58:24 started z0d
+2026-12-28 19:58:24 thermal status 0
+2026-12-28 19:58:26 started z0d
+2026-12-28 19:58:28 started z0d
+2026-12-28 19:58:30 started z0d
+2026-12-28 19:58:32 z0d restart rate limit reached — waiting
+2026-12-28 19:58:34 z0d restart rate limit reached — waiting
+2026-12-28 19:58:36 z0d restart rate limit reached — waiting
+2026-12-28 19:58:38 z0d restart rate limit reached — waiting
+2026-12-28 19:58:40 z0d restart rate limit reached — waiting
+2026-12-28 19:58:42 z0d restart rate limit reached — waiting
+2026-12-28 19:58:44 z0d restart rate limit reached — waiting
+2026-12-28 19:58:46 z0d restart rate limit reached — waiting
+2026-12-28 19:58:48 z0d restart rate limit reached — waiting
+2026-12-28 19:58:50 z0d restart rate limit reached — waiting
+2026-12-28 19:58:52 z0d restart rate limit reached — waiting
+2026-12-28 19:58:54 z0d restart rate limit reached — waiting
+2026-12-28 19:58:56 z0d restart rate limit reached — waiting
+2026-12-28 19:58:58 z0d restart rate limit reached — waiting
+2026-12-28 19:59:00 z0d restart rate limit reached — waiting
+2026-12-28 19:59:02 z0d restart rate limit reached — waiting
+2026-12-28 19:59:04 network available
+2026-12-28 19:59:04 assets extracted (stamp 1798448343498)
+2026-12-28 19:59:04 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 19:59:04 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 19:59:04 started z0d
+2026-12-28 19:59:04 started z0-dashboard
+2026-12-28 19:59:06 z0d running pid 9689
+2026-12-28 19:59:06 thermal status 0
+2026-12-28 20:01:01 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 20:01:01 network available
+2026-12-28 20:01:01 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 20:01:01 started z0d
+2026-12-28 20:01:01 started z0-dashboard
+2026-12-28 20:01:03 z0d running pid 5372
+2026-12-28 20:01:03 thermal status 0
+2026-12-28 20:01:33 thermal status 1
+2026-12-28 20:02:04 thermal status 0
+2026-12-28 20:05:11 ctl: stop
+2026-12-28 20:05:24 network available
+2026-12-28 20:05:24 assets extracted (stamp 1798448723470)
+2026-12-28 20:05:24 service created (Gabara Z0 Node 2.0.0-rc1 (10), Android SDK 36)
+2026-12-28 20:05:24 ctl: start
+2026-12-28 20:05:24 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 20:05:24 started z0d
+2026-12-28 20:05:24 started z0-dashboard
+2026-12-28 20:05:26 z0d running pid 12229
+2026-12-28 20:05:26 thermal status 0
+2026-12-28 20:06:23 ctl: restart
+2026-12-28 20:06:25 started z0d
+2026-12-28 20:06:27 z0d running pid 12817
+2026-12-28 20:06:41 started z0d
+2026-12-28 20:06:43 z0d running pid 12880
+2026-12-28 20:07:01 started z0-dashboard
+2026-12-28 20:07:57 storage simulation active: free 4000 MB (run/storage.sim-mb, test hook)
+2026-12-28 20:07:57 STORAGE WARNING: free 4000 MB is below the 30 GB threshold (30720 MB)
+2026-12-28 20:07:57 STORAGE WARNING: free 4000 MB is below the 20 GB threshold (20480 MB)
+2026-12-28 20:07:57 STORAGE WARNING: free 4000 MB is below the 10 GB threshold (10240 MB)
+2026-12-28 20:07:57 STORAGE WARNING: free 4000 MB is below the 5 GB threshold (5120 MB)
+2026-12-28 20:07:57 LOW STORAGE SHUTDOWN: free 4000 MB < 5120 MB — stopping z0d gracefully (SIGTERM); it stays down until free >= 8192 MB
+2026-12-28 20:07:57 low-storage stop: SIGTERM sent to z0d pid 12880
+2026-12-28 20:08:11 storage simulation active: free 9000 MB (run/storage.sim-mb, test hook)
+2026-12-28 20:08:11 low-storage hold cleared: free 9000 MB >= 8192 MB — z0d may start again
+2026-12-28 20:08:11 started z0d
+2026-12-28 20:08:13 z0d running pid 13428
+2026-12-28 20:08:27 storage recovered above 5 GB (free 9000 MB)
+2026-12-28 20:08:57 storage simulation cleared: using the real free-space reading
+2026-12-28 20:08:57 storage recovered above 30 GB (free 49716 MB)
+2026-12-28 20:08:57 storage recovered above 20 GB (free 49716 MB)
+2026-12-28 20:08:57 storage recovered above 10 GB (free 49716 MB)
+2026-12-28 20:10:58 started z0-dashboard
+2026-12-28 21:48:54 ctl: stop
+2026-12-28 21:49:02 network available
+2026-12-28 21:49:02 assets extracted (stamp 1798454941554)
+2026-12-28 21:49:02 service created (Gabara Z0 Node 2.1.0-rc1 (11), Android SDK 36)
+2026-12-28 21:49:02 ctl: start
+2026-12-28 21:49:02 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 21:49:02 started z0d
+2026-12-28 21:49:02 started z0-dashboard
+2026-12-28 21:49:04 z0d running pid 26827
+2026-12-28 21:49:04 thermal status 0
+2026-12-28 21:59:39 started z0-dashboard
+2026-12-28 22:02:24 ctl: stop
+2026-12-28 22:02:33 network available
+2026-12-28 22:02:33 assets extracted (stamp 1798455751409)
+2026-12-28 22:02:33 service created (Gabara Z0 Node 2.1.0-rc1 (12), Android SDK 36)
+2026-12-28 22:02:33 ctl: start
+2026-12-28 22:02:33 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 22:02:33 started z0d
+2026-12-28 22:02:33 started z0-dashboard
+2026-12-28 22:02:35 z0d running pid 30781
+2026-12-28 22:02:35 thermal status 0
+2026-12-28 22:06:05 started z0-dashboard
+2026-12-28 22:11:51 ctl: stop
+2026-12-28 22:12:06 network available
+2026-12-28 22:12:06 assets extracted (stamp 1798456324949)
+2026-12-28 22:12:06 service created (Gabara Z0 Node 2.1.0-rc1 (13), Android SDK 36)
+2026-12-28 22:12:06 ctl: start
+2026-12-28 22:12:06 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 22:12:06 started z0d
+2026-12-28 22:12:06 started z0-dashboard
+2026-12-28 22:12:08 z0d running pid 3342
+2026-12-28 22:12:08 thermal status 0
+2026-12-28 22:17:51 started z0-dashboard
+2026-12-28 22:29:34 ctl: start
+2026-12-28 22:35:28 RPC unreachable for 3 min -> restarting z0d
+2026-12-28 22:37:12 started z0d
+2026-12-28 22:37:14 z0d running pid 10230
+2026-12-28 22:49:00 ctl: start
+2026-12-28 23:00:27 ctl: stop
+2026-12-28 23:00:35 network available
+2026-12-28 23:00:35 assets extracted (stamp 1798459233118)
+2026-12-28 23:00:35 service created (Gabara Z0 Node 2.1.0-rc1 (14), Android SDK 36)
+2026-12-28 23:00:35 ctl: start
+2026-12-28 23:00:35 voter endpoint 127.0.0.1:39771 (loopback only)
+2026-12-28 23:00:35 started z0d
+2026-12-28 23:00:35 started z0-dashboard
+2026-12-28 23:00:37 z0d running pid 18461
+2026-12-28 23:00:37 thermal status 0

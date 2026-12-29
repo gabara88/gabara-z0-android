@@ -1,0 +1,874 @@
+diff --git a/crates/z0-ledger/src/lib.rs b/crates/z0-ledger/src/lib.rs
+index 83d60b7..ac16a5d 100644
+--- a/crates/z0-ledger/src/lib.rs
++++ b/crates/z0-ledger/src/lib.rs
+@@ -280,7 +280,13 @@ pub struct BlockBody {
+ /// Where the ledger reads back a block body it dropped from memory ([`Ledger::set_body_source`]).
+ pub trait BodySource: Send + Sync {
+     /// The body and stake section of block `id` exactly as accepted; `None` if unavailable.
+-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)>;
++    ///
++    /// A body read back in digest form (its record's proofs dropped, the statements kept) comes
++    /// with its proofs empty and its body digest alongside, so the ledger can restore and
++    /// check it against its id without the proofs; otherwise the digest is `None` and is
++    /// computed from the body. An implementation returning `Some(digest)` must return the
++    /// digest of the original body the statements belong to.
++    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, Option<BodyDigest>)>;
+ }
+ 
+ pub trait PaymentProofVerifier: Send + Sync {
+@@ -905,8 +911,14 @@ impl Ledger {
+     fn restore_body(&mut self, id: &BlockId) -> Result<(), LedgerError> {
+         let Some(b) = self.blocks.get(id).filter(|b| b.held.is_none()) else { return Ok(()) };
+         let (parent, height) = (b.parent, b.height);
+-        let (body, stake) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
+-        let digest = BodyDigest::of(&body, &stake);
++        let (body, stake, stored_digest) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
++        // A record kept in digest form gives back the original body's digest (proof digests
++        // included); the id check below binds that digest, and so the restored body, to this
++        // block.
++        let digest = match stored_digest {
++            Some(digest) => digest,
++            None => BodyDigest::of(&body, &stake),
++        };
+         if block_id_of_digest(&parent, height, &digest) != *id {
+             return Err(LedgerError::Internal("block body read back does not match its id"));
+         }
+diff --git a/crates/z0-ledger/src/tests.rs b/crates/z0-ledger/src/tests.rs
+index 6cd2486..0dd5495 100644
+--- a/crates/z0-ledger/src/tests.rs
++++ b/crates/z0-ledger/src/tests.rs
+@@ -1379,12 +1379,12 @@ fn disconnected_blocks_are_pruned_as_side_blocks() {
+ struct Shelf(std::sync::Arc<std::sync::Mutex<(HashMap<BlockId, BlockBody>, bool)>>);
+ 
+ impl BodySource for Shelf {
+-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
++    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, Option<BodyDigest>)> {
+         let s = self.0.lock().unwrap();
+         if s.1 {
+             return None;
+         }
+-        s.0.get(id).cloned().map(|b| (b, vec![]))
++        s.0.get(id).cloned().map(|b| (b, vec![], None))
+     }
+ }
+ 
+diff --git a/crates/z0-node/src/bin/z0d.rs b/crates/z0-node/src/bin/z0d.rs
+index 4680cfb..ad012cc 100644
+--- a/crates/z0-node/src/bin/z0d.rs
++++ b/crates/z0-node/src/bin/z0d.rs
+@@ -42,7 +42,14 @@
+ //! new node needs whole is still served. `--archive` (z0d.json `archive`) keeps every block
+ //! whole, as seeds do. `--prune-depth N` also drops the proofs of blocks N blocks deep under
+ //! the finalized height (N at least the reorg horizon): such a node no longer serves those
+-//! blocks to nodes that sync.
++//! blocks to nodes that sync. `--prune-without-finality` (z0d.json `prune_without_finality`,
++//! Gabara patch, experimental, off by default) needs `--prune-depth N` and drops a best-chain
++//! block's proofs once it is N blocks deep and at or below the reorg base even when neither the
++//! checkpoint nor the finalized height covers it: it holds on no finality while finality is
++//! inactive. The stored digest form keeps ids and statements, replay restores from it, and a
++//! reorganization this node can still make never needs those blocks; but the node cannot serve
++//! them whole to peers, and it must never run next to `--epoch-roots` producing roots from its
++//! proofs.
+ //!
+ //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
+ //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
+@@ -397,6 +404,8 @@ fn main() {
+         } else if a == "--prune-depth" || a.starts_with("--prune-depth=") {
+             let v = a.strip_prefix("--prune-depth=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+             net_args.prune_depth = Some(v.parse().unwrap_or_else(|_| fail("--prune-depth needs a number of blocks".into())));
++        } else if a == "--prune-without-finality" {
++            net_args.prune_without_finality = true;
+         } else if a == "--epoch-roots" {
+             net_args.epoch_roots = true;
+         } else if a == "--epoch-force" {
+@@ -512,7 +521,11 @@ fn main() {
+     if let Some(fee) = min_relay_fee {
+         node.set_min_relay_fee(fee);
+     }
++    let without_finality = net_args.prune_without_finality || config.prune_without_finality == Some(true);
+     if net_args.archive || config.archive == Some(true) {
++        if without_finality {
++            fail("--prune-without-finality cannot be combined with --archive".into());
++        }
+         node.set_prune_depth(None);
+         eprintln!("z0d: archive node: every block is kept with its proofs");
+     } else {
+@@ -522,14 +535,25 @@ fn main() {
+             }
+             node.set_prune_depth(Some(depth));
+             node.set_prune_past_checkpoint(true);
+-            eprintln!("z0d: proofs of blocks {depth} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)");
++            if without_finality {
++                node.set_prune_without_finality(true);
++                eprintln!("z0d: proofs of blocks {depth} below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)");
++            } else {
++                eprintln!("z0d: proofs of blocks {depth} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)");
++            }
+         } else {
++            if without_finality {
++                fail("--prune-without-finality needs --prune-depth N (N at least the reorg horizon)".into());
++            }
+             eprintln!(
+                 "z0d: proofs of blocks {} below the tip and under the checkpoint are dropped (--archive keeps them)",
+                 node.prune_depth().unwrap_or_default()
+             );
+         }
+     }
++    if node.prunes_without_finality() && net_args.epoch_roots {
++        fail("--prune-without-finality does not combine with --epoch-roots: a root producer needs the proofs it prunes".into());
++    }
+     let epoch_prover = net_args.epoch_roots.then(|| epoch_prover(&node, &dir, net_args.epoch_threads.unwrap_or(2), net_args.epoch_force)).flatten();
+     if epoch_prover.is_some() {
+         node.record_epochs(true);
+@@ -753,6 +777,7 @@ struct NetArgs {
+     advertise: Option<String>,
+     archive: bool,
+     prune_depth: Option<u64>,
++    prune_without_finality: bool,
+     epoch_roots: bool,
+     epoch_threads: Option<usize>,
+     epoch_force: bool,
+diff --git a/crates/z0-node/src/config.rs b/crates/z0-node/src/config.rs
+index 0d41b8c..d2010f6 100644
+--- a/crates/z0-node/src/config.rs
++++ b/crates/z0-node/src/config.rs
+@@ -25,6 +25,8 @@
+ //!   of the same names.
+ //! * `archive` (default false) and `prune_depth`: as `--archive` and `--prune-depth`
+ //!   (`crate::prune`); `prune_depth` also prunes under the finalized height.
++//!   `prune_without_finality` (default false): as `--prune-without-finality` (Gabara patch,
++//!   experimental); needs `prune_depth`.
+ 
+ use std::path::Path;
+ use std::time::Duration;
+@@ -86,6 +88,10 @@ pub struct NodeConfig {
+     /// Blocks below the tip before proofs may be dropped (`--prune-depth`).
+     #[serde(default)]
+     pub prune_depth: Option<u64>,
++    /// Drop best-chain proofs at `prune_depth` and the reorg base even without finality
++    /// (`--prune-without-finality`, experimental; needs `prune_depth`).
++    #[serde(default)]
++    pub prune_without_finality: Option<bool>,
+ }
+ 
+ fn targets(list: &[PeerConfig]) -> Result<Vec<PeerTarget>, String> {
+@@ -175,7 +181,8 @@ mod tests {
+         .unwrap();
+         assert_eq!(d.seed_targets().unwrap()[0].pin, Some(id.fingerprint()));
+         assert_eq!((d.discovery, d.outbound, d.advertise.as_deref(), d.upnp), (Some(false), Some(4), Some("off"), Some(true)));
+-        let p: NodeConfig = serde_json::from_value(serde_json::json!({"archive": true, "prune_depth": 50000})).unwrap();
+-        assert_eq!((p.archive, p.prune_depth), (Some(true), Some(50000)));
++        let p: NodeConfig = serde_json::from_value(serde_json::json!({"archive": true, "prune_depth": 50000, "prune_without_finality": true})).unwrap();
++        assert_eq!((p.archive, p.prune_depth, p.prune_without_finality), (Some(true), Some(50000), Some(true)));
++        assert!(serde_json::from_value::<NodeConfig>(serde_json::json!({"prune_with_finality": true})).is_err(), "unknown fields are refused");
+     }
+ }
+diff --git a/crates/z0-node/src/node.rs b/crates/z0-node/src/node.rs
+index fea16d1..7f2d4e3 100644
+--- a/crates/z0-node/src/node.rs
++++ b/crates/z0-node/src/node.rs
+@@ -815,6 +815,10 @@ pub struct Node {
+     prune_depth: Option<u64>,
+     /// Proofs may also go above the checkpoint, below the finalized height (`--prune-depth`).
+     prune_past_checkpoint: bool,
++    /// EXPERIMENTAL (`--prune-without-finality`): best-chain blocks go at `prune_depth` and
++    /// below the reorg base even when neither the checkpoint nor the finalized height covers
++    /// them. Off by default.
++    prune_without_finality: bool,
+     statements: Arc<crate::statements::StatementsIndex>,
+     /// Epoch roots: the rules of the network and the packages held (`crate::epochs`).
+     epochs: Arc<crate::epochs::EpochRoots>,
+@@ -1116,7 +1120,7 @@ impl Node {
+             by_id.insert(id, header.height, r);
+             recent_headers.insert(header.commitment());
+             if leaves_error.is_none() {
+-                let load = |at: &BlockId| if *at == id { Some(statements.clone()) } else { disk.load(at) };
++                let load = |at: &BlockId| if *at == id { Some(statements.clone()) } else { disk.load(at).map(|(b, s, _)| (b, s)) };
+                 leaves_error = leaves.update(chain.ledger(), load).err();
+             }
+             refs.catch_up(chain.ledger(), &by_id).map_err(store_err)?;
+@@ -1200,6 +1204,7 @@ impl Node {
+             stale_relays: Default::default(),
+             prune_depth,
+             prune_past_checkpoint: false,
++            prune_without_finality: false,
+             statements,
+             epochs,
+         };
+@@ -2375,6 +2380,16 @@ impl Node {
+         self.prune_past_checkpoint = on;
+     }
+ 
++    /// Whether proofs go at `prune_depth` and below the reorg base whatever the checkpoint and
++    /// the finalized height say (experimental, `--prune-without-finality`; default off).
++    pub fn prunes_without_finality(&self) -> bool {
++        self.prune_without_finality
++    }
++
++    pub fn set_prune_without_finality(&mut self, on: bool) {
++        self.prune_without_finality = on;
++    }
++
+     pub fn statements_index(&self) -> Arc<crate::statements::StatementsIndex> {
+         self.statements.clone()
+     }
+diff --git a/crates/z0-node/src/prune.rs b/crates/z0-node/src/prune.rs
+index af0676c..d6ab669 100644
+--- a/crates/z0-node/src/prune.rs
++++ b/crates/z0-node/src/prune.rs
+@@ -14,15 +14,19 @@
+ //! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
+ //! it all) and synced, then applied to the store and synced, then the journal is emptied. On
+ //! open a complete journal is applied again ([`recover`]); a torn one never reached the store,
+-//! and one whose records are not in the store (a store replaced since) is dropped.
++//! and one whose records are not in the store (a store replaced since) is dropped. A pass of
++//! `run` that finds a batch still in the journal (an earlier apply failed) finishes it first,
++//! under the reader gate, before it reads or rewrites anything else: pending work is never
++//! dropped by a later pass.
+ //!
+ //! Reclaiming: the bytes after a digest record are returned to the file system where it can
+ //! punch holes (`store::punch_hole`: Linux gnu and Android; on Android only the whole file
+ //! system blocks inside the range are punched). [`Pruned::freed`] counts the bytes the file
+ //! system actually released, never the space a failed call merely aimed at. `run` probes the
+-//! file system once per process on a small temporary file next to the store; where punching
+-//! releases nothing the store is not rewritten at all, because an in-place digest record would
+-//! save no space there (the node keeps its blocks whole for its peers instead).
++//! file system on a small temporary file next to the store; where punching releases nothing
++//! the store is not rewritten at all, because an in-place digest record would save no space
++//! there (the node keeps its blocks whole for its peers instead). The answer is remembered
++//! for the process; a probe that failed for want of an answer is asked again next pass.
+ 
+ use std::fs::{File, OpenOptions};
+ use std::io::{self, Read, Write};
+@@ -70,6 +74,7 @@ fn journal_path(store: &Path) -> PathBuf {
+ #[cfg(feature = "test-hooks")]
+ thread_local! {
+     static FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
++    static BOUNDS: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+     static PUNCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
+@@ -83,6 +88,17 @@ pub fn with_floor<T>(floor: u64, f: impl FnOnce() -> T) -> T {
+     out
+ }
+ 
++/// TEST HOOK (feature `test-hooks`, never in z0d): run `f` on this thread as if the reorg
++/// base, the finalized height and the assume-valid checkpoint were `base`, `finalized` and
++/// `assumed` (the filled checkpoint covers heights 1..=`assumed`).
++#[cfg(feature = "test-hooks")]
++pub fn with_bounds<T>(base: u64, finalized: u64, assumed: u64, f: impl FnOnce() -> T) -> T {
++    BOUNDS.with(|c| c.set(Some((base, finalized, assumed))));
++    let out = f();
++    BOUNDS.with(|c| c.set(None));
++    out
++}
++
+ /// TEST HOOK (feature `test-hooks`, never in z0d): run `f` on this thread as if the file system
+ /// could (`true`) or could not (`false`) release punched bytes.
+ #[cfg(feature = "test-hooks")]
+@@ -93,9 +109,11 @@ pub fn with_punch<T>(supported: bool, f: impl FnOnce() -> T) -> T {
+     out
+ }
+ 
+-/// Whether hole punching releases space on the store's file system, probed once per process on
+-/// a temporary file next to the store. Targets without hole punching return `true` and keep
+-/// rewriting records in place as before (a rewrite there reports 0 released bytes).
++/// Whether hole punching releases space on the store's file system, probed on a temporary file
++/// next to the store. A definite answer is remembered for the process (the probe runs once);
++/// a probe that failed for want of an answer (an I/O error, not a file system saying no) is
++/// not remembered, so the next pass asks again. Targets without hole punching return `true`
++/// and keep rewriting records in place as before (a rewrite there reports 0 released bytes).
+ fn punching_supported(path: &Path) -> bool {
+     #[cfg(feature = "test-hooks")]
+     if let Some(v) = PUNCH.with(std::cell::Cell::get) {
+@@ -104,14 +122,23 @@ fn punching_supported(path: &Path) -> bool {
+     #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
+     {
+         static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-        *SUPPORTED.get_or_init(|| {
+-            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+-            let ok = store::punching_supported(dir);
+-            if !ok {
+-                eprintln!("z0d: proof pruning skipped: hole punching releases no space on this file system ({})", dir.display());
++        if let Some(&ok) = SUPPORTED.get() {
++            return ok;
++        }
++        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
++        match store::probe_punching(dir) {
++            Ok(ok) => {
++                if !ok {
++                    eprintln!("z0d: proof pruning skipped: hole punching releases no space on this file system ({})", dir.display());
++                }
++                let _ = SUPPORTED.set(ok);
++                ok
+             }
+-            ok
+-        })
++            Err(e) => {
++                eprintln!("z0d: proof pruning skipped this pass: hole punching could not be probed in {}: {e}", dir.display());
++                false
++            }
++        }
+     }
+     #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "android")))]
+     {
+@@ -133,15 +160,21 @@ pub fn limits(node: &Node) -> Option<(u64, u64)> {
+     };
+     let (base, finalized) = (ledger.reorg_base(), ledger.finalized_height());
+     #[cfg(feature = "test-hooks")]
+-    let (base, finalized, assumed) = FLOOR.with(std::cell::Cell::get).map_or((base, finalized, assumed), |f| (f, f, f));
+-    Some(bounds(tip, depth, base, finalized, assumed, node.prunes_past_checkpoint()))
++    let (base, finalized, assumed) = BOUNDS
++        .with(std::cell::Cell::get)
++        .or_else(|| FLOOR.with(std::cell::Cell::get).map(|f| (f, f, f)))
++        .unwrap_or((base, finalized, assumed));
++    Some(bounds(tip, depth, base, finalized, assumed, node.prunes_past_checkpoint(), node.prunes_without_finality()))
+ }
+ 
+ /// [`limits`] from the heights: the tip, the depth, the reorg base, the finalized height and
+-/// the assume-valid checkpoint (0 if the chain does not hold it).
+-fn bounds(tip: u64, depth: u64, base: u64, finalized: u64, assumed: u64, past_checkpoint: bool) -> (u64, u64) {
++/// the assume-valid checkpoint (0 if the chain does not hold it). `without_finality`: the
++/// best chain goes like a side branch, at the depth and the reorg base alone (experimental).
++fn bounds(tip: u64, depth: u64, base: u64, finalized: u64, assumed: u64, past_checkpoint: bool, without_finality: bool) -> (u64, u64) {
+     let deep = tip.saturating_sub(depth).min(base);
+-    if past_checkpoint {
++    if without_finality {
++        (deep, deep)
++    } else if past_checkpoint {
+         (deep.min(finalized.max(assumed)), deep)
+     } else {
+         (deep.min(assumed), deep.min(assumed))
+@@ -256,6 +289,20 @@ pub fn recover(path: &Path) -> io::Result<()> {
+     write_journal(path, cursor, &[])
+ }
+ 
++/// Finish the batch a pass left in the journal next to the store at `path` (a failed or cut-off
++/// apply), under the reader gate on its records. A later pass must never skip or overwrite
++/// pending work: `recover` revalidates every rewrite against the store, applies it and clears
++/// the journal. Returns the journal's cursor afterwards (0 if the journal was dropped).
++fn finish_pending(path: &Path, reader: &crate::store::BlockReader) -> io::Result<u64> {
++    let (cursor, pending) = read_journal(path)?;
++    if pending.is_empty() {
++        return Ok(cursor);
++    }
++    let offsets: Vec<u64> = pending.iter().map(|r| r.at + 8).collect();
++    reader.rewriting(&offsets, || recover(path))?;
++    Ok(read_journal(path)?.0)
++}
++
+ /// Prune what the limits allow, a batch at a time, without holding the node lock while
+ /// records are read, hashed or written.
+ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
+@@ -266,10 +313,12 @@ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
+         }
+         (n.store_path(), n.block_reader())
+     };
++    // A batch an earlier pass wrote to the journal and did not finish is completed first, under
++    // the reader gate; it is never dropped or overwritten by this pass.
++    let mut cursor = finish_pending(&path, &reader)?;
+     if !punching_supported(&path) {
+         return Ok(Pruned::default());
+     }
+-    let (mut cursor, _) = read_journal(&path)?;
+     let file = File::open(&path)?;
+     let store = OpenOptions::new().write(true).open(&path)?;
+     // A cursor left behind by a store cut short since is no record start: walk from the top.
+@@ -404,12 +453,69 @@ mod tests {
+     #[test]
+     fn by_default_only_blocks_under_the_checkpoint_lose_their_proofs() {
+         // Tip 100 000, depth 1 000, reorg base 99 000, finalized 98 000, checkpoint 50 000.
+-        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, false), (50_000, 50_000));
+-        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, true), (98_000, 99_000));
++        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, false, false), (50_000, 50_000));
++        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, true, false), (98_000, 99_000));
+         // A chain still below its checkpoint, or one without it.
+-        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 0, false), (0, 0));
+-        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 25_000, false), (25_000, 25_000));
+-        assert_eq!(bounds(30_000, 1_000, 28_000, 29_000, 25_000, true), (28_000, 28_000));
++        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 0, false, false), (0, 0));
++        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 25_000, false, false), (25_000, 25_000));
++        assert_eq!(bounds(30_000, 1_000, 28_000, 29_000, 25_000, true, false), (28_000, 28_000));
++    }
++
++    #[test]
++    fn without_finality_the_best_chain_goes_at_the_depth_and_the_reorg_base_alone() {
++        // Tip 100 000, depth 20 160, reorg base 79 840, nothing finalized, checkpoint 50 000:
++        // the checkpoint holds the best chain back unless the experimental mode is on.
++        assert_eq!(bounds(100_000, 20_160, 79_840, 0, 50_000, true, false), (50_000, 79_840));
++        assert_eq!(bounds(100_000, 20_160, 79_840, 0, 50_000, true, true), (79_840, 79_840));
++        // The depth and the reorg base still bound it: finality or no finality.
++        assert_eq!(bounds(100_000, 20_160, 70_000, 60_000, 50_000, true, true), (70_000, 70_000));
++        assert_eq!(bounds(100_000, 40_320, 79_840, 0, 28_700, true, true), (59_680, 59_680));
++        // Below the depth nothing goes, whatever the flags.
++        assert_eq!(bounds(30_000, 40_320, 30_000, 0, 0, false, true), (0, 0));
++    }
++
++    /// A pending batch for `ra` (not yet applied to the store): `finish_pending` must apply it.
++    #[test]
++    fn a_pending_batch_is_finished_under_the_reader_gate_and_never_skipped() {
++        let dir = std::env::temp_dir().join(format!("z0prune-pending-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("blocks.z0");
++        let (mut store, _, _) = BlockStore::open(&path).unwrap();
++        let ra = store.append(&block(1, 100_000)).unwrap();
++        store.append(&block(2, 10)).unwrap();
++        let reader = store.reader();
++        drop(store);
++        let file = File::open(&path).unwrap();
++        let (slot, payload, check) = store::strip_record(&file, ra.offset - 8, file.metadata().unwrap().len()).unwrap();
++        // Nothing applied yet (a pass that failed before its first write), cursor past `ra`.
++        let cursor = ra.offset - 8 + 8 + slot + 64;
++        write_journal(&path, cursor, &[Rewrite { at: ra.offset - 8, slot, payload, check }]).unwrap();
++        assert_eq!(finish_pending(&path, &reader).unwrap(), cursor);
++        assert!(reader.read_loaded(ra).unwrap().stripped, "the pending rewrite was applied");
++        assert_eq!(read_journal(&path).unwrap(), (cursor, vec![]), "the journal is cleared");
++        // Nothing pending: the cursor is returned as it is and the store is not touched.
++        assert_eq!(finish_pending(&path, &reader).unwrap(), cursor);
++        drop(reader);
++        let (store, blocks, truncated) = BlockStore::open(&path).unwrap();
++        assert!(!truncated && blocks.len() == 2 && blocks[1] == block(2, 10));
++        drop(store);
++        // A journal whose record is not this store's is dropped and the cursor reset.
++        let (mut s2, _, _) = BlockStore::open(&dir.join("other.z0")).unwrap();
++        let ro = s2.append(&block(9, 100_000)).unwrap();
++        drop(s2);
++        let fo = File::open(&dir.join("other.z0")).unwrap();
++        let (slot, payload, check) = store::strip_record(&fo, ro.offset - 8, fo.metadata().unwrap().len()).unwrap();
++        assert_eq!(ro.offset, ra.offset);
++        write_journal(&path, 999, &[Rewrite { at: ro.offset - 8, slot, payload, check }]).unwrap();
++        let reader = crate::store::BlockReader::new(File::open(&path).unwrap());
++        assert_eq!(finish_pending(&path, &reader).unwrap(), 0);
++        assert_eq!(read_journal(&path).unwrap(), (0, vec![]));
++        drop(reader);
++        let (_, blocks, truncated) = BlockStore::open(&path).unwrap();
++        // Record 1 is still the digest form applied above; record 2 is whole as written.
++        assert!(!truncated && blocks.len() == 2 && blocks[0].header == block(1, 100_000).header && blocks[1] == block(2, 10), "the store's records are untouched");
++        std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
+     #[test]
+diff --git a/crates/z0-node/src/store.rs b/crates/z0-node/src/store.rs
+index 72f3de8..5998511 100644
+--- a/crates/z0-node/src/store.rs
++++ b/crates/z0-node/src/store.rs
+@@ -230,19 +230,26 @@ fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+ /// check are already written and valid, the space after them is simply still allocated.
+ #[cfg(all(target_os = "linux", target_env = "gnu"))]
+ fn punch_hole(file: &File, offset: u64, len: u64) -> u64 {
++    punch_hole_result(file, offset, len).unwrap_or(0)
++}
++
++/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` as `punch_hole`: the bytes the call
++/// reports released on success, or the error number the file system returned.
++#[cfg(all(target_os = "linux", target_env = "gnu"))]
++fn punch_hole_result(file: &File, offset: u64, len: u64) -> Result<u64, i32> {
+     use std::os::unix::io::AsRawFd;
+     if len == 0 {
+-        return 0;
++        return Ok(0);
+     }
+-    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else { return 0 };
++    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else { return Ok(0) };
+     // Best effort: a file system without hole support keeps the bytes.
+     // SAFETY: fallocate takes a descriptor `file` keeps open for the call and plain integers;
+     // it touches no memory of this process.
+     let r = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, offset, len) };
+     if r == 0 {
+-        len as u64
++        Ok(len as u64)
+     } else {
+-        0
++        Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+     }
+ }
+ 
+@@ -253,17 +260,24 @@ fn punch_hole(file: &File, offset: u64, len: u64) -> u64 {
+ /// block-aligned holes still releases every whole block. A failure returns 0.
+ #[cfg(target_os = "android")]
+ fn punch_hole(file: &File, offset: u64, len: u64) -> u64 {
++    punch_hole_result(file, offset, len).unwrap_or(0)
++}
++
++/// Android `punch_hole` as `Result`: the bytes reported released (the aligned range) on
++/// success, or the error number the file system returned.
++#[cfg(target_os = "android")]
++fn punch_hole_result(file: &File, offset: u64, len: u64) -> Result<u64, i32> {
+     use std::os::unix::io::AsRawFd;
+     let fd = file.as_raw_fd();
+-    let Some((start, hole)) = aligned_hole(offset, len, file_block_size(fd)) else { return 0 };
+-    let (Ok(start), Ok(hole)) = (libc::off_t::try_from(start), libc::off_t::try_from(hole)) else { return 0 };
++    let Some((start, hole)) = aligned_hole(offset, len, file_block_size(fd)) else { return Ok(0) };
++    let (Ok(start), Ok(hole)) = (libc::off_t::try_from(start), libc::off_t::try_from(hole)) else { return Ok(0) };
+     // SAFETY: fallocate takes a descriptor `file` keeps open for the call and plain integers;
+     // it touches no memory of this process.
+     let r = unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, start, hole) };
+     if r == 0 {
+-        hole as u64
++        Ok(hole as u64)
+     } else {
+-        0
++        Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+     }
+ }
+ 
+@@ -304,11 +318,16 @@ fn punch_hole(_: &File, _: u64, _: u64) -> u64 {
+     0
+ }
+ 
+-/// Whether hole punching releases space on the file system of `dir`, probed once on a small
++/// Whether hole punching releases space on the file system of `dir`, probed on a small
+ /// temporary file next to the store (256 KiB, removed again). An in-place digest record saves
+ /// no space where punching does not work, so the pruner does not rewrite records there.
++///
++/// `Ok(false)` is the file system's answer (punching unsupported or releasing nothing);
++/// `Err` means the probe itself failed (creating, writing, syncing or reading the probe file,
++/// or a punch error other than "unsupported") and says nothing about punching: the caller
++/// must not remember it as an answer.
+ #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
+-pub fn punching_supported(dir: &Path) -> bool {
++pub fn probe_punching(dir: &Path) -> io::Result<bool> {
+     use std::os::unix::fs::MetadataExt;
+     let probe = dir.join(format!(".punch-probe-{}", std::process::id()));
+     let _ = std::fs::remove_file(&probe);
+@@ -317,12 +336,18 @@ pub fn punching_supported(dir: &Path) -> bool {
+         f.write_all(&vec![0xA5u8; 256 * 1024])?;
+         f.sync_data()?;
+         let before = f.metadata()?.blocks();
+-        let released = punch_hole(&f, 4096, 192 * 1024);
++        let punched = punch_hole_result(&f, 4096, 192 * 1024);
+         let after = f.metadata()?.blocks();
+-        Ok(released > 0 && after < before)
++        match punched {
++            Ok(released) => Ok(released > 0 && after < before),
++            // The file system says it does not punch holes: a definite no.
++            Err(e) if matches!(e, libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => Ok(false),
++            // Anything else (an I/O error) leaves the answer open.
++            Err(e) => Err(io::Error::from_raw_os_error(e)),
++        }
+     })();
+     let _ = std::fs::remove_file(&probe);
+-    probe_result.unwrap_or(false)
++    probe_result
+ }
+ 
+ /// The payload of the record whose length field is at `at` (`len` from that field), up to the
+@@ -374,7 +399,7 @@ pub(crate) fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::R
+ }
+ 
+ impl BlockReader {
+-    fn new(file: File) -> Self {
++    pub(crate) fn new(file: File) -> Self {
+         Self { file, checked: Mutex::new(HashSet::new()), gate: RwLock::new(()) }
+     }
+ 
+@@ -591,10 +616,21 @@ pub struct StoreBodies {
+ }
+ 
+ impl BodySource for StoreBodies {
+-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
++    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, Option<BodyDigest>)> {
+         let (_, at) = self.index.get(id)?;
+         let reader = BlockReader::new(File::open(&self.path).ok()?);
+-        decode_block_body(&reader.read(at).ok()?.body)
++        let loaded = reader.read_loaded(at).ok()?;
++        if loaded.stripped {
++            // A record kept in digest form: the statements and the digest of the original body,
++            // its proofs empty. The ledger checks the digest against the block id, so a body
++            // restored from it is the block's own (and replay, which skips proof checks, can
++            // connect it again).
++            let (body, stake, digest) = crate::stripped::decode(&loaded.block.body)?;
++            Some((body, stake, Some(digest)))
++        } else {
++            let (body, stake) = decode_block_body(&loaded.block.body)?;
++            Some((body, stake, None))
++        }
+     }
+ }
+ 
+diff --git a/crates/z0-node/tests/prune_reorg.rs b/crates/z0-node/tests/prune_reorg.rs
+new file mode 100644
+index 0000000..51c1136
+--- /dev/null
++++ b/crates/z0-node/tests/prune_reorg.rs
+@@ -0,0 +1,278 @@
++//! Proof pruning of a losing branch and the replay that follows: a reorganization whose old
++//! branch was later rewritten in digest form must replay to the same tip and state without a
++//! checkpoint. The old branch's blocks are restored from the body source during replay
++//! (`reorganize_to` restores them before disconnecting); a digest-form record gives back the
++//! statements and the digest of the original body, which is what lets the replay go through
++//! (before that, the restore failed silently and the replay stopped on the losing branch).
++//!
++//! Also: the experimental `prune_without_finality` flag (off by default) lets best-chain blocks
++//! go at the depth and the reorg base alone, without the checkpoint or the finalized height.
++//!
++//! The proof test double accepts a proof that starts with SHA3-512(statement || context) and
++//! runs on to a realistic size (as in `prune.rs`).
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use serde_json::json;
++use sha3::{Digest, Sha3_512};
++use z0_ledger::{PaymentProofVerifier, PaymentTx};
++use z0_mining::miner::mine_with;
++use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
++use z0_mining::treasury::TreasuryParams;
++use z0_mining::{Seal, Submitted, U320};
++use z0_node::node::TemplateInfo;
++use z0_node::{prune, rpc, store, NetworkParams, Node};
++use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
++
++const T0: u64 = 1_900_000_000;
++const PROOF: usize = 200_000;
++
++struct Padded;
++fn proof_for(statement: &[u8], c: &TransportContext) -> Vec<u8> {
++    let mut h = Sha3_512::new();
++    h.update(b"z0.node.test-proof");
++    h.update(statement);
++    h.update(z0_ledger::encode_context(c));
++    let mut p = h.finalize().to_vec();
++    p.resize(PROOF, 0x5A);
++    p
++}
++impl PaymentProofVerifier for Padded {
++    fn verify(&self, s: &[u8], p: &[u8], c: &TransportContext) -> Result<(), String> {
++        (p == proof_for(s, c).as_slice()).then_some(()).ok_or_else(|| "proof not bound to this context".into())
++    }
++}
++
++fn dir(tag: &str) -> PathBuf {
++    let d = std::env::temp_dir().join(format!("z0node-prune-{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    d
++}
++
++fn params() -> NetworkParams {
++    let mut p = NetworkParams::dev(T0);
++    p.sha256d_target_bits = 250;
++    p
++}
++
++fn open(d: &Path) -> Mutex<Node> {
++    Mutex::new(Node::open_with_verifier(d, params(), Arc::new(Padded)).unwrap().0)
++}
++
++fn seal_for(t: &TemplateInfo) -> Seal {
++    let target = U320::from_le_bytes(&t.header.target);
++    let script = TreasuryParams::dev().sha256d_script;
++    Seal::AuxPow(mine_with(t.commitment, 0x7A30, &target, None, 1, move |root, size, nonce| {
++        build_coinbase(&ECASH, 1, root, size, nonce, &[(100, script.clone())], b"").unwrap()
++    }))
++}
++
++fn mine_template(node: &Mutex<Node>, t: &TemplateInfo, time: u64) -> Submitted {
++    let seal = seal_for(t);
++    node.lock().unwrap().submit(&t.header.to_bytes(), &seal.to_bytes(), &Node::encode_body(&t.body), time).unwrap()
++}
++
++fn template(node: &Mutex<Node>, payout: &str, time: u64) -> TemplateInfo {
++    node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, payout, time).unwrap()
++}
++
++fn mine(node: &Mutex<Node>, time: u64) -> Submitted {
++    let t = template(node, "miner", time);
++    mine_template(node, &t, time)
++}
++
++fn pay(node: &Mutex<Node>, n: u8) {
++    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
++    let key = KEY.get_or_init(|| WalletKeys::generate().unwrap().recipient_key().public_key().to_vec());
++    let (c, anchor) = {
++        let n = node.lock().unwrap();
++        (n.chain().ledger().params().clone(), n.chain().ledger().note_root_at(0).unwrap())
++    };
++    let commitment = [0xC0 ^ n; 64];
++    let ctx = output_encryption_context(c.chain_id, c.protocol_version, c.validation_tag, 0, &commitment).unwrap();
++    let statement = PaymentStatement {
++        chain_id: c.chain_id,
++        protocol_version: c.protocol_version,
++        validation_tag: c.validation_tag,
++        anchor,
++        input_nullifiers: vec![[n; 64]],
++        outputs: vec![PaymentOutput { commitment, envelope: z0_crypto::seal(key, &ctx, &[7u8; 410]).unwrap() }],
++        native_fee: z0_core::Amount::from_atomic(1),
++        attachment: None,
++    }
++    .canonical_bytes()
++    .unwrap();
++    let proof = proof_for(&statement, &node.lock().unwrap().chain().ledger().expected_context(anchor));
++    let r = rpc::handle(node, &json!({"method": "submitpayment", "params": {"statement_hex": hex::encode(&statement), "proof_hex": hex::encode(&proof)}}));
++    assert!(r.get("error").is_none(), "{r}");
++}
++
++/// A template for a block on `parent` (not the tip), built by hand: no payments, the dev
++/// issuance rewards only.
++fn side_template(node: &Mutex<Node>, parent: z0_ledger::BlockId, parent_height: u64, time: u64) -> (TemplateInfo, z0_ledger::BlockId) {
++    let n = node.lock().unwrap();
++    let index = n.chain().family_index(ProofFamily::Sha256dAuxPow).unwrap();
++    let mut body = z0_ledger::BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
++    let (outs, opens) = z0_ledger::issuance::SplitIssuance {
++        chain_id: n.params().chain().chain_id,
++        protocol_version: n.params().chain().protocol_version,
++        development_capability: n.params().development_capability_bytes().unwrap(),
++    }
++    .rewards_for(parent_height + 1, n.chain().ledger().issued_at(parent_height).unwrap(), &n.payout_capability("miner").unwrap(), &parent)
++    .unwrap();
++    body.reward_outputs = outs;
++    body.reward_openings = opens;
++    let header = n.chain().template(&parent, index, &body, time).unwrap();
++    body.header_commitment = header.commitment();
++    let id = z0_ledger::block_id(&parent, parent_height + 1, &body);
++    let commitment = header.aux_hash();
++    let target_be = header.target_value().to_be_bytes().unwrap();
++    let t = TemplateInfo { family: ProofFamily::Sha256dAuxPow, height: parent_height + 1, header, body, stake: vec![], commitment, target_be, relay: vec![], declared: vec![], skipped: vec![] };
++    (t, id)
++}
++
++/// Heights of the records kept in digest form, and the count of whole records.
++fn scan_heights(d: &Path) -> (Vec<u64>, usize) {
++    let (mut stripped, mut whole) = (Vec::new(), 0);
++    store::scan(&d.join("blocks.z0"), |_, _, o| {
++        if o.stripped {
++            stripped.push(o.header.height);
++        } else {
++            whole += 1;
++        }
++        Ok(())
++    })
++    .unwrap();
++    (stripped, whole)
++}
++
++#[test]
++fn a_pruned_losing_branch_still_replays_to_the_winning_tip() {
++    // ---- part 1: a reorg whose old branch loses its proofs replays without a checkpoint ----
++    let d = dir("reorg");
++    let node = open(&d);
++    for h in 1..=4u64 {
++        assert_eq!(mine(&node, T0 + 60 * h), Submitted::Extended);
++    }
++    // Branch A (blocks 5..=10): each block carries a payment with a 200 KB test proof.
++    for h in 5..=10u64 {
++        pay(&node, h as u8);
++        assert_eq!(mine(&node, T0 + 60 * h), Submitted::Extended);
++    }
++    // Branch B from block 4: seven empty blocks (5'..=11'), built by hand on the side blocks.
++    let mut parent = node.lock().unwrap().chain().ledger().block_at(4).unwrap();
++    let mut parent_height = 4u64;
++    let mut b_ids = Vec::new();
++    let mut outcomes = Vec::new();
++    for h in 5..=11u64 {
++        let (t, id) = side_template(&node, parent, parent_height, T0 + 60 * h + 1);
++        let out = mine_template(&node, &t, T0 + 60 * h + 1);
++        outcomes.push(out);
++        b_ids.push(id);
++        parent = id;
++        parent_height = h;
++    }
++    assert!(outcomes.contains(&Submitted::Reorganized), "branch B (7 blocks) beats branch A (6): {outcomes:?}");
++    let b_tip = *b_ids.last().unwrap();
++    let (live_tip, live_state) = {
++        let n = node.lock().unwrap();
++        (n.chain().ledger().tip_id(), n.chain().ledger().state_digest())
++    };
++    assert_eq!(live_tip, b_tip, "the node is on branch B before the restart");
++
++    // Prune with the test hook: the reorg base, finalized height and checkpoint all read as 7 (the store tip is 11),
++    // depth 1: a block at or below 7 is at least 1 deep and at the reorg base. Blocks at or below 7 that have proofs to drop: A 5, 6 and 7 (the old branch).
++    {
++        let mut n = node.lock().unwrap();
++        n.set_prune_depth(Some(1));
++    }
++    let done = prune::with_floor(7, || prune::with_punch(true, || prune::run(&node))).unwrap();
++    assert_eq!(done.records, 3, "the proofs of A 5, 6, 7 are dropped");
++    let (stripped, whole) = scan_heights(&d);
++    assert_eq!((stripped, whole), (vec![5, 6, 7], 14));
++    let state_after_prune = node.lock().unwrap().chain().ledger().state_digest();
++    assert_eq!((node.lock().unwrap().chain().ledger().tip_id(), state_after_prune), (b_tip, live_state));
++    drop(node);
++
++    // Restart without the checkpoint: the full replay of the store must reach B's tip and state.
++    let cp = d.join(z0_node::checkpoint::CHECKPOINT_FILE);
++    let _ = std::fs::remove_file(&cp);
++    let (n, report) = Node::open_with_verifier(&d, params(), Arc::new(Padded)).unwrap();
++    assert_eq!(report.replayed, 17);
++    assert_eq!(n.chain().ledger().tip_id(), b_tip, "replay must end on the branch that won, not on the pruned loser");
++    assert_eq!(n.chain().ledger().state_digest(), live_state);
++    // The restored state serves RPCs as the live node did.
++    let node = Mutex::new(n);
++    let st = rpc::handle(&node, &json!({"method": "getblocks", "params": {"from": 0, "count": 50, "statements": true}}));
++    let blocks = st["result"]["blocks"].as_array().cloned().unwrap_or_default();
++    assert_eq!(blocks.len(), 12, "genesis and the 11 best-chain blocks (branch B wins: 4 common + 7)");
++    drop(node);
++    let _ = std::fs::remove_dir_all(&d);
++
++    // ---- part 2: without finality, the best chain goes at the depth and the reorg base alone ----
++    let d = dir("without-finality");
++    let node = open(&d);
++    for h in 1..=10u64 {
++        pay(&node, h as u8);
++        assert_eq!(mine(&node, T0 + 60 * h), Submitted::Extended);
++    }
++    {
++        let mut n = node.lock().unwrap();
++        n.set_prune_depth(Some(3));
++        n.set_prune_past_checkpoint(true);
++        assert!(!n.prunes_without_finality(), "off by default");
++    }
++    // Bounds hook: reorg base 7, finalized 0, checkpoint 4, tip 10, depth 3 -> deep = 7.
++    // Official rule (past the checkpoint): best chain at min(7, max(0, 4)) = 4.
++    let first = prune::with_bounds(7, 0, 4, || prune::with_punch(true, || prune::run(&node))).unwrap();
++    assert_eq!((first.records, scan_heights(&d).0), (4, vec![1, 2, 3, 4]));
++    assert_eq!(prune::with_bounds(7, 0, 4, || prune::with_punch(true, || prune::run(&node))).unwrap().records, 0);
++    // The experimental flag: best chain at 7 too; blocks 5, 6, 7 lose their proofs.
++    node.lock().unwrap().set_prune_without_finality(true);
++    let second = prune::with_bounds(7, 0, 4, || prune::with_punch(true, || prune::run(&node))).unwrap();
++    assert_eq!((second.records, scan_heights(&d).0), (3, vec![1, 2, 3, 4, 5, 6, 7]));
++    assert_eq!(scan_heights(&d).1, 3, "blocks 8, 9 and 10 stay whole");
++    // Replay without a checkpoint reaches the same tip and state with the flag's pruning.
++    let live = {
++        let n = node.lock().unwrap();
++        (n.chain().ledger().tip_id(), n.chain().ledger().state_digest())
++    };
++    drop(node);
++    let _ = std::fs::remove_file(d.join(z0_node::checkpoint::CHECKPOINT_FILE));
++    let (n, report) = Node::open_with_verifier(&d, params(), Arc::new(Padded)).unwrap();
++    assert_eq!(report.replayed, 10);
++    assert_eq!((n.chain().ledger().tip_id(), n.chain().ledger().state_digest()), live);
++    drop(n);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn a_digest_form_body_restores_to_its_block_id() {
++    // Directly: StoreBodies::load on a stripped record returns the digest that names the block.
++    let d = dir("restore");
++    let node = open(&d);
++    pay(&node, 1);
++    assert_eq!(mine(&node, T0 + 60), Submitted::Extended);
++    pay(&node, 2);
++    assert_eq!(mine(&node, T0 + 120), Submitted::Extended);
++    node.lock().unwrap().set_prune_depth(Some(1));
++    let done = prune::with_floor(1, || prune::with_punch(true, || prune::run(&node))).unwrap();
++    assert_eq!(done.records, 1);
++    let id1 = node.lock().unwrap().chain().ledger().block_at(1).unwrap();
++    let (_, at) = node.lock().unwrap().best_ref_at(1).unwrap();
++    let reader = node.lock().unwrap().block_reader();
++    let loaded = reader.read_loaded(at).unwrap();
++    assert!(loaded.stripped);
++    let (body, stake, digest) = z0_node::stripped::decode(&loaded.block.body).unwrap();
++    assert!(body.payments.iter().all(|p: &PaymentTx| p.proof.is_empty()));
++    assert!(stake.is_empty());
++    let header = z0_mining::header::ChildHeader::from_bytes(&loaded.block.header).unwrap();
++    assert_eq!(z0_ledger::block_id_of_digest(&header.parent, header.height, &digest), id1);
++    // The stored digest form and the full body's digest differ only in the proof digests.
++    let full = z0_ledger::BodyDigest::of(&body, &stake);
++    assert_eq!(full.payments.iter().map(|d| d.statement).collect::<Vec<_>>(), digest.payments.iter().map(|d| d.statement).collect::<Vec<_>>());
++    assert_ne!(full.payments[0].proof, digest.payments[0].proof);
++    drop(reader);
++    drop(node);
++    let _ = std::fs::remove_dir_all(&d);
++}

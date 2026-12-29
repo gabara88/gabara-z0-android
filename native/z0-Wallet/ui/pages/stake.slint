@@ -1,0 +1,483 @@
+// Stake: stake any amount, unstake any time, withdraw once the unbonding period is over.
+// All logic is in the z0-wallet core (stake, stake_daemon). This page shows the view model and
+// collects input.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { WalletState, BondRow, RecipientCheck } from "../state.slint";
+import { Card, Caption, Chip, FieldLabel, PageHeader, Banner, Amount, Pill, ZButton, ButtonKind, TextField, Field, Toggle,
+    SectionTitle, EmptyState, Divider, PathField, Segmented } from "../components.slint";
+
+component Stat inherits VerticalLayout {
+    in property <string> title;
+    in property <string> value;
+    in property <length> size: 22px;
+    spacing: 6px;
+    horizontal-stretch: 1;
+    FieldLabel { text: root.title; }
+    Amount { value: root.value; size: root.size; }
+}
+
+component BondLine inherits Rectangle {
+    in property <BondRow> bond;
+    callback unstake(int);
+    callback withdraw(int);
+    border-radius: Theme.radius-small;
+    background: Theme.surface-alt;
+    min-height: lay.preferred-height;
+    accessible-role: list-item;
+    accessible-label: @tr("Bond {0}, {1} {2}, {3}", root.bond.index, root.bond.amount, WalletState.ticker, root.bond.status);
+    lay := HorizontalLayout {
+        padding: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: Theme.radius-large;
+                background: Theme.accent-soft;
+                Text { text: "#" + root.bond.index; color: Theme.accent-text; font-weight: 700; font-size: Theme.size-small; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Amount { value: root.bond.amount; size: 17px; }
+            Text { text: root.bond.claims; font-size: Theme.size-small; color: Theme.muted; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout { alignment: end; Pill { text: root.bond.status; tone: root.bond.tone; dot: true; } }
+            if root.bond.left != "" : Text { text: root.bond.left; font-size: Theme.size-small; color: Theme.muted; horizontal-alignment: right; }
+        }
+        if root.bond.can-unstake : VerticalLayout {
+            alignment: center;
+            ZButton { text: @tr("Unstake"); small: true; kind: ButtonKind.soft; clicked => { root.unstake(root.bond.index); } }
+        }
+        if root.bond.can-withdraw : VerticalLayout {
+            alignment: center;
+            ZButton { text: @tr("Withdraw"); small: true; kind: ButtonKind.primary; clicked => { root.withdraw(root.bond.index); } }
+        }
+    }
+}
+
+export component StakePage inherits Rectangle {
+    property <bool> narrow: root.width < 860px;
+    property <string> amount;
+    property <RecipientCheck> plan: WalletState.check-stake(root.amount);
+    property <bool> can-edit: WalletState.stake-enabled && !WalletState.stake-running;
+    property <string> stake-pass;
+    property <bool> enabling: false;
+    property <string> attest-pass;
+    // The bond waiting for the passphrase, to unstake or (withdrawing) to withdraw.
+    property <int> pick: -1;
+    property <bool> withdrawing;
+    property <string> pick-pass;
+    property <int> voter-mode: 0;
+    property <string> voter-code;
+    property <string> voter-host;
+    property <string> voter-path;
+    property <string> voter-pass;
+    property <bool> unpairing;
+
+    ScrollView {
+        VerticalLayout {
+            padding: root.narrow ? Theme.page-padding-narrow : Theme.page-padding;
+            padding-top: Theme.content-top;
+            spacing: Theme.gap;
+            alignment: start;
+
+            PageHeader { title: @tr("Stake"); }
+
+            if WalletState.stake-dev-native : Banner {
+                kind: 2;
+                icon: @image-url("../icons/shield.svg");
+                title: @tr("Staking on this network is not private");
+            }
+            if WalletState.node-light && WalletState.node-builtin : Banner {
+                kind: 0;
+                title: @tr("Staking starts when your node has synced");
+            }
+            if WalletState.node-light && !WalletState.node-builtin : Banner {
+                kind: 1;
+                title: @tr("Staking needs your own node");
+            }
+            if !WalletState.stake-enabled && !WalletState.node-light : Banner {
+                kind: 1;
+                title: @tr("Your node does not accept stakes");
+            }
+
+            Card {
+                pad: root.narrow ? 18px : 22px;
+                if !root.narrow : HorizontalLayout {
+                    spacing: 24px;
+                    Stat { title: @tr("STAKED"); value: WalletState.stake-bonded; }
+                    Rectangle { width: 1px; background: Theme.border; }
+                    Stat { title: @tr("UNBONDING"); value: WalletState.stake-unbonding; }
+                    Rectangle { width: 1px; background: Theme.border; }
+                    Stat { title: @tr("CLAIMED"); value: WalletState.stake-claimed; }
+                    Rectangle { width: 1px; background: Theme.border; }
+                    Stat { title: @tr("PER EPOCH"); value: WalletState.stake-estimate; }
+                }
+                if root.narrow : VerticalLayout {
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Stat { size: 16px; title: @tr("STAKED"); value: WalletState.stake-bonded; }
+                        Stat { size: 16px; title: @tr("UNBONDING"); value: WalletState.stake-unbonding; }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Stat { size: 16px; title: @tr("CLAIMED"); value: WalletState.stake-claimed; }
+                        Stat { size: 16px; title: @tr("PER EPOCH"); value: WalletState.stake-estimate; }
+                    }
+                }
+                Divider { }
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Pill {
+                            text: @tr("Epoch {}", WalletState.stake-epoch);
+                            tone: WalletState.stake-window-open ? 1 : 4;
+                            dot: true;
+                        }
+                    }
+                    VerticalLayout { horizontal-stretch: 1; alignment: center; Text { text: WalletState.stake-window; color: Theme.muted; font-size: Theme.size-small; vertical-alignment: center; wrap: word-wrap; } }
+                }
+            }
+
+            Card {
+                pad: root.narrow ? 18px : 24px;
+                space: 16px;
+                SectionTitle { title: @tr("New stake"); icon: @image-url("../icons/layers.svg"); }
+                Field {
+                    error: root.plan.ok ? "" : root.plan.text;
+                    success: root.plan.ok ? root.plan.text : "";
+                    HorizontalLayout {
+                        FieldLabel { text: @tr("AMOUNT"); vertical-alignment: center; horizontal-stretch: 1; }
+                        Text {
+                            text: @tr("Balance: {0} {1}", WalletState.spendable, WalletState.ticker);
+                            color: Theme.faint;
+                            font-size: Theme.size-small;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        TextField {
+                            horizontal-stretch: 1;
+                            text <=> root.amount;
+                            label: @tr("Amount");
+                            placeholder: "0";
+                            enabled: root.can-edit;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            ZButton {
+                                text: @tr("Max");
+                                small: true;
+                                kind: ButtonKind.soft;
+                                enabled: root.can-edit && WalletState.stake-max != "";
+                                clicked => { root.amount = WalletState.stake-max; }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    for q[i] in WalletState.stake-sizes : Chip {
+                        min-width: 64px;
+                        title: WalletState.stake-size-labels[i];
+                        selected: root.amount != "" && root.amount.to-float() == q;
+                        enabled: root.can-edit && q <= WalletState.stake-max-whole;
+                        clicked => {
+                            root.amount = q;
+                        }
+                    }
+                }
+                if root.can-edit && WalletState.stake-max != "" : HorizontalLayout {
+                    spacing: 8px;
+                    if WalletState.stake-prep != "" : Pill {
+                        text: WalletState.stake-prep;
+                        tone: WalletState.stake-prep == @tr("Ready") ? 1 : 4;
+                        dot: true;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: WalletState.stake-prep-fee;
+                        color: Theme.faint;
+                        font-size: Theme.size-small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                Field {
+                    label: @tr("PASSPHRASE");
+                    TextField {
+                        text <=> root.stake-pass;
+                        label: @tr("Passphrase");
+                        input-type: password;
+                        icon: @image-url("../icons/lock.svg");
+                        enabled: root.can-edit;
+                    }
+                }
+                if WalletState.stake-running : HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 1; Caption { text: WalletState.stake-progress; } }
+                    ZButton { text: @tr("Cancel"); kind: ButtonKind.ghost; clicked => { WalletState.cancel-stake(); } }
+                }
+                if !WalletState.stake-running : HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    if WalletState.stake-queued > 0 : ZButton {
+                        text: @tr("Resume {n} bond" | "Resume {n} bonds" % WalletState.stake-queued);
+                        enabled: root.can-edit && root.stake-pass != "" && !WalletState.busy;
+                        clicked => {
+                            WalletState.stake("", root.stake-pass);
+                            root.stake-pass = "";
+                        }
+                    }
+                    ZButton {
+                        text: @tr("Stake");
+                        kind: ButtonKind.primary;
+                        icon: @image-url("../icons/layers.svg");
+                        wide: root.narrow;
+                        enabled: root.can-edit && root.plan.ok && root.stake-pass != "" && !WalletState.busy;
+                        clicked => {
+                            WalletState.stake(root.amount, root.stake-pass);
+                            root.stake-pass = "";
+                            root.amount = "";
+                        }
+                    }
+                }
+                Divider { }
+                HorizontalLayout {
+                    spacing: 12px;
+                    SectionTitle { title: @tr("Auto attest"); icon: @image-url("../icons/zap.svg"); }
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle {
+                            label: @tr("Auto attest");
+                            checked: WalletState.auto-attest || root.enabling;
+                            enabled: WalletState.stake-enabled;
+                            toggled => {
+                                if WalletState.auto-attest || root.enabling {
+                                    root.enabling = false;
+                                    WalletState.set-auto-attest(false, "");
+                                } else {
+                                    root.enabling = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.enabling && !WalletState.auto-attest : HorizontalLayout {
+                    spacing: 8px;
+                    TextField {
+                        text <=> root.attest-pass;
+                        input-type: password;
+                        label: @tr("Passphrase");
+                        icon: @image-url("../icons/lock.svg");
+                        placeholder: @tr("Passphrase");
+                    }
+                    ZButton { text: @tr("Cancel"); kind: ButtonKind.ghost; clicked => { root.enabling = false; } }
+                    ZButton {
+                        text: @tr("Turn on");
+                        kind: ButtonKind.primary;
+                        enabled: root.attest-pass != "";
+                        clicked => {
+                            WalletState.set-auto-attest(true, root.attest-pass);
+                            root.attest-pass = "";
+                            root.enabling = false;
+                        }
+                    }
+                }
+                if WalletState.daemon-text != "" : Caption {
+                    text: WalletState.daemon-text;
+                    color: WalletState.daemon-problem ? Theme.warning : Theme.muted;
+                }
+                Divider { }
+                SectionTitle { title: @tr("Voter"); icon: @image-url("../icons/server.svg"); }
+                if WalletState.voter-address != "" : HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 1; Caption { text: @tr("Votes from {}", WalletState.voter-address); } }
+                    if !root.unpairing : ZButton { text: @tr("Remove"); kind: ButtonKind.ghost; small: true; enabled: !WalletState.busy; clicked => { root.unpairing = true; } }
+                }
+                if WalletState.voter-address != "" && root.unpairing : HorizontalLayout {
+                    spacing: 8px;
+                    TextField { text <=> root.voter-pass; label: @tr("Passphrase"); input-type: password; icon: @image-url("../icons/lock.svg"); placeholder: @tr("Passphrase"); enabled: !WalletState.busy; }
+                    ZButton { text: @tr("Cancel"); kind: ButtonKind.ghost; clicked => { root.unpairing = false; root.voter-pass = ""; } }
+                    ZButton {
+                        text: @tr("Remove");
+                        kind: ButtonKind.primary;
+                        enabled: root.voter-pass != "" && !WalletState.busy;
+                        clicked => {
+                            WalletState.unpair-voter(root.voter-pass);
+                            root.voter-pass = "";
+                            root.unpairing = false;
+                        }
+                    }
+                }
+                if WalletState.voter-address == "" : VerticalLayout {
+                    spacing: 10px;
+                    Segmented {
+                        label: @tr("Voter");
+                        options: [@tr("Pairing code"), @tr("New voter key")];
+                        selected: root.voter-mode;
+                        select(i) => { root.voter-mode = i; }
+                    }
+                    if root.voter-mode == 0 : VerticalLayout {
+                        spacing: 8px;
+                        PathField { purpose: "open-file"; text <=> root.voter-code; label: @tr("Pairing code or file"); placeholder: "z0v1:"; enabled: !WalletState.busy; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TextField { text <=> root.voter-pass; label: @tr("Passphrase"); input-type: password; icon: @image-url("../icons/lock.svg"); placeholder: @tr("Passphrase"); enabled: !WalletState.busy; }
+                            ZButton {
+                                text: @tr("Pair");
+                                kind: ButtonKind.primary;
+                                enabled: root.voter-code != "" && root.voter-pass != "" && !WalletState.busy;
+                                clicked => {
+                                    WalletState.pair-voter(root.voter-code, root.voter-pass);
+                                    root.voter-code = "";
+                                    root.voter-pass = "";
+                                }
+                            }
+                        }
+                    }
+                    if root.voter-mode == 1 : VerticalLayout {
+                        spacing: 8px;
+                        TextField { text <=> root.voter-host; label: @tr("Node address"); placeholder: "203.0.113.5:39771"; enabled: !WalletState.busy; }
+                        PathField { purpose: "save-voter-setup"; text <=> root.voter-path; label: @tr("Voter setup file"); enabled: !WalletState.busy; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TextField { text <=> root.voter-pass; label: @tr("Passphrase"); input-type: password; icon: @image-url("../icons/lock.svg"); placeholder: @tr("Passphrase"); enabled: !WalletState.busy; }
+                            ZButton {
+                                text: @tr("Create");
+                                kind: ButtonKind.primary;
+                                enabled: root.voter-host != "" && root.voter-path != "" && root.voter-pass != "" && !WalletState.busy;
+                                clicked => {
+                                    WalletState.create-voter-setup(root.voter-host, root.voter-path, root.voter-pass);
+                                    root.voter-path = "";
+                                    root.voter-pass = "";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                SectionTitle {
+                    title: @tr("Your stakes");
+                    note: WalletState.bonds.length;
+                    icon: @image-url("../icons/stake.svg");
+                }
+                if WalletState.stake-reused != "" : Caption {
+                    text: WalletState.stake-reused;
+                    color: Theme.warning;
+                }
+                if WalletState.bonds.length == 0 : EmptyState {
+                    icon: @image-url("../icons/layers.svg");
+                    title: @tr("No stakes yet");
+                }
+                for b in WalletState.bonds : BondLine {
+                    bond: b;
+                    unstake(i) => {
+                        root.pick = i;
+                        root.withdrawing = false;
+                    }
+                    withdraw(i) => {
+                        root.pick = i;
+                        root.withdrawing = true;
+                    }
+                }
+                if root.pick >= 0 : Rectangle {
+                    border-radius: Theme.radius-small;
+                    border-width: 1px;
+                    border-color: Theme.accent-line;
+                    background: Theme.accent-soft;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        Text { text: (root.withdrawing ? @tr("Withdraw bond #") : @tr("Unstake bond #")) + root.pick; color: Theme.text; font-weight: 600; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TextField { text <=> root.pick-pass; input-type: password; label: @tr("Passphrase"); placeholder: @tr("Passphrase"); }
+                            ZButton {
+                                text: root.withdrawing ? @tr("Withdraw") : @tr("Unstake");
+                                kind: ButtonKind.primary;
+                                enabled: root.pick-pass != "";
+                                clicked => {
+                                    if root.withdrawing {
+                                        WalletState.withdraw(root.pick, root.pick-pass);
+                                    } else {
+                                        WalletState.unstake(root.pick, root.pick-pass);
+                                    }
+                                    root.pick-pass = "";
+                                    root.pick = -1;
+                                }
+                            }
+                            ZButton { text: @tr("Cancel"); kind: ButtonKind.ghost; clicked => { root.pick = -1; root.pick-pass = ""; } }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                pad: 0px;
+                space: 0px;
+                VerticalLayout {
+                    padding: 20px;
+                    padding-bottom: 12px;
+                    SectionTitle {
+                        title: @tr("Claims");
+                        note: WalletState.claims.length;
+                        icon: @image-url("../icons/coins.svg");
+                    }
+                }
+                if WalletState.claims.length == 0 : EmptyState {
+                    icon: @image-url("../icons/coins.svg");
+                    title: @tr("No claims yet");
+                }
+                if WalletState.claims.length > 0 : VerticalLayout {
+                    padding-bottom: 8px;
+                    HorizontalLayout {
+                        padding-left: root.narrow ? 14px : 20px;
+                        padding-right: root.narrow ? 14px : 20px;
+                        height: 30px;
+                        spacing: root.narrow ? 8px : 14px;
+                        FieldLabel { text: @tr("EPOCH"); width: root.narrow ? 70px : 90px; vertical-alignment: center; }
+                        if !root.narrow : FieldLabel { text: @tr("BOND"); width: 80px; vertical-alignment: center; }
+                        FieldLabel { text: @tr("AMOUNT"); horizontal-stretch: 1; horizontal-alignment: right; vertical-alignment: center; }
+                        FieldLabel { text: @tr("STATUS"); width: root.narrow ? 92px : 220px; vertical-alignment: center; }
+                    }
+                    Rectangle { height: 1px; background: Theme.border; }
+                    for c[i] in WalletState.claims : Rectangle {
+                        height: 44px;
+                        background: mod(i, 2) == 1 ? Theme.surface-alt.with-alpha(0.6) : transparent;
+                        HorizontalLayout {
+                            padding-left: root.narrow ? 14px : 20px;
+                            padding-right: root.narrow ? 14px : 20px;
+                            spacing: root.narrow ? 8px : 14px;
+                            Text { text: c.epoch; width: root.narrow ? 70px : 90px; color: Theme.text; vertical-alignment: center; font-weight: 600; }
+                            if !root.narrow : Text { text: c.bond; width: 80px; color: Theme.muted; vertical-alignment: center; }
+                            Text { text: "+" + c.amount + (root.narrow ? "" : " " + WalletState.ticker); horizontal-stretch: 1; horizontal-alignment: right; color: Theme.text; font-weight: 650; vertical-alignment: center; }
+                            HorizontalLayout {
+                                width: root.narrow ? 92px : 220px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Pill { text: root.narrow ? (c.mature ? @tr("Mature") : @tr("Maturing")) : c.status; tone: c.mature ? 1 : 2; dot: true; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

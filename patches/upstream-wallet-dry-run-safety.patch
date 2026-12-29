@@ -1,0 +1,404 @@
+diff --git a/crates/z0-wallet/src/bin/z0-wallet.rs b/crates/z0-wallet/src/bin/z0-wallet.rs
+index 73229f5..fd9e8e9 100644
+--- a/crates/z0-wallet/src/bin/z0-wallet.rs
++++ b/crates/z0-wallet/src/bin/z0-wallet.rs
+@@ -908,7 +908,13 @@ fn send_many(cli: &Cli, node: &NodeOpts, prover: &ProverOpts, destinations: &[(S
+         check_suite(cfg, &mut rpc)?;
+     }
+     let slot = z0_wallet::prover_slot::ProverSlot { path: prover.prover_slot.clone() };
+-    let guard = slot.acquire(&mut || eprintln!("another proof holds the prover slot: waiting for it"))?;
++    // A dry run proves nothing: do not wait for the prover slot the staking daemon or another
++    // wallet may hold.
++    let guard = if dry_run {
++        None
++    } else {
++        Some(slot.acquire(&mut || eprintln!("another proof holds the prover slot: waiting for it"))?)
++    };
+     let prepared = z0_wallet::prepare_send_many(&w, &keys, &mut rpc, &payees, fee, max_inputs, &shapes);
+     drop(keys);
+     w.save(&cli.wallet)?;
+@@ -1401,8 +1407,14 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                 )?;
+                 println!("{made} merge(s) final: the payment now fits in {max_inputs} input(s)");
+             }
+-            // The prover slot before the witness: waiting for another proof never ages it.
+-            let guard = slot.acquire(&mut || eprintln!("another proof holds the prover slot: waiting for it"))?;
++            // The prover slot before the witness: waiting for another proof never ages it. A dry
++            // run proves nothing, so it does not wait for (or block) a proof: it stays usable
++            // while the staking daemon or another wallet holds the slot.
++            let guard = if *dry_run {
++                None
++            } else {
++                Some(slot.acquire(&mut || eprintln!("another proof holds the prover slot: waiting for it"))?)
++            };
+             let prepared = z0_wallet::prepare_send_with(&w, &keys, &mut rpc, &req, *max_inputs, &options);
+             drop(keys);
+             // The set asked of a public node is kept for the next attempt, failed or not.
+@@ -1497,6 +1509,17 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                 return stake_amount(cli, &mut w, &keys, &mut rpc, prover, pay, amount.as_deref(), *max_bonds, *dry_run, *term, fee, parse_fee(send_fee)?);
+             };
+             let d = parse_amount(denomination)?;
++            if *dry_run {
++                // `--denomination --dry-run` must never create, prove or submit a bond: check the
++                // menu/term and that the wallet has the one exact note, print the plan and stop.
++                let p = stake::preview_bond(&w, &mut rpc, d, *term, fee)?;
++                println!("single bond: {} ({})", format_amount(p.denomination), if p.open { "open-ended".to_string() } else { format!("term {} epochs", p.term) });
++                println!("fee: {}", format_amount(p.fee));
++                println!("input: one note of exactly {} (bond denomination + fee), found at height {}", format_amount(p.need), p.note_height);
++                println!("spendable now: {}; bond earns from epoch {} (height {})", format_amount(p.spendable), p.activation_epoch, p.activation_epoch.saturating_mul(p.epoch_blocks));
++                println!("dry run: nothing created, proven or submitted");
++                return Ok(());
++            }
+             let sp = prover.config();
+             let created =
+                 stake::create_bond_timed(&mut w, &keys, &mut rpc, &cli.wallet, d, *term, fee, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"))?;
+@@ -1602,6 +1625,18 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+             let sp = prover.config();
+             if !info.open_bonds {
+                 let bond = bond.ok_or_else(|| WalletError::Format("fixed-term bonds exit one at a time: pass --bond N".into()))?;
++                if *dry_run {
++                    let b = w.staking().bond(bond).ok_or_else(|| WalletError::Format(format!("bond #{bond} not found in this wallet")))?;
++                    println!(
++                        "exit bond #{bond} ({}) at unlock epoch {} (from epoch {}); it exits at unlock + {} epochs; this cannot be cancelled",
++                        format_amount(b.denomination),
++                        b.unlock_epoch,
++                        b.unlock_epoch.saturating_add(info.unlock_lag_epochs),
++                        info.unlock_lag_epochs
++                    );
++                    println!("dry run: nothing proven or submitted");
++                    return Ok(());
++                }
+                 let id = stake::exit_bond_timed(&mut w, &keys, &mut rpc, bond, parse_fee(fee)?, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"))?;
+                 w.save(&cli.wallet)?;
+                 println!("exit of bond #{bond} submitted ({}); the principal returns as an ordinary note once mined and final", &id[..16.min(id.len())]);
+diff --git a/crates/z0-wallet/src/stake.rs b/crates/z0-wallet/src/stake.rs
+index f10bdc5..43a23a7 100644
+--- a/crates/z0-wallet/src/stake.rs
++++ b/crates/z0-wallet/src/stake.rs
+@@ -735,6 +735,58 @@ pub fn explain_missing(need: u64, spendable: u64, covering: Option<u64>) -> Stri
+     }
+ }
+ 
++/// What [`preview_bond`] found for a single-denomination bond; nothing is reserved, proven or
++/// submitted (the CLI's `stake --denomination --dry-run`).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct BondPreview {
++    pub denomination: u64,
++    /// The term the node uses: ignored for open-ended bonds (`open`).
++    pub term: u64,
++    pub open: bool,
++    pub fee: u64,
++    /// One input note of exactly `denomination + fee` is required (no change output).
++    pub need: u64,
++    /// Height of the exact note found in the wallet.
++    pub note_height: u64,
++    /// The wallet's spendable total (atoms).
++    pub spendable: u64,
++    pub epoch: u64,
++    pub activation_epoch: u64,
++    pub epoch_blocks: u64,
++}
++
++/// Check a single-denomination bond without creating, proving or submitting anything: the
++/// staking menu and term, and that the wallet holds one spendable note of exactly
++/// `denomination + fee`. Fails with the same user-facing explanation the real bond would give.
++pub fn preview_bond(wallet: &Wallet, rpc: &mut dyn NodeRpc, denomination: u64, term: u64, fee: u64) -> Result<BondPreview, WalletError> {
++    let sinfo = staking_info(rpc)?;
++    if !sinfo.enabled {
++        return Err(WalletError::Node("this node does not accept stake transactions (no stake verifier)".into()));
++    }
++    let open = sinfo.open_bonds;
++    let term = if open { OPEN_TERM_EPOCHS } else { term };
++    check_menu(open, denomination, term)?;
++    let need = denomination.checked_add(fee).ok_or_else(|| err("amount overflows"))?;
++    let note_height = match find_exact_note(wallet.scan(), need) {
++        ExactNote::Found(n) => n.height,
++        ExactNote::Missing { need, spendable, covering } => return Err(err(explain_missing(need, spendable, covering))),
++    };
++    let spendable: u64 = wallet.scan().notes.iter().filter(|n| wallet.scan().is_spendable(n)).map(|n| n.amount).sum();
++    let eb = if sinfo.epoch_blocks == 0 { EPOCH_BLOCKS } else { sinfo.epoch_blocks };
++    Ok(BondPreview {
++        denomination,
++        term,
++        open,
++        fee,
++        need,
++        note_height,
++        spendable,
++        epoch: sinfo.epoch,
++        activation_epoch: sinfo.epoch.saturating_add(sinfo.activation_epochs),
++        epoch_blocks: eb,
++    })
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // Timing of stake proofs (prover slot, reference window, epoch boundary)
+ 
+diff --git a/crates/z0-wallet/tests/stake_dry_run.rs b/crates/z0-wallet/tests/stake_dry_run.rs
+new file mode 100644
+index 0000000..ba0e93b
+--- /dev/null
++++ b/crates/z0-wallet/tests/stake_dry_run.rs
+@@ -0,0 +1,183 @@
++//! `z0-wallet stake --denomination ... --dry-run` must be a true preview: it checks the menu
++//! and the exact note, prints the plan, and never queues, proves, writes the keystore or submits
++//! a bond. Regression for the branch that used to fall straight into `create_bond_timed`.
++//!
++//! The CLI spawns against an in-test HTTP node; like upstream's other CLI tests it is unix-only
++//! (on Windows the child-process loopback connection is not reliable in this sandbox). The
++//! cross-platform preview logic is covered by `stake_preview.rs`.
++#![cfg(unix)]
++use std::io::{BufRead, BufReader, Read, Write};
++use std::net::TcpListener;
++use std::path::PathBuf;
++use std::process::Command;
++use std::sync::{Arc, Mutex};
++
++use serde_json::{json, Value};
++use z0_wallet::{KdfParams, Note, NoteRole, Wallet};
++
++const PASS: &str = "stake dry run passphrase";
++
++fn dir(tag: &str) -> PathBuf {
++    let d = std::env::temp_dir().join(format!("z0-stake-dry-{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    std::fs::create_dir_all(&d).unwrap();
++    d
++}
++
++fn id(h: u64) -> [u8; 64] {
++    let mut x = [0u8; 64];
++    x[..8].copy_from_slice(&h.to_be_bytes());
++    x
++}
++
++/// A tiny z0d-shaped HTTP node: sync/receive can read the chain, the staking info is open-bond
++/// mainnet-shaped, the wallet has no bonds in the registry and nothing is spent. Every RPC
++/// method is recorded so a test can assert that no submit method is ever called.
++fn fake_node(methods: Arc<Mutex<Vec<String>>>) -> String {
++    let l = TcpListener::bind("127.0.0.1:0").unwrap();
++    let url = format!("http://{}", l.local_addr().unwrap());
++    let chain_id = hex::encode(z0_wallet::chain_id_for_network("z0-dev"));
++    std::thread::spawn(move || {
++        for s in l.incoming() {
++            let Ok(mut s) = s else { continue };
++            let mut r = BufReader::new(s.try_clone().unwrap());
++            let mut len = 0usize;
++            loop {
++                let mut line = String::new();
++                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
++                    break;
++                }
++                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
++                    len = v.trim().parse().unwrap_or(0);
++                }
++            }
++            let mut body = vec![0u8; len];
++            if r.read_exact(&mut body).is_err() {
++                continue;
++            }
++            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
++            let method = req["method"].as_str().unwrap_or("").to_string();
++            methods.lock().unwrap().push(method.clone());
++            let params = &req["params"];
++            let blocks: Vec<Value> = (0..=2u64)
++                .map(|h| {
++                    let parent = if h == 0 { [0u8; 64] } else { id(h - 1) };
++                    json!({
++                        "height": h,
++                        "id": hex::encode(id(h)),
++                        "parent": hex::encode(parent),
++                        "reward_outputs": [],
++                        "reward_openings": [],
++                        "payment_statements": [],
++                    })
++                })
++                .collect();
++            let answer = match method.as_str() {
++                "getinfo" => json!({"result": {
++                    "network": "z0-dev", "chain_id": chain_id, "protocol_version": 1,
++                    "height": 2, "finalized_height": 0, "anchor_height": 2, "note_version": 2,
++                }}),
++                "getstakinginfo" => json!({"result": {
++                    "enabled": true, "height": 2, "epoch": 1, "epoch_blocks": 1440,
++                    "activation_epochs": 1, "unlock_lag_epochs": 7, "open_bonds": true,
++                    "eligible_weight": 1_000_000_000u64, "next_epoch_eligible_weight": 1_000_000_000u64,
++                    "open_epochs": [{"budget": 1_000_000u64}],
++                    "attestation_window": {"epoch": 1, "first_height": 1440, "last_height": 2879},
++                }}),
++                "getblocks" => {
++                    let from = params["from"].as_u64().unwrap_or(0);
++                    let count = params["count"].as_u64().unwrap_or(64) as usize;
++                    let list: Vec<Value> = blocks.iter().filter(|b| b["height"].as_u64().unwrap_or(0) >= from).take(count).cloned().collect();
++                    json!({"result": {"tip_height": 2, "blocks": list}})
++                }
++                "isspent" => {
++                    let n = params["nullifiers"].as_array().map_or(0, |a| a.len());
++                    json!({"result": {"spent": vec![false; n], "pending": vec![false; n]}})
++                }
++                "getbonds" => json!({"result": {"bonds": [], "total": 0, "slashed": [], "forfeited": []}}),
++                other => json!({"error": format!("unexpected method {other}")}),
++            }
++            .to_string();
++            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
++        }
++    });
++    url
++}
++
++fn wallet_with_note(d: &PathBuf, amount: u64) -> PathBuf {
++    // The CLI runs in its own process, where the test-only weak KDF is refused: use the floor.
++    let kdf = KdfParams { m_cost_kib: 19 * 1024, t_cost: 2, p_cost: 1 };
++    let mut w = Wallet::create("z0-dev", PASS.as_bytes(), kdf).unwrap();
++    let commitment = hex::encode([9u8; 64]);
++    w.scan_mut().notes.push(Note {
++        height: 2,
++        block_id: hex::encode(id(2)),
++        index: 0,
++        role: NoteRole::Payment,
++        amount,
++        commitment: commitment.clone(),
++        serial: String::new(),
++        blinding: String::new(),
++        opening: None,
++        spent_height: None,
++        key: None,
++    });
++    w.scan_mut().nullifiers.insert(commitment, hex::encode([7u8; 64]));
++    let path = d.join("z0-wallet.json");
++    w.save_new(&path).unwrap();
++    path
++}
++
++fn run_stake(d: &PathBuf, wallet: &PathBuf, url: &str, denomination: &str) -> std::process::Output {
++    let tok = d.join("rpc-token");
++    std::fs::write(&tok, "test-token").unwrap();
++    Command::new(env!("CARGO_BIN_EXE_z0-wallet"))
++        .args(["--wallet", wallet.to_str().unwrap(), "stake", "--node", url, "--token-file", tok.to_str().unwrap(), "--denomination", denomination, "--dry-run"])
++        .current_dir(d)
++        .env("Z0_WALLET_PASSPHRASE", PASS)
++        .env_remove("Z0_PA2_PROVER")
++        .env_remove("Z0_SA2_PROVER")
++        .env_remove("Z0_PROVER")
++        .env_remove("Z0_PROVER_SLOT")
++        .output()
++        .unwrap()
++}
++
++#[test]
++fn denomination_dry_run_never_creates_or_submits_a_bond() {
++    let d = dir("ok");
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone());
++    let wallet = wallet_with_note(&d, 10_000_000_000);
++    let out = run_stake(&d, &wallet, &url, "100");
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("single bond: 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("input: one note of exactly 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created, proven or submitted"), "{stdout}");
++    // Nothing was submitted and the wallet still has no bonds, no stake queue and no keystore.
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert!(reopened.staking().bonds.is_empty(), "dry run created a bond");
++    assert!(reopened.staking().stake_queue.is_empty(), "dry run queued a stake");
++    assert!(!wallet.with_extension("json.staking").exists(), "dry run wrote the staking keystore");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn denomination_dry_run_explains_the_missing_exact_note_without_submitting() {
++    let d = dir("missing");
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone());
++    let wallet = wallet_with_note(&d, 15_000_000_000);
++    let out = run_stake(&d, &wallet, &url, "100");
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "a missing exact note must fail the preview: {stdout} {stderr}");
++    assert!(stderr.contains("a bond is created from ONE note of exactly 100.00000000 Z0"), "{stderr}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert!(reopened.staking().bonds.is_empty() && reopened.staking().stake_queue.is_empty());
++    let _ = std::fs::remove_dir_all(&d);
++}
+diff --git a/crates/z0-wallet/tests/stake_preview.rs b/crates/z0-wallet/tests/stake_preview.rs
+new file mode 100644
+index 0000000..450ecd3
+--- /dev/null
++++ b/crates/z0-wallet/tests/stake_preview.rs
+@@ -0,0 +1,73 @@
++//! `stake::preview_bond` is the check behind `z0-wallet stake --denomination --dry-run`: it
++//! validates the menu/term and the one exact note, and never proves, queues or submits a bond.
++use std::sync::{Arc, Mutex};
++
++use serde_json::{json, Value};
++use z0_wallet::stake::preview_bond;
++use z0_wallet::{KdfParams, Note, NoteRole, NodeRpc, Wallet, WalletError};
++
++fn wallet_with(amount: u64) -> Wallet {
++    let mut w = Wallet::create("z0-dev", b"stake preview passphrase", KdfParams::insecure_for_tests()).unwrap();
++    w.scan_mut().finalized = 2;
++    w.scan_mut().notes.push(Note {
++        height: 2,
++        block_id: hex::encode([3u8; 64]),
++        index: 0,
++        role: NoteRole::Payment,
++        amount,
++        commitment: hex::encode([9u8; 64]),
++        serial: String::new(),
++        blinding: String::new(),
++        opening: None,
++        spent_height: None,
++        key: None,
++    });
++    w
++}
++
++struct InfoNode {
++    calls: Arc<Mutex<Vec<String>>>,
++}
++
++impl NodeRpc for InfoNode {
++    fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
++        self.calls.lock().unwrap().push(method.to_string());
++        match method {
++            "getstakinginfo" => Ok(json!({
++                "enabled": true, "height": 2, "epoch": 1, "epoch_blocks": 1440,
++                "activation_epochs": 1, "unlock_lag_epochs": 7, "open_bonds": true,
++                "eligible_weight": 1_000_000_000u64, "next_epoch_eligible_weight": 1_000_000_000u64,
++                "open_epochs": [{"budget": 1_000_000u64}],
++                "attestation_window": {"epoch": 1, "first_height": 1440, "last_height": 2879},
++            })),
++            other => Err(WalletError::Node(format!("unexpected method {other}"))),
++        }
++    }
++}
++
++#[test]
++fn preview_bond_finds_the_exact_note_without_touching_the_node_or_wallet() {
++    let calls = Arc::new(Mutex::new(Vec::new()));
++    let mut node = InfoNode { calls: calls.clone() };
++    let wallet = wallet_with(10_000_000_000);
++    let before = wallet.content_digest();
++    let p = preview_bond(&wallet, &mut node, 10_000_000_000, 30, 0).unwrap();
++    assert!(p.open && p.denomination == 10_000_000_000 && p.need == 10_000_000_000);
++    assert_eq!((p.note_height, p.spendable, p.activation_epoch, p.epoch_blocks), (2, 10_000_000_000, 2, 1440));
++    assert_eq!(wallet.content_digest(), before, "preview does not change the wallet");
++    let called = calls.lock().unwrap().clone();
++    assert_eq!(called, ["getstakinginfo"], "preview only reads the staking info: {called:?}");
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")));
++}
++
++#[test]
++fn preview_bond_explains_a_missing_exact_note_and_never_submits() {
++    let calls = Arc::new(Mutex::new(Vec::new()));
++    let mut node = InfoNode { calls: calls.clone() };
++    let wallet = wallet_with(15_000_000_000);
++    let e = preview_bond(&wallet, &mut node, 10_000_000_000, 30, 0).unwrap_err().to_string();
++    assert!(e.contains("a bond is created from ONE note of exactly 100.00000000 Z0"), "{e}");
++    assert!(e.contains("Send yourself exactly 100.00000000 Z0 first"), "{e}");
++    let called = calls.lock().unwrap().clone();
++    assert_eq!(called, ["getstakinginfo"]);
++}

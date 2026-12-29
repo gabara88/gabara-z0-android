@@ -1,0 +1,49 @@
+# Rust build output
+target/
+**/target/
+
+# Android app build output & generated assets
+app/build/
+app/gen/
+app/assets/bin/
+# ARM64 binaries built by scripts/build_android.sh (large build output; the release APK in
+# dist/apk/ already contains them and dist/checksums/SHA256SUMS pins their hashes)
+dist/android-arm64/
+
+# Build logs (local only)
+logs/
+
+# Local toolchains (NDK, JDK, build-tools, platform-tools)
+tools/
+
+# Signing material — NEVER commit a keystore, password or exported key
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.idsig
+app/debug.keystore
+
+# Local device data / private backups
+backups/
+*.apk.sha256.tmp
+dist/apk/backups/
+dist/apk/test/
+dist/apk/update-history.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+*.iml
+.vscode/
+
+# Phase 18 UI test harness build outputs (rebuild with rustc, see tests/ui/README.md)
+tests/ui/fixture_server.exe
+tests/ui/fixture_server.pdb
+
+# Build outputs published under dist/apk/GabaraZ0Node-<version>*.apk (kept locally, not tracked)
+dist/apk/z0node.apk
+dist/apk/z0node-release.apk
+

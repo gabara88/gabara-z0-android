@@ -1,0 +1,1437 @@
+//! UI fixture server for the Phase 18 dashboard tests and screenshots (NOT part of the release
+//! build; it lives in tests/ and is compiled with rustc directly — std only).
+//!
+//!   rustc -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
+//!   tests/ui/fixture_server.exe 18120
+//!
+//! It serves the real composed dashboard page (dashboard/src/ui.html + ui.css + ui.js +
+//! ui_icons.svg, exactly as compose_ui() in main.rs does) against fixture API responses built
+//! from sanitized fictitious fixtures (tests/ui/fixtures/, synthetic placeholder data, no secrets). The
+//! page's JavaScript is the production one; only the dashboard backend is simulated here.
+//!
+//! Test control endpoints (not present in the real dashboard):
+//!   GET  /__state?set=full|locked|restricted|voting-only|external|nowallet|mining|wizard|syncerror|empty
+//!   GET  /__log            -> {"actions":[...]}  what the page asked the backend to do
+//!   POST /__reset          -> clear the action log and jobs
+//!   GET  /__config?history=empty toggles the history-empty state
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CSRF: &str = "fixture-csrf-0123456789abcdef0123456789";
+
+const UI_HTML: &str = include_str!("../../dashboard/src/ui.html");
+const UI_CSS: &str = include_str!("../../dashboard/src/ui.css");
+const UI_JS: &str = include_str!("../../dashboard/src/ui.js");
+const UI_EYE: &str = include_str!("../../dashboard/src/gabara-wallet-eye.js");
+const UI_ICONS: &str = include_str!("../../dashboard/src/ui_icons.svg");
+const SELFTEST_JS: &str = include_str!("selftest.js");
+
+const STATUS_BASE: &str = include_str!("fixtures/status.json");
+const HISTORY_JSON: &str = include_str!("fixtures/history.json");
+const BONDS_TXT: &str = include_str!("fixtures/bonds.txt");
+const W_BALANCE: &str = include_str!("fixtures/wrpc-get_balance.json");
+const W_ADDRESS: &str = include_str!("fixtures/wrpc-get_address.json");
+const W_ADDRESSES: &str = include_str!("fixtures/wrpc-list_addresses.json");
+const W_TRANSFERS: &str = include_str!("fixtures/wrpc-get_transfers.json");
+const W_REWARD: &str = include_str!("fixtures/wrpc-get_reward_account.json");
+const N_STAKING: &str = include_str!("fixtures/nrpc-getstakinginfo.json");
+const N_FINALITY: &str = include_str!("fixtures/nrpc-getfinality.json");
+const N_VOTEKEYS: &str = include_str!("fixtures/nrpc-getvotekeys.json");
+const LOG_Z0D: &str = include_str!("fixtures/z0d.log");
+const LOG_WALLETD: &str = include_str!("fixtures/wallet-daemon.log");
+const LOG_SERVICE: &str = include_str!("fixtures/service.log");
+const LOGO_JPG: &[u8] = include_bytes!("../../dashboard/src/ui_logo.jpg");
+const PERF_DEFAULT: &str = r#"{"profile":"auto","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}"#;
+const PERF_DEFAULT_VALUE: &str = r#"{"profile":"auto","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}"#;
+const MINER_ON: &str = r#"{"running":true,"pid":22222,"uptime_secs":5400,"configured":true,"hashrate_mh":0.42,"shares_sent":128,"shares_ok":124,"shares_bad":4,"z0_blocks":0,"config":{"address":"z012fixtureaddress000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","pool_site":"https://pool.z0.network","rig":"tab-a11","cpu_workers":1,"temp_limit_c":40,"charging_only":true}}"#;
+const MINER_OFF: &str = r#"{"running":false,"pid":null,"uptime_secs":null,"configured":false,"hashrate_mh":null,"shares_sent":null,"shares_ok":null,"shares_bad":null,"z0_blocks":null,"config":null}"#;
+const ADDR_DEFAULT: &str = r#"[{"label":"Pool payout","address":"z01poolfixtureaddress0000000000000000000000000000000000000000000000"},{"label":"Alice (example)","address":"z01alicefixtureaddress000000000000000000000000000000000000000000000"}]"#;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn jstr(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Extract a top-level-ish JSON string field from a small request body (naive but sufficient
+/// for the fixture server: requests come from our own JSON.stringify calls).
+fn jstr_field(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":");
+    let i = body.find(&pat)? + pat.len();
+    let rest = body[i..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut it = rest[1..].chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => match it.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'u' => {
+                    let h: String = it.by_ref().take(4).collect();
+                    if let Ok(n) = u32::from_str_radix(&h, 16) {
+                        if let Some(ch) = char::from_u32(n) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                o => out.push(o),
+            },
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn jbool_field(body: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\":");
+    let i = body.find(&pat)? + pat.len();
+    let rest = body[i..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn jnum_field(body: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\":");
+    let i = body.find(&pat)? + pat.len();
+    let rest = body[i..].trim_start();
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for kv in q.split('&') {
+        if kv.is_empty() {
+            continue;
+        }
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        m.insert(pct(k), pct(v));
+    }
+    m
+}
+fn pct(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[derive(Clone)]
+struct Wallet {
+    mode: String, // full | voting-only | external
+    exists: bool,
+    unlocked: bool,
+    rpc: bool,
+    daemon: bool,
+    staking_locked: bool,
+    pairing: bool,
+    watch: bool,
+    fresh: u64,
+}
+struct St {
+    w: Wallet,
+    miner_on: bool,
+    wizard: bool,
+    history_empty: bool,
+    sync_error: bool,
+    addr_contacts: String,
+    miner_cfg: String,
+    lock_minutes: f64,
+    perf: String,
+    token: String,
+    app_lock: bool,
+    update_source: String,
+    update_auto: bool,
+    update_report: String,
+    actions: Vec<String>,
+    next_job: u64,
+    jobs: HashMap<u64, String>,
+    // RC10.1 progress simulation for the UI self-test.
+    slow_job: bool,
+    slow_started: u64,
+    job_polls: HashMap<u64, u32>,
+    fake_busy: Option<u64>,
+    fake_busy_name: String,
+    fake_busy_stage: String,
+    fake_daemon_paused: bool,
+    // rc11: Storage Saver state override ("waiting" | "pending" | "active" | "error" |
+    // "disabled-user" | "disabled"). None = the fixture base (disabled, stock profile).
+    saver: Option<String>,
+}
+fn fixture_token(n: u8) -> String {
+    // 64 hex chars (256-bit shape) — clearly a test value, never the real device token.
+    let mut s = String::from("f1c7");
+    for i in 0..60 {
+        s.push(char::from_digit(((i as u8 + n) % 16) as u32, 16).unwrap());
+    }
+    s
+}
+fn app_update_state_json(g: &St) -> String {
+    let configured = !g.update_source.is_empty();
+    let rep = if configured && !g.update_report.is_empty() { g.update_report.clone() } else { "null".into() };
+    format!(
+        "{{\"configured\":{},\"source\":{},\"auto\":{},\"report\":{}}}",
+        configured,
+        if configured { jstr(&g.update_source) } else { "null".into() },
+        g.update_auto,
+        rep
+    )
+}
+fn fixture_update_report(source: &str) -> String {
+    format!(
+        "{{\"configured\":true,\"checked_at\":{},\"ok\":true,\"error\":null,\"source\":{},\"current\":\"2.2.0-rc11\",\"latest\":\"2.2.0-rc12\",\"tag\":\"v2.2.0-rc12\",\"update_available\":true,\"release\":{{\"name\":\"Gabara Z0 Node v2.2.0-rc12\",\"tag\":\"v2.2.0-rc12\",\"published_at\":\"2026-12-30T02:00:00Z\",\"html_url\":\"https://github.com/gabara/z0-node-android/releases/tag/v2.2.0-rc12\",\"prerelease\":true,\"notes\":\"Security fixes, mining hashrate reporting fix and setup improvements.\\n\\nSHA-256 and signing identity are verified before installation.\"}},\"assets\":[{{\"name\":\"GabaraZ0Node-v2.2.0-rc12.apk\",\"url\":\"https://github.com/gabara/z0-node-android/releases/download/v2.2.0-rc12/GabaraZ0Node-v2.2.0-rc12.apk\",\"size\":60324432}},{{\"name\":\"GabaraZ0Node-v2.2.0-rc12.apk.sha256\",\"url\":\"https://github.com/gabara/z0-node-android/releases/download/v2.2.0-rc12/GabaraZ0Node-v2.2.0-rc12.apk.sha256\",\"size\":94}}],\"apk\":{{\"name\":\"GabaraZ0Node-v2.2.0-rc12.apk\",\"url\":\"https://github.com/gabara/z0-node-android/releases/download/v2.2.0-rc12/GabaraZ0Node-v2.2.0-rc12.apk\",\"size\":60324432}},\"checksum\":{{\"name\":\"GabaraZ0Node-v2.2.0-rc12.apk.sha256\",\"url\":\"https://github.com/gabara/z0-node-android/releases/download/v2.2.0-rc12/GabaraZ0Node-v2.2.0-rc12.apk.sha256\",\"size\":94}}}}",
+        now(), jstr(source)
+    )
+}
+impl St {
+    fn new() -> St {
+        St {
+            w: Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 },
+            miner_on: false,
+            wizard: false,
+            history_empty: false,
+            sync_error: false,
+            addr_contacts: ADDR_DEFAULT.into(),
+            miner_cfg: "{}".into(),
+            lock_minutes: 15.0,
+            perf: PERF_DEFAULT_VALUE.into(),
+            token: fixture_token(1),
+            app_lock: true,
+            update_source: String::new(),
+            update_auto: true,
+            update_report: String::new(),
+            actions: Vec::new(),
+            next_job: 1,
+            jobs: HashMap::new(),
+            slow_job: false,
+            slow_started: 0,
+            job_polls: HashMap::new(),
+            fake_busy: None,
+            fake_busy_name: "stake".into(),
+            fake_busy_stage: "proving".into(),
+            fake_daemon_paused: false,
+            saver: None,
+        }
+    }
+    fn apply_state(&mut self, name: &str) {
+        let w = &mut self.w;
+        self.miner_on = false;
+        self.wizard = false;
+        self.sync_error = false;
+        self.saver = None;
+        self.addr_contacts = ADDR_DEFAULT.into();
+        self.miner_cfg = "{}".into();
+        self.perf = PERF_DEFAULT_VALUE.into();
+        self.app_lock = true;
+        self.update_source = String::new();
+        self.update_auto = true;
+        self.update_report = String::new();
+        match name {
+            "full" => {
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
+            }
+            "locked" => {
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: true, watch: false, fresh: 0 };
+            }
+            "restricted" => {
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: false, rpc: false, daemon: true, staking_locked: true, pairing: true, watch: false, fresh: 0 };
+            }
+            "voting-only" => {
+                *w = Wallet { mode: "voting-only".into(), exists: false, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: false, watch: false, fresh: 0 };
+            }
+            "external" => {
+                *w = Wallet { mode: "external".into(), exists: false, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: false, watch: true, fresh: 0 };
+            }
+            "nowallet" => {
+                *w = Wallet { mode: "full".into(), exists: false, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: false, watch: false, fresh: 0 };
+            }
+            "mining" => {
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 88 };
+                self.miner_on = true;
+            }
+            "wizard" => {
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
+                self.wizard = true;
+            }
+            "fresh" => {
+                // Fresh installation: voting-only, no wallet, first-time setup pending, and
+                // rc11 Storage Saver armed by default — waiting for the initial sync.
+                *w = Wallet { mode: "voting-only".into(), exists: false, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: false, watch: false, fresh: 0 };
+                self.wizard = true;
+                self.saver = Some("waiting".into());
+            }
+            "empty" => {
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
+                self.history_empty = true;
+            }
+            "syncerror" => {
+                // RC10: a failing wallet-rpc background sync (d2 owner binder bug) with a stale balance.
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
+                self.sync_error = true;
+            }
+            _ => {}
+        }
+        if name != "empty" {
+            self.history_empty = false;
+        }
+    }
+}
+
+/// rc11: synthetic `storage_saver` status object for a given displayed state.
+fn saver_fixture_json(name: &str) -> String {
+    // (json state, label, sub, switch_on, auto, user, verified, caught_up, attempts, detail)
+    let (state, label, sub, sw, auto, user, ver, caught, att, detail) = match name {
+        "active" => ("active", "Active", "active", true, true, "auto", true, true, 0, "Full proofs are kept for the latest 20,160 blocks. Older proofs may be removed before network finality."),
+        "waiting" => ("waiting", "Waiting for initial sync", "waiting-sync", true, true, "auto", false, false, 0, "Waiting for initial sync — the node has not caught up with the network yet."),
+        "pending" => ("pending", "Activation pending", "pending-activate", true, true, "auto", true, true, 1, "Activation pending — one graceful node restart applies the saved Storage Saver profile."),
+        "error" => ("error", "Error", "error", true, true, "auto", true, true, 2, "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log"),
+        "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
+        "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
+        _ => ("disabled", "Disabled", "disabled", false, false, "auto", false, true, 0, "Gabara Storage Saver is off. The node uses the stock checkpoint-only pruning rules and an unbounded statements index."),
+    };
+    let err = if state == "error" { jstr(detail) } else { "null".into() };
+    format!(
+        "{{\"state\":\"{state}\",\"label\":\"{label}\",\"sub\":\"{sub}\",\"detail\":{},\"switch_on\":{sw},\"auto\":{auto},\"user\":\"{user}\",\"verified\":{ver},\"attempts\":{att},\"error\":{err},\"caught_up\":{caught},\"profile\":{{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}}}}",
+        jstr(detail)
+    )
+}
+
+fn status_json(st: &St) -> String {
+    let mut s = STATUS_BASE.to_string();
+    let w = &st.w;
+    let rep = |s: &mut String, a: &str, b: &str| {
+        if a != b {
+            *s = s.replacen(a, b, 1);
+        }
+    };
+    rep(&mut s, "\"mode\":\"full\"", &format!("\"mode\":\"{}\"", w.mode));
+    rep(&mut s, "\"wallet_exists\":true", &format!("\"wallet_exists\":{}", w.exists));
+    rep(&mut s, "\"has_voter_pairing\":true", &format!("\"has_voter_pairing\":{}", w.pairing));
+    rep(&mut s, "\"unlocked\":true", &format!("\"unlocked\":{}", w.unlocked));
+    rep(&mut s, "\"rpc_running\":true", &format!("\"rpc_running\":{}", w.rpc));
+    if !w.daemon {
+        s = s.replacen("\"daemon_running\":true", "\"daemon_running\":false", 1);
+        s = s.replacen("\"daemon_running\":true", "\"daemon_running\":false", 1);
+    }
+    rep(&mut s, "\"staking_locked\":false", &format!("\"staking_locked\":{}", w.staking_locked));
+    rep(&mut s, "\"fresh_secs_left\":92", &format!("\"fresh_secs_left\":{}", w.fresh));
+    rep(&mut s, "\"watch_only\":false", &format!("\"watch_only\":{}", w.watch));
+    if st.wizard {
+        rep(&mut s, "\"onboarding\":{\"done\":true", "\"onboarding\":{\"done\":false");
+    }
+    if st.miner_on {
+        rep(&mut s, MINER_OFF, MINER_ON);
+    }
+    rep(&mut s, &format!("\"lock_minutes\":15"), &format!("\"lock_minutes\":{}", st.lock_minutes as u64));
+    rep(&mut s, PERF_DEFAULT, &st.perf);
+    // RC10 wallet sync metadata (injected into the wallet block; the base fixture predates it).
+    let nowu = now();
+    let opt_str = |o: Option<&str>| o.map(jstr).unwrap_or_else(|| "null".into());
+    let opt_num = |o: Option<u64>| o.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+    let (synced, last_ok, sync_err, stale_reason, error_at, bal_h, bal_at, lag) = if st.sync_error {
+        (
+            0u64,
+            nowu.saturating_sub(3600),
+            Some("bad data: this wallet's address has the d2 owner binding, which the payment prover computes: give --pa2-prover, set Z0_PA2_PROVER or put pa2-prover beside z0-wallet"),
+            Some("wallet sync failed"),
+            Some(nowu),
+            47600u64,
+            nowu.saturating_sub(3600),
+            11u64,
+        )
+    } else {
+        (nowu.saturating_sub(5), nowu.saturating_sub(5), None, None, None, 47611u64, nowu.saturating_sub(5), 0u64)
+    };
+    let sync = format!(
+        "{{\"height\":47611,\"finalized_height\":0,\"synced_unix\":{synced},\"last_ok_unix\":{last_ok},\"sync_error\":{},\"error_unix\":{},\"checked_at\":{nowu},\"balance_height\":{bal_h},\"balance_at\":{bal_at},\"node_height\":47611,\"lag_blocks\":{lag},\"balance_stale\":{},\"stale_reason\":{},\"balance_cached\":{}}}",
+        opt_str(sync_err),
+        opt_num(error_at),
+        if st.sync_error { "true" } else { "false" },
+        opt_str(stale_reason),
+        if w.unlocked { "false" } else { "true" },
+    );
+    let op_stats = r#"{"send_secs":300,"send_samples":2,"stake_secs_per_bond":200,"stake_secs_total":400,"stake_samples":2}"#;
+    s = s.replacen(
+        "\"last_error\":null,\"prover_pa2\":true",
+        &format!(
+            "\"last_error\":null,\"sync\":{sync},\"op_stats\":{op_stats},\"daemon_paused\":{},\"prover_pa2\":true",
+            if st.fake_daemon_paused { "true" } else { "false" }
+        ),
+        1,
+    );
+    if let Some(bid) = st.fake_busy {
+        let busy = format!(
+            "\"busy_job\":{bid},\"busy_name\":{},\"busy_stage\":{},\"busy_since\":{},\"busy_progress\":{},\"busy_bonds_total\":4,\"busy_bond_current\":1,\"busy_bonds_submitted\":0,",
+            jstr(&st.fake_busy_name),
+            jstr(&st.fake_busy_stage),
+            nowu.saturating_sub(120),
+            jstr("bond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)")
+        );
+        s = s.replacen("\"busy_job\":null,", &busy, 1);
+    }
+    // rc11: Storage Saver state override (same state machine shapes as z0-dashboard).
+    let ss_state = st.saver.clone().unwrap_or_else(|| "disabled".into());
+    if ss_state == "active" || ss_state == "error" {
+        for (a, b) in [
+            ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
+            ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
+            ("\"prune_experimental\":false", "\"prune_experimental\":true"),
+            ("\"prune_enabled\":false", "\"prune_enabled\":true"),
+            ("\"prune_mode\":\"disabled\"", "\"prune_mode\":\"experimental\""),
+            ("\"statements_cache_enabled\":false", "\"statements_cache_enabled\":true"),
+            ("\"statements_cache_limit_mb\":null", "\"statements_cache_limit_mb\":256"),
+            ("\"prune_running_explicit\":false", "\"prune_running_explicit\":true"),
+            ("\"prune_running_depth\":40320", "\"prune_running_depth\":20160"),
+            ("\"prune_running_without_finality\":false", "\"prune_running_without_finality\":true"),
+            ("\"statements_cache_running_mb\":null", "\"statements_cache_running_mb\":256"),
+            ("\"prune_configured_explicit\":false", "\"prune_configured_explicit\":true"),
+            ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":20160"),
+            ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
+            ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
+            ("\"prune_depth\":40320", "\"prune_depth\":20160"),
+            ("\"reclaimed_bytes\":0", "\"reclaimed_bytes\":487628800"),
+            ("\"reclaimed_logged_bytes\":0", "\"reclaimed_logged_bytes\":600000000"),
+            ("\"statements_bytes\":1273570330", "\"statements_bytes\":201378221"),
+        ] {
+            s = s.replacen(a, b, 1);
+        }
+    } else if ss_state == "pending" {
+        // Saved profile differs from the running node: configured keys changed, running stock.
+        for (a, b) in [
+            ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
+            ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
+            ("\"prune_experimental\":false", "\"prune_experimental\":true"),
+            ("\"prune_enabled\":false", "\"prune_enabled\":true"),
+            ("\"prune_mode\":\"disabled\"", "\"prune_mode\":\"experimental\""),
+            ("\"statements_cache_enabled\":false", "\"statements_cache_enabled\":true"),
+            ("\"statements_cache_limit_mb\":null", "\"statements_cache_limit_mb\":256"),
+            ("\"prune_configured_explicit\":false", "\"prune_configured_explicit\":true"),
+            ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":20160"),
+            ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
+            ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
+            ("\"prune_depth\":40320", "\"prune_depth\":20160"),
+        ] {
+            s = s.replacen(a, b, 1);
+        }
+    }
+    if let Some(start) = s.find("\"storage_saver\":{") {
+        let obj_start = start + "\"storage_saver\":".len();
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, &c) in bytes.iter().enumerate().skip(obj_start) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = end {
+            s.replace_range(obj_start..e, &saver_fixture_json(&ss_state));
+        }
+    }
+    if ss_state == "waiting" {
+        s = s.replacen("\"sync_phase\":\"synced\"", "\"sync_phase\":\"syncing\"", 1);
+    }
+    // live clock
+    if let Some(i) = s.find("\"now\":") {
+        let start = i + 6;
+        let end = s[start..].find(|c: char| !c.is_ascii_digit()).map(|x| start + x).unwrap_or(s.len());
+        s.replace_range(start..end, &nowu.to_string());
+    }
+    s
+}
+
+fn history_json(st: &St, hours: u64) -> String {
+    let nowu = now();
+    let raw = HISTORY_JSON.trim();
+    let inner = raw.strip_prefix('[').unwrap_or(raw).strip_suffix(']').unwrap_or(raw);
+    let mut objs: Vec<(u64, String)> = Vec::new();
+    if !st.history_empty {
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut start = 0usize;
+        for (i, c) in inner.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '{' => {
+                    if depth == 0 {
+                        start = i;
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let obj = &inner[start..=i];
+                        if let Some(t) = obj.find("\"t\":").map(|p| p + 4).and_then(|p| {
+                            let e = obj[p..].find(|ch: char| !ch.is_ascii_digit()).map(|x| p + x).unwrap_or(obj.len());
+                            obj[p..e].parse::<u64>().ok()
+                        }) {
+                            objs.push((t, obj.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let max_t = objs.iter().map(|(t, _)| *t).max().unwrap_or(nowu);
+    let delta = nowu as i64 - max_t as i64;
+    let mut pts: Vec<(u64, String)> = Vec::new();
+    for (t, obj) in objs {
+        let t2 = (t as i64 + delta).max(0) as u64;
+        if t2 + hours * 3600 < nowu {
+            continue;
+        }
+        let mut o = obj;
+        let pat = format!("\"t\":{t}");
+        o = o.replacen(&pat, &format!("\"t\":{t2}"), 1);
+        if st.miner_on {
+            o = o.replace("\"miner\":false", "\"miner\":true,\"hashrate\":0.42");
+        }
+        pts.push((t2, o));
+    }
+    pts.sort_by_key(|(t, _)| *t);
+    pts.dedup_by_key(|(t, _)| *t);
+    let total = pts.len();
+    let mut out: Vec<(u64, String)> = pts.clone();
+    if pts.len() > 480 {
+        let stride = (pts.len() + 479) / 480;
+        out.clear();
+        let mut i = 0;
+        while i < pts.len() {
+            out.push(pts[i].clone());
+            i += stride;
+        }
+        if let Some(last) = pts.last() {
+            if out.last().map(|(t, _)| *t) != Some(last.0) {
+                out.push(last.clone());
+            }
+        }
+    }
+    let interval = if out.len() >= 2 {
+        let mut ds: Vec<u64> = out.windows(2).map(|w| w[1].0.saturating_sub(w[0].0)).filter(|d| *d > 0).collect();
+        ds.sort_unstable();
+        ds.get(ds.len() / 2).copied().unwrap_or(60)
+    } else {
+        60
+    };
+    let first = out.first().map(|(t, _)| t.to_string()).unwrap_or("null".into());
+    let last = out.last().map(|(t, _)| t.to_string()).unwrap_or("null".into());
+    let body: Vec<&str> = out.iter().map(|(_, o)| o.as_str()).collect();
+    format!(
+        "{{\"now\":{nowu},\"hours\":{hours},\"interval_secs\":{interval},\"max_points\":480,\"total_points\":{total},\"first_t\":{first},\"last_t\":{last},\"points\":[{}]}}",
+        body.join(",")
+    )
+}
+
+fn level_of(line: &str) -> u8 {
+    let l = line.to_ascii_lowercase();
+    const ERR: &[&str] = &["error", "fatal", "panic", "refused", "failed", "corrupt", "stalled", "rejected", "eacces", "unreachable", "no such file"];
+    const WARN: &[&str] = &["warn", "retry", "timeout", "timed out", "low storage", "slow", "dropped"];
+    if ERR.iter().any(|w| l.contains(w)) {
+        2
+    } else if WARN.iter().any(|w| l.contains(w)) {
+        1
+    } else {
+        0
+    }
+}
+
+fn logs_json(params: &HashMap<String, String>) -> String {
+    let files: &[(&str, &str)] = &[
+        ("z0d", "Node & voter (z0d.log + voter output)"),
+        ("wallet-daemon", "Staking daemon (wallet-daemon.log)"),
+        ("wallet-rpc", "Wallet RPC server (wallet-rpc.log)"),
+        ("service", "Android service (service.log)"),
+        ("dashboard", "Dashboard (dashboard.log)"),
+        ("updater", "Updater (updater.log)"),
+        ("miner", "Miner (miner.log)"),
+    ];
+    let id = params.get("file").map(|s| s.as_str()).unwrap_or("z0d");
+    let (text, missing): (&str, bool) = match id {
+        "z0d" => (LOG_Z0D, false),
+        "wallet-daemon" => (LOG_WALLETD, false),
+        "service" => (LOG_SERVICE, false),
+        _ => ("", true),
+    };
+    let q = params.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let level = params.get("level").map(|s| s.as_str()).unwrap_or("all");
+    let limit = params.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(200).min(500);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let want: Option<u8> = match level {
+        "error" | "errors" => Some(2),
+        "warn" | "warnings" => Some(1),
+        "info" => Some(0),
+        _ => None,
+    };
+    let mut hits: Vec<(usize, &str)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if !q.is_empty() && !l.to_ascii_lowercase().contains(&q) {
+            continue;
+        }
+        let lv = level_of(l);
+        let ok = match want {
+            None => true,
+            Some(2) => lv == 2,
+            Some(1) => lv == 1,
+            Some(0) => lv == 0,
+            _ => true,
+        };
+        if ok {
+            hits.push((i + 1, l));
+        }
+    }
+    let matched = hits.len();
+    if hits.len() > limit {
+        hits.drain(0..hits.len() - limit);
+    }
+    let arr: Vec<String> = hits.iter().map(|(n, l)| format!("{{\"n\":{n},\"text\":{}}}", jstr(l))).collect();
+    let fl: Vec<String> = files
+        .iter()
+        .map(|(fid, name)| {
+            let exists = matches!(*fid, "z0d" | "wallet-daemon" | "service");
+            format!(
+                "{{\"id\":{},\"name\":{},\"size\":{},\"mtime\":{},\"exists\":{}}}",
+                jstr(fid),
+                jstr(name),
+                if *fid == id { text.len() } else { 4096 },
+                now() - 300,
+                exists
+            )
+        })
+        .collect();
+    format!(
+        "{{\"now\":{},\"files\":[{}],\"file\":{},\"name\":{},\"size\":{},\"mtime\":{},\"truncated\":false,\"total_lines\":{},\"matched\":{},\"returned\":{},\"q\":{},\"level\":{},\"missing\":{},\"lines\":[{}]}}",
+        now(),
+        fl.join(","),
+        jstr(id),
+        jstr(files.iter().find(|(f, _)| *f == id).map(|(_, n)| *n).unwrap_or("Log")),
+        text.len(),
+        now() - 300,
+        total,
+        matched,
+        arr.len(),
+        jstr(&q),
+        jstr(level),
+        missing,
+        arr.join(",")
+    )
+}
+
+fn qr_svg(text: &str) -> String {
+    // deterministic pseudo-QR for fixture screenshots/tests (the real dashboard uses qrcodegen)
+    let n = 25usize;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let mut grid = vec![vec![false; n]; n];
+    let mut x = h;
+    for r in 0..n {
+        for c in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            grid[r][c] = (x & 3) == 0;
+        }
+    }
+    let finder = |grid: &mut Vec<Vec<bool>>, r0: usize, c0: usize| {
+        for r in 0..7 {
+            for c in 0..7 {
+                let border = r == 0 || r == 6 || c == 0 || c == 6;
+                let core = (2..=4).contains(&r) && (2..=4).contains(&c);
+                grid[r0 + r][c0 + c] = border || core;
+            }
+        }
+        for r in 0..8 {
+            for c in 0..8 {
+                let rr = r0 as i32 + r as i32 - 1;
+                let cc = c0 as i32 + c as i32 - 1;
+                if rr >= 0 && cc >= 0 && (rr as usize) < n && (cc as usize) < n && (r == 7 || c == 7) && !((r < 7) && (c < 7)) {
+                    grid[rr as usize][cc as usize] = false;
+                }
+            }
+        }
+    };
+    finder(&mut grid, 0, 0);
+    finder(&mut grid, 0, n - 7);
+    finder(&mut grid, n - 7, 0);
+    let mut path = String::new();
+    for (r, row) in grid.iter().enumerate() {
+        for (c, on) in row.iter().enumerate() {
+            if *on {
+                path.push_str(&format!("M{},{}h1v1h-1z", c + 2, r + 2));
+            }
+        }
+    }
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" shape-rendering=\"crispEdges\" width=\"260\" height=\"260\"><rect width=\"{}\" height=\"{}\" fill=\"#ffffff\"/><path fill=\"#000000\" d=\"{}\"/></svg>",
+        n + 4,
+        n + 4,
+        n + 4,
+        n + 4,
+        path
+    )
+}
+
+fn demo_cmd_output(cmd: &str, args: &str) -> (String, bool) {
+    let dry = jbool_field(args, "dry_run").unwrap_or(false);
+    match cmd {
+        "send" => {
+            if dry {
+                ("note: preview (dry run, fixture)\npayment to recipient: amount 1.00000000 Z0 + fee normal (0.0001 Z0)\ninputs 2, outputs 2 (payment + change)\nanchor height 47611; valid until height 47740\nnothing was proven or broadcast".into(), false)
+            } else {
+                ("submitted payment 9f2c1a7b4e5d6c70 (fixture)".into(), false)
+            }
+        }
+        "stake" => {
+            if dry {
+                if args.contains("400") {
+                    ("note: preview (dry run, fixture)\n400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\nbond #8..#11 created in epoch 16, attest from epoch 17 (height 48960)\nnothing was proven or submitted".into(), false)
+                } else {
+                    ("note: preview (dry run, fixture)\nstake plan: 1 bond of 100.00000000 Z0 (max 16 bonds), fee 0.0004 Z0\nbond #8 created in epoch 16, attests from epoch 17 (height 48960)\nnothing was proven or submitted".into(), false)
+                }
+            } else if args.contains("400") {
+                ("400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\n4 bond(s) submitted (fixture)".into(), false)
+            } else {
+                ("100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0\n1 bond(s) submitted (fixture)".into(), false)
+            }
+        }
+        "unstake" => {
+            if dry {
+                ("note: preview (dry run, fixture)\nunbond request for bond #0: exits epoch 24 (E+8); cannot be cancelled\nnothing was submitted".into(), false)
+            } else {
+                ("bond #0: unbond request submitted (fixture)".into(), false)
+            }
+        }
+        "withdraw" => ("no bonds are ready to withdraw yet (fixture)".into(), false),
+        "recover-bonds" => ("0 bond(s) recovered; 8 in this wallet (fixture)".into(), false),
+        "backup" => ("---BACKUP-FILE---\n{\"format\":\"z0-backup\",\"version\":2,\"fixture\":true}\n---RECOVERY-KEY---\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n".into(), true),
+        "show-phrase" => ("abandon ability able about above absent absorb abstract absurd abuse access accident (fixture — 24 words)\n".into(), true),
+        "export-view-key" => ("z0view1fixturefixturefixturefixturefixturefixturefixturefixture\n".into(), true),
+        "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-import" => ("ok (fixture)".into(), false),
+        "voter-request" => ("voter key request written (fixture)".into(), false),
+        "rewards" => ("reward account: registered, maturity 20160 blocks, total 0.00000000 Z0, claimable 0.00000000 Z0 (fixture)".into(), false),
+        _ => ("done (fixture)".into(), false),
+    }
+}
+
+fn job_json(payload: &str, id: u64) -> String {
+    let cmd = jstr_field(payload, "cmd").unwrap_or_default();
+    let args = payload.split("\"args\":").nth(1).unwrap_or("{}").trim_end_matches('}').to_string();
+    let dry = jbool_field(payload, "dry_run").unwrap_or(false);
+    let (out, sensitive) = if cmd == "bonds" {
+        (BONDS_TXT.to_string(), false)
+    } else {
+        demo_cmd_output(&cmd, &args)
+    };
+    let err = if !dry && cmd == "send" {
+        "note: main and test proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25\nproving with pa2-prover for payment suite 4 (keys match the node's pinned manifest)\n  proving... 1m30s (~42%)\nproof: 128 bytes in 90 s"
+    } else if !dry && cmd == "stake" {
+        "note: main and test proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25\nbond 1 of 1: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 1: 100.00000000 Z0"
+    } else {
+        ""
+    };
+    let (bt, bc, bs, bb) = if cmd == "stake" && !dry {
+        if args.contains("400") {
+            ("4", "4", "4", "8")
+        } else {
+            ("1", "1", "1", "8")
+        }
+    } else {
+        ("null", "null", "null", "null")
+    };
+    let t = now();
+    format!(
+        "{{\"id\":{},\"name\":{},\"running\":false,\"exit\":0,\"started\":{t},\"ended\":{t},\"sensitive\":{sensitive},\"dry\":{dry},\"out\":{},\"err\":{},\"progress\":\"\",\"stage\":\"complete\",\"percent\":null,\"bonds_total\":{bt},\"bond_current\":{bc},\"bonds_submitted\":{bs},\"bonds_before\":{bb}}}",
+        id,
+        jstr(&cmd),
+        jstr(&out),
+        jstr(err)
+    )
+}
+
+fn read_req(s: &mut TcpStream) -> Option<(String, String, String, String)> {
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = p + 4;
+            break;
+        }
+        if buf.len() > 262_144 {
+            return None;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let mut rl = lines.next()?.split_whitespace();
+    let method = rl.next()?.to_string();
+    let target = rl.next()?.to_string();
+    let mut clen = 0usize;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                clen = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < clen {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(clen);
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    Some((method, path.to_string(), query.to_string(), String::from_utf8_lossy(&body).to_string()))
+}
+
+fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &str) {
+    respond_bytes(s, status, ctype, body.as_bytes());
+}
+
+fn respond_bytes(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(body);
+    let _ = s.flush();
+}
+
+fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
+    let Some((method, path, query, body)) = read_req(&mut s) else { return };
+    let q = parse_query(&query);
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/") => {
+            let mut page = ui.to_string();
+            if q.contains_key("selftest") {
+                page = page.replace("</body>", "<script src=\"/selftest.js\"></script></body>");
+            }
+            respond(&mut s, "200 OK", "text/html; charset=utf-8", &page);
+        }
+        ("GET", "/selftest.js") => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", SELFTEST_JS),
+        ("GET", "/brand/logo.jpg") => respond_bytes(&mut s, "200 OK", "image/jpeg", LOGO_JPG),
+        ("GET", "/api/auth/token") => {
+            let mut g = st.lock().unwrap();
+            g.actions.push("auth:token".into());
+            let t = g.token.clone();
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"token\":{},\"bits\":256,\"chars\":{}}}", jstr(&t), t.len()));
+        }
+        ("POST", "/api/auth/regenerate") => {
+            let mut g = st.lock().unwrap();
+            let next = if g.token == fixture_token(1) { fixture_token(2) } else { fixture_token(1) };
+            g.token = next;
+            g.actions.push("auth:regenerate".into());
+            respond(&mut s, "200 OK", "application/json", "{\"ok\":true,\"token_bits\":256,\"sessions_invalidated\":true}");
+        }
+        ("GET", "/api/app-lock") => {
+            let g = st.lock().unwrap();
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"lock_on_screen_off\":{}}}", g.app_lock));
+        }
+        ("POST", "/api/app-lock") => {
+            let v = jbool_field(&body, "lock_on_screen_off");
+            let Some(v) = v else {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"lock_on_screen_off must be true or false\"}");
+                return;
+            };
+            let mut g = st.lock().unwrap();
+            g.app_lock = v;
+            g.actions.push(if v { "applock:on".into() } else { "applock:off".into() });
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"lock_on_screen_off\":{}}}", v));
+        }
+        ("GET", "/api/app-update") => {
+            let g = st.lock().unwrap();
+            respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
+        }
+        ("POST", "/api/app-update/source") => {
+            let src = jstr_field(&body, "source").unwrap_or_default();
+            let src = src.trim().to_string();
+            let normalized = if src.is_empty() {
+                String::new()
+            } else {
+                let s0 = src.trim_end_matches('/');
+                let s1 = s0.strip_prefix("https://github.com/").or_else(|| s0.strip_prefix("http://github.com/")).unwrap_or(s0);
+                let s2 = s1.strip_suffix(".git").unwrap_or(s1);
+                let parts: Vec<&str> = s2.split('/').collect();
+                let ok = parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'));
+                if ok { format!("{}/{}", parts[0], parts[1]) } else { String::new() }
+            };
+            if !src.is_empty() && normalized.is_empty() {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"use a GitHub repository URL like https://github.com/OWNER/REPO\"}");
+                return;
+            }
+            let mut g = st.lock().unwrap();
+            g.update_source = normalized.clone();
+            g.update_report.clear();
+            g.actions.push(format!("appupdate:source:{}", normalized));
+            respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
+        }
+        ("POST", "/api/app-update/auto") => {
+            let Some(v) = jbool_field(&body, "auto") else {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"auto must be true or false\"}");
+                return;
+            };
+            let mut g = st.lock().unwrap();
+            g.update_auto = v;
+            g.actions.push(if v { "appupdate:auto:on".into() } else { "appupdate:auto:off".into() });
+            respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
+        }
+        ("POST", "/api/app-update/check") => {
+            let mut g = st.lock().unwrap();
+            if g.update_source.is_empty() {
+                g.actions.push("appupdate:check:unconfigured".into());
+                respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
+                return;
+            }
+            let rep = fixture_update_report(&g.update_source.clone());
+            g.update_report = rep;
+            g.actions.push("appupdate:check".into());
+            respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
+        }
+        ("GET", "/api/perf") => {
+            let g = st.lock().unwrap();
+            respond(&mut s, "200 OK", "application/json", &g.perf.clone());
+        }
+        ("POST", "/api/perf") => {
+            let prof = jstr_field(&body, "profile").unwrap_or_default();
+            if !["auto", "low", "balanced", "high", "server", "custom"].contains(&prof.as_str()) {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"profile must be auto, low, balanced, high, server or custom\"}");
+                return;
+            }
+            let mut poll_v: Option<f64> = None;
+            if let Some(p) = jnum_field(&body, "poll_secs") {
+                if !(3.0..=60.0).contains(&p) {
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"poll_secs must be between 3 and 60\"}");
+                    return;
+                }
+                poll_v = Some(p.floor());
+            }
+            let reduce = jbool_field(&body, "reduce_anim").unwrap_or(false);
+            let mut mw: Option<f64> = None;
+            if let Some(m) = jnum_field(&body, "miner_max_workers") {
+                if !(1.0..=64.0).contains(&m) {
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"miner_max_workers must be between 1 and 64\"}");
+                    return;
+                }
+                mw = Some(m.floor());
+            }
+            let poll_s = poll_v.map(|p| format!("{}", p as u64)).unwrap_or_else(|| "null".into());
+            let mw_s = mw.map(|m| format!("{}", m as u64)).unwrap_or_else(|| "null".into());
+            let out = format!("{{\"profile\":{},\"poll_secs\":{},\"reduce_anim\":{},\"miner_max_workers\":{}}}", jstr(&prof), poll_s, reduce, mw_s);
+            {
+                let mut g = st.lock().unwrap();
+                g.perf = out.clone();
+                g.actions.push(format!("perf:{}", prof));
+            }
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/status") => {
+            let j = status_json(&st.lock().unwrap());
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("GET", "/api/history") => {
+            let hours = q.get("hours").and_then(|x| x.parse::<u64>().ok()).unwrap_or(24).clamp(1, 168);
+            let j = history_json(&st.lock().unwrap(), hours);
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("GET", "/api/logs") => {
+            let j = logs_json(&q);
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("GET", "/api/wallet/bonds") => {
+            let j = format!("{{\"at\":{},\"out\":{}}}", now() - 120, jstr(BONDS_TXT));
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("GET", "/api/wallet/logs") => {
+            let daemon: String = {
+                let n = LOG_WALLETD.len();
+                LOG_WALLETD[n.saturating_sub(5000)..].to_string()
+            };
+            let j = format!("{{\"daemon\":{},\"rpc\":{}}}", jstr(&daemon), jstr("z0-wallet-rpc: serving (fixture log)"));
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("GET", "/api/addressbook") => {
+            let j = format!("{{\"contacts\":{}}}", st.lock().unwrap().addr_contacts);
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("POST", "/api/addressbook") => {
+            if let Some(i) = body.find("\"contacts\":") {
+                let rest = &body[i + 11..];
+                if let (Some(a), Some(b)) = (rest.find('['), rest.rfind(']')) {
+                    if a <= b {
+                        let arr = rest[a..=b].to_string();
+                        st.lock().unwrap().addr_contacts = arr.clone();
+                        respond(&mut s, "200 OK", "application/json", &format!("{{\"contacts\":{arr}}}"));
+                        return;
+                    }
+                }
+            }
+            respond(&mut s, "200 OK", "application/json", "{\"error\":\"contacts must be a list\"}");
+        }
+        ("GET", "/api/miner/config") => {
+            let j = st.lock().unwrap().miner_cfg.clone();
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("POST", "/api/miner/config") => {
+            {
+                let mut g = st.lock().unwrap();
+                g.miner_cfg = body.clone();
+                g.actions.push("miner_config".into());
+            }
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"config\":{}}}", if body.trim().is_empty() { "{}" } else { &body }));
+        }
+        ("GET", "/api/onboarding") => {
+            let g = st.lock().unwrap();
+            let j = if g.wizard { "{\"done\":false}" } else { "{\"done\":true,\"profile\":\"node-voter\",\"at\":1798456074}" };
+            respond(&mut s, "200 OK", "application/json", j);
+        }
+        ("POST", "/api/onboarding") => {
+            let profile = jstr_field(&body, "profile").unwrap_or_else(|| "node-voter".into());
+            let mut g = st.lock().unwrap();
+            g.wizard = false;
+            g.actions.push(format!("onboarding:{profile}"));
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"done\":true,\"profile\":{},\"at\":{}}}", jstr(&profile), now()));
+        }
+        ("POST", "/api/onboarding/reset") => {
+            st.lock().unwrap().actions.push("onboarding:reset".into());
+            respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
+        }
+        ("POST", "/api/storage/saver") => {
+            // rc11: permanent ON/OFF switch. Mirrors the real dashboard: ON → Activation pending
+            // (the saved profile is applied by a graceful restart), OFF → Disabled (user decision).
+            match jbool_field(&body, "enabled") {
+                None => respond(&mut s, "400 Bad Request", "application/json", "{\"error\":\"enabled must be true or false\"}"),
+                Some(en) => {
+                    let mut g = st.lock().unwrap();
+                    g.saver = Some(if en { "pending".into() } else { "disabled-user".into() });
+                    g.actions.push(format!("storage_saver:{}", if en { "on" } else { "off" }));
+                    let out = format!(
+                        "{{\"ok\":true,\"enabled\":{},\"storage_saver\":{}}}",
+                        en,
+                        saver_fixture_json(g.saver.as_deref().unwrap_or("disabled"))
+                    );
+                    drop(g);
+                    respond(&mut s, "200 OK", "application/json", &out);
+                }
+            }
+        }
+        ("POST", "/api/control") => {
+            let action = jstr_field(&body, "action").unwrap_or_default();
+            st.lock().unwrap().actions.push(format!("control:{action}"));
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"action\":{}}}", jstr(&action)));
+        }
+        ("POST", "/api/auth/fresh") => {
+            let pass = jstr_field(&body, "passphrase").unwrap_or_default();
+            let mut g = st.lock().unwrap();
+            if !g.w.unlocked {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked: unlock it first\"}");
+            } else if pass == "wrongpass" || pass.len() < 8 {
+                g.actions.push("auth:wrong".into());
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"passphrase is incorrect\"}");
+            } else {
+                g.actions.push("auth:fresh".into());
+                g.w.fresh = 120;
+                respond(&mut s, "200 OK", "application/json", "{\"ok\":true,\"seconds\":120}");
+            }
+        }
+        ("POST", "/api/wallet/unlock") => {
+            let mut g = st.lock().unwrap();
+            if g.w.mode == "voting-only" {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet mode is voting-only\"}");
+                return;
+            }
+            let pass = jstr_field(&body, "passphrase").unwrap_or_default();
+            if pass == "wrongpass" {
+                g.actions.push("unlock:wrong".into());
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"passphrase is incorrect\"}");
+                return;
+            }
+            g.w.unlocked = true;
+            g.w.rpc = true;
+            g.w.staking_locked = false;
+            g.w.fresh = 120;
+            g.actions.push("unlock".into());
+            respond(&mut s, "200 OK", "application/json", "{\"ok\":true,\"unlocked\":true}");
+        }
+        ("POST", "/api/wallet/lock") => {
+            let mut g = st.lock().unwrap();
+            g.w.unlocked = false;
+            g.w.rpc = false;
+            g.w.fresh = 0;
+            g.w.staking_locked = g.w.daemon;
+            let d = g.w.daemon;
+            g.actions.push("lock".into());
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"unlocked\":false,\"daemon_running\":{d}}}"));
+        }
+        ("POST", "/api/wallet/daemon") => {
+            let action = jstr_field(&body, "action").unwrap_or_default();
+            let consent = jbool_field(&body, "consent").unwrap_or(false);
+            let mut g = st.lock().unwrap();
+            if action == "stop" {
+                g.w.daemon = false;
+                g.w.staking_locked = false;
+                g.actions.push("daemon:stop".into());
+                respond(&mut s, "200 OK", "application/json", "{\"ok\":true,\"daemon_running\":false}");
+            } else if action == "start" {
+                if !consent {
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"starting automatic attestations needs explicit consent (consent:true): the daemon signs attestations for your bonds while it runs\"}");
+                } else if !g.w.unlocked {
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked: unlock it first\"}");
+                } else if g.w.fresh == 0 {
+                    g.actions.push("reauth_required".into());
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"reauth required: confirm your wallet passphrase to continue\"}");
+                } else if g.w.mode != "full" {
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"automatic attestations need wallet mode full\"}");
+                } else {
+                    g.w.daemon = true;
+                    g.w.unlocked = false;
+                    g.w.rpc = false;
+                    g.w.staking_locked = true;
+                    g.w.fresh = 0;
+                    g.actions.push("daemon:start".into());
+                    respond(&mut s, "200 OK", "application/json", "{\"ok\":true,\"daemon_running\":true,\"spending_locked\":true}");
+                }
+            } else {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"unknown daemon action\"}");
+            }
+        }
+        ("POST", "/api/wallet/mode") => {
+            let m = jstr_field(&body, "mode").unwrap_or_default();
+            let mut g = st.lock().unwrap();
+            g.w.mode = m.clone();
+            g.w.unlocked = false;
+            g.w.rpc = false;
+            g.w.daemon = false;
+            g.w.staking_locked = false;
+            g.w.fresh = 0;
+            match m.as_str() {
+                "voting-only" => {
+                    g.w.exists = false;
+                    g.w.pairing = false;
+                    g.w.watch = false;
+                }
+                "external" => {
+                    g.w.exists = false;
+                    g.w.pairing = false;
+                    g.w.watch = true;
+                }
+                _ => {
+                    g.w.watch = false;
+                }
+            }
+            g.actions.push(format!("mode:{m}"));
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"mode\":{}}}", jstr(&m)));
+        }
+        ("POST", "/api/wallet/rpc") => {
+            let mut g = st.lock().unwrap();
+            let method = jstr_field(&body, "method").unwrap_or_default();
+            g.actions.push(format!("rpc:{method}"));
+            if !g.w.unlocked {
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked\"}");
+                return;
+            }
+            if matches!(method.as_str(), "transfer" | "transfer_many" | "consolidate" | "claim_rewards" | "register_address" | "register_addresses") && g.w.fresh == 0 {
+                drop(g);
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"reauth required: confirm your wallet passphrase to continue\"}");
+                return;
+            }
+            let resp: String = match method.as_str() {
+                "get_height" => format!("{{\"result\":{{\"height\":47611,\"finalized_height\":0,\"synced_unix\":{},\"sync_error\":null}}}}", now().saturating_sub(5)),
+                "get_balance" => W_BALANCE.to_string(),
+                "get_address" => W_ADDRESS.to_string(),
+                "list_addresses" => W_ADDRESSES.to_string(),
+                "get_transfers" => W_TRANSFERS.to_string(),
+                "get_reward_account" => W_REWARD.to_string(),
+                "new_address" => "{\"result\":{\"index\":1,\"address\":\"z01fixturenewsubaddress0000000000000000000000000000000000000000000\",\"label\":\"sub\"}}".into(),
+                "claim_rewards" => "{\"result\":{\"requested\":false,\"claimable\":0,\"status\":\"no claimable credits (fixture)\"}}".into(),
+                _ => "{\"result\":null}".into(),
+            };
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &resp);
+        }
+        ("POST", "/api/node/rpc") => {
+            let method = jstr_field(&body, "method").unwrap_or_default();
+            let resp: String = match method.as_str() {
+                "getstakinginfo" => N_STAKING.to_string(),
+                "getfinality" => N_FINALITY.to_string(),
+                "getvotekeys" => N_VOTEKEYS.to_string(),
+                "getinfo" => "{\"result\":{\"height\":47611,\"network\":\"z0-main\",\"version\":\"2.0.0\",\"block_target_seconds\":30,\"genesis_time\":1797035400,\"peers\":{\"count\":2}}}".into(),
+                _ => "{\"result\":{}}".into(),
+            };
+            respond(&mut s, "200 OK", "application/json", &resp);
+        }
+        ("POST", "/api/qr") => {
+            let text = jstr_field(&body, "text").unwrap_or_default();
+            let svg = qr_svg(&text);
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"svg\":{}}}", jstr(&svg)));
+        }
+        ("POST", "/api/settings/lock_minutes") => {
+            let v = jnum_field(&body, "minutes").unwrap_or(15.0).min(240.0);
+            {
+                let mut g = st.lock().unwrap();
+                g.lock_minutes = v;
+                g.actions.push(format!("lock_minutes:{}", v as u64));
+            }
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"minutes\":{}}}", v as u64));
+        }
+        ("POST", "/api/wallet/cmd") => {
+            let cmd = jstr_field(&body, "cmd").unwrap_or_default();
+            if cmd == "voter-code" {
+                st.lock().unwrap().actions.push("cmd:voter-code".into());
+                respond(&mut s, "200 OK", "application/json", "{\"code\":\"z0voter-fixture-pairing-code-0123456789abcdef\"}");
+                return;
+            }
+            let mut g = st.lock().unwrap();
+            let dry = jbool_field(&body, "dry_run").unwrap_or(false);
+            let sensitive = match cmd.as_str() {
+                "send" | "stake" | "unstake" => !dry,
+                "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import" => true,
+                _ => false,
+            };
+            if sensitive && g.w.fresh == 0 {
+                g.actions.push(format!("reauth_required:{cmd}"));
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"reauth required: confirm your wallet passphrase to continue\"}");
+                return;
+            }
+            let id = g.next_job;
+            g.next_job += 1;
+            g.actions.push(format!("cmd:{cmd}{}", if dry { ":dry" } else { "" }));
+            g.jobs.insert(id, body.clone());
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"id\":{id}}}"));
+        }
+        ("GET", "/api/wallet/jobs") => {
+            let g = st.lock().unwrap();
+            let nowu = now();
+            let mut items: Vec<String> = Vec::new();
+            let mut ids: Vec<u64> = g.jobs.keys().copied().collect();
+            ids.sort_unstable();
+            let max_id = ids.last().copied().unwrap_or(0);
+            for id in ids {
+                let payload = g.jobs.get(&id).cloned().unwrap_or_default();
+                let cmd = jstr_field(&payload, "cmd").unwrap_or_default();
+                let running = g.slow_job && id == max_id;
+                let (exit, ended) = if running { ("null".to_string(), 0) } else { ("0".to_string(), nowu) };
+                items.push(format!(
+                    "{{\"id\":{id},\"name\":{},\"running\":{running},\"exit\":{exit},\"started\":{},\"ended\":{ended},\"sensitive\":false,\"dry\":false}}",
+                    jstr(&cmd),
+                    nowu.saturating_sub(30)
+                ));
+            }
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"jobs\":[{}]}}", items.join(",")));
+        }
+        ("POST", "/api/wallet/job") => {
+            let id = jnum_field(&body, "id").unwrap_or(0.0) as u64;
+            let mut g = st.lock().unwrap();
+            let payload = g.jobs.get(&id).cloned().unwrap_or_else(|| "{\"cmd\":\"unknown\"}".into());
+            let slow_state = if g.slow_job { "slow" } else { "fast" };
+            g.actions.push(format!("job:{id}:{slow_state}"));
+            if g.slow_job && g.jobs.contains_key(&id) {
+                let n = *g.job_polls.entry(id).or_insert(0);
+                if n < 100000 {
+                    g.job_polls.insert(id, n + 1);
+                    let cmd = jstr_field(&payload, "cmd").unwrap_or_default();
+                    let dry = jbool_field(&payload, "dry_run").unwrap_or(false);
+                    let nowu = now();
+                    let (progress, stage, percent, bt, bc, bs, bb, started) = if n == 0 {
+                        (
+                            if cmd == "stake" {
+                                "bond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)"
+                            } else {
+                                "synced to height 49960: 0 blocks scanned, 0 new notes, 0 blocks rewound"
+                            },
+                            if cmd == "stake" { "waiting_confirmations" } else { "preparing" },
+                            "null",
+                            if cmd == "stake" { "4" } else { "null" },
+                            if cmd == "stake" { "1" } else { "null" },
+                            if cmd == "stake" { "0" } else { "null" },
+                            if cmd == "stake" { "8" } else { "null" },
+                            if g.slow_started > 0 { g.slow_started } else { nowu.saturating_sub(40) },
+                        )
+                    } else {
+                        (
+                            if cmd == "stake" {
+                                "bond 1 of 4: 100.00000000 Z0\n  proving... 1m30s (~42%)"
+                            } else {
+                                "proving with pa2-prover for payment suite 4 (keys match the node's pinned manifest)\n  proving... 1m30s (~42%)"
+                            },
+                            "proving",
+                            "42",
+                            if cmd == "stake" { "4" } else { "null" },
+                            if cmd == "stake" { "1" } else { "null" },
+                            if cmd == "stake" { "0" } else { "null" },
+                            if cmd == "stake" { "8" } else { "null" },
+                            if g.slow_started > 0 { g.slow_started } else { nowu.saturating_sub(40) },
+                        )
+                    };
+                    let j = format!(
+                        "{{\"id\":{id},\"name\":{},\"running\":true,\"exit\":null,\"started\":{started},\"ended\":0,\"sensitive\":false,\"dry\":{dry},\"out\":\"\",\"err\":\"\",\"progress\":{},\"stage\":{},\"percent\":{percent},\"bonds_total\":{bt},\"bond_current\":{bc},\"bonds_submitted\":{bs},\"bonds_before\":{bb}}}",
+                        jstr(&cmd),
+                        jstr(progress),
+                        jstr(stage)
+                    );
+                    drop(g);
+                    respond(&mut s, "200 OK", "application/json", &j);
+                    return;
+                }
+            }
+            let j = job_json(&payload, id);
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        ("POST", "/__reset") => {
+            let mut g = st.lock().unwrap();
+            g.actions.clear();
+            g.jobs.clear();
+            g.slow_job = false;
+            g.slow_started = 0;
+            g.job_polls.clear();
+            g.fake_busy = None;
+            g.fake_daemon_paused = false;
+            respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
+        }
+        ("GET", "/__log") => {
+            let g = st.lock().unwrap();
+            let a: Vec<String> = g.actions.iter().map(|x| jstr(x)).collect();
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"actions\":[{}]}}", a.join(",")));
+        }
+        ("GET", "/__state") => {
+            let mut g = st.lock().unwrap();
+            if let Some(name) = q.get("set") {
+                g.apply_state(name);
+            }
+            if let Some(h) = q.get("history") {
+                g.history_empty = h == "empty";
+            }
+            if let Some(f) = q.get("fresh") {
+                g.w.fresh = f.parse::<u64>().unwrap_or(0);
+            }
+            if let Some(l) = q.get("lock_minutes") {
+                g.lock_minutes = l.parse::<f64>().unwrap_or(15.0);
+            }
+            if let Some(b) = q.get("busy") {
+                g.fake_busy = b.parse::<u64>().ok().filter(|v| *v > 0);
+                g.fake_busy_name = q.get("busyname").cloned().unwrap_or_else(|| "stake".into());
+                g.fake_busy_stage = q.get("busystage").cloned().unwrap_or_else(|| "proving".into());
+            }
+            if let Some(p) = q.get("paused") {
+                g.fake_daemon_paused = p == "1";
+            }
+            if let Some(sv) = q.get("saver") {
+                g.saver = if sv.is_empty() || sv == "base" { None } else { Some(sv.clone()) };
+            }
+            if let Some(sl) = q.get("slow") {
+                g.slow_job = sl == "1";
+                g.job_polls.clear();
+                g.actions.push(format!("slow:{}", sl));
+                if g.slow_job {
+                    g.slow_started = now();
+                }
+            }
+            let out = format!("{{\"ok\":true,\"state\":{},\"history_empty\":{}}}", jstr(&g.w.mode), g.history_empty);
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        _ => respond(&mut s, "404 Not Found", "text/plain", "not found (fixture)"),
+    }
+}
+
+fn compose_ui() -> String {
+    UI_HTML
+        .replace("/*__Z0_CSS__*/", UI_CSS)
+        .replace("<!--__Z0_ICONS__-->", UI_ICONS)
+        .replace("/*__Z0_WALLET_EYE_JS__*/", UI_EYE)
+        .replace("/*__Z0_JS__*/", UI_JS)
+        .replace("__Z0_CSRF__", CSRF)
+}
+
+fn main() {
+    let port: u16 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(18120);
+    let ui = Arc::new(compose_ui());
+    let st = Arc::new(Mutex::new(St::new()));
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind fixture server");
+    eprintln!("fixture server: http://127.0.0.1:{port}/ (state: full)");
+    for conn in listener.incoming().flatten() {
+        let st = Arc::clone(&st);
+        let ui = Arc::clone(&ui);
+        std::thread::spawn(move || handle(&st, &ui, conn));
+    }
+}

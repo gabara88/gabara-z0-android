@@ -1,0 +1,72 @@
+# Checks for every push and pull request. Written for the layout of the public repository:
+# the circuits in circuits/, the stark-backend fork in stark-backend/. The proof gate and the
+# export checks need the release tools, so they run in the release pipeline, not here.
+#
+# ubuntu-22.04 is the oldest supported Linux (glibc 2.35), so what builds and runs here runs on
+# every supported system. The toolchain is the one rust-toolchain.toml pins; every cargo call is
+# --locked.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+
+jobs:
+  clippy:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p z0-node --features pqzk --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: python3 scripts/tests/test_pool_share.py
+      - run: cargo test --locked --workspace --exclude z0-wallet-gui
+      - run: cargo test --locked -p z0-node --features pqzk --lib
+
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      # Offline: the advisory list is the copy kept in the repository (advisory-db/). While
+      # there is none the step reports that nothing was audited.
+      - name: Dependency audit against the vendored advisory list
+        run: |
+          if [ ! -d advisory-db ]; then
+            echo "::warning::no advisory-db directory in the repository: dependencies were NOT audited"
+            exit 0
+          fi
+          command -v cargo-audit >/dev/null || { echo "cargo-audit is not installed on the runner"; exit 1; }
+          cargo audit --no-fetch --db advisory-db --deny warnings

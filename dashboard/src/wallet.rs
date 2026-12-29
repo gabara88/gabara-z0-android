@@ -1,0 +1,3020 @@
+//! Wallet integration for the Gabara Z0 Node dashboard (Phase 17).
+//!
+//! The Android app bundles the official z0 wallet binaries (`z0-wallet`, `z0-wallet-rpc`,
+//! `pa2-prover`, `sa2-prover`) and the official suite key packages live in `data/payment-suites`
+//! and `data/stake-suites`. This module never re-implements wallet cryptography:
+//!
+//! * an unlocked **session** is the official `z0-wallet-rpc` process (HTTP JSON on
+//!   127.0.0.1:9940, bearer token in `run/wallet-rpc-token`), started with the passphrase only in
+//!   its child environment. The passphrase is also kept (zeroized on lock) in this process while
+//!   the session is unlocked so one-shot official `z0-wallet` CLI operations can reuse the
+//!   unlocked session; it is never written to disk or logged.
+//! * one-shot operations that `z0-wallet-rpc` does not expose (create / restore / backup /
+//!   show-phrase / stake / unstake / withdraw / recover-bonds / bonds / rewards / claim-rewards /
+//!   voter pairing / view keys) run the official `z0-wallet` (and `z0-voter` for the pairing
+//!   file) CLI as a child process with the passphrase in the environment (`Z0_WALLET_PASSPHRASE`),
+//!   one job at a time; the RPC session is paused while the CLI runs so only one process touches
+//!   the wallet file.
+//! * the optional staking daemon is the official `z0-wallet staking-daemon` process (Phase 18:
+//!   "restricted signing"). It is started while the wallet is unlocked and, by the official
+//!   CLI's own design, keeps only the staking keystore key K_s in memory ("hot keys: attest, not
+//!   spend") — not the spending keys and not the passphrase. Once it is running the bridge locks
+//!   the spending session (stops `z0-wallet-rpc` and wipes the passphrase); the daemon keeps
+//!   attesting and claiming until it is stopped or the wallet mode changes. Spending requires
+//!   unlocking again. The user opts in explicitly when starting it (`consent: true`).
+//!   Automatic attestations therefore do not depend on the spending wallet being unlocked: auto-
+//!   lock and the Lock-wallet button lock only spending, and if the dashboard process itself is
+//!   restarted (crash, watchdog, update of the dashboard) the new dashboard **adopts** the
+//!   still-running daemon instead of killing it — it keeps attesting while the wallet shows
+//!   "locked for spending" (`staking_locked: true`). Only Stop automatic attestations, a full
+//!   lock used by mode changes, stopping the app service or an install end it.
+//! * three operating modes (`run/wallet.mode`): `voting-only` (default, wallet endpoints off),
+//!   `full` (signing wallet on the tablet) and `external` (watch-only file created from a view
+//!   key; every signing operation is refused by the bridge).
+//! * auto-lock: an unlocked spending session locks itself after `run/wallet.lock_minutes`
+//!   (default 15, 0 = never) minutes without wallet activity; this applies while the staking
+//!   daemon runs too (only the spending session is locked, the daemon continues).
+//! * fresh authentication: actions that move value, export key material, change the voter
+//!   pairing or start the daemon require the passphrase to be confirmed again within
+//!   `FRESH_SECS`; `unlock` and `fresh_auth` open that window.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::J;
+
+pub const DEFAULT_LOCK_MINUTES: u64 = 15;
+const RPC_ADDR: &str = "127.0.0.1:9940";
+const RPC_PORT: u16 = 9940;
+const PASS_ENV: &str = "Z0_WALLET_PASSPHRASE";
+const PHRASE_ENV: &str = "Z0_RESTORE_PHRASE";
+const MAX_JOB_OUT: usize = 24_000;
+/// A wallet balance whose scan height is this many blocks behind the node tip is stale
+/// (10 blocks × 30 s ≈ 5 minutes of blocks).
+const STALE_LAG_BLOCKS: u64 = 10;
+/// A wallet session that has not completed a sync for this long is stale (the RPC syncs
+/// every 10 s; this leaves room for a slow node).
+const STALE_SYNC_SECS: u64 = 120;
+/// Grace after the hot wallet starts before "no sync yet" counts as stale.
+const SYNC_GRACE_SECS: u64 = 30;
+/// Wallet RPC methods that move value or change what the wallet can spend: they need a recent
+/// passphrase re-confirmation (fresh authentication) before they run.
+const FRESH_RPC_METHODS: &[&str] = &["transfer", "transfer_many", "consolidate", "claim_rewards", "register_address", "register_addresses"];
+/// Lifetime of a fresh passphrase confirmation (seconds).
+pub const FRESH_SECS: u64 = 120;
+/// Error returned by every protected operation until the passphrase is confirmed again; the UI
+/// shows the re-authentication prompt when an operation fails with this prefix.
+pub const REAUTH_MSG: &str = "reauth required: confirm your wallet passphrase to continue";
+/// Consent required to start the staking daemon (it signs attestations unattended for the bonds).
+pub const CONSENT_MSG: &str = "starting automatic attestations needs explicit consent (consent:true): the daemon signs attestations for your bonds while it runs";
+
+/// Read-only z0d RPC methods the UI proxy may call (signing/submitting methods are never
+/// proxied: wallet operations go through the official wallet binaries).
+const NODE_READ_METHODS: &[&str] = &[
+    "getinfo", "getstakinginfo", "getepochinfo", "getbonds", "getbond", "getunbond", "getunbonds",
+    "getendedset", "getepochroot", "getfinality", "getvotekeys", "getcheckpoint", "getvotetarget",
+    "getrewardaccount", "getmininginfo", "getpeerinfo", "getmempool", "getsupply", "getissuance",
+    "getregistry", "getpaymentsuites", "getstakesuites", "gettxstatus", "getvote",
+];
+// Not proxied: the explorer methods `getblocksummary` and `getblockinfo`. On 2026-12-28 a single
+// `getblockinfo` call on the synced mainnet tablet held the node lock and kept z0d's RPC thread
+// at 100 % CPU for 6+ minutes, stalling RPC and graceful shutdown (resolved by the watchdog /
+// SIGKILL restart). The dashboard UI never calls them.
+
+/// Wallet RPC methods allowed in `external` (watch-only) mode.
+const EXTERNAL_RPC_METHODS: &[&str] = &[
+    "refresh", "get_height", "get_balance", "get_address", "list_addresses", "get_transfers",
+    "get_reward_account", "validate_address", "prove_payment", "verify_payment", "get_transfer_status",
+    "list_jobs", "get_registration",
+];
+
+/// Every wallet RPC method the bridge proxies.
+const ALL_RPC_METHODS: &[&str] = &[
+    "refresh", "get_height", "get_balance", "get_address", "new_address", "getnewaddress",
+    "list_addresses", "get_transfers", "transfer", "transfer_many", "consolidate",
+    "get_transfer_status", "list_jobs", "prove_payment", "verify_payment", "validate_address",
+    "register_address", "register_addresses", "get_registration", "get_reward_account",
+    "claim_rewards",
+];
+
+struct St {
+    pass: Option<Vec<u8>>,
+    rpc: Option<Child>,
+    rpc_started: u64,
+    rpc_prover: bool,
+    last_activity: u64,
+    generation: u64,
+    daemon: Option<Child>,
+    /// Pid of the staking daemon, including one adopted from a previous dashboard instance
+    /// (after a dashboard restart the daemon is not our child, but keeps attesting).
+    daemon_pid: Option<u32>,
+    daemon_started: u64,
+    daemon_starting: bool,
+    /// True while a wallet signing job has temporarily paused a previously running staking
+    /// daemon (it is restarted automatically when the job completes; a manual stop or a lock
+    /// clears this so no daemon is started against the user's wish).
+    daemon_paused: bool,
+    /// Unix time until which the passphrase counts as freshly confirmed (sensitive actions).
+    fresh_until: u64,
+    busy: Option<u64>,
+    /// Name of the running CLI job (for clear "operation already running" errors).
+    busy_name: String,
+    last_balance: Option<String>,
+    last_height: Option<String>,
+    last_error: String,
+    /// Height the last `get_balance` answer was computed at, and when it was fetched.
+    balance_height: Option<u64>,
+    balance_at: u64,
+    /// Last `get_height` answer: the wallet's scan height, finalized height, the time of the
+    /// last successful sync reported by wallet-rpc, and its `sync_error` (if the background
+    /// sync is failing, e.g. a staking claim note the hot wallet cannot derive).
+    sync_height: Option<u64>,
+    sync_finalized: Option<u64>,
+    synced_unix: Option<u64>,
+    sync_error: Option<String>,
+    sync_checked_at: u64,
+    /// Last successful sync ever observed by this dashboard (persisted in run/wallet.sync.json
+    /// so a restart or a locked session still shows how recent the last good sync was).
+    last_sync_ok: Option<u64>,
+    last_sync_error_at: Option<u64>,
+    /// The last sync metadata written to disk (avoids rewriting the small file on every poll).
+    sync_saved: String,
+}
+
+struct Job {
+    id: u64,
+    name: String,
+    started: u64,
+    ended: u64,
+    running: bool,
+    exit: Option<i32>,
+    out: String,
+    err: String,
+    sensitive: bool,
+    taken: bool,
+    /// `--dry_run` preview: never recorded in the device's operation-time history.
+    dry: bool,
+    /// Number of bonds in the cached bond list when a stake job started (so the UI can show
+    /// how many of the newly submitted bonds have since been confirmed); `None` when no cache.
+    bonds_before: Option<u64>,
+}
+
+pub struct WalletMon {
+    root: PathBuf,
+    st: Mutex<St>,
+    jobs: Mutex<Vec<Job>>,
+    next_id: AtomicU64,
+}
+
+fn wipe_bytes(v: &mut Vec<u8>) {
+    for b in v.iter_mut() {
+        *b = 0;
+    }
+    v.clear();
+}
+
+fn now() -> u64 {
+    crate::now_unix()
+}
+
+fn tail_from(path: &Path, from: u64, max: usize) -> String {
+    use std::io::{Seek, SeekFrom};
+    let mut s = String::new();
+    if let Ok(mut f) = fs::File::open(path) {
+        let _ = f.seek(SeekFrom::Start(from));
+        let _ = f.read_to_string(&mut s);
+    }
+    let t = s.trim();
+    if t.len() <= max {
+        t.to_string()
+    } else {
+        t[t.len() - max..].to_string()
+    }
+}
+
+fn tail_text(path: &Path, max: usize) -> String {
+    let s = fs::read_to_string(path).unwrap_or_default();
+    let t = s.trim();
+    if t.len() <= max {
+        t.to_string()
+    } else {
+        t[t.len() - max..].to_string()
+    }
+}
+
+/// Terminate a child: SIGTERM on Unix (lets the wallet processes stop cleanly), kill() elsewhere.
+#[cfg(unix)]
+fn terminate(child: &mut Child) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        kill(child.id() as i32, 15);
+    }
+    let t0 = Instant::now();
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        if t0.elapsed() > Duration::from_secs(4) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn exe(base: &Path, name: &str) -> PathBuf {
+    let p = base.join("bin").join(name);
+    if p.exists() {
+        return p;
+    }
+    let pe = base.join("bin").join(format!("{name}.exe"));
+    if pe.exists() {
+        return pe;
+    }
+    p
+}
+
+fn rand_hex(base: &Path) -> String {
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    } else {
+        let mut x = now() ^ ((std::process::id() as u64) << 32) ^ (base.as_os_str().len() as u64);
+        for b in buf.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+    }
+    crate::hex(&buf)
+}
+
+/// CLI operations that sign or rewrite staking/voter state. While the staking daemon is
+/// running it is paused for the duration of one of these jobs (and restarted afterwards when
+/// the wallet is still unlocked), so the CLI and the daemon never touch the same wallet side
+/// files at once. Read-only refreshes (`bonds`, `rewards`, `balance`, ...) do not pause it.
+fn pauses_daemon(cmd: &str) -> bool {
+    matches!(cmd, "send" | "consolidate" | "stake" | "unstake" | "withdraw" | "claim-rewards" | "recover-bonds" | "voter-pair-local" | "voter-pair" | "voter-unpair")
+}
+
+/// Tail of a file, at most `max` bytes (for live job progress).
+fn tail_file_text(path: &Path, max: usize) -> String {
+    let Ok(bytes) = fs::read(path) else { return String::new() };
+    if bytes.len() <= max {
+        String::from_utf8_lossy(&bytes).to_string()
+    } else {
+        String::from_utf8_lossy(&bytes[bytes.len() - max..]).to_string()
+    }
+}
+
+/// Keep at most `max` characters from the end of `s` (char boundary safe).
+fn tail_chars(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        s.to_string()
+    } else {
+        s.chars().skip(n - max).collect()
+    }
+}
+
+/// Live progress tail of a non-sensitive running job (`run/job-<id>.out|.err`, written by the
+/// official wallet CLI; stdout first, then stderr). Sensitive jobs never expose a progress tail.
+fn job_progress_text(root: &Path, id: u64) -> String {
+    let o = tail_file_text(&root.join(format!("run/job-{id}.out")), 4000);
+    let e = tail_file_text(&root.join(format!("run/job-{id}.err")), 4000);
+    let mut p = String::new();
+    if !o.trim().is_empty() {
+        p.push_str(o.trim_end());
+    }
+    if !e.trim().is_empty() {
+        if !p.is_empty() {
+            p.push('\n');
+        }
+        p.push_str(e.trim_end());
+    }
+    p
+}
+
+fn append_job_note(path: &Path, line: &str) {
+    if let Ok(mut f) = fs::OpenOptions::new().append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Map one line of official wallet output to a coarse progress stage. The CLI prints progress
+/// lines as it prepares the witness, proves (`proving: …`, `proof: …`) and submits; the last
+/// matching line wins so multi-bond/multi-step jobs move forward in the display.
+fn stage_from_line(line: &str) -> Option<&'static str> {
+    let l = line.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return None;
+    }
+    if l.contains("finalizing") || l.contains("restarting wallet service") || l.contains("restarting automatic attestations") {
+        Some("finalizing")
+    } else if l.contains("submitted") || l.contains("submitting") || l.contains("broadcast") || l.starts_with("proof:") || l.contains(" proof:") {
+        Some("submitting")
+    } else if l.contains("proving") || l.contains("building a new witness") || l.contains("generating proof") {
+        Some("proving")
+    } else if l.contains("merging small notes") || l.contains("preparing a note") {
+        Some("preparing_funds")
+    } else if l.contains("preparing")
+        || l.contains("planning")
+        || l.contains("synced to")
+        || l.contains("syncing")
+        || l.contains("another proof holds")
+        || l.contains("waiting for the prover slot")
+        || l.contains("checking")
+    {
+        Some("preparing")
+    } else if l.contains("starting") {
+        Some("starting")
+    } else {
+        None
+    }
+}
+
+/// `bond <n> of <total>: <message>` notices printed by the official stake queue (`run_stake_queue`):
+/// kind `funds` = preparing a note / merging small notes for that bond; kind `create` = the exact
+/// note is ready and the bond creation (witness + proof + submit) starts.
+fn parse_bond_notice(line: &str) -> Option<(u64, u64, &'static str)> {
+    let rest = line.trim().strip_prefix("bond ")?;
+    let (n_s, rest) = rest.split_once(" of ")?;
+    let (t_s, rest) = rest.split_once(": ")?;
+    let n = n_s.trim().parse::<u64>().ok()?;
+    let total = t_s.trim().parse::<u64>().ok()?;
+    if n == 0 || total == 0 || n > total {
+        return None;
+    }
+    let kind = if rest.starts_with("preparing a note") || rest.starts_with("merging small notes") {
+        "funds"
+    } else if rest.ends_with(" Z0") {
+        "create"
+    } else {
+        "other"
+    };
+    Some((n, total, kind))
+}
+
+/// `N bond(s) submitted` (the official stake command's final stdout line), or `in N bond(s)`
+/// (the planned bond count printed at start: `<amount> Z0 in N bond(s): ...`).
+fn parse_bonds_submitted_text(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(pos) = line.find("bond(s) submitted") {
+            if let Some(tok) = line[..pos].split_whitespace().last() {
+                if let Ok(n) = tok.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_bonds_total_text(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(pos) = line.find(" in ") {
+            let after = &line[pos + 4..];
+            if let Some(bpos) = after.find(" bond(s)") {
+                if let Ok(n) = after[..bpos].trim().parse::<u64>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Genuine percent printed by the official prover progress callback: `proving... 1m30s (~42%)`.
+/// Only that upstream estimate is reported; nothing is extrapolated or invented.
+fn percent_from_line(line: &str) -> Option<f64> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut last = None;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b'%' {
+                if let Ok(v) = line[start..j].parse::<f64>() {
+                    if v.is_finite() && (0.0..=100.0).contains(&v) {
+                        last = Some(v);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
+#[derive(Clone, Debug, Default)]
+struct JobLive {
+    stage: &'static str,
+    percent: Option<f64>,
+    bonds_total: Option<u64>,
+    bond_current: Option<u64>,
+    bonds_submitted: Option<u64>,
+}
+
+/// Parse the live state of a job from the official CLI text (stdout + stderr + live progress
+/// tail): coarse stage, genuine prover percent when printed, and the multi-bond counters the
+/// upstream stake queue reports (`bond N of M: …`, `in M bond(s)`, `N bond(s) submitted`).
+fn job_live_from_text(running: bool, exit: Option<i32>, text: &str) -> JobLive {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut stage = "starting";
+    let mut percent = None;
+    let mut bonds_total = parse_bonds_total_text(text);
+    let mut bond_current = None;
+    let mut create_events: Vec<(usize, u64)> = Vec::new();
+    let mut funds_seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((n, total, kind)) = parse_bond_notice(t) {
+            bonds_total = Some(bonds_total.map_or(total, |b| b.max(total)));
+            bond_current = Some(n);
+            match kind {
+                "funds" => {
+                    let c = funds_seen.entry(t.to_string()).or_insert(0);
+                    *c += 1;
+                    // The stake queue prints the same "preparing a note" notice on every outer
+                    // poll while it waits for a note to be confirmed/spendable; a repeat is the
+                    // CLI's own sign that it is waiting for confirmations, not a new proof.
+                    stage = if *c >= 2 { "waiting_confirmations" } else { "preparing_funds" };
+                }
+                "create" => {
+                    stage = "proving";
+                    create_events.push((idx, n));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(s) = stage_from_line(t) {
+            stage = s;
+        }
+        if let Some(p) = percent_from_line(t) {
+            percent = Some(p);
+        }
+    }
+    if !running {
+        stage = if exit == Some(0) { "complete" } else { "failed" };
+    }
+    let listed = parse_bonds_submitted_text(text);
+    let bonds_submitted = if !running {
+        listed.or_else(|| (!create_events.is_empty()).then_some(create_events.len() as u64))
+    } else if listed.is_some() {
+        listed
+    } else if create_events.is_empty() {
+        bonds_total.map(|_| 0)
+    } else {
+        let mut submitted = 0u64;
+        for (idx, _) in &create_events {
+            let followed = lines.get(idx + 1..).unwrap_or(&[]).iter().any(|l| {
+                let lt = l.trim();
+                if lt.is_empty() {
+                    return false;
+                }
+                let lo = lt.to_ascii_lowercase();
+                // Lines printed while the bond proof is still running do not mean the creation
+                // finished; any later notice/line after it does.
+                !(lo.starts_with("proving") || lo.starts_with("dashboard:"))
+            });
+            if followed {
+                submitted += 1;
+            }
+        }
+        Some(submitted)
+    };
+    JobLive { stage, percent, bonds_total, bond_current, bonds_submitted }
+}
+
+fn job_text(j: &Job, progress: &str) -> String {
+    let mut text = String::new();
+    if !j.out.is_empty() {
+        text.push_str(&j.out);
+        text.push('\n');
+    }
+    if !j.err.is_empty() {
+        text.push_str(&j.err);
+        text.push('\n');
+    }
+    text.push_str(progress);
+    text
+}
+
+fn job_live_for(j: &Job, progress: &str) -> JobLive {
+    job_live_from_text(j.running, j.exit, &job_text(j, progress))
+}
+
+/// Coarse stage of a job from its (running, exit) state and text (for tests): `starting`,
+/// `preparing`, `preparing_funds`, `proving`, `waiting_confirmations`, `submitting`,
+/// `finalizing`, `complete` or `failed`.
+#[cfg(test)]
+fn job_stage(running: bool, exit: Option<i32>, text: &str) -> &'static str {
+    job_live_from_text(running, exit, text).stage
+}
+
+const OPSTATS_FILE: &str = "run/wallet.opstats";
+
+/// Append the duration of one completed signing job to the device's operation-time history
+/// (`run/wallet.opstats`, one `name at secs bonds` line each, last 40 kept, mode 0600). Only real
+/// successful non-dry `send` / `stake` jobs are recorded; previews and failures are never used
+/// for estimates.
+fn record_opstat(root: &Path, name: &str, at: u64, secs: u64, bonds: u64) {
+    if !matches!(name, "send" | "stake") || secs == 0 || (name == "stake" && bonds == 0) {
+        return;
+    }
+    let path = root.join(OPSTATS_FILE);
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old.lines().filter(|l| !l.trim().is_empty()).map(|s| s.to_string()).collect();
+    lines.push(format!("{} {} {} {}", name, at, secs, bonds));
+    if lines.len() > 40 {
+        lines.drain(0..lines.len() - 40);
+    }
+    let tmp = root.join("run/wallet.opstats.tmp");
+    let body = format!("{}\n", lines.join("\n"));
+    if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn median(v: &mut [f64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
+}
+
+/// Rolling device-measured performance for the ETA display: median seconds for a completed send
+/// and median seconds per submitted bond for a completed stake (from `run/wallet.opstats`).
+fn opstats_summary(root: &Path) -> J {
+    let txt = fs::read_to_string(root.join(OPSTATS_FILE)).unwrap_or_default();
+    let mut send: Vec<f64> = Vec::new();
+    let mut stake_per_bond: Vec<f64> = Vec::new();
+    let mut stake_total: Vec<f64> = Vec::new();
+    for line in txt.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() != 4 {
+            continue;
+        }
+        let Ok(secs) = p[2].parse::<f64>() else { continue };
+        let Ok(bonds) = p[3].parse::<f64>() else { continue };
+        if !(secs.is_finite() && secs > 0.0) {
+            continue;
+        }
+        match p[0] {
+            "send" => send.push(secs),
+            "stake" if bonds >= 1.0 => {
+                stake_per_bond.push(secs / bonds);
+                stake_total.push(secs);
+            }
+            _ => {}
+        }
+    }
+    let send_med = median(&mut send);
+    let stake_pb = median(&mut stake_per_bond);
+    let stake_tot = median(&mut stake_total);
+    let opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map(J::Num).unwrap_or(J::Null);
+    J::Obj(vec![
+        ("send_secs".into(), opt(send_med)),
+        ("send_samples".into(), J::Num(send.len() as f64)),
+        ("stake_secs_per_bond".into(), opt(stake_pb)),
+        ("stake_secs_total".into(), opt(stake_tot)),
+        ("stake_samples".into(), J::Num(stake_pb_samples(&txt) as f64)),
+    ])
+}
+
+fn stake_pb_samples(txt: &str) -> usize {
+    txt.lines()
+        .filter(|l| {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            p.len() == 4 && p[0] == "stake" && p[3].parse::<f64>().map(|b| b >= 1.0).unwrap_or(false)
+        })
+        .count()
+}
+
+fn valid_amount(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 24 && s.chars().all(|c| c.is_ascii_digit() || c == '.') && s.chars().any(|c| c.is_ascii_digit())
+}
+
+enum Post {
+    None,
+    ReadFile(PathBuf),
+    Backup(PathBuf, PathBuf),
+}
+
+/// Run one official `z0-wallet` CLI process. `stream` (two paths) makes stdout/stderr go to
+/// files so the dashboard can show live progress while a long job (proving) runs; the files are
+/// only used for non-sensitive jobs.
+fn run_cli(root: &Path, args: &[String], envs: &[(String, String)], post: Post, stream: Option<(&Path, &Path)>) -> (String, String, Option<i32>) {
+    let bin = exe(root, "z0-wallet");
+    let mut cmd = Command::new(&bin);
+    cmd.args(args);
+    cmd.env_remove(PASS_ENV);
+    cmd.env_remove(PHRASE_ENV);
+    for (k, n) in [("Z0_PA2_PROVER", "pa2-prover"), ("Z0_SA2_PROVER", "sa2-prover")] {
+        let p = exe(root, n);
+        if p.exists() {
+            cmd.env(k, p);
+        }
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null());
+    let mut streamed = None;
+    if let Some((op, ep)) = stream {
+        let open = |p: &Path| {
+            fs::OpenOptions::new().write(true).create(true).truncate(true).open(p).map(|f| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+                }
+                f
+            })
+        };
+        if let (Ok(of), Ok(ef)) = (open(op), open(ep)) {
+            cmd.stdout(Stdio::from(of));
+            cmd.stderr(Stdio::from(ef));
+            streamed = Some((op.to_path_buf(), ep.to_path_buf()));
+        }
+    }
+    if streamed.is_none() {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (String::new(), format!("cannot start {}: {e}", bin.display()), None),
+    };
+    let (mut so, mut se, code) = if let Some((op, ep)) = streamed {
+        match child.wait() {
+            Ok(status) => (fs::read_to_string(&op).unwrap_or_default(), fs::read_to_string(&ep).unwrap_or_default(), status.code()),
+            Err(e) => (String::new(), format!("wait failed: {e}"), None),
+        }
+    } else {
+        match child.wait_with_output() {
+            Ok(o) => (String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string(), o.status.code()),
+            Err(e) => (String::new(), format!("wait failed: {e}"), None),
+        }
+    };
+    match post {
+        Post::None => {}
+        Post::ReadFile(p) => {
+            if let Ok(s) = fs::read_to_string(&p) {
+                so.push_str(&s);
+            }
+            let _ = fs::remove_file(&p);
+        }
+        Post::Backup(b, k) => {
+            let bk = fs::read_to_string(&b).unwrap_or_default();
+            let rk = fs::read_to_string(&k).unwrap_or_default();
+            let _ = fs::remove_file(&b);
+            let _ = fs::remove_file(&k);
+            if !bk.is_empty() || !rk.is_empty() {
+                so = format!("---BACKUP-FILE---\n{}\n---RECOVERY-KEY---\n{}\n", bk.trim(), rk.trim());
+            }
+        }
+    }
+    if so.len() > MAX_JOB_OUT {
+        so = so[so.len() - MAX_JOB_OUT..].to_string();
+    }
+    if se.len() > 8000 {
+        se = se[se.len() - 8000..].to_string();
+    }
+    (so, se, code)
+}
+
+#[cfg(unix)]
+fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    cmd.env(k, std::ffi::OsStr::from_bytes(v));
+}
+
+#[cfg(not(unix))]
+fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
+    cmd.env(k, String::from_utf8_lossy(v).as_ref());
+}
+
+/// Whether a process with this pid is still alive (a zombie's /proc/<pid>/cmdline is empty).
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).map(|b| !b.is_empty()).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Stop a staking daemon that was adopted from a previous dashboard instance (not our child):
+/// SIGTERM, wait up to 5 s, then SIGKILL.
+#[cfg(unix)]
+fn terminate_pid(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        kill(pid as i32, 15);
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(5) && pid_alive(pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if pid_alive(pid) {
+        unsafe {
+            kill(pid as i32, 9);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(_pid: u32) {}
+
+/// Handle wallet processes left behind by a previous dashboard instance for this same base:
+/// * an orphaned `z0-wallet-rpc` (hot wallet) or a `z0-wallet` CLI job still running is stopped
+///   — it could hold the unlocked wallet / passphrase in memory with nobody left to control it;
+/// * a running `z0-wallet ... staking-daemon` is **adopted instead of killed** (when
+///   `allow_adopt`): the official daemon holds only the staking keystore key K_s ("hot keys:
+///   attest, not spend"), so automatic attestations keep running across a dashboard restart
+///   while the spending wallet stays locked. The new dashboard tracks its pid, reports it in
+///   `/api/status` and can stop it with the same SIGTERM as one it spawned.
+/// Returns the adopted daemon pid, if any. Strict match: the process must be a `z0-wallet-rpc`
+/// or `z0-wallet` binary whose command line names this base's wallet file.
+#[cfg(unix)]
+fn adopt_or_kill_orphans(wallet: &Path, allow_adopt: bool) -> Option<u32> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let wallet_s = wallet.to_string_lossy().to_string();
+    if wallet_s.is_empty() {
+        return None;
+    }
+    let me = std::process::id() as i32;
+    let mut victims: Vec<i32> = Vec::new();
+    let mut daemons: Vec<u32> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let pid = match name.parse::<i32>() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if pid <= 1 || pid == me {
+                continue;
+            }
+            let raw = match fs::read(e.path().join("cmdline")) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+            let Some(a0) = args.first() else { continue };
+            let base = a0.rsplit('/').next().unwrap_or("");
+            if base != "z0-wallet-rpc" && base != "z0-wallet" {
+                continue;
+            }
+            if !args.iter().any(|a| a.contains(&wallet_s)) {
+                continue;
+            }
+            if allow_adopt && base == "z0-wallet" && args.iter().any(|a| a == "staking-daemon") {
+                daemons.push(pid as u32);
+                continue;
+            }
+            victims.push(pid);
+        }
+    }
+    daemons.sort_unstable();
+    let adopted = daemons.first().copied();
+    for extra in daemons.iter().skip(1) {
+        victims.push(*extra as i32);
+    }
+    if !victims.is_empty() {
+        for pid in &victims {
+            unsafe {
+                kill(*pid, 15);
+            }
+        }
+        let alive = |p: &i32| fs::read(format!("/proc/{p}/cmdline")).map(|b| !b.is_empty()).unwrap_or(false);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(2) && victims.iter().any(alive) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for pid in victims.iter().filter(|p| alive(p)) {
+            unsafe {
+                kill(*pid, 9);
+            }
+        }
+        eprintln!("z0-dashboard: stopped {} orphaned wallet process(es) from a previous session (keeping automatic attestations running)", victims.len());
+    }
+    if let Some(pid) = adopted {
+        eprintln!("z0-dashboard: adopted running staking daemon pid {pid} (automatic attestations continue; spending stays locked)");
+    }
+    adopted
+}
+
+#[cfg(not(unix))]
+fn adopt_or_kill_orphans(_wallet: &Path, _allow_adopt: bool) -> Option<u32> {
+    None
+}
+
+impl WalletMon {
+    pub fn new(root: &Path) -> WalletMon {
+        let wallet = root.join("data/wallet/z0-wallet.json");
+        // Adopt a running staking daemon only in full wallet mode — the mode that owns it. In any
+        // other mode a leftover daemon is treated like any other orphan and stopped.
+        let full_mode = fs::read_to_string(root.join("run/wallet.mode")).map(|s| s.trim() == "full").unwrap_or(false);
+        let adopted = adopt_or_kill_orphans(&wallet, full_mode);
+        let saved_sync = fs::read_to_string(root.join("run/wallet.sync.json")).ok().and_then(|s| crate::parse_json(&s).ok());
+        let snum = |k: &str| saved_sync.as_ref().and_then(|j| j.get(k)).and_then(|v| v.f()).map(|v| v as u64);
+        let sstr = |k: &str| saved_sync.as_ref().and_then(|j| j.get(k)).and_then(|v| v.s()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+        let saved_last_ok = snum("last_ok_unix");
+        let sync_saved = saved_sync.as_ref().map(|j| j.to_json()).unwrap_or_default();
+        WalletMon {
+            root: root.to_path_buf(),
+            st: Mutex::new(St {
+                pass: None,
+                rpc: None,
+                rpc_started: 0,
+                rpc_prover: false,
+                last_activity: 0,
+                generation: 0,
+                daemon: None,
+                daemon_pid: adopted,
+                daemon_started: if adopted.is_some() { now() } else { 0 },
+                daemon_starting: false,
+                daemon_paused: false,
+                fresh_until: 0,
+                busy: None,
+                busy_name: String::new(),
+                last_balance: None,
+                last_height: None,
+                last_error: String::new(),
+                balance_height: snum("balance_height"),
+                balance_at: 0,
+                sync_height: snum("height"),
+                sync_finalized: snum("finalized_height"),
+                synced_unix: saved_last_ok,
+                sync_error: sstr("sync_error"),
+                sync_checked_at: 0,
+                last_sync_ok: saved_last_ok,
+                last_sync_error_at: snum("error_unix"),
+                sync_saved,
+            }),
+            jobs: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Record a `get_balance` answer's height/time.
+    fn note_balance(&self, st: &mut St, res: &J) {
+        st.balance_at = now();
+        if let Some(h) = res.get("height").and_then(|v| v.f()) {
+            st.balance_height = Some(h as u64);
+        }
+        self.save_sync(st);
+    }
+
+    /// Record a `get_height` answer: the wallet's scan height, the last successful sync time
+    /// (`synced_unix`, 0 = none since the RPC started) and `sync_error`. The last successful
+    /// sync ever is kept across failures and persisted so the dashboard can show it while the
+    /// wallet is locked or after a restart.
+    fn note_height(&self, st: &mut St, res: &J) {
+        if let Some(h) = res.get("height").and_then(|v| v.f()) {
+            st.sync_height = Some(h as u64);
+        }
+        if let Some(f) = res.get("finalized_height").and_then(|v| v.f()) {
+            st.sync_finalized = Some(f as u64);
+        }
+        let synced = res.get("synced_unix").and_then(|v| v.f()).map(|v| v as u64).unwrap_or(0);
+        st.synced_unix = Some(synced);
+        let err = res.get("sync_error").and_then(|v| v.s()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+        let nowu = now();
+        match &err {
+            Some(e) => {
+                if st.sync_error.as_deref() != Some(e.as_str()) {
+                    st.last_sync_error_at = Some(nowu);
+                }
+                st.sync_error = Some(e.clone());
+                if synced > 0 {
+                    st.last_sync_ok = Some(st.last_sync_ok.map_or(synced, |old| old.max(synced)));
+                }
+            }
+            None => {
+                st.sync_error = None;
+                if synced > 0 {
+                    st.last_sync_ok = Some(st.last_sync_ok.map_or(synced, |old| old.max(synced)));
+                }
+            }
+        }
+        st.sync_checked_at = nowu;
+        self.save_sync(st);
+    }
+
+    /// Persist the sync metadata atomically (owner-only), only when it changed.
+    fn save_sync(&self, st: &mut St) {
+        let body = J::Obj(vec![
+            ("last_ok_unix".into(), st.last_sync_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("height".into(), st.sync_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("finalized_height".into(), st.sync_finalized.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("sync_error".into(), st.sync_error.clone().map(J::Str).unwrap_or(J::Null)),
+            ("error_unix".into(), st.last_sync_error_at.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("balance_height".into(), st.balance_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ])
+        .to_json();
+        if body == st.sync_saved {
+            return;
+        }
+        let dir = self.root.join("run");
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let tmp = dir.join("wallet.sync.json.tmp");
+        let dst = dir.join("wallet.sync.json");
+        if fs::write(&tmp, &body).is_err() || fs::rename(&tmp, &dst).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+        }
+        st.sync_saved = body;
+    }
+
+    fn wallet_path(&self) -> PathBuf {
+        self.root.join("data/wallet/z0-wallet.json")
+    }
+    fn wallet_export_dir(&self) -> PathBuf {
+        self.root.join("data/wallet/export")
+    }
+    pub fn wallet_exists(&self) -> bool {
+        self.wallet_path().exists()
+    }
+
+    /// `voting-only` (default), `full` or `external`.
+    pub fn mode(&self) -> String {
+        match fs::read_to_string(self.root.join("run/wallet.mode")).unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "full" => "full".into(),
+            "external" => "external".into(),
+            _ => "voting-only".into(),
+        }
+    }
+
+    fn lock_minutes(&self) -> u64 {
+        fs::read_to_string(self.root.join("run/wallet.lock_minutes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.min(240))
+            .unwrap_or(DEFAULT_LOCK_MINUTES)
+    }
+
+    /// Payment suite key directory for the prover (newest mainnet suite present, else the base).
+    fn pa2_keys_dir(&self) -> Option<PathBuf> {
+        for d in ["pa2-main-d2g8", "pa2-main-d2g", "pa2-main"] {
+            let p = self.root.join("data/payment-suites").join(d);
+            if p.join("manifest.txt").exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    fn sa2_keys_dir(&self) -> Option<PathBuf> {
+        let p = self.root.join("data/stake-suites/sa2-main");
+        p.join("manifest.txt").exists().then_some(p)
+    }
+    fn prover_bin(&self, name: &str) -> Option<PathBuf> {
+        let p = exe(&self.root, name);
+        p.exists().then_some(p)
+    }
+
+    fn rpc_token(&self) -> String {
+        let p = self.root.join("run/wallet-rpc-token");
+        if let Ok(s) = fs::read_to_string(&p) {
+            let t = s.trim().to_string();
+            if t.len() >= 16 {
+                return t;
+            }
+        }
+        let t = rand_hex(&self.root);
+        let _ = fs::write(&p, format!("{t}\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+        }
+        t
+    }
+
+    fn node_rpc_token(&self) -> String {
+        fs::read_to_string(self.root.join("data/rpc-token")).map(|s| s.trim().to_string()).unwrap_or_default()
+    }
+
+    fn voter_addr(&self) -> String {
+        let s = fs::read_to_string(self.root.join("run/voter.addr")).unwrap_or_default();
+        let t = s.trim();
+        if !t.is_empty() && t.contains(':') && !t.contains(char::is_whitespace) {
+            t.to_string()
+        } else {
+            "127.0.0.1:39771".into()
+        }
+    }
+
+    // ---------------------------------------------------------------- HTTP
+
+    fn http_post(addr: &str, token: &str, body: &str, read_ms: u64) -> Option<String> {
+        let sa = addr.parse().ok()?;
+        let mut s = TcpStream::connect_timeout(&sa, Duration::from_millis(1500)).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_millis(read_ms)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).ok()?;
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp);
+        let txt = String::from_utf8_lossy(&resp);
+        let (head, rest) = txt.split_once("\r\n\r\n")?;
+        let code = head.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
+        if code == 0 {
+            return None;
+        }
+        let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { crate::dechunk(rest)? } else { rest.to_string() };
+        Some(body.trim().to_string())
+    }
+
+    // ---------------------------------------------------------------- session
+
+    fn rpc_alive(&self, st: &mut St) -> bool {
+        if let Some(c) = st.rpc.as_mut() {
+            if let Ok(Some(_)) = c.try_wait() {
+                st.rpc = None;
+                return false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Start the official z0-wallet-rpc process with the given passphrase (child env only).
+    fn start_rpc(&self, st: &mut St, pass: &[u8]) -> Result<(), String> {
+        let wallet = self.wallet_path();
+        if !wallet.exists() {
+            return Err("no wallet file yet: create or import a wallet first".into());
+        }
+        let bin = exe(&self.root, "z0-wallet-rpc");
+        if !bin.exists() {
+            return Err(format!("{} not found (bundled wallet binary missing)", bin.display()));
+        }
+        let _ = self.rpc_token();
+        let log = self.root.join("logs/wallet-rpc.log");
+        let _ = fs::create_dir_all(self.root.join("logs"));
+        let logf = fs::OpenOptions::new().create(true).append(true).open(&log).ok();
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--wallet").arg(&wallet);
+        cmd.arg("--passphrase-env").arg(PASS_ENV);
+        cmd.arg("--listen").arg(RPC_ADDR);
+        cmd.arg("--token-file").arg(self.root.join("run/wallet-rpc-token"));
+        cmd.arg("--node").arg("http://127.0.0.1:9930");
+        cmd.arg("--node-token-file").arg(self.root.join("data/rpc-token"));
+        // The payment prover is only configured when the node actually accepts a payment-air
+        // suite; otherwise the session still starts for balances/history (transfers disabled).
+        let use_prover = self.prover_bin("pa2-prover").is_some() && self.pa2_keys_dir().is_some() && self.node_has_pa2_suite().unwrap_or(false);
+        if use_prover {
+            if let Some(p) = self.prover_bin("pa2-prover") {
+                cmd.arg("--prover-kind").arg("pa2");
+                cmd.arg("--pa2-prover").arg(p);
+                if let Some(k) = self.pa2_keys_dir() {
+                    cmd.arg("--pa2-keys").arg(k);
+                }
+                cmd.arg("--prover-device").arg("cpu");
+                cmd.arg("--prover-slot").arg(self.root.join("run/prover.slot"));
+            }
+        }
+        cmd.arg("--sync-every").arg("10");
+        cmd.env_remove(PASS_ENV);
+        cmd.env_remove("Z0_PA2_PROVER");
+        cmd.env_remove("Z0_SA2_PROVER");
+        if use_prover {
+            if let Some(p) = self.prover_bin("pa2-prover") { cmd.env("Z0_PA2_PROVER", p); }
+            if let Some(p) = self.prover_bin("sa2-prover") { cmd.env("Z0_SA2_PROVER", p); }
+        }
+        env_bytes(&mut cmd, PASS_ENV, pass);
+        cmd.stdin(Stdio::null());
+        match logf {
+            Some(f) => {
+                let f2 = f.try_clone().ok();
+                cmd.stdout(Stdio::from(f));
+                if let Some(f2) = f2 {
+                    cmd.stderr(Stdio::from(f2));
+                } else {
+                    cmd.stderr(Stdio::null());
+                }
+            }
+            None => {
+                cmd.stdout(Stdio::null());
+                cmd.stderr(Stdio::null());
+            }
+        }
+        let log_start = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start z0-wallet-rpc: {e}"))?;
+        let t0 = Instant::now();
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = tail_from(&log, log_start, 300);
+                let msg = if tail.is_empty() { format!("z0-wallet-rpc exited ({status})") } else { format!("z0-wallet-rpc exited ({status}): {tail}") };
+                return Err(msg);
+            }
+            if TcpStream::connect_timeout(&format!("127.0.0.1:{RPC_PORT}").parse().unwrap(), Duration::from_millis(150)).is_ok() {
+                st.rpc = Some(child);
+                st.rpc_started = now();
+                st.rpc_prover = use_prover;
+                // A fresh RPC process starts its background sync from zero: the last successful
+                // sync time it reports (synced_unix) is not known until the first check. The
+                // historical last_sync_ok is kept for display.
+                st.synced_unix = None;
+                st.sync_checked_at = 0;
+                return Ok(());
+            }
+            if t0.elapsed() > Duration::from_secs(25) {
+                terminate(&mut child);
+                return Err("z0-wallet-rpc did not start listening within 25 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    fn stop_rpc(&self, st: &mut St) {
+        if let Some(mut c) = st.rpc.take() {
+            if st.pass.is_some() {
+                let tok = self.rpc_token();
+                // ask the server to sync and save before stopping (best effort, short wait)
+                let _ = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"refresh\",\"params\":{}}", 2000);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            terminate(&mut c);
+        }
+    }
+
+    /// Lock the spending session: stop the hot wallet-rpc process, wipe the passphrase and drop
+    /// the fresh-auth window. The staking daemon (restricted signing, see `start_daemon`) is
+    /// NOT stopped: the official daemon keeps only the staking keystore key K_s in memory
+    /// ("hot keys: attest, not spend"), so automatic attestations continue while no spending
+    /// capability remains in this process. Cached balance/height stay for display.
+    fn stop_spending(&self, st: &mut St) {
+        self.stop_rpc(st);
+        if let Some(mut p) = st.pass.take() {
+            wipe_bytes(&mut p);
+        }
+        st.generation = st.generation.wrapping_add(1);
+        st.fresh_until = 0;
+    }
+
+    /// Stop the staking daemon whether this dashboard spawned it or adopted it after a restart.
+    /// A manual stop also cancels the "paused for a wallet operation" intent so it is never
+    /// started again automatically against the user's wish.
+    fn stop_daemon(&self, st: &mut St) {
+        if let Some(mut d) = st.daemon.take() {
+            terminate(&mut d);
+        }
+        if let Some(pid) = st.daemon_pid.take() {
+            terminate_pid(pid);
+        }
+        st.daemon_started = 0;
+        st.daemon_paused = false;
+    }
+
+    /// Full stop (mode changes): stop the staking daemon as well and clear the cached balance.
+    fn do_lock(&self, st: &mut St) {
+        self.stop_daemon(st);
+        self.stop_spending(st);
+        st.last_balance = None;
+        st.last_height = None;
+    }
+
+    fn daemon_alive(&self, st: &mut St) -> bool {
+        if let Some(d) = st.daemon.as_mut() {
+            match d.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    st.daemon = None;
+                    st.daemon_pid = None;
+                    st.daemon_started = 0;
+                }
+            }
+        }
+        // A daemon adopted from a previous dashboard instance is not our child: check /proc.
+        if let Some(pid) = st.daemon_pid {
+            if pid_alive(pid) {
+                return true;
+            }
+            st.daemon_pid = None;
+            st.daemon_started = 0;
+        }
+        false
+    }
+
+    fn tick_locked(&self, st: &mut St) {
+        let _ = self.daemon_alive(st);
+        let _ = self.rpc_alive(st);
+        if st.pass.is_none() || st.busy.is_some() {
+            return;
+        }
+        // Auto-lock now applies while the staking daemon runs too: it locks the spending session
+        // (wallet-rpc + passphrase) and leaves the restricted attestation daemon running.
+        let mins = self.lock_minutes();
+        if mins == 0 {
+            return;
+        }
+        if now().saturating_sub(st.last_activity) > mins * 60 {
+            self.stop_spending(st);
+        }
+    }
+
+    fn require_fresh(st: &St) -> Result<(), String> {
+        if now() <= st.fresh_until {
+            Ok(())
+        } else {
+            Err(REAUTH_MSG.into())
+        }
+    }
+
+    /// Fresh authentication: confirm the wallet passphrase again for sensitive actions (moving
+    /// value, exporting key material, changing the voter pairing, starting the staking daemon).
+    /// Compares against the passphrase held in memory for the unlocked session and opens a
+    /// `FRESH_SECS` window. It never logs the passphrase and never writes it to disk.
+    pub fn fresh_auth(&self, pass: &str) -> Result<String, String> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        let Some(held) = st.pass.as_ref() else {
+            return Err("wallet is locked: unlock it first".into());
+        };
+        if !crate::ct_eq_bytes(pass.as_bytes(), held) {
+            st.last_error = "fresh authentication failed (wrong passphrase)".into();
+            return Err("passphrase is incorrect".into());
+        }
+        self.touch(&mut st);
+        st.fresh_until = now() + FRESH_SECS;
+        st.last_error.clear();
+        Ok(format!("{{\"ok\":true,\"seconds\":{FRESH_SECS}}}"))
+    }
+
+    /// Whether the local node's `getpaymentsuites` offers a payment-air (pa2) suite.
+    fn node_has_pa2_suite(&self) -> Option<bool> {
+        let tok = self.node_rpc_token();
+        if tok.is_empty() {
+            return None;
+        }
+        let resp = Self::http_post("127.0.0.1:9930", &tok, "{\"method\":\"getpaymentsuites\",\"params\":{}}", 2500)?;
+        let j = crate::parse_json(&resp).ok()?;
+        let suites = j.get("result")?.get("suites")?;
+        let mut found = false;
+        if let J::Arr(a) = suites {
+            for s in a {
+                if let Some(k) = s.get("kind").and_then(|v| v.s()) {
+                    if k.starts_with("pa2") {
+                        found = true;
+                    }
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// The payment-air suite the node accepts in the next block (the newest active `pa2` suite):
+    /// `(suite id, kind, manifest sha3-512)`. The CLI's `send`/`consolidate`/`stake --amount`
+    /// prover options default to a historical suite, so the bridge passes the node's current
+    /// suite, kind and key-manifest digest explicitly (the official binary requires the manifest
+    /// whenever `--pa2-prover` is given).
+    fn node_pa2_active(&self) -> Option<(u16, String, String)> {
+        let tok = self.node_rpc_token();
+        if tok.is_empty() {
+            return None;
+        }
+        let resp = Self::http_post("127.0.0.1:9930", &tok, "{\"method\":\"getpaymentsuites\",\"params\":{}}", 2500)?;
+        let j = crate::parse_json(&resp).ok()?;
+        parse_active_suite(j.get("result")?, "pa2")
+    }
+
+    /// Network name reported by the local node (`z0-main` on mainnet), for wallet create/restore.
+    fn node_network(&self) -> String {
+        let tok = self.node_rpc_token();
+        if let Ok(resp) = Self::http_post("127.0.0.1:9930", &tok, "{\"method\":\"getinfo\",\"params\":{}}", 2500).ok_or(()) {
+            if let Ok(j) = crate::parse_json(&resp) {
+                if let Some(n) = j.get("result").and_then(|r| r.get("network")).and_then(|v| v.s()) {
+                    let n = n.trim();
+                    if !n.is_empty() && n.len() <= 24 && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+                        return n.to_string();
+                    }
+                }
+            }
+        }
+        "z0-main".to_string()
+    }
+
+    fn ensure_rpc(&self, st: &mut St) -> Result<(), String> {
+        if self.rpc_alive(st) {
+            // a session started while the node had no payment-air suite yet: upgrade it once the
+            // node offers one, so transfers work without locking and unlocking again
+            if !st.rpc_prover && self.prover_bin("pa2-prover").is_some() && self.pa2_keys_dir().is_some() && self.node_has_pa2_suite() == Some(true) {
+                if let Some(pass) = st.pass.as_ref().cloned() {
+                    self.stop_rpc(st);
+                    let _ = self.start_rpc(st, &pass);
+                }
+            }
+            return Ok(());
+        }
+        let pass = match st.pass.as_ref() {
+            Some(p) => p.clone(),
+            None => return Err("wallet is locked".into()),
+        };
+        match self.start_rpc(st, &pass) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                st.last_error = e.clone();
+                Err(e)
+            }
+        }
+    }
+
+    fn touch(&self, st: &mut St) {
+        st.last_activity = now();
+    }
+
+    // ---------------------------------------------------------------- API: unlock / lock
+
+    pub fn unlock(&self, pass: &str) -> Result<String, String> {
+        if self.mode() == "voting-only" {
+            return Err("wallet mode is voting-only (choose full or external wallet mode in Settings)".into());
+        }
+        if pass.len() < 8 {
+            return Err("passphrase is too short (the wallet needs at least 8 bytes)".into());
+        }
+        if !self.wallet_exists() {
+            return Err("no wallet file yet: create or import a wallet first".into());
+        }
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        if st.busy.is_some() {
+            return Err("a wallet operation is running; wait for it to finish".into());
+        }
+        if st.pass.is_some() {
+            // Already unlocked: verify the passphrase anyway — this is also how a fresh
+            // confirmation works (an unlocked session alone never extends the fresh window).
+            let held = st.pass.as_ref().map(|p| p.clone()).unwrap_or_default();
+            if !crate::ct_eq_bytes(pass.as_bytes(), &held) {
+                st.last_error = "wrong passphrase".into();
+                return Err("passphrase is incorrect".into());
+            }
+            self.ensure_rpc(&mut st)?;
+            self.touch(&mut st);
+            st.fresh_until = now() + FRESH_SECS;
+            st.last_error.clear();
+            return Ok("{\"ok\":true,\"unlocked\":true}".into());
+        }
+        let mut bytes = pass.as_bytes().to_vec();
+        match self.start_rpc(&mut st, &bytes) {
+            Ok(()) => {
+                st.pass = Some(std::mem::take(&mut bytes));
+                st.generation = st.generation.wrapping_add(1);
+                self.touch(&mut st);
+                st.fresh_until = now() + FRESH_SECS;
+                st.last_error.clear();
+                Ok("{\"ok\":true,\"unlocked\":true}".into())
+            }
+            Err(e) => {
+                wipe_bytes(&mut bytes);
+                st.last_error = e.clone();
+                Err(e)
+            }
+        }
+    }
+
+    /// Lock the spending session. A running staking daemon keeps attesting (it holds only the
+    /// official restricted staking keystore key, never the spending keys or the passphrase).
+    pub fn lock(&self) -> Result<String, String> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.busy.is_some() {
+            return Err("a wallet operation is running; wait for it to finish before locking".into());
+        }
+        self.stop_spending(&mut st);
+        let daemon = self.daemon_alive(&mut st);
+        Ok(format!("{{\"ok\":true,\"unlocked\":false,\"daemon_running\":{daemon}}}"))
+    }
+
+    // ---------------------------------------------------------------- API: RPC proxy
+
+    pub fn rpc(&self, req: &J) -> Result<String, String> {
+        let mode = self.mode();
+        if mode == "voting-only" {
+            return Err("wallet mode is voting-only".into());
+        }
+        let method = req.get("method").and_then(|v| v.s()).unwrap_or("").to_string();
+        if !ALL_RPC_METHODS.contains(&method.as_str()) {
+            return Err(format!("unknown wallet method {method}"));
+        }
+        if mode == "external" && !EXTERNAL_RPC_METHODS.contains(&method.as_str()) {
+            return Err(format!("method {method} is disabled in external (watch-only) wallet mode"));
+        }
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        if st.pass.is_none() {
+            return Err("wallet is locked".into());
+        }
+        if st.busy.is_some() {
+            return Err("a wallet operation is running; try again shortly".into());
+        }
+        if FRESH_RPC_METHODS.contains(&method.as_str()) {
+            Self::require_fresh(&st)?;
+        }
+        self.ensure_rpc(&mut st)?;
+        self.touch(&mut st);
+        let params = req.get("params").cloned().unwrap_or(J::Obj(vec![]));
+        let body = J::Obj(vec![("method".into(), J::Str(method.clone())), ("params".into(), params)]).to_json();
+        let tok = self.rpc_token();
+        let read_ms = if matches!(method.as_str(), "get_balance" | "get_height" | "get_address" | "list_addresses" | "get_transfers" | "get_reward_account" | "list_jobs" | "get_transfer_status" | "validate_address" | "get_registration") { 8000 } else { 20000 };
+        let resp = Self::http_post(RPC_ADDR, &tok, &body, read_ms).ok_or_else(|| "wallet RPC did not answer".to_string())?;
+        if let Ok(j) = crate::parse_json(&resp) {
+            if let Some(res) = j.get("result").cloned() {
+                if method == "get_balance" && res.get("balance").is_some() {
+                    st.last_balance = Some(res.to_json());
+                    self.note_balance(&mut st, &res);
+                }
+                if method == "get_height" && res.get("height").is_some() {
+                    st.last_height = Some(res.to_json());
+                    self.note_height(&mut st, &res);
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Read-only z0d RPC proxy for the UI (whitelisted read methods only).
+    pub fn node_rpc(&self, req: &J) -> Result<String, String> {
+        let method = req.get("method").and_then(|v| v.s()).unwrap_or("").to_string();
+        if !NODE_READ_METHODS.contains(&method.as_str()) {
+            return Err(format!("method {method} is not available through this proxy"));
+        }
+        let tok = self.node_rpc_token();
+        if tok.is_empty() {
+            return Err("node RPC token not found".into());
+        }
+        let params = req.get("params").cloned().unwrap_or(J::Obj(vec![]));
+        let body = J::Obj(vec![("method".into(), J::Str(method)), ("params".into(), params)]).to_json();
+        Self::http_post("127.0.0.1:9930", &tok, &body, 8000).ok_or_else(|| "node RPC did not answer".to_string())
+    }
+
+    fn node_height(&self) -> Option<u64> {
+        let tok = self.node_rpc_token();
+        if tok.is_empty() {
+            return None;
+        }
+        let resp = Self::http_post("127.0.0.1:9930", &tok, "{\"method\":\"getinfo\",\"params\":{}}", 3000)?;
+        let j = crate::parse_json(&resp).ok()?;
+        j.get("result").and_then(|r| r.get("height")).and_then(|h| h.f()).map(|v| v as u64)
+    }
+
+    // ---------------------------------------------------------------- API: one-shot CLI jobs
+
+    fn new_job(&self, name: &str, sensitive: bool, dry: bool) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(0, Job { id, name: name.to_string(), started: now(), ended: 0, running: true, exit: None, out: String::new(), err: String::new(), sensitive, taken: false, dry, bonds_before: None });
+        id
+    }
+
+    /// Count of bond rows in the cached `run/wallet.bonds.json` output (`#0 ...`, `#1 ...`).
+    fn cached_bonds_count(root: &Path) -> Option<u64> {
+        let raw = fs::read_to_string(root.join("run/wallet.bonds.json")).ok()?;
+        let j = crate::parse_json(&raw).ok()?;
+        let out = j.get("out").and_then(|v| v.s())?;
+        let n = out.lines().filter(|l| l.trim_start().starts_with('#')).count() as u64;
+        Some(n)
+    }
+
+    fn finish_job(&self, id: u64, out: (String, String, Option<i32>)) {
+        let mut cached: Option<(String, String)> = None;
+        let mut stat_rec: Option<(String, u64, u64, u64)> = None;
+        // A successful backup export carries the backup file marker; remember when it happened
+        // (the files themselves are shown once and deleted).
+        let backup_ok = out.2 == Some(0) && out.0.contains("---BACKUP-FILE---");
+        {
+            let mut js = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(j) = js.iter_mut().find(|j| j.id == id) {
+                j.out = out.0;
+                j.err = out.1;
+                j.exit = out.2;
+                j.running = false;
+                j.ended = now();
+                // Device-measured operation time for the ETA display: completed real (non-dry)
+                // signing jobs only. The bond count comes from the official CLI's own final line.
+                if j.exit == Some(0) && !j.dry && !j.sensitive && (j.name == "send" || j.name == "stake") {
+                    let secs = j.ended.saturating_sub(j.started).max(1);
+                    let bonds = if j.name == "stake" { parse_bonds_submitted_text(&j.out).unwrap_or(0) } else { 1 };
+                    if j.name == "send" || bonds > 0 {
+                        stat_rec = Some((j.name.clone(), j.ended, secs, bonds));
+                    }
+                }
+                // Cache the last successful bond list (non-sensitive: amounts, epochs, statuses)
+                // so the UI can keep showing the bonds while spending is locked and the
+                // official CLI cannot run without the passphrase.
+                if j.exit == Some(0) && j.name == "bonds" && !j.out.is_empty() {
+                    let obj = J::Obj(vec![("at".into(), J::Num(now() as f64)), ("out".into(), J::Str(j.out.clone()))]);
+                    cached = Some((self.root.join("run/wallet.bonds.json").to_string_lossy().to_string(), obj.to_json()));
+                }
+            }
+        }
+        if let Some((name, at, secs, bonds)) = stat_rec {
+            record_opstat(&self.root, &name, at, secs, bonds);
+        }
+        if let Some((path, body)) = cached {
+            let tmp = format!("{path}.tmp");
+            if fs::write(&tmp, body).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        if backup_ok {
+            let _ = fs::write(self.root.join("run/wallet.last-backup"), format!("{}\n", now()));
+        }
+    }
+
+    fn node_args(&self) -> Vec<String> {
+        vec!["--node".into(), "http://127.0.0.1:9930".into(), "--token-file".into(), self.root.join("data/rpc-token").to_string_lossy().into()]
+    }
+
+    fn stake_prover_args(&self) -> Vec<String> {
+        let mut a: Vec<String> = Vec::new();
+        if let Some(p) = self.prover_bin("sa2-prover") {
+            a.extend(["--sa2-prover".into(), p.to_string_lossy().into()]);
+        }
+        if let Some(k) = self.sa2_keys_dir() {
+            a.extend(["--sa2-keys".into(), k.to_string_lossy().into()]);
+        }
+        a.extend(["--sa2-suite".into(), "2".into(), "--prover-slot".into(), self.root.join("run/prover.slot").to_string_lossy().to_string()]);
+        a
+    }
+
+    fn daemon_args(&self) -> Vec<String> {
+        let mut d: Vec<String> = vec!["--wallet".into(), self.wallet_path().to_string_lossy().into(), "--passphrase-env".into(), PASS_ENV.into(), "staking-daemon".into()];
+        d.extend(self.node_args());
+        d.extend(self.stake_prover_args());
+        d
+    }
+
+    /// Run one CLI job. `restart_daemon`: the staking daemon was paused for this job and is
+    /// started again after it when the wallet is still unlocked. `stream`: non-sensitive jobs
+    /// write stdout/stderr to `run/job-<id>.out|.err` so `job()` can show live progress.
+    fn spawn_cli_thread(
+        self: &Arc<WalletMon>,
+        id: u64,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+        clean: Vec<PathBuf>,
+        post: Post,
+        resume_gen: Option<u64>,
+        restart_daemon: bool,
+        stream: bool,
+    ) {
+        let mon = Arc::clone(self);
+        std::thread::spawn(move || {
+            let files = if stream {
+                Some((mon.root.join(format!("run/job-{id}.out")), mon.root.join(format!("run/job-{id}.err"))))
+            } else {
+                None
+            };
+            let mut out = run_cli(&mon.root, &args, &envs, post, files.as_ref().map(|(a, b)| (a.as_path(), b.as_path())));
+            for p in &clean {
+                let _ = fs::remove_file(p);
+            }
+            // Finalize BEFORE marking the job finished: restart the hot wallet RPC and (if it was
+            // paused for this signing job) the staking daemon, then clear the busy lock. The UI
+            // polls `job.running == false` and immediately refreshes /api/status + balances +
+            // bonds; with this order it never observes a just-finished job behind a stale busy
+            // flag or a still-down RPC, and the staking daemon is already back before completion
+            // is reported. The busy flag stays set while finalizing so no second operation (or
+            // duplicate submission) can start in the gap.
+            let mut restart: Option<(Vec<u8>, u64)> = None;
+            let mut notes: Vec<String> = Vec::new();
+            if let Some((_, b)) = &files {
+                append_job_note(b, "dashboard: finalizing — restarting the wallet service and automatic attestations…");
+            }
+            if let Some(gen) = resume_gen {
+                let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation == gen && st.pass.is_some() {
+                    if let Err(e) = mon.ensure_rpc(&mut st) {
+                        st.last_error = e.clone();
+                        notes.push(format!("dashboard: wallet service did not restart after the operation: {e}"));
+                        mon.stop_spending(&mut st);
+                    } else if restart_daemon && st.daemon_paused && !mon.daemon_alive(&mut st) {
+                        // Only auto-resume a daemon that this job paused (st.daemon_paused) while
+                        // the wallet is still unlocked in the same generation. A manual stop or a
+                        // locked wallet clears the intent, so the daemon stays stopped.
+                        if let Some(pass) = st.pass.clone() {
+                            restart = Some((pass, gen));
+                        }
+                    }
+                }
+                mon.touch(&mut st);
+            }
+            if let Some((pass, gen)) = restart {
+                if let Some((_, b)) = &files {
+                    append_job_note(b, "dashboard: finalizing — restarting automatic attestations…");
+                }
+                let dargs = mon.daemon_args();
+                let started = mon.start_daemon(&dargs, &pass, gen, false);
+                let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
+                match started {
+                    Ok(_) => {
+                        // Verify the daemon actually stayed up, not just that it printed its
+                        // start-up line.
+                        if mon.daemon_alive(&mut st) {
+                            st.daemon_paused = false;
+                        } else {
+                            let msg = "automatic attestations did not stay running after the wallet operation".to_string();
+                            st.last_error = msg.clone();
+                            st.daemon_paused = false;
+                            notes.push(format!("dashboard: {msg}"));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("automatic attestations did not restart after the wallet operation: {e}");
+                        st.last_error = msg.clone();
+                        st.daemon_paused = false;
+                        notes.push(format!("dashboard: {msg}"));
+                    }
+                }
+                mon.touch(&mut st);
+            } else if resume_gen.is_some() {
+                let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
+                st.daemon_paused = false;
+                mon.touch(&mut st);
+            }
+            if !notes.is_empty() {
+                if !out.1.is_empty() {
+                    out.1.push('\n');
+                }
+                out.1.push_str(&notes.join("\n"));
+            }
+            if resume_gen.is_some() {
+                let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy == Some(id) {
+                    st.busy = None;
+                    st.busy_name.clear();
+                }
+                mon.touch(&mut st);
+            }
+            if let Some((a, b)) = &files {
+                let _ = fs::remove_file(a);
+                let _ = fs::remove_file(b);
+            }
+            mon.finish_job(id, out);
+        });
+    }
+
+    /// Start one official wallet CLI operation as a background job. Returns `{"id":N}`.
+    pub fn cmd(self: &Arc<Self>, req: &J) -> Result<String, String> {
+        let mode = self.mode();
+        if mode == "voting-only" {
+            return Err("wallet mode is voting-only".into());
+        }
+        let cmd = req.get("cmd").and_then(|v| v.s()).unwrap_or("").to_string();
+        let a = req.get("args").cloned().unwrap_or(J::Obj(vec![]));
+        let sarg = |k: &str| a.get(k).and_then(|v| v.s()).map(|s| s.to_string());
+        let barg = |k: &str| a.get(k).and_then(|v| v.b()).unwrap_or(false);
+
+        // ---- operations that create a wallet file (no unlocked session needed) ----
+        if cmd == "create" || cmd == "create-watch" {
+            if mode == "external" && cmd == "create" {
+                return Err("external wallet mode accepts only a view key (create-watch), not a new signing wallet".into());
+            }
+            if mode == "full" && cmd == "create-watch" {
+                return Err("use wallet mode external to import a watch-only view key".into());
+            }
+            if self.wallet_exists() {
+                return Err("a wallet file already exists (remove data/wallet/z0-wallet.json first if you really want a new one)".into());
+            }
+            let pass = sarg("passphrase").unwrap_or_default();
+            if pass.len() < 8 {
+                return Err("passphrase must be at least 8 characters".into());
+            }
+            {
+                let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy.is_some() || st.pass.is_some() {
+                    return Err("lock the wallet before creating a new wallet file".into());
+                }
+                if st.rpc.is_some() {
+                    return Err("wallet service is busy".into());
+                }
+            }
+            let wallet = self.wallet_path();
+            if let Some(d) = wallet.parent() {
+                let _ = fs::create_dir_all(d);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+                }
+            }
+            let envs = vec![(PASS_ENV.to_string(), pass)];
+            let birthday = self.node_height().unwrap_or(0);
+            if cmd == "create" {
+                let args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create".into(), "--network".into(), self.node_network(), "--birthday".into(), birthday.to_string()];
+                let id = self.new_job("create", true, false);
+                self.spawn_cli_thread(id, args, envs, vec![], Post::None, None, false, false);
+                return Ok(format!("{{\"id\":{id}}}"));
+            }
+            let vk = sarg("view_key").unwrap_or_default();
+            if vk.trim().is_empty() {
+                return Err("paste the view key exported from the signing wallet".into());
+            }
+            let tmp = self.root.join(format!("run/viewkey-{}.txt", now()));
+            fs::write(&tmp, vk.trim()).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            let args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create-watch".into(), "--view-key".into(), tmp.to_string_lossy().into(), "--birthday".into(), birthday.to_string()];
+            let id = self.new_job("create-watch", false, false);
+            self.spawn_cli_thread(id, args, envs, vec![tmp], Post::None, None, false, true);
+            return Ok(format!("{{\"id\":{id}}}"));
+        }
+        if cmd == "restore" {
+            if mode == "external" {
+                return Err("external wallet mode accepts only a view key (create-watch)".into());
+            }
+            if self.wallet_exists() {
+                return Err("a wallet file already exists".into());
+            }
+            let pass = sarg("passphrase").unwrap_or_default();
+            if pass.len() < 8 {
+                return Err("passphrase must be at least 8 characters".into());
+            }
+            {
+                let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy.is_some() || st.pass.is_some() {
+                    return Err("lock the wallet before restoring into a new wallet file".into());
+                }
+            }
+            let wallet = self.wallet_path();
+            if let Some(d) = wallet.parent() {
+                let _ = fs::create_dir_all(d);
+            }
+            let mut args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "restore".into()];
+            let mut envs: Vec<(String, String)> = vec![(PASS_ENV.to_string(), pass)];
+            let mut clean: Vec<PathBuf> = vec![];
+            let birthday: u64 = sarg("birthday").unwrap_or_else(|| "0".into()).parse().unwrap_or(0);
+            args.extend(["--network".into(), self.node_network(), "--birthday".into(), birthday.to_string()]);
+            if let Some(phrase) = sarg("phrase") {
+                let words = phrase.split_whitespace().count();
+                if words != 24 {
+                    return Err(format!("the recovery phrase must be 24 words (got {words})"));
+                }
+                args.extend(["--phrase-env".into(), PHRASE_ENV.into()]);
+                envs.push((PHRASE_ENV.to_string(), phrase.trim().to_string()));
+            } else if let (Some(bk), Some(rk)) = (sarg("backup"), sarg("recovery_key")) {
+                let ts = now();
+                let b = self.root.join(format!("run/restore-{ts}.json"));
+                let k = self.root.join(format!("run/restore-{ts}.key"));
+                fs::write(&b, bk).map_err(|e| e.to_string())?;
+                fs::write(&k, rk.trim()).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&k, fs::Permissions::from_mode(0o600));
+                }
+                clean.push(b.clone());
+                clean.push(k.clone());
+                args.extend(["--backup".into(), b.to_string_lossy().into(), "--recovery-key-file".into(), k.to_string_lossy().into()]);
+            } else {
+                return Err("give the 24-word recovery phrase, or the backup file and its recovery key".into());
+            }
+            let id = self.new_job("restore", true, false);
+            self.spawn_cli_thread(id, args, envs, clean, Post::None, None, false, false);
+            return Ok(format!("{{\"id\":{id}}}"));
+        }
+
+        // ---- operations of the unlocked session ----
+        if mode == "external" {
+            return Err("external (watch-only) wallet mode cannot sign or change the wallet; use the signing wallet on your PC".into());
+        }
+        if cmd == "voter-code" {
+            if !self.root.join("data/voter/voter.key").exists() {
+                return Err("no voter key on this device yet".into());
+            }
+            let bin = exe(&self.root, "z0-voter");
+            let addr = self.voter_addr();
+            let out = Command::new(&bin).arg("--dir").arg(self.root.join("data/voter")).args(["code", "--address", &addr]).stdin(Stdio::null()).output().map_err(|e| format!("z0-voter: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("z0-voter code failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(J::Obj(vec![("code".into(), J::Str(code))]).to_json());
+        }
+
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        if st.pass.is_none() {
+            return Err("wallet is locked: unlock it first".into());
+        }
+        if st.busy.is_some() {
+            let what = if st.busy_name.is_empty() { "a wallet operation" } else { st.busy_name.as_str() };
+            return Err(format!("another wallet operation is already running ({what}); wait for it to finish and try again"));
+        }
+        let mut pass_bytes = st.pass.as_ref().cloned().unwrap_or_default();
+        let pass_string = String::from_utf8_lossy(&pass_bytes).to_string();
+        let wallet = self.wallet_path();
+        let mut args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into()];
+        let envs: Vec<(String, String)> = vec![(PASS_ENV.to_string(), pass_string)];
+        let mut clean: Vec<PathBuf> = vec![];
+        let mut post = Post::None;
+        let mut sensitive = false;
+        let node_args: Vec<String> = vec!["--node".into(), "http://127.0.0.1:9930".into(), "--token-file".into(), self.root.join("data/rpc-token").to_string_lossy().into()];
+        // Prover flags, matching each z0-wallet subcommand's option groups exactly (clap rejects
+        // unknown flags):
+        //   StakeProverOpts  --sa2-prover --sa2-keys --sa2-suite --prover-slot  (stake, unstake,
+        //                    withdraw, staking-daemon)
+        //   PayProverOpts    --pa2-prover --pa2-keys --pa2-suite --pa2-kind --pa2-manifest  (stake)
+        //   ProverOpts       the Pay flags plus --prover-slot  (send, consolidate)
+        //   RecoverBonds / Bonds / Rewards / ClaimRewards take only the node options.
+        let pa2_active = if matches!(cmd.as_str(), "send" | "consolidate" | "stake") { self.node_pa2_active() } else { None };
+        let slot = self.root.join("run/prover.slot").to_string_lossy().to_string();
+        let mut stake_prover_args: Vec<String> = Vec::new();
+        if let Some(p) = self.prover_bin("sa2-prover") {
+            stake_prover_args.extend(["--sa2-prover".into(), p.to_string_lossy().into()]);
+        }
+        if let Some(k) = self.sa2_keys_dir() {
+            stake_prover_args.extend(["--sa2-keys".into(), k.to_string_lossy().into()]);
+        }
+        stake_prover_args.extend(["--sa2-suite".into(), "2".into(), "--prover-slot".into(), slot.clone()]);
+        let mut pay_args: Vec<String> = Vec::new();
+        if let Some(p) = self.prover_bin("pa2-prover") {
+            pay_args.extend(["--pa2-prover".into(), p.to_string_lossy().into()]);
+            if let Some(k) = self.pa2_keys_dir() {
+                pay_args.extend(["--pa2-keys".into(), k.to_string_lossy().into()]);
+            }
+            if let Some((suite, kind, manifest)) = &pa2_active {
+                pay_args.extend(["--pa2-suite".into(), suite.to_string(), "--pa2-kind".into(), kind.clone(), "--pa2-manifest".into(), manifest.clone()]);
+            }
+        }
+        let mut pay_prover_args: Vec<String> = pay_args.clone();
+        if self.prover_bin("pa2-prover").is_some() {
+            pay_prover_args.extend(["--prover-slot".into(), slot]);
+        }
+
+        match cmd.as_str() {
+            "backup" => {
+                let dir = self.wallet_export_dir();
+                let _ = fs::create_dir_all(&dir);
+                let b = dir.join("wallet-backup.json");
+                let k = dir.join("wallet-recovery-key.txt");
+                let _ = fs::remove_file(&b);
+                let _ = fs::remove_file(&k);
+                args.extend(["backup".into(), "--backup-out".into(), b.to_string_lossy().into(), "--recovery-key-out".into(), k.to_string_lossy().into()]);
+                post = Post::Backup(b, k);
+                sensitive = true;
+            }
+            "show-phrase" => {
+                args.push("show-phrase".into());
+                sensitive = true;
+            }
+            "stake" => {
+                args.push("stake".into());
+                args.extend(node_args.iter().cloned());
+                args.extend(stake_prover_args.iter().cloned());
+                args.extend(pay_args.iter().cloned());
+                if let Some(d) = sarg("denomination") {
+                    if !valid_amount(&d) {
+                        return Err("bad denomination".into());
+                    }
+                    args.extend(["--denomination".into(), d]);
+                } else if let Some(amt) = sarg("amount") {
+                    if !valid_amount(&amt) {
+                        return Err("bad amount".into());
+                    }
+                    args.extend(["--amount".into(), amt]);
+                } else if !barg("resume") {
+                    return Err("give an amount (Z0) or a denomination, or resume the queue".into());
+                }
+                if let Some(n) = sarg("max_bonds") {
+                    if !n.chars().all(|c| c.is_ascii_digit()) {
+                        return Err("bad max_bonds".into());
+                    }
+                    args.extend(["--max-bonds".into(), n]);
+                }
+                if barg("dry_run") {
+                    args.push("--dry-run".into());
+                }
+            }
+            "unstake" => {
+                args.push("unstake".into());
+                args.extend(node_args.iter().cloned());
+                args.extend(stake_prover_args.iter().cloned());
+                if barg("all") {
+                    args.push("--all".into());
+                } else if let Some(b) = sarg("bond") {
+                    if !b.chars().all(|c| c.is_ascii_digit()) {
+                        return Err("bad bond index".into());
+                    }
+                    args.extend(["--bond".into(), b]);
+                } else if let Some(amt) = sarg("amount") {
+                    if !valid_amount(&amt) {
+                        return Err("bad amount".into());
+                    }
+                    args.extend(["--amount".into(), amt]);
+                } else {
+                    return Err("choose a bond index, all or an amount".into());
+                }
+                if barg("dry_run") {
+                    args.push("--dry-run".into());
+                }
+            }
+            "withdraw" => {
+                args.push("withdraw".into());
+                args.extend(node_args.iter().cloned());
+                args.extend(stake_prover_args.iter().cloned());
+            }
+            "recover-bonds" => {
+                args.push("recover-bonds".into());
+                args.extend(node_args.iter().cloned());
+            }
+            "bonds" | "rewards" | "claim-rewards" => {
+                args.push(cmd.clone());
+                args.extend(node_args.iter().cloned());
+            }
+            "send" => {
+                args.push("send".into());
+                args.extend(node_args.iter().cloned());
+                args.extend(pay_prover_args.iter().cloned());
+                let to = sarg("to").unwrap_or_default();
+                if to.trim().is_empty() {
+                    return Err("recipient address is required".into());
+                }
+                args.extend(["--to".into(), to.trim().to_string()]);
+                if let Some(amt) = sarg("amount") {
+                    if !valid_amount(&amt) {
+                        return Err("bad amount".into());
+                    }
+                    args.extend(["--amount".into(), amt]);
+                }
+                if let Some(fee) = sarg("fee") {
+                    if fee.is_empty() || fee.len() > 16 || !fee.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+                        return Err("bad fee".into());
+                    }
+                    args.extend(["--fee".into(), fee]);
+                }
+                if let Some(mi) = sarg("max_inputs") {
+                    if !mi.chars().all(|c| c.is_ascii_digit()) {
+                        return Err("bad max_inputs".into());
+                    }
+                    args.extend(["--max-inputs".into(), mi]);
+                }
+                if barg("dry_run") {
+                    args.push("--dry-run".into());
+                }
+            }
+            "export-view-key" => {
+                let dir = self.wallet_export_dir();
+                let _ = fs::create_dir_all(&dir);
+                let f = dir.join("view-key.txt");
+                let _ = fs::remove_file(&f);
+                args.extend(["export-view-key".into(), "--out".into(), f.to_string_lossy().into()]);
+                if barg("full") {
+                    args.push("--full".into());
+                }
+                post = Post::ReadFile(f);
+                sensitive = true;
+            }
+            "voter-pair-local" => {
+                if !self.root.join("data/voter/voter.key").exists() {
+                    return Err("no voter key on this device yet".into());
+                }
+                let pf = self.root.join(format!("run/voter-pairing-{}.txt", now()));
+                let _ = fs::remove_file(&pf);
+                let bin = exe(&self.root, "z0-voter");
+                let addr = self.voter_addr();
+                let out = Command::new(&bin).arg("--dir").arg(self.root.join("data/voter")).args(["pairing-file", "--address", &addr]).arg(&pf).stdin(Stdio::null()).output().map_err(|e| format!("z0-voter: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("z0-voter pairing-file failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                }
+                clean.push(pf.clone());
+                args.extend(["voter-pair".into(), format!("@{}", pf.display())]);
+            }
+            "voter-pair" => {
+                let code = sarg("code").unwrap_or_default();
+                if code.trim().is_empty() {
+                    return Err("paste the pairing code".into());
+                }
+                args.extend(["voter-pair".into(), code.trim().to_string()]);
+            }
+            "voter-unpair" => {
+                args.push("voter-unpair".into());
+            }
+            "voter-setup" => {
+                if self.root.join("data/voter/voter.key").exists() {
+                    return Err("this device already has a voter key; a new voter identity would replace your existing one".into());
+                }
+                let dir = self.root.join("data/voter");
+                let _ = fs::create_dir_all(&dir);
+                let f = dir.join("new-voter-setup.txt");
+                args.extend(["voter-setup".into(), "--address".into(), self.voter_addr(), f.to_string_lossy().into()]);
+                post = Post::ReadFile(f);
+                sensitive = true;
+            }
+            "voter-request" => {
+                args.push("voter-request".into());
+                args.extend(node_args.iter().cloned());
+                let f = self.root.join(format!("run/voter-request-{}.txt", now()));
+                let _ = fs::remove_file(&f);
+                args.push(f.to_string_lossy().into());
+                clean.push(f.clone());
+                post = Post::ReadFile(f);
+                sensitive = true;
+            }
+            "voter-import" => {
+                let ans = sarg("answer").unwrap_or_default();
+                if ans.trim().is_empty() {
+                    return Err("paste the voter's answer".into());
+                }
+                let f = self.root.join(format!("run/voter-answer-{}.txt", now()));
+                fs::write(&f, ans.trim()).map_err(|e| e.to_string())?;
+                clean.push(f.clone());
+                args.extend(["voter-import".into(), f.to_string_lossy().into()]);
+            }
+            "staking-daemon" => {
+                // long-lived daemon (not a job); it signs attestations unattended, so the caller
+                // must pass explicit consent in the request args
+                if !barg("consent") {
+                    return Err(CONSENT_MSG.into());
+                }
+                Self::require_fresh(&st)?;
+                let gen = st.generation;
+                let was_rpc = st.rpc.is_some();
+                // Capture a fresh balance while the hot wallet is still open: once the daemon
+                // runs, spending is locked and the UI shows this cached snapshot.
+                if was_rpc {
+                    let tok = self.rpc_token();
+                    if let Some(resp) = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"get_balance\",\"params\":{}}", 8000) {
+                        if let Ok(j) = crate::parse_json(&resp) {
+                            if j.get("result").and_then(|r| r.get("balance")).is_some() {
+                                st.last_balance = Some(j.get("result").cloned().unwrap_or(J::Null).to_json());
+                            }
+                        }
+                    }
+                    self.stop_rpc(&mut st);
+                }
+                let mut dargs: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "--passphrase-env".into(), PASS_ENV.into(), "staking-daemon".into()];
+                dargs.extend(node_args.iter().cloned());
+                dargs.extend(stake_prover_args.iter().cloned());
+                let pb = pass_bytes.clone();
+                drop(st);
+                let r = self.start_daemon(&dargs, &pb, gen, was_rpc);
+                wipe_bytes(&mut pass_bytes);
+                if r.is_ok() {
+                    // Official restricted signing: the staking daemon holds only the staking
+                    // keystore key K_s ("hot keys: attest, not spend"). Lock the spending
+                    // session and wipe the passphrase here, so the unlocked wallet-rpc and the
+                    // passphrase do not stay in memory while automatic attestations run.
+                    let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                    self.stop_spending(&mut st);
+                }
+                return r;
+            }
+            // only `sync`, `receive` and `consolidate` take --node/--token-file; the others are
+            // offline wallet-file operations (clap rejects node options on them)
+            "sync" | "receive" => {
+                args.push(cmd.clone());
+                args.extend(node_args.iter().cloned());
+            }
+            "consolidate" => {
+                args.push("consolidate".into());
+                args.extend(node_args.iter().cloned());
+                args.extend(pay_prover_args.iter().cloned());
+            }
+            "new-address" | "addresses" | "transfers" | "pending" | "balance" | "notes" => {
+                args.push(cmd.clone());
+                if cmd == "new-address" {
+                    if let Some(l) = sarg("label") {
+                        args.extend(["--label".into(), l]);
+                    }
+                }
+            }
+            other => return Err(format!("unknown wallet command {other}")),
+        }
+
+        // Fresh authentication for the actions that move value, expose key material or change the
+        // voter pairing (dry-run previews and read-only commands need none).
+        let dry = barg("dry_run");
+        let needs_fresh = match cmd.as_str() {
+            "send" | "stake" | "unstake" => !dry,
+            "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair"
+            | "voter-setup" | "voter-request" | "voter-import" | "staking-daemon" => true,
+            _ => false,
+        };
+        if needs_fresh {
+            Self::require_fresh(&st)?;
+        }
+        // Signing jobs pause a running staking daemon for their duration (and restart it when
+        // done) so the CLI and the daemon never write wallet/staking/voter files at the same
+        // time. Dry-run previews only read/validate and do not disturb automatic attestations.
+        let pause_daemon = pauses_daemon(&cmd) && !dry;
+        let mut daemon_paused = false;
+        if pause_daemon && self.daemon_alive(&mut st) {
+            self.stop_daemon(&mut st);
+            st.daemon_paused = true;
+            daemon_paused = true;
+        }
+        let gen = st.generation;
+        if st.rpc.is_some() {
+            self.stop_rpc(&mut st);
+        }
+        let id = self.new_job(&cmd, sensitive, dry);
+        if cmd == "stake" {
+            let before = Self::cached_bonds_count(&self.root);
+            let mut js = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(j) = js.iter_mut().find(|j| j.id == id) {
+                j.bonds_before = before;
+            }
+        }
+        st.busy = Some(id);
+        st.busy_name = cmd.clone();
+        self.touch(&mut st);
+        drop(st);
+        self.spawn_cli_thread(id, args, envs, clean, post, Some(gen), daemon_paused, !sensitive);
+        Ok(format!("{{\"id\":{id}}}"))
+    }
+
+    /// Spawn the official `z0-wallet staking-daemon` and wait (outside the state lock) until it
+    /// has opened the wallet and its anti-double-sign journal. The daemon then keeps only the
+    /// staking keystore key K_s in memory; its caller locks the spending session afterwards.
+    fn start_daemon(&self, args: &[String], pass: &[u8], gen: u64, _was_rpc: bool) -> Result<String, String> {
+        let (mut child, log, log_start) = {
+            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            if self.daemon_alive(&mut st) {
+                // Already running — including a daemon adopted after a dashboard restart.
+                return Ok("{\"ok\":true,\"daemon_running\":true}".into());
+            }
+            if st.daemon_starting {
+                return Err("the staking daemon is already starting".into());
+            }
+            if st.generation != gen {
+                return Err("wallet was locked while starting the daemon".into());
+            }
+            let bin = exe(&self.root, "z0-wallet");
+            let _ = fs::create_dir_all(self.root.join("logs"));
+            let log = self.root.join("logs/wallet-daemon.log");
+            let log_start = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+            let logf = fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("log: {e}"))?;
+            let logf2 = logf.try_clone().ok();
+            let mut cmd = Command::new(&bin);
+            cmd.args(args);
+            cmd.env_remove(PASS_ENV);
+            if let Some(p) = self.prover_bin("pa2-prover") { cmd.env("Z0_PA2_PROVER", p); }
+            if let Some(p) = self.prover_bin("sa2-prover") { cmd.env("Z0_SA2_PROVER", p); }
+            env_bytes(&mut cmd, PASS_ENV, pass);
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::from(logf));
+            if let Some(f) = logf2 {
+                cmd.stderr(Stdio::from(f));
+            } else {
+                cmd.stderr(Stdio::null());
+            }
+            let child = cmd.spawn().map_err(|e| format!("cannot start staking daemon: {e}"))?;
+            st.daemon_starting = true;
+            st.last_error.clear();
+            (child, log, log_start)
+        };
+        // Wait for the start-up line the official CLI prints after opening the journal (ready to
+        // attest). Poll outside the lock so status requests stay responsive.
+        let ready = ["journal opened", "new anti-double-sign journal", "restore barrier"];
+        let t0 = Instant::now();
+        let mut failure: Option<String> = None;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = tail_from(&log, log_start, 700);
+                failure = Some(if tail.is_empty() {
+                    format!("staking daemon exited ({status})")
+                } else {
+                    format!("staking daemon exited ({status}): {tail}")
+                });
+                break;
+            }
+            let new_log = tail_from(&log, log_start, 6000);
+            if new_log.lines().any(|l| ready.iter().any(|m| l.contains(m))) {
+                break;
+            }
+            if t0.elapsed() > Duration::from_secs(75) {
+                terminate(&mut child);
+                failure = Some("staking daemon did not become ready within 75 s (see the daemon log)".into());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.daemon_starting = false;
+        if let Some(e) = failure {
+            st.last_error = e.clone();
+            return Err(e);
+        }
+        if st.generation != gen {
+            // Locked or mode-switched while starting: do not keep an unattended signer.
+            terminate(&mut child);
+            return Err("wallet was locked while starting the daemon".into());
+        }
+        st.daemon_pid = Some(child.id());
+        st.daemon = Some(child);
+        st.daemon_started = now();
+        self.touch(&mut st);
+        Ok("{\"ok\":true,\"daemon_running\":true}".into())
+    }
+
+    pub fn daemon_action(self: &Arc<Self>, req: &J) -> Result<String, String> {
+        let action = req.get("action").and_then(|v| v.s()).unwrap_or("");
+        match action {
+            "stop" => {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                self.stop_daemon(&mut st);
+                self.touch(&mut st);
+                Ok("{\"ok\":true,\"daemon_running\":false}".into())
+            }
+            "start" => {
+                if self.mode() != "full" {
+                    return Err("automatic attestations need wallet mode full".into());
+                }
+                if req.get("consent").and_then(|v| v.b()) != Some(true) {
+                    return Err(CONSENT_MSG.into());
+                }
+                {
+                    let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                    // Already running (started here or adopted after a dashboard restart):
+                    // nothing to start, and the fresh-auth window is not consumed.
+                    if self.daemon_alive(&mut st) {
+                        return Ok("{\"ok\":true,\"daemon_running\":true}".into());
+                    }
+                    if st.pass.is_none() {
+                        return Err("wallet is locked: unlock it first".into());
+                    }
+                    if st.busy.is_some() {
+                        return Err("a wallet operation is running; try again shortly".into());
+                    }
+                }
+                let r = self.cmd(&J::Obj(vec![
+                    ("cmd".into(), J::Str("staking-daemon".into())),
+                    ("args".into(), J::Obj(vec![("consent".into(), J::Bool(true))])),
+                ]));
+                match r {
+                    Ok(_) => Ok("{\"ok\":true,\"daemon_running\":true,\"spending_locked\":true}".into()),
+                    Err(e) => Err(e),
+                }
+            }
+            other => Err(format!("unknown daemon action {other}")),
+        }
+    }
+
+    pub fn job(&self, id: u64) -> Result<String, String> {
+        let mut js = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(j) = js.iter_mut().find(|j| j.id == id) else { return Err("no such job".into()) };
+        let mut out = j.out.clone();
+        let mut err = j.err.clone();
+        if j.sensitive && !j.running {
+            if j.taken {
+                out.clear();
+                err.clear();
+            } else {
+                j.out.clear();
+                j.err.clear();
+                j.taken = true;
+            }
+        }
+        // Live progress for non-sensitive jobs: stdout/stderr tails written by the CLI process.
+        let progress = if j.running && !j.sensitive { job_progress_text(&self.root, id) } else { String::new() };
+        let live = if j.sensitive {
+            JobLive { stage: if j.running { "starting" } else if j.exit == Some(0) { "complete" } else { "failed" }, ..Default::default() }
+        } else {
+            job_live_for(j, &progress)
+        };
+        let num_opt = |v: Option<u64>| v.map(|x| J::Num(x as f64)).unwrap_or(J::Null);
+        let obj = J::Obj(vec![
+            ("id".into(), J::Num(j.id as f64)),
+            ("name".into(), J::Str(j.name.clone())),
+            ("running".into(), J::Bool(j.running)),
+            ("exit".into(), j.exit.map(|c| J::Num(c as f64)).unwrap_or(J::Null)),
+            ("started".into(), J::Num(j.started as f64)),
+            ("ended".into(), J::Num(j.ended as f64)),
+            ("sensitive".into(), J::Bool(j.sensitive)),
+            ("dry".into(), J::Bool(j.dry)),
+            ("out".into(), J::Str(out)),
+            ("err".into(), J::Str(err)),
+            ("progress".into(), J::Str(progress)),
+            ("stage".into(), J::Str(live.stage.into())),
+            ("percent".into(), live.percent.map(J::Num).unwrap_or(J::Null)),
+            ("bonds_total".into(), num_opt(live.bonds_total)),
+            ("bond_current".into(), num_opt(live.bond_current)),
+            ("bonds_submitted".into(), num_opt(live.bonds_submitted)),
+            ("bonds_before".into(), num_opt(j.bonds_before)),
+        ]);
+        Ok(obj.to_json())
+    }
+
+    pub fn jobs_list(&self) -> String {
+        let js = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let arr: Vec<J> = js
+            .iter()
+            .map(|j| {
+                let progress = if j.running && !j.sensitive { job_progress_text(&self.root, j.id) } else { String::new() };
+                let live = if j.sensitive {
+                    JobLive { stage: if j.running { "starting" } else if j.exit == Some(0) { "complete" } else { "failed" }, ..Default::default() }
+                } else {
+                    job_live_for(j, &progress)
+                };
+                let num_opt = |v: Option<u64>| v.map(|x| J::Num(x as f64)).unwrap_or(J::Null);
+                J::Obj(vec![
+                    ("id".into(), J::Num(j.id as f64)),
+                    ("name".into(), J::Str(j.name.clone())),
+                    ("running".into(), J::Bool(j.running)),
+                    ("exit".into(), j.exit.map(|c| J::Num(c as f64)).unwrap_or(J::Null)),
+                    ("started".into(), J::Num(j.started as f64)),
+                    ("ended".into(), J::Num(j.ended as f64)),
+                    ("sensitive".into(), J::Bool(j.sensitive)),
+                    ("dry".into(), J::Bool(j.dry)),
+                    ("stage".into(), J::Str(live.stage.into())),
+                    ("percent".into(), live.percent.map(J::Num).unwrap_or(J::Null)),
+                    ("bonds_total".into(), num_opt(live.bonds_total)),
+                    ("bond_current".into(), num_opt(live.bond_current)),
+                    ("bonds_submitted".into(), num_opt(live.bonds_submitted)),
+                    ("bonds_before".into(), num_opt(j.bonds_before)),
+                ])
+            })
+            .collect();
+        J::Obj(vec![("jobs".into(), J::Arr(arr))]).to_json()
+    }
+
+    pub fn set_mode(&self, mode: &str) -> Result<String, String> {
+        let m = match mode {
+            "full" => "full",
+            "external" => "external",
+            "voting-only" => "voting-only",
+            _ => return Err("mode must be full, external or voting-only".into()),
+        };
+        {
+            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            if st.busy.is_some() {
+                return Err("a wallet operation is running; wait for it to finish".into());
+            }
+            self.do_lock(&mut st);
+        }
+        let tmp = self.root.join("run/wallet.mode.tmp");
+        fs::write(&tmp, format!("{m}\n")).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, self.root.join("run/wallet.mode")).map_err(|e| e.to_string())?;
+        Ok(format!("{{\"ok\":true,\"mode\":{}}}", crate::jstr(m)))
+    }
+
+    /// Wallet block for `/api/status` (mode, lock state, cached balance, sync state, prover
+    /// readiness; light).
+    pub fn summary_json(&self, node_height: Option<u64>, node_pa2: Option<(u16, String, String)>, node_sa2: Option<(u16, String, String)>) -> String {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        // Refresh the sync state straight from the hot wallet when it is serving: get_height is
+        // answered from memory (wallet-rpc syncs in the background) and carries sync_error, so
+        // a failing background sync is visible even if the UI never asks for get_height.
+        if st.pass.is_some() && self.rpc_alive(&mut st) {
+            let tok = self.rpc_token();
+            if let Some(resp) = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"get_height\",\"params\":{}}", 1500) {
+                if let Ok(j) = crate::parse_json(&resp) {
+                    if let Some(res) = j.get("result").cloned() {
+                        if res.get("height").is_some() {
+                            st.last_height = Some(res.to_json());
+                            self.note_height(&mut st, &res);
+                        }
+                    }
+                }
+            }
+        }
+        let nowu = now();
+        let unlocked = st.pass.is_some();
+        let rpc_running = self.rpc_alive(&mut st);
+        let daemon_running = self.daemon_alive(&mut st);
+        let daemon_starting = st.daemon_starting;
+        let fresh_left = st.fresh_until.saturating_sub(nowu);
+        let last_backup_at = fs::read_to_string(self.root.join("run/wallet.last-backup")).ok().and_then(|s| s.trim().parse::<u64>().ok()).map(|t| J::Num(t as f64)).unwrap_or(J::Null);
+        let mode = self.mode();
+        let parsed = st.last_balance.as_deref().and_then(|s| crate::parse_json(s).ok());
+        let watch_only = parsed.as_ref().and_then(|j| j.get("watch_only")).cloned();
+        let balance = parsed.as_ref().map(|j| {
+            J::Obj(vec![
+                ("balance".into(), j.get("balance").cloned().unwrap_or(J::Null)),
+                ("unlocked".into(), j.get("unlocked").cloned().unwrap_or(J::Null)),
+                ("immature".into(), j.get("immature").cloned().unwrap_or(J::Null)),
+                ("confirming".into(), j.get("confirming").cloned().unwrap_or(J::Null)),
+                ("pending_out".into(), j.get("pending_out").cloned().unwrap_or(J::Null)),
+                ("payable_now".into(), j.get("payable_now").cloned().unwrap_or(J::Null)),
+                ("by_role".into(), j.get("by_role").cloned().unwrap_or(J::Null)),
+                ("height".into(), j.get("height").cloned().unwrap_or(J::Null)),
+                ("finalized_height".into(), j.get("finalized_height").cloned().unwrap_or(J::Null)),
+                ("watch_only".into(), j.get("watch_only").cloned().unwrap_or(J::Null)),
+            ])
+        });
+        let pa2_bin_ok = self.prover_bin("pa2-prover").is_some();
+        let pa2_keys = self.pa2_keys_dir();
+        let sa2_bin_ok = self.prover_bin("sa2-prover").is_some();
+        let sa2_keys = self.sa2_keys_dir();
+        let pa2_ready = pa2_bin_ok && pa2_keys.is_some();
+        let sa2_ready = sa2_bin_ok && sa2_keys.is_some();
+        let dir_name = |p: &Option<PathBuf>| p.as_ref().and_then(|p| p.file_name()).map(|s| J::Str(s.to_string_lossy().to_string())).unwrap_or(J::Null);
+        let suite_json = |s: &Option<(u16, String, String)>| match s {
+            Some((suite, kind, _)) => J::Obj(vec![("suite".into(), J::Num(*suite as f64)), ("kind".into(), J::Str(kind.clone()))]),
+            None => J::Null,
+        };
+        let detail = |name: &str, bin_ok: bool, keys_ok: bool, active: &Option<(u16, String, String)>| -> J {
+            let s = if !bin_ok {
+                format!("{name} binary missing")
+            } else if !keys_ok {
+                format!("{name} key directory or manifest missing")
+            } else if let Some((suite, kind, _)) = active {
+                format!("{name} ready (node active suite {suite} {kind})")
+            } else {
+                format!("{name} binaries ready; node reports no active suite")
+            };
+            J::Str(s)
+        };
+        let num_opt = |v: Option<u64>| v.map(|x| J::Num(x as f64)).unwrap_or(J::Null);
+        let (busy_stage, busy_percent, busy_bonds_total, busy_bond_current, busy_bonds_submitted, busy_since, busy_progress) = {
+            let mut vals = (J::Null, J::Null, J::Null, J::Null, J::Null, J::Null, J::Null);
+            if let Some(id) = st.busy {
+                let js = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(j) = js.iter().find(|j| j.id == id) {
+                    let prog = if j.running && !j.sensitive { job_progress_text(&self.root, id) } else { String::new() };
+                    let live = if j.sensitive {
+                        JobLive { stage: if j.running { "starting" } else if j.exit == Some(0) { "complete" } else { "failed" }, ..Default::default() }
+                    } else {
+                        job_live_for(j, &prog)
+                    };
+                    vals = (
+                        J::Str(live.stage.into()),
+                        live.percent.map(J::Num).unwrap_or(J::Null),
+                        num_opt(live.bonds_total),
+                        num_opt(live.bond_current),
+                        num_opt(live.bonds_submitted),
+                        J::Num(j.started as f64),
+                        J::Str(tail_chars(&job_text(j, &prog), 1200)),
+                    );
+                }
+            }
+            vals
+        };
+        let opstats = opstats_summary(&self.root);
+        let obj = J::Obj(vec![
+            ("mode".into(), J::Str(mode)),
+            ("wallet_exists".into(), J::Bool(self.wallet_exists())),
+            ("has_voter_pairing".into(), J::Bool(self.root.join("data/wallet/z0-wallet.voter").exists() || self.root.join("data/wallet/z0-wallet.json.voter").exists())),
+            ("unlocked".into(), J::Bool(unlocked)),
+            ("rpc_running".into(), J::Bool(rpc_running)),
+            ("daemon_running".into(), J::Bool(daemon_running)),
+            ("daemon_starting".into(), J::Bool(daemon_starting)),
+            ("daemon_paused".into(), J::Bool(st.daemon_paused)),
+            ("daemon_uptime_secs".into(), if daemon_running { J::Num(nowu.saturating_sub(st.daemon_started) as f64) } else { J::Null }),
+            ("staking_locked".into(), J::Bool(daemon_running && !unlocked)),
+            ("fresh_secs_left".into(), J::Num(fresh_left as f64)),
+            ("last_backup_at".into(), last_backup_at),
+            ("busy_job".into(), st.busy.map(|b| J::Num(b as f64)).unwrap_or(J::Null)),
+            ("busy_name".into(), if st.busy_name.is_empty() { J::Null } else { J::Str(st.busy_name.clone()) }),
+            ("busy_stage".into(), busy_stage),
+            ("busy_percent".into(), busy_percent),
+            ("busy_bonds_total".into(), busy_bonds_total),
+            ("busy_bond_current".into(), busy_bond_current),
+            ("busy_bonds_submitted".into(), busy_bonds_submitted),
+            ("busy_since".into(), busy_since),
+            ("busy_progress".into(), busy_progress),
+            ("op_stats".into(), opstats),
+            ("lock_minutes".into(), J::Num(self.lock_minutes() as f64)),
+            ("idle_secs".into(), if unlocked { J::Num(nowu.saturating_sub(st.last_activity) as f64) } else { J::Null }),
+            ("watch_only".into(), watch_only.unwrap_or(J::Null)),
+            ("balance".into(), balance.unwrap_or(J::Null)),
+            ("sync".into(), sync_summary(&st, unlocked, rpc_running, node_height, nowu)),
+            ("last_error".into(), if st.last_error.is_empty() { J::Null } else { J::Str(st.last_error.clone()) }),
+            ("prover_pa2".into(), J::Bool(pa2_ready)),
+            ("prover_sa2".into(), J::Bool(sa2_ready)),
+            ("prover_key_dir".into(), self.pa2_keys_dir().map(|p| J::Str(p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())).unwrap_or(J::Null)),
+            ("prover_pa2_ready".into(), J::Bool(pa2_ready)),
+            ("prover_sa2_ready".into(), J::Bool(sa2_ready)),
+            ("prover_pa2_bin".into(), J::Bool(pa2_bin_ok)),
+            ("prover_pa2_keys".into(), J::Bool(pa2_keys.is_some())),
+            ("prover_sa2_bin".into(), J::Bool(sa2_bin_ok)),
+            ("prover_sa2_keys".into(), J::Bool(sa2_keys.is_some())),
+            ("prover_pa2_keys_dir".into(), dir_name(&pa2_keys)),
+            ("prover_sa2_keys_dir".into(), dir_name(&sa2_keys)),
+            ("node_pa2_active".into(), suite_json(&node_pa2)),
+            ("node_sa2_active".into(), suite_json(&node_sa2)),
+            ("prover_pa2_detail".into(), detail("payment prover", pa2_bin_ok, pa2_keys.is_some(), &node_pa2)),
+            ("prover_sa2_detail".into(), detail("staking prover", sa2_bin_ok, sa2_keys.is_some(), &node_sa2)),
+        ]);
+        obj.to_json()
+    }
+
+    /// Last successful `z0-wallet bonds` output (cached by `finish_job`): `{"at": unix, "out":
+    /// text}` or `null`. Non-sensitive (amounts, epochs, statuses) and kept so the bond cards
+    /// still render while spending is locked and the CLI cannot run.
+    pub fn bonds_cache(&self) -> String {
+        match fs::read_to_string(self.root.join("run/wallet.bonds.json")) {
+            Ok(s) if crate::parse_json(&s).is_ok() => s,
+            _ => "null".into(),
+        }
+    }
+
+    pub fn daemon_log_tail(&self, max: usize) -> String {
+        tail_text(&self.root.join("logs/wallet-daemon.log"), max)
+    }
+
+    pub fn rpc_log_tail(&self, max: usize) -> String {
+        tail_text(&self.root.join("logs/wallet-rpc.log"), max)
+    }
+}
+
+/// The `sync` object of `/api/status`'s wallet block: wallet-rpc's last `get_height` answer
+/// (scan height, last successful sync, `sync_error`), the last successful sync ever observed
+/// (persisted across restarts), and whether the displayed balance is stale or a cached snapshot.
+fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<u64>, nowu: u64) -> J {
+    let observed_height = st.balance_height.or(st.sync_height);
+    let lag_blocks = node_height.zip(observed_height).map(|(n, h)| n.saturating_sub(h));
+    let mut stale = false;
+    let mut reason: Option<String> = None;
+    if st.sync_error.as_ref().is_some_and(|e| !e.is_empty()) {
+        stale = true;
+        reason = Some("wallet sync failed".into());
+    } else if unlocked && rpc_running {
+        match st.synced_unix {
+            Some(0) | None if st.rpc_started > 0 && nowu.saturating_sub(st.rpc_started) > SYNC_GRACE_SECS => {
+                stale = true;
+                reason = Some("no successful sync since the wallet session started".into());
+            }
+            Some(s) if s > 0 && nowu.saturating_sub(s) > STALE_SYNC_SECS => {
+                stale = true;
+                reason = Some(format!("last successful sync was {}s ago", nowu.saturating_sub(s)));
+            }
+            _ => {}
+        }
+        if !stale {
+            if let Some(l) = lag_blocks {
+                if l > STALE_LAG_BLOCKS {
+                    stale = true;
+                    reason = Some(format!("balance is {} blocks behind the node", l));
+                }
+            }
+        }
+    }
+    let last_ok = st.last_sync_ok.or(st.synced_unix.filter(|s| *s > 0));
+    J::Obj(vec![
+        ("height".into(), st.sync_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("finalized_height".into(), st.sync_finalized.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("synced_unix".into(), st.synced_unix.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("last_ok_unix".into(), last_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("sync_error".into(), st.sync_error.clone().map(J::Str).unwrap_or(J::Null)),
+        ("error_unix".into(), st.last_sync_error_at.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("checked_at".into(), if st.sync_checked_at > 0 { J::Num(st.sync_checked_at as f64) } else { J::Null }),
+        ("balance_height".into(), st.balance_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("balance_at".into(), if st.balance_at > 0 { J::Num(st.balance_at as f64) } else { J::Null }),
+        ("node_height".into(), node_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("lag_blocks".into(), lag_blocks.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("balance_stale".into(), J::Bool(stale)),
+        ("stale_reason".into(), reason.map(J::Str).unwrap_or(J::Null)),
+        ("balance_cached".into(), J::Bool(!unlocked)),
+    ])
+}
+
+/// The newest suite whose `active_next` is true, of a payment/stake-air family (`pa2`/`sa2`):
+/// `(suite id, kind, manifest sha3-512)`. Shared by the CLI job builder and the status prover
+/// readiness display.
+pub fn parse_active_suite(result: &J, family: &str) -> Option<(u16, String, String)> {
+    let arr = match result.get("suites")? {
+        J::Arr(a) => a,
+        _ => return None,
+    };
+    let mut best: Option<(u16, String, String)> = None;
+    for s in arr {
+        if !matches!(s.get("active_next"), Some(J::Bool(true))) {
+            continue;
+        }
+        let Some(kind) = s.get("kind").and_then(|v| v.s()) else { continue };
+        let kind = kind.to_string();
+        if !kind.starts_with(family) || kind.len() > 32 || !kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            continue;
+        }
+        let Some(suite) = s.get("suite").and_then(|v| v.f()).filter(|v| (1.0..=65535.0).contains(v)) else { continue };
+        let Some(manifest) = s.get("manifest_sha3_512").and_then(|v| v.s()) else { continue };
+        let manifest = manifest.trim().to_ascii_lowercase();
+        if manifest.len() != 128 || !manifest.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if best.as_ref().map(|(b, _, _)| suite as u16 > *b).unwrap_or(true) {
+            best = Some((suite as u16, kind, manifest));
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------------------------------------
+// QR codes (official algorithm: addresses upper-cased in alphanumeric mode, ECC L, up to v40)
+// ------------------------------------------------------------------------------------------------
+
+pub fn qr_svg(text: &str, byte_mode: bool) -> Result<String, String> {
+    use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
+    let segs: Vec<QrSegment> = if byte_mode {
+        vec![QrSegment::make_bytes(text.as_bytes())]
+    } else {
+        let upper = text.to_ascii_uppercase();
+        if !QrSegment::is_alphanumeric(&upper) {
+            return Err("text has characters outside the QR alphanumeric set".into());
+        }
+        vec![QrSegment::make_alphanumeric(&upper)]
+    };
+    let qr = QrCode::encode_segments_advanced(&segs, QrCodeEcc::Low, Version::MIN, Version::MAX, None, true).map_err(|_| "text does not fit a QR code".to_string())?;
+    let n = qr.size() as usize;
+    let q = 4usize;
+    let dim = n + 2 * q;
+    let mut svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {dim} {dim}\" shape-rendering=\"crispEdges\" width=\"260\" height=\"260\"><rect width=\"{dim}\" height=\"{dim}\" fill=\"#ffffff\"/><path fill=\"#000000\" d=\"");
+    for y in 0..n {
+        let mut x = 0;
+        while x < n {
+            if qr.get_module(x as i32, y as i32) {
+                let x0 = x;
+                while x < n && qr.get_module(x as i32, y as i32) {
+                    x += 1;
+                }
+                svg.push_str(&format!("M{},{}h{}v1h-{}z", x0 + q, y + q, x - x0, x - x0));
+            } else {
+                x += 1;
+            }
+        }
+    }
+    svg.push_str("\"/></svg>");
+    Ok(svg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amount_validation() {
+        assert!(valid_amount("100"));
+        assert!(valid_amount("12.5"));
+        assert!(!valid_amount(""));
+        assert!(!valid_amount("1e3"));
+        assert!(!valid_amount("-5"));
+        assert!(!valid_amount("1; rm -rf"));
+    }
+
+    #[test]
+    fn qr_address_style_and_byte_mode() {
+        let s = qr_svg("z0dev1qyqszqgpqyqszqgpqyqszqgp", false).unwrap();
+        assert!(s.starts_with("<svg") && s.contains("<path"));
+        assert!(qr_svg("z0:z0dev1abc?amount=1.5", true).is_ok());
+        assert!(qr_svg("lower-case-not-alnum!", false).is_err());
+        assert!(qr_svg(&"q".repeat(4400), false).is_err());
+    }
+
+    #[test]
+    fn mode_defaults_to_voting_only_and_validates() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        assert_eq!(w.mode(), "voting-only");
+        assert!(w.set_mode("full").is_ok());
+        assert_eq!(w.mode(), "full");
+        assert!(w.set_mode("bogus").is_err());
+        assert!(w.set_mode("external").is_ok());
+        assert_eq!(w.mode(), "external");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voting_only_refuses_wallet_operations() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-test2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        assert!(w.unlock("password123").is_err());
+        let r = crate::parse_json("{\"method\":\"get_balance\",\"params\":{}}").unwrap();
+        assert!(w.rpc(&r).is_err());
+        assert!(w.cmd(&crate::parse_json("{\"cmd\":\"bonds\",\"args\":{}}").unwrap()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_state_reports_errors_last_success_and_stale_balances() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let err = crate::parse_json(r#"{"height":49652,"finalized_height":0,"synced_unix":0,"sync_error":"bad data: this wallet's address has the d2 owner binding"}"#).unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            w.note_height(&mut st, &err);
+        }
+        let j = crate::parse_json(&w.summary_json(Some(49662), None, None)).unwrap();
+        let sy = j.get("sync").unwrap();
+        assert!(sy.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")));
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("wallet sync failed"));
+        assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49652.0));
+        assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(10.0));
+        assert!(sy.get("last_ok_unix").unwrap().f().is_none(), "no success yet");
+        assert_eq!(sy.get("synced_unix").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(true));
+
+        // A successful get_height clears the error and records the last successful sync.
+        let t = now() - 1;
+        let ok = crate::parse_json(&format!(r#"{{"height":49669,"finalized_height":0,"synced_unix":{t},"sync_error":null}}"#)).unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            w.note_height(&mut st, &ok);
+        }
+        let j = crate::parse_json(&w.summary_json(Some(49670), None, None)).unwrap();
+        let sy = j.get("sync").unwrap();
+        assert!(sy.get("sync_error").and_then(|v| v.s()).is_none());
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert_eq!(sy.get("last_ok_unix").and_then(|v| v.f()), Some(t as f64));
+        assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49669.0));
+        assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(1.0));
+
+        // Last successful sync survives a dashboard restart (run/wallet.sync.json).
+        assert!(dir.join("run/wallet.sync.json").exists());
+        drop(w);
+        let w2 = Arc::new(WalletMon::new(&dir));
+        let j = crate::parse_json(&w2.summary_json(None, None, None)).unwrap();
+        let sy = j.get("sync").unwrap();
+        assert_eq!(sy.get("last_ok_unix").and_then(|v| v.f()), Some(t as f64));
+        assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49669.0));
+
+        // Stale rules for a serving wallet: blocks behind, old sync time, no sync since start.
+        let nowu = now();
+        let mut st = w2.st.lock().unwrap();
+        st.sync_error = None;
+        st.rpc_started = nowu - 300;
+        st.last_sync_ok = Some(t);
+        st.sync_height = Some(49669);
+        st.synced_unix = Some(nowu - 5);
+        st.balance_height = Some(49669);
+        st.balance_at = nowu - 5;
+        let sy = sync_summary(&st, true, true, Some(49690), nowu);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("balance is 21 blocks behind the node"));
+        assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(21.0));
+        assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(false));
+        let sy = sync_summary(&st, true, true, Some(49670), nowu);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
+
+        st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
+
+        st.synced_unix = Some(0);
+        st.rpc_started = nowu - SYNC_GRACE_SECS - 5;
+        let sy = sync_summary(&st, true, true, Some(49670), nowu);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("no successful sync since the wallet session started"));
+
+        // Locked: the snapshot is labelled cached, not stale, unless a sync error is known.
+        let sy = sync_summary(&st, false, false, Some(49999), nowu);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(true));
+        st.sync_error = Some("bad data: d2 owner binding".into());
+        let sy = sync_summary(&st, false, false, Some(49999), nowu);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("wallet sync failed"));
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_mode_refuses_signing_rpc_methods_and_cli() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-test3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("external").unwrap();
+        let r = crate::parse_json("{\"method\":\"transfer\",\"params\":{}}").unwrap();
+        assert!(w.rpc(&r).unwrap_err().contains("disabled in external"));
+        let c = crate::parse_json("{\"cmd\":\"bonds\",\"args\":{}}").unwrap();
+        assert!(w.cmd(&c).unwrap_err().contains("watch-only"));
+        let c = crate::parse_json("{\"cmd\":\"show-phrase\",\"args\":{}}").unwrap();
+        assert!(w.cmd(&c).unwrap_err().contains("watch-only"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_suite_picks_the_newest_matching_family() {
+        let j = crate::parse_json(
+            r#"{"suites":[
+                {"suite":1,"kind":"openvm","active_next":false,"manifest_sha3_512":null},
+                {"suite":2,"kind":"pa2-d2-pqzk","active_next":true,"manifest_sha3_512":"aa"},
+                {"suite":4,"kind":"pa2-d2g-pqzk","active_next":true,"manifest_sha3_512":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+                {"suite":5,"kind":"pa2-d2g-pqzk","active_next":false,"manifest_sha3_512":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+                {"suite":6,"kind":"sa2-pqzk","active_next":true,"manifest_sha3_512":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+            ]}"#,
+        )
+        .unwrap();
+        let (suite, kind, _) = parse_active_suite(&j, "pa2").unwrap();
+        assert_eq!((suite, kind.as_str()), (4, "pa2-d2g-pqzk"));
+        let (suite, kind, _) = parse_active_suite(&j, "sa2").unwrap();
+        assert_eq!((suite, kind.as_str()), (6, "sa2-pqzk"));
+        assert!(parse_active_suite(&j, "zz").is_none());
+    }
+
+    #[test]
+    fn summary_reports_prover_readiness_and_active_suites() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-prover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("data/payment-suites/pa2-main-d2g8")).unwrap();
+        fs::create_dir_all(dir.join("data/stake-suites/sa2-main")).unwrap();
+        for f in ["bin/pa2-prover", "bin/sa2-prover", "data/payment-suites/pa2-main-d2g8/manifest.txt", "data/stake-suites/sa2-main/manifest.txt"] {
+            fs::write(dir.join(f), "x").unwrap();
+        }
+        let w = Arc::new(WalletMon::new(&dir));
+        let man = "ab".repeat(64);
+        let j = crate::parse_json(&w.summary_json(None, Some((4, "pa2-d2g-pqzk".into(), man.clone())), Some((2, "sa2-pqzk".into(), man)))).unwrap();
+        assert_eq!(j.get("prover_pa2_ready").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("prover_sa2_ready").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("prover_pa2_keys_dir").and_then(|v| v.s()), Some("pa2-main-d2g8"));
+        assert_eq!(j.get("prover_sa2_keys_dir").and_then(|v| v.s()), Some("sa2-main"));
+        assert_eq!(j.get("node_pa2_active").and_then(|v| v.get("suite")).and_then(|v| v.f()), Some(4.0));
+        assert_eq!(j.get("node_pa2_active").and_then(|v| v.get("kind")).and_then(|v| v.s()), Some("pa2-d2g-pqzk"));
+        assert_eq!(j.get("node_sa2_active").and_then(|v| v.get("suite")).and_then(|v| v.f()), Some(2.0));
+        assert!(j.get("prover_pa2_detail").and_then(|v| v.s()).is_some_and(|s| s.contains("ready") && s.contains("suite 4")));
+        // Without the binaries/keys: not ready and the detail says what is missing.
+        let _ = fs::remove_file(dir.join("bin/sa2-prover"));
+        let w2 = Arc::new(WalletMon::new(&dir));
+        let j = crate::parse_json(&w2.summary_json(None, None, None)).unwrap();
+        assert_eq!(j.get("prover_sa2_ready").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.get("prover_sa2_bin").and_then(|v| v.b()), Some(false));
+        assert!(j.get("prover_sa2_detail").and_then(|v| v.s()).is_some_and(|s| s.contains("binary missing")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_live_tracks_stages_bonds_and_genuine_percent() {
+        let note = "bond 1 of 2: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)";
+        let live = job_live_from_text(true, None, note);
+        assert_eq!(live.stage, "preparing_funds");
+        assert_eq!((live.bonds_total, live.bond_current, live.bonds_submitted), (Some(2), Some(1), Some(0)));
+        // The upstream stake queue repeats the same notice every poll while it waits for the
+        // note to be confirmed/spendable: that is the CLI's own waiting-for-confirmations sign.
+        let live = job_live_from_text(true, None, &format!("{note}\n{note}\n{note}"));
+        assert_eq!(live.stage, "waiting_confirmations");
+        // Bond creation starts with `bond N of M: <amount> Z0`; the prover's genuine `~NN%`
+        // estimate is taken only from the upstream progress line.
+        let live = job_live_from_text(true, None, &format!("{note}\n{note}\nbond 1 of 2: 100.00000000 Z0\n  proving... 1m30s (~42%)"));
+        assert_eq!(live.stage, "proving");
+        assert_eq!(live.percent, Some(42.0));
+        assert_eq!(live.bonds_submitted, Some(0));
+        let after_one = "bond 1 of 2: 100.00000000 Z0\n  proving... 1m00s (~50%)\nbond 2 of 2: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)";
+        let live = job_live_from_text(true, None, after_one);
+        assert_eq!(live.bonds_submitted, Some(1));
+        assert_eq!(live.bond_current, Some(2));
+        assert_eq!(live.stage, "preparing_funds");
+        // Send progress lines.
+        let send = "proving with pa2-prover for payment suite 4\nproving: this takes about 20 minutes\n  proving... 2m00s (~15%)\n";
+        let live = job_live_from_text(true, None, send);
+        assert_eq!((live.stage, live.percent), ("proving", Some(15.0)));
+        assert_eq!(job_live_from_text(true, None, "proof: 123 bytes in 100 s").stage, "submitting");
+        assert_eq!(job_live_from_text(true, None, "submitted payment abc").stage, "submitting");
+        assert_eq!(job_live_from_text(true, None, "dashboard: finalizing — restarting the wallet service…").stage, "finalizing");
+        // Final output of a multi-bond stake.
+        let done = "synced to height 49960\n400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\n4 bond(s) submitted; run `z0-wallet staking-daemon`";
+        let live = job_live_from_text(false, Some(0), done);
+        assert_eq!((live.stage, live.bonds_total, live.bonds_submitted), ("complete", Some(4), Some(4)));
+        assert_eq!(job_live_from_text(false, Some(1), "error").stage, "failed");
+        // No percentage is invented when the CLI prints none.
+        assert_eq!(job_live_from_text(true, None, "bond 1 of 2: 100.00000000 Z0").percent, None);
+    }
+
+    #[test]
+    fn opstats_record_only_real_successful_signing_jobs_and_use_medians() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-opstats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        // A dry run and a failed job must not enter the device's timing history.
+        let id = w.new_job("send", false, true);
+        w.finish_job(id, ("dry run: not proving, nothing submitted".into(), String::new(), Some(0)));
+        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        assert_eq!(j.get("op_stats").and_then(|o| o.get("send_samples")).and_then(|v| v.f()), Some(0.0));
+        let id = w.new_job("stake", false, false);
+        w.finish_job(id, ("error".into(), "failed".into(), Some(1)));
+        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        assert_eq!(j.get("op_stats").and_then(|o| o.get("stake_samples")).and_then(|v| v.f()), Some(0.0));
+        // Real successful jobs are recorded; stake timing is per submitted bond.
+        let id = w.new_job("stake", false, false);
+        w.finish_job(id, ("100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0\n1 bond(s) submitted".into(), String::new(), Some(0)));
+        let id = w.new_job("stake", false, false);
+        w.finish_job(id, ("400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\n4 bond(s) submitted".into(), String::new(), Some(0)));
+        let id = w.new_job("send", false, false);
+        w.finish_job(id, ("submitted payment abc".into(), String::new(), Some(0)));
+        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let st = j.get("op_stats").unwrap();
+        assert_eq!(st.get("send_samples").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(st.get("stake_samples").and_then(|v| v.f()), Some(2.0));
+        // Median of known device samples (one-bond 471 s, four-bond 1800 s = 450 s/bond).
+        fs::write(dir.join("run/wallet.opstats"), "").unwrap();
+        record_opstat(&dir, "stake", 100, 471, 1);
+        record_opstat(&dir, "stake", 101, 1800, 4);
+        record_opstat(&dir, "send", 102, 300, 1);
+        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let st = j.get("op_stats").unwrap();
+        assert_eq!(st.get("send_samples").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(st.get("send_secs").and_then(|v| v.f()), Some(300.0));
+        assert_eq!(st.get("stake_samples").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(st.get("stake_secs_per_bond").and_then(|v| v.f()), Some(460.5));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_reports_busy_progress_and_paused_daemon() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-busy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let id = w.new_job("stake", false, false);
+        fs::write(dir.join(format!("run/job-{id}.err")), "bond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\n").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.busy = Some(id);
+            st.busy_name = "stake".into();
+            st.daemon_paused = true;
+        }
+        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        assert_eq!(j.get("daemon_paused").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("busy_job").and_then(|v| v.f()), Some(id as f64));
+        assert_eq!(j.get("busy_name").and_then(|v| v.s()), Some("stake"));
+        assert_eq!(j.get("busy_stage").and_then(|v| v.s()), Some("waiting_confirmations"));
+        assert_eq!(j.get("busy_bonds_total").and_then(|v| v.f()), Some(4.0));
+        assert_eq!(j.get("busy_bond_current").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(j.get("busy_bonds_submitted").and_then(|v| v.f()), Some(0.0));
+        assert!(j.get("busy_progress").and_then(|v| v.s()).is_some_and(|s| s.contains("preparing a note")));
+        let jj = crate::parse_json(&w.job(id).unwrap()).unwrap();
+        assert_eq!(jj.get("stage").and_then(|v| v.s()), Some("waiting_confirmations"));
+        assert_eq!(jj.get("bonds_total").and_then(|v| v.f()), Some(4.0));
+        assert_eq!(jj.get("bond_current").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(jj.get("dry").and_then(|v| v.b()), Some(false));
+        let list = crate::parse_json(&w.jobs_list()).unwrap();
+        let first = list.get("jobs").and_then(|v| match v { J::Arr(a) => a.first(), _ => None }).unwrap();
+        assert_eq!(first.get("running").and_then(|v| v.b()), Some(true));
+        assert_eq!(first.get("stage").and_then(|v| v.s()), Some("waiting_confirmations"));
+        // Manual stop clears the paused intent (never auto-resumed).
+        {
+            let mut st = w.st.lock().unwrap();
+            w.stop_daemon(&mut st);
+        }
+        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        assert_eq!(j.get("daemon_paused").and_then(|v| v.b()), Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

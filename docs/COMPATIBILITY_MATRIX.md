@@ -1,0 +1,51 @@
+# Device compatibility matrix
+
+**Honest status: compatibility beyond the reference device is not yet validated.** The app was
+developed and tested on one ARM64 Android 16 tablet (a mainstream 11-inch tablet). The same
+ARM64 binaries and Android APIs are used on other devices, but other phones/tablets, Android
+versions and vendor skins have not been acceptance-tested. Do not assume "runs on any Android
+device" without trying it.
+
+The app's **System → Device & Compatibility** page detects the device at runtime (manufacturer,
+model, Android version/API, ABIs, CPU cores, RAM, storage, screen size/density, WebView version)
+and shows per-feature verdicts; it refuses to start the node on a non-ARM64 CPU (the bundled
+`z0d`/wallet/prover binaries are AArch64 ELF executables in `assets/bin/`).
+
+## Device classes
+
+| Device class | ABI | Android | Status | Notes |
+|---|---|---|---|---|
+| Reference ARM64 tablet | arm64-v8a | 16 (API 36) | **Tested** (development device) | Node, voter, dashboard, wallet/staking, mining, storage saver, updates, backup tested here |
+| Other ARM64 phones/tablets (Samsung, Google Tensor, Qualcomm Snapdragon, MediaTek, Exynos) | arm64-v8a | 9–16 | **Untested** | Expected to work (same ARM64 binaries, minSdk 28); manufacturer background-reliability steps differ per vendor — see [MANUFACTURER_GUIDES.md](MANUFACTURER_GUIDES.md) |
+| Android 16+ | arm64-v8a | 16+ | **Partially tested** | Only the reference tablet's Android 16 build was exercised |
+| 32-bit-only (`armeabi-v7a`/`armeabi`) | — | — | **Unsupported** | No 32-bit binaries; the app shows an unsupported-CPU notice and does not start the node |
+| x86/x86_64 emulators | — | — | **Unsupported** | Bundled binaries are AArch64 only |
+| Android 8 and older | — | < 9 | **Unsupported** | minSdk 28 |
+
+## Screen sizes
+
+Layouts are checked at phone widths (360×640, 390×844, 412×915, 812×375 landscape) and tablet
+and desktop sizes (800×1280, 1280×800, 1440×1000) with no horizontal overflow. Phone-width
+Settings use a vertical navigation list; tablet landscape and desktop keep the pill row. Very
+small screens (< 360 px wide) and foldables are untested.
+
+## Feature requirements
+
+| Feature | Requirement | Notes |
+|---|---|---|
+| Full node (`z0d`) + finality voter | arm64-v8a, ≥ 1 GB free RAM, several GB free storage, stable network, battery-optimisation exemption | Needs background reliability; on Android 12+ allow notifications and exempt the app from battery optimisation |
+| Dashboard (loopback WebView) | Android System WebView (Chromium) | No external fonts/scripts/images; loopback only |
+| Wallet / staking | arm64-v8a | Proving is CPU-heavy and on the main thread of the wallet processes; a mid-range device is slow but works |
+| Pool miner (optional, off by default) | arm64-v8a, CPU | Pauses at thermal status ≥ 3 or battery temperature limits |
+| Storage Saver (pruning + bounded cache) | filesystem with hole punching for space reclamation (F2FS/ext4 on Android) | Where punching is unsupported the card reports it and the store is not rewritten; bounded statements cache works regardless |
+| External storage (microSD/USB) | — | **Not implemented** (chain data stays in app-private internal storage) |
+| App backup / restore | Android Storage Access Framework | Restore is offered on a fresh installation only |
+| In-app app updates | Android 6+ PackageInstaller session | Verifies checksum, package name, versionCode and signer before installation |
+
+## How to test on another device
+
+1. Build or install the APK (see [INSTALLATION.md](INSTALLATION.md) and [BUILD_GUIDE.md](BUILD_GUIDE.md)).
+2. Open the app, complete the first-run wizard, and check **System → Device & Compatibility**.
+3. Let the node sync and watch the native startup screen for height/peers/temperature.
+4. Send a bug report with the manufacturer, model, Android version and what failed (never include
+   tokens, keys, addresses or personal data).

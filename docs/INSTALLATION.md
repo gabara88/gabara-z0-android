@@ -1,0 +1,121 @@
+# Installation Guide
+
+This guide installs **Gabara Z0 Node** on an ARM64 Android tablet or phone (Android 9+, tested
+on an Android 16 tablet). For the architecture and security model see
+[ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
+
+## Requirements
+
+- An **ARM64 (arm64-v8a)** device running Android 9+ (API 28+). 32-bit-only devices and x86
+  emulators are not supported — the node, voter, wallet, prover and miner binaries are AArch64.
+- At least ~2 GB RAM and several GB of free storage; the chain database lives in the app's
+  private storage and grows with the chain (see [PRUNING.md](PRUNING.md)).
+- A stable network connection. The node listens on the P2P port and talks to the Z0 mainnet.
+- For 24/7 operation: keep the device on power, allow notifications and exempt the app from
+  battery optimisation (the app and the first-run wizard link to the system dialogs).
+
+## Install
+
+### From an APK
+
+Install `dist/apk/z0node.apk` (after building it, see below) on the device:
+
+```bash
+adb install -r dist/apk/z0node.apk
+```
+
+or copy the APK to the device and open it (allow "install unknown apps" for the file manager when
+asked). The package name is `com.gabara.z0node`; the launcher label is **Gabara Z0**.
+
+- Upgrades keep app data when the APK is signed with the same key and has a higher
+  `versionCode`. A build signed with a different key cannot install over an existing one
+  (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); use the app's encrypted backup
+  (Settings → Backup & recovery → Export app backup → uninstall → install → Restore from backup)
+  to move to a build signed with a different key.
+- The app requests: `INTERNET`, `ACCESS_NETWORK_STATE`, `WAKE_LOCK`, `FOREGROUND_SERVICE`,
+  `RECEIVE_BOOT_COMPLETED`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `POST_NOTIFICATIONS`,
+  `REQUEST_INSTALL_PACKAGES` (in-app updates) and `CAMERA` (optional QR scanning; no image is
+  stored or sent).
+
+### Build it yourself
+
+See [BUILD_GUIDE.md](BUILD_GUIDE.md). In short, from the repository root on a Linux/macOS/WSL
+host (or Git Bash on Windows) with Rust, the Android NDK r28c and JDK 17:
+
+```bash
+bash scripts/build_android.sh     # cross-compiles the nine ARM64 binaries into dist/android-arm64/
+bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs -> dist/apk/z0node.apk
+```
+
+## First run
+
+1. **Setup wizard (5 steps).** On a fresh installation the app shows a short wizard: welcome &
+   device compatibility → permissions & background settings (notifications, battery exemption,
+   screen lock, what the app handles automatically, a manufacturer background guide) → wallet
+   (create / import / skip to voting-only) → dashboard security (access token, device-lock
+   protection) → services (node & voter on, staking set up later, miner off by default). It can
+   be skipped and reopened from Settings → Advanced → Run setup wizard. Progress is remembered.
+2. **Launcher = dashboard.** Opening the app shows the in-app dashboard (loopback WebView, signed
+   in automatically; the token is not typed). The **‹ Node screen** button opens the native
+   startup screen with node, synchronisation, storage, battery and background cards.
+3. **Node sync.** `z0d` starts with the foreground service and syncs from the bundled official
+   mainnet network bundle. On first start this can take a long time; the native screen and the
+   dashboard show height, peers and tip age. Do not kill the app during the first sync.
+4. **Voting.** The app generates a voting-only voter key on the device and runs `z0-voter` with
+   it. Voting becomes meaningful when the network's finality parameters are active; the
+   dashboard reports the network state honestly and never asks you to paste a spending key.
+5. **Wallet (optional).** Wallet modes are off by default (voting-only). Settings → Wallet mode
+   can switch to a full local wallet (official `z0-wallet` encryption; create or import with the
+   24-word recovery phrase — the phrase and passphrase are never written to disk in plaintext,
+   never logged and never returned by the API) or to external watch-only signing.
+6. **Storage Saver (automatic on fresh installs since v2.2.0-rc11).** After setup the Storage
+   Saver is ON and shows **Waiting for initial sync**. Once the node has been genuinely caught up
+   for a sustained period, the app saves `{"prune_depth":20160,"prune_without_finality":true,
+   "statements_cache_mb":256}` to `data/z0d.json` and performs one controlled graceful restart
+   when no wallet operation or voting duty is active. Older proofs may then be permanently
+   removed; read [PRUNING.md](PRUNING.md) first. Existing installations and custom `z0d.json`
+   storage settings are not changed automatically; use the permanent switch in Settings →
+   Storage or Node & Storage → Storage / Pruning. Turning it OFF stops future pruning but cannot
+   restore proofs already removed.
+
+## Keeping it running (24/7)
+
+- The app runs a foreground service with a persistent notification showing node height, voter,
+  thermal and storage state. Allow notifications and exempt the app from battery optimisation.
+- On Android 12+ the system may still freeze background work on some manufacturers' skins; the
+  wizard's manufacturer guide lists the vendor-specific settings (e.g. disabling "sleeping apps"
+  restrictions). See [MANUFACTURER_GUIDES.md](MANUFACTURER_GUIDES.md).
+- The service restarts the node and dashboard if they die (watchdog), restarts on boot unless
+  **Stop all services** was used, and watches storage: at 30/20/10/5 GiB free it warns, and it
+  stops the node gracefully below 5 GiB (resumes above 8 GiB). Never fill the storage.
+- The dashboard is reachable on the device at `http://127.0.0.1:8080/`; from a PC over USB:
+  `adb forward tcp:18080 tcp:8080` then open `http://127.0.0.1:18080/` and sign in with the
+  dashboard token shown in Settings → Access & security.
+
+## Backups
+
+- **Settings → Backup & recovery → Full App Backup** exports an encrypted archive (PBKDF2 +
+  AES-256-GCM) of the essential data: wallet file and staking keystore, voter key/journal, token
+  and settings — not the chain database or logs. Restore is offered on a fresh installation only.
+- Wallet backup/recovery and the 24-word phrase: see [RECOVERY.md](RECOVERY.md). Keep an offline
+  backup; never store the recovery phrase or passphrase digitally unencrypted.
+- The chain database can be copied separately (see [DATABASE_RECOVERY.md](DATABASE_RECOVERY.md));
+  before enabling proof pruning consider keeping a pre-pruning copy if you may need old proofs.
+
+## Updates
+
+- **Gabara App Updates** (Settings → Updates / Node → Updates) checks a configured GitHub
+  Releases repository for a newer APK, verifies its SHA-256, package name and signer, and hands
+  it to Android's installer after your confirmation.
+- **Upstream releases** (z0, z0-Miner, z0-Wallet) are shown separately; the dashboard does not
+  replace upstream binaries automatically.
+- `scripts/update_android.sh --deploy [apk] [--graceful]` is a PC-side verified deployment flow
+  for a connected device: checksum + signature check, backup of the installed APK, voter
+  key/journal hash snapshot, optional graceful node stop, `pm install -r`, post-install health
+  checks and automatic rollback on failure. Deploying an APK stops the wallet/staking daemon and
+  locks the wallet; unlock and restart automatic attestations afterwards.
+
+## Uninstall / factory reset
+
+Uninstalling the app removes its private storage including the wallet, voter key and chain
+database. Export a backup first if you need any of it. Clearing app data has the same effect.

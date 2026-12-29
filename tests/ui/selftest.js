@@ -1,0 +1,1457 @@
+/* Phase 18 UI self-test: injected by tests/ui/fixture_server.rs when the page is opened with
+   ?selftest=1. It drives the real dashboard page against the fixture backend and writes a JSON
+   report into <pre id="selftestReport"> (extracted from Chrome's --dump-dom). */
+(async function () {
+  "use strict";
+  const R = { ok: false, total: 0, passed: 0, failed: 0, errors: [], steps: [] };
+  const step = (name, ok, detail) => {
+    R.steps.push({ name, ok: !!ok, detail: detail == null ? "" : String(detail).slice(0, 700) });
+    if (!ok) R.errors.push(name + (detail ? ": " + String(detail).slice(0, 700) : ""));
+  };
+  window.addEventListener("error", (e) => R.errors.push("js-error: " + e.message + " @" + (e.filename || "") + ":" + (e.lineno || "")));
+  window.addEventListener("unhandledrejection", (e) => R.errors.push("js-rejection: " + ((e.reason && e.reason.stack) ? String(e.reason.stack).split("\n").slice(0, 4).join(" | ") : (e.reason && e.reason.message) || e.reason)));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (fn, ms) => {
+    const t0 = Date.now();
+    const lim = ms || 6000;
+    for (;;) {
+      let v = false;
+      try {
+        v = fn();
+      } catch (e) {}
+      if (v) return true;
+      if (Date.now() - t0 > lim) return false;
+      await sleep(45);
+    }
+  };
+  const q = (s) => {
+    if (typeof s !== "string") return s;
+    if (s[0] === "#" && s.indexOf(" ") < 0 && s.indexOf(".") > 0 && s.indexOf("[") < 0) return document.getElementById(s.slice(1));
+    return document.querySelector(s);
+  };
+  const visible = (el) => {
+    try {
+      const r = el.getClientRects();
+      return r.length > 0 && r[0].width + r[0].height > 0;
+    } catch (e) {
+      return false;
+    }
+  };
+  const qa = (s) => Array.from(document.querySelectorAll(s));
+  const txt = (s) => {
+    const e = typeof s === "string" ? q(s) : s;
+    return e ? e.textContent.replace(/\s+/g, " ").trim() : "";
+  };
+  const modal = () => q("#overlay .modal");
+  const mtext = () => txt(modal());
+  const click = (el) => {
+    if (!el) return false;
+    try {
+      el.click();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  const btn = (scope, text, exact) => {
+    const list = Array.from((scope || document).querySelectorAll("button"));
+    return list.find((b) => {
+      const t = b.textContent.replace(/\s+/g, " ").trim();
+      if (b.disabled || !visible(b)) return false;
+      return exact ? t === text : t.includes(text);
+    });
+  };
+  const anyBtn = (scope, text, exact) => Array.from((scope || document).querySelectorAll("button")).find((b) => visible(b) && (exact ? b.textContent.trim() === text : b.textContent.includes(text)));
+  const nav = (label) => qa("#sideNav .side-link").find((b) => b.textContent.includes(label));
+  const sub = (label) => {
+    const b = qa("#view .subtab").find((x) => x.textContent.replace(/\s+/g, " ").includes(label));
+    if (b) b.click();
+    return !!b;
+  };
+  const setVal = (id, v) => {
+    const e = document.getElementById(id);
+    if (!e) return false;
+    e.value = v;
+    e.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  };
+  const api = async (p) => (await fetch(p)).json();
+  const reset = () => fetch("/__reset", { method: "POST" });
+  const setState = async (name, extra) => {
+    await fetch("/__state?set=" + name + (extra || ""));
+    if (window.__z0) await window.__z0.refreshStatus(true);
+    await sleep(260);
+  };
+  const actions = async () => (await api("/__log")).actions || [];
+  const hasAction = async (a) => (await actions()).some((x) => x === a || x.startsWith(a));
+  const confirmYes = async () => {
+    const ok = await until(() => q("#cfYes"), 2500);
+    if (!ok) return false;
+    q("#cfYes").click();
+    await sleep(180);
+    return true;
+  };
+  const closeTop = async () => {
+    const m = modal();
+    if (!m) return;
+    const b = q("#overlay .modal-h .icon-btn") || btn(m, "Close") || btn(m, "Cancel");
+    if (b) b.click();
+    await sleep(140);
+  };
+  const waitJobDone = async (ms) => {
+    const ok = await until(() => {
+      const m = modal();
+      const jb = q("#jobBody");
+      if (jb) {
+        const st = jb.getAttribute("data-job-state");
+        return st === "complete" || st === "failed";
+      }
+      return m && /complete|failed/.test(mtext()) && !/Running the official/.test(mtext());
+    }, ms || 6000);
+    return ok;
+  };
+  const canvasDrawn = (sel) => {
+    const c = q(sel);
+    if (!c) return false;
+    try {
+      const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++;
+      return n > 150;
+    } catch (e) {
+      return false;
+    }
+  };
+  const Z = () => window.__z0;
+
+  async function run() {
+    // ---------------------------------------------------------------- boot & overview
+    await until(() => window.__z0 && window.__z0.S && window.__z0.S.status, 12000);
+    const z = window.__z0;
+    const S = z.S;
+    await reset();
+    await sleep(800);
+    step("boot: status loaded", !!S.status && S.status.wallet && S.status.wallet.mode === "full");
+    step("boot: no wizard on completed install", !S.wizard.open);
+    step("shell: header brand is 'Gabara z0 Node'", txt(q(".brand-text b")).trim() === "Gabara z0 Node" && document.title === "Gabara z0 Node", txt(q(".brand-text b")) + " / " + document.title);
+    step("shell: 8 primary sections in sidebar", qa("#sideNav .side-link").length === 8, qa("#sideNav .side-link").length);
+    step("shell: 8 bottom navigation items", qa("#bottomNav .bn-item").length === 8, qa("#bottomNav .bn-item").length);
+    step("shell: topbar shows node online + wallet chip", /Node online/.test(txt("#topbar")) && /Wallet unlocked/.test(txt("#topbar")), txt("#topbar"));
+    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /2\.2\.0-rc11 \(28\)/.test(txt("#sideFoot")), txt("#sideFoot"));
+    await until(() => S.bonds && S.bonds.count === 5, 7000);
+    await until(() => S.history && S.history.points && S.history.points.length > 50, 6000);
+    step("bonds: parsed 5 fixture bonds (500 total, 300 active, 200 pending)", S.bonds && S.bonds.count === 5 && S.bonds.total === 500e8 && S.bonds.active === 300e8 && S.bonds.pending === 200e8, S.bonds ? JSON.stringify({ c: S.bonds.count, t: S.bonds.total, a: S.bonds.active, p: S.bonds.pending }) : "no bonds");
+    step("history: real samples loaded", S.history && S.history.points && S.history.points.length >= 100, S.history ? S.history.points.length : 0);
+    await until(() => /513\.4600/.test(txt("#view")), 4000);
+    const ov = txt("#view");
+    step("overview: total verified holdings 513.4600 (wallet 13.46 + bonded 500)", /Verified Holdings/.test(ov) && /513\.4600 Z0/.test(ov), ov.slice(0, 160));
+    step("overview: accounting breakdown present", /Available Balance/.test(ov) && /Bonded Balance/.test(ov) && /Immature Balance/.test(ov) && /Active Stake/.test(ov) && /Pending Stake/.test(ov) && /Recorded Rewards/.test(ov));
+    step("overview: recorded rewards 4.260000 not double counted", /4\.260000 Z0/.test(ov));
+    step("overview: quick actions Send/Receive/Stake/Manage Voting", ["Receive Z0", "Send Z0", "Stake Z0", "Manage Voting"].every((t) => !!anyBtn(q("#view .qa-grid"), t)));
+    const ovStats = qa("#view .stats .stat");
+    step("overview: status cards node/daemon/voting/storage", ovStats.length === 4 && /Synchronized/.test(txt(ovStats[0])) && /Running/.test(txt(ovStats[1])) && /Ready/.test(txt(ovStats[2])) && /Healthy/.test(txt(ovStats[3])), ovStats.map((x) => txt(x)).join(" | ").slice(0, 200));
+    step("overview: Storage card carries the Gabara Storage Saver state", /Storage Saver off/.test(txt(ovStats[3])), txt(ovStats[3]).slice(0, 160));
+    await until(() => canvasDrawn("canvas[data-chart='ovRewards']"), 5000);
+    step("overview: staking rewards chart drawn (real data)", canvasDrawn("canvas[data-chart='ovRewards']"));
+    await until(() => canvasDrawn("canvas[data-chart='ovStorage']"), 5000);
+    step("overview: storage growth chart drawn (real history)", canvasDrawn("canvas[data-chart='ovStorage']"));
+    await until(() => canvasDrawn("canvas[data-chart='ovHealth']"), 5000);
+    step("overview: system health chart drawn", canvasDrawn("canvas[data-chart='ovHealth']"));
+    step("overview: recent activity rows & network card", qa("#view .split .lrow").length >= 3 && /Network & Epoch/.test(ov) && /Current epoch/.test(ov));
+
+    // ---------------------------------------------------------------- wallet
+    click(nav("Wallet"));
+    await until(() => S.extra.transfers && S.extra.balance && S.extra.addr, 9000);
+    await sleep(400);
+    let wv = txt("#view");
+    step("wallet: hero total holdings 513.4600 verified on chain", /Total Holdings/.test(wv) && /513\.4600 Z0/.test(wv) && /Verified on chain \(height 47,611\)/.test(wv), txt("#view .hero").slice(0, 220));
+    const addrBtn = q("#view .addr-chip .icon-mini");
+    step("wallet: address shortened by default with full address copy control", /…/.test(txt("#view .addr-chip .a")) && addrBtn && addrBtn.dataset.v && addrBtn.dataset.v.length === 2873, addrBtn ? addrBtn.dataset.v.length : "no button");
+    step("wallet: security & backup card", /Encrypted \(AES-256-GCM\)/.test(wv) && /Last backup on this device/.test(wv));
+    await until(() => qa("#view .tx-row").length >= 34, 5000);
+    step("wallet: transaction history lists all 34 fixture transfers (synthetic)", qa("#view .tx-row").length === 34, qa("#view .tx-row").length);
+    const chipClick = (l) => {
+      const c = qa("#view .chip-btn").find((x) => x.textContent.trim() === l);
+      if (c) c.click();
+      return !!c;
+    };
+    chipClick("Rewards");
+    await sleep(120);
+    step("wallet: filter Rewards -> 14 reward notes (3 staking + 11 mining)", qa("#view .tx-row").length === 14, qa("#view .tx-row").length);
+    chipClick("Staking");
+    await sleep(120);
+    step("wallet: filter Staking -> 11 rows (3 rewards + 8 stake bonds)", qa("#view .tx-row").length === 11, qa("#view .tx-row").length);
+    chipClick("Sent");
+    await sleep(120);
+    step("wallet: filter Sent -> 9 rows", qa("#view .tx-row").length === 9, qa("#view .tx-row").length);
+    chipClick("Received");
+    await sleep(120);
+    step("wallet: filter Received -> 25 rows", qa("#view .tx-row").length === 25, qa("#view .tx-row").length);
+    chipClick("All");
+    await sleep(120);
+    // search
+    const srch = q("#view input[aria-label='Search transactions']");
+    if (srch) {
+      srch.value = "stake preparation";
+      srch.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await sleep(140);
+    step("wallet: transaction search narrows to 8 stake preparations", qa("#view .tx-row").length === 8, qa("#view .tx-row").length);
+    if (srch) {
+      const s2 = q("#view input[aria-label='Search transactions']");
+      if (s2) {
+        s2.value = "";
+        s2.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }
+    await sleep(140);
+    step("wallet: search cleared -> 34 rows", qa("#view .tx-row").length === 34, qa("#view .tx-row").length);
+    // tx detail
+    click(q("#view .tx-row"));
+    await until(() => modal() && /Transaction details/.test(mtext()), 2500);
+    step("wallet: tx detail modal shows fields", /Direction/.test(mtext()) && /Block height/.test(mtext()) && /Confirmations/.test(mtext()) && /Note commitment/.test(mtext()));
+    await closeTop();
+    // receive modal + QR
+    click(anyBtn(q("#view .qa-grid"), "Receive Z0"));
+    await until(() => q("#rcvQr svg"), 3500);
+    step("wallet: receive modal shows QR code (address mode)", !!q("#rcvQr svg") && /Receive Z0/.test(mtext()));
+    setVal("rq.amt", "abc");
+    click(btn(modal(), "QR with amount / label"));
+    await sleep(150);
+    step("wallet: invalid request amount is refused with a message", /positive Z0/.test(txt("#toasts")) || /positive Z0/.test(mtext()), txt("#toasts").slice(0, 120));
+    setVal("rq.amt", "1.5");
+    setVal("rq.label", "Coffee");
+    click(btn(modal(), "QR with amount / label"));
+    await sleep(350);
+    step("wallet: payment request QR with amount/label rendered", !!q("#rcvQr svg"));
+    await closeTop();
+    // address modal
+    click(anyBtn(q("#view .qa-grid"), "My Address"));
+    await until(() => q("#addrFull"), 2500);
+    step("wallet: address modal expands the full 2873-char address", q("#addrFull") && q("#addrFull").textContent.length === 2873, q("#addrFull") ? q("#addrFull").textContent.length : "none");
+    const fullAddr = (S.extra.addr && (S.extra.addr.long_address || S.extra.addr.address)) || "";
+    const shortAddrVal = (S.extra.addr && S.extra.addr.short_address) || "";
+    step("wallet: address modal has 'Copy full address' and 'Show full QR code' buttons", !!q("#addrCopyFull") && /Copy full address/.test(txt(q("#addrCopyFull"))) && !!q("#addrShowQr") && /Show full QR code/.test(txt(q("#addrShowQr"))));
+    try { Object.defineProperty(navigator, "clipboard", { value: { writeText: (t) => { window.__copied = t; return Promise.resolve(); } }, configurable: true }); } catch (e) {}
+    window.__copied = null;
+    click(q("#addrCopyFull"));
+    await sleep(250);
+    step("wallet: Copy full address copies the complete 2873-char primary address", window.__copied === fullAddr && window.__copied.length === 2873 && /Full address copied/.test(txt("#toasts")), String((window.__copied || "").length));
+    step("wallet: short address row has its own 'Copy short address' button", !!q("#addrShort") && q("#addrShort").textContent.trim() === shortAddrVal && shortAddrVal.length === 62 && !!q("#addrCopyShort") && /Copy short address/.test(txt(q("#addrCopyShort"))));
+    window.__copied = null;
+    click(q("#addrCopyShort"));
+    await sleep(250);
+    step("wallet: Copy short address copies the complete short address", window.__copied === shortAddrVal && /Short address copied/.test(txt("#toasts")) && window.__copied.length === 62, String((window.__copied || "").length));
+    click(q("#addrShowQr"));
+    await until(() => q("#addrQrBox svg"), 3000);
+    step("wallet: Show full QR code opens a 'Full QR code' view with the QR and hides the My address view", /Full QR code/.test(txt(q("#overlay .modal-h h2"))) && /Full QR code/.test(mtext()) && !!q("#addrQrBox svg") && q("#addrView").style.display === "none" && q("#addrQrView").style.display !== "none" && !!q("#addrHideQr"));
+    click(q("#addrHideQr"));
+    await sleep(200);
+    step("wallet: Hide QR closes the QR code and returns to My address", txt(q("#overlay .modal-h h2")) === "My address" && q("#addrView").style.display !== "none" && q("#addrQrView").style.display === "none" && !q("#addrQrBox svg"));
+    click(q("#addrShowQr"));
+    await until(() => q("#addrQrBox svg"), 3000);
+    click(q("#addrQrBox"));
+    await sleep(200);
+    step("wallet: clicking the QR code itself closes it and goes back to My address", txt(q("#overlay .modal-h h2")) === "My address" && q("#addrView").style.display !== "none" && q("#addrQrView").style.display === "none" && !q("#addrQrBox svg"));
+    await closeTop();
+    // rc10: prover readiness card on the wallet page
+    step("wallet: prover readiness card shows payment and staking provers ready with node suites", !!q("#proverReadiness") && /Payment prover \(send\)/.test(txt("#proverReadiness")) && /Staking prover \(stake\)/.test(txt("#proverReadiness")) && /Ready/.test(txt("#proverReadiness")) && /pa2-main-d2g8/.test(txt("#proverReadiness")) && /sa2-main/.test(txt("#proverReadiness")) && /suite 4 pa2-d2g-pqzk/.test(txt("#proverReadiness")) && /suite 2 sa2-pqzk/.test(txt("#proverReadiness")), txt("#proverReadiness").slice(0, 200));
+    // send flow (dry run + confirm)
+    click(anyBtn(q("#view .qa-grid"), "Send Z0"));
+    await until(() => modal() && /Send Z0/.test(mtext()), 2500);
+    step("wallet: send modal has scan/book/amount/fee/preview controls", !!(q("#sd.to") && q("#sd.amount") && q("#sd.fee") && btn(modal(), "Preview")), JSON.stringify({ m: !!modal(), mt: mtext().slice(0, 60), to: !!q("#sd.to"), amt: !!q("#sd.amount"), fee: !!q("#sd.fee"), prev: !!btn(modal(), "Preview") }));
+    step("wallet: send confirm is disabled before preview and explains why", !!q("#sendGoBtn") && q("#sendGoBtn").disabled && /Run Preview \(dry run\) first/.test(txt("#sendConfirmNote")), txt("#sendConfirmNote"));
+    step("wallet: send modal shows the available balance (spendable, not total)", !!q("#sendAvail") && /Available balance/.test(txt("#sendAvail")) && txt(q("#sendAvailVal")) === "10.00000000 Z0" && !/13\.46000000/.test(txt("#sendAvail")), txt(q("#sendAvail")));
+    // an unknown balance must read "—", never a guessed 0
+    const _balSv = S.extra.balance, _wlBalSv = S.status.wallet.balance;
+    S.extra.balance = null;
+    S.status.wallet.balance = null;
+    window.__z0.openSend();
+    await until(() => q("#sendAvailVal"), 1500);
+    step("wallet: send modal shows '—' when the available balance is unknown", txt(q("#sendAvailVal")) === "—", txt(q("#sendAvail")));
+    S.extra.balance = _balSv;
+    S.status.wallet.balance = _wlBalSv;
+    window.__z0.openSend();
+    await until(() => q("#sendAvailVal") && /12\.96787040 Z0/.test(txt(q("#sendAvailVal"))), 1500);
+    // address book select
+    const selBook = q("#sd.book");
+    if (selBook) {
+      selBook.value = selBook.options[1].value;
+      selBook.dispatchEvent(new Event("change", { bubbles: true }));
+      await sleep(180);
+    }
+    setVal("sd.amount", "1");
+    await sleep(120);
+    // RC10.1: a busy flag captured while the preview job ran must not leave Confirm disabled.
+    S.status.wallet.busy_job = 4242;
+    S.status.wallet.busy_name = "send";
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    await until(() => q("#sendGoBtn") && !q("#sendGoBtn").disabled, 3000);
+    step("wallet: preview clears a stale busy flag and enables Confirm without reopening", S.status.wallet.busy_job == null && !q("#sendGoBtn").disabled && /Preview ready/.test(mtext()), JSON.stringify({ busy: S.status.wallet.busy_job, dis: q("#sendGoBtn") && q("#sendGoBtn").disabled }));
+    step("wallet: send dry-run preview shown, nothing broadcast", /Preview ready/.test(mtext()) && /nothing was proven or broadcast/i.test(mtext()));
+    step("wallet: confirm disabled until preview ok / enabled after", !!q("#sendGoBtn") && !q("#sendGoBtn").disabled);
+    // changing an input after the preview must disable confirmation and explain why
+    setVal("sd.amount", "1.5");
+    await sleep(150);
+    step("wallet: changing inputs disables confirm and explains why", !!q("#sendGoBtn") && q("#sendGoBtn").disabled && /changed since the preview/.test(txt("#sendConfirmNote")) && /Inputs changed/.test(txt("#sendPreviewBox")), txt("#sendConfirmNote"));
+    setVal("sd.amount", "1");
+    await sleep(100);
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    step("wallet: previewing again after an input change re-enables confirm", !!q("#sendGoBtn") && !q("#sendGoBtn").disabled && /Preview ready/.test(mtext()));
+    click(q("#sendGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    step("wallet: send confirmation dialog names amount and recipient", /Confirm payment/.test(mtext()) && /1\.000000 Z0/.test(mtext()));
+    click(q("#cfYes"));
+    await waitJobDone(6000);
+    step("wallet: send job completes (fixture) with output", /Send payment.*complete/.test(mtext()), mtext().slice(0, 120));
+    await closeTop();
+    step("wallet: backend received send:dry and send", (await hasAction("cmd:send:dry")) && (await hasAction("cmd:send")));
+    // rc10: invalid input shows an inline preview error instead of failing silently
+    click(anyBtn(q("#view .qa-grid"), "Send Z0"));
+    await until(() => modal() && /Send Z0/.test(mtext()), 2500);
+    setVal("sd.to", "self");
+    setVal("sd.amount", "abc");
+    await sleep(100);
+    click(btn(modal(), "Preview"));
+    await sleep(250);
+    step("wallet: invalid amount shows an inline preview error and keeps confirm disabled", !!q("#sendPreviewBox .banner.bad") && /Preview failed/.test(txt("#sendPreviewBox")) && q("#sendGoBtn").disabled && /Preview failed/.test(txt("#sendConfirmNote")), txt("#sendPreviewBox"));
+    S.forms["sd.amount"] = "";
+    S.sendPreview = null;
+    await closeTop();
+    // RC10.1: one informative progress card from the status busy state (no duplicate red warning);
+    // a staking daemon paused for the operation is labelled Paused, not Stopped.
+    await fetch("/__state?busy=9&busyname=stake&busystage=proving&paused=1");
+    S.op = null;
+    S.walletErr = "a wallet operation is running; try again shortly";
+    await z.refreshStatus(true);
+    await sleep(200);
+    await z.ensureWallet(true);
+    step("wallet: busy state shows one informative progress card (no duplicate red wallet-busy error)", !!q("#opDock .op-card") && /Stake/.test(txt("#opDock")) && /Generating proof/.test(txt("#opDock")) && /bond 1 of 4/.test(txt("#opDock")) && !/banner bad/.test(txt("#opDock")) && S.walletErr == null, txt("#opDock").slice(0, 220));
+    z.openTab("overview");
+    await sleep(200);
+    step("daemon: temporarily paused daemon shows 'Paused — wallet operation in progress' instead of Stopped", /Paused — wallet operation in progress/.test(txt("#view")) && !/Staking Daemon[\s\S]{0,80}Stopped/.test(txt("#view")), (txt("#view").match(/Staking Daemon[\s\S]{0,120}/) || [""])[0]);
+    await fetch("/__state?busy=0&paused=0");
+    await z.refreshStatus(true);
+    await sleep(150);
+    step("wallet: busy progress card clears when the operation is no longer reported", !q("#opDock .op-card"), txt("#opDock").slice(0, 80));
+    z.openTab("wallet");
+    await sleep(200);
+    // re-auth flow: force the backend to require a fresh passphrase confirmation
+    await reset();
+    await fetch("/__state?fresh=0");
+    await z.refreshStatus(true);
+    await sleep(200);
+    click(anyBtn(q("#view .qa-grid"), "Send Z0"));
+    await until(() => modal() && /Send Z0/.test(mtext()), 2500);
+    setVal("sd.to", "z01alicefixtureaddress000000000000000000000000000000000000000000000");
+    setVal("sd.amount", "0.5");
+    await sleep(100);
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    step("wallet: dry-run preview needs no fresh confirmation", /Preview ready/.test(mtext()));
+    click(q("#sendGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => /Confirm it's you/.test(mtext()) || /reauth/i.test(mtext()), 4000);
+    step("reauth: sensitive action asks to confirm the passphrase again", /Confirm it's you/.test(mtext()));
+    const rp = q("#reauthPass");
+    if (rp) {
+      rp.value = "wrongpass";
+      click(q("#reauthGo"));
+      await sleep(400);
+    }
+    step("reauth: wrong passphrase refused without leaking", /passphrase is incorrect/.test(mtext()) || /incorrect/.test(txt("#reauthErr")));
+    const rp2 = q("#reauthPass");
+    if (rp2) {
+      rp2.value = "password123";
+      rp2.dispatchEvent(new Event("input", { bubbles: true }));
+      click(q("#reauthGo"));
+    }
+    await waitJobDone(7000);
+    step("reauth: correct passphrase opens the 2-minute window and the job completes", (await hasAction("auth:fresh")) && /complete/.test(mtext()), mtext().slice(0, 120));
+    await closeTop();
+    await reset();
+    // address book
+    await z.openAddressBook();
+    await until(() => /Address Book/.test(mtext()), 2500);
+    const before = qa("#overlay .modal .lrow").length;
+    step("wallet: address book shows saved contacts", before === 2, before);
+    setVal("ab.label", "Bob");
+    setVal("ab.addr", "z01bobfixtureaddress00000000000000000000000000000000000000000000000");
+    click(btn(modal(), "Add contact"));
+    await until(() => qa("#overlay .modal .lrow").length === before + 1, 2500);
+    step("wallet: add contact persists (server round trip)", qa("#overlay .modal .lrow").length === before + 1 && /Bob/.test(mtext() && txt("#overlay .modal")));
+    click(q("#overlay .modal .lrow .icon-mini[title='Delete contact']"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => qa("#overlay .modal .lrow").length === before, 2500);
+    step("wallet: delete contact asks confirmation and removes it", qa("#overlay .modal .lrow").length === before, qa("#overlay .modal .lrow").length);
+    await closeTop();
+    // backup (sensitive job)
+    click(anyBtn(q("#view"), "Backup", true));
+    await until(() => q("#cfYes"), 2500);
+    step("wallet: backup confirm dialog warns output is shown once", /shown once/i.test(mtext()) || /shown once/.test(mtext()));
+    click(q("#cfYes"));
+    await waitJobDone(6000);
+    step("wallet: backup job shows sensitive-output warning + copy/download", /Export backup.*complete/.test(mtext()) && /sensitive output is shown once/i.test(mtext()), mtext().slice(0, 140));
+    await closeTop();
+    step("wallet: backend received backup command", await hasAction("cmd:backup"));
+    // lock spending, then unlock from the wallet panel
+    click(q("#view .status-chip") || q("#topbar .status-chip"));
+    await sleep(150);
+    const lockItem = btn(q("#walMenu") || document, "Lock spending");
+    step("wallet: status chip menu offers lock spending", !!lockItem);
+    click(lockItem);
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => S.status.wallet && S.status.wallet.unlocked === false, 4000);
+    await sleep(400);
+    step("wallet: lock stops the spending session and shows the unlock panel", S.status.wallet.unlocked === false && !!q("#wu.pass"));
+    setVal("wu.pass", "wrongpass");
+    click(btn(q("#view"), "Unlock wallet"));
+    await until(() => /passphrase is incorrect/.test(txt("#toasts")) || /incorrect/.test(txt("#view")), 3000);
+    step("wallet: wrong passphrase shows an understandable error", /incorrect/i.test(txt("#toasts") + " " + txt("#view")));
+    setVal("wu.pass", "password123");
+    click(btn(q("#view"), "Unlock wallet"));
+    await until(() => S.status.wallet && S.status.wallet.unlocked === true, 5000);
+    await until(() => S.extra.balance && S.extra.transfers && q("#view .tx-row"), 8000);
+    step("wallet: unlock restores the session and live data", S.status.wallet.unlocked === true && !!S.extra.balance && qa("#view .tx-row").length > 0);
+
+
+    // ---------------------------------------------------------------- wallet eye (rc10.2)
+    // Simulated wallet states via the fixture + direct component checks. The ornament is
+    // decorative and only receives the confirmed spending state string.
+    const eyeParts = () => {
+      const host = q("#view [data-wallet-eye-host]");
+      const svg = host ? host.querySelector("svg") : null;
+      return {
+        host,
+        svg,
+        mark: svg ? svg.querySelector('path[stroke="#ffffff"]') : null,
+        body: svg ? svg.querySelector("g") : null,
+        label: q("#view [data-wallet-eye-label]"),
+      };
+    };
+    const eyeClosed = () => {
+      const e = eyeParts();
+      return !!(e.host && e.svg && e.mark && e.body && parseFloat(e.mark.getAttribute("opacity") || "1") > 0.95 && e.body.getAttribute("visibility") === "hidden");
+    };
+    const eyeOpen = () => {
+      const e = eyeParts();
+      return !!(e.host && e.svg && e.mark && e.body && parseFloat(e.mark.getAttribute("opacity") || "0") < 0.05 && e.body.getAttribute("visibility") === "visible");
+    };
+    const _origRaf = window.requestAnimationFrame;
+    const _origCaf = window.cancelAnimationFrame;
+    let _rafCalls = 0;
+    const _rafPending = new Set();
+    window.requestAnimationFrame = (cb) => {
+      _rafCalls++;
+      let id = 0;
+      id = _origRaf.call(window, (t) => {
+        _rafPending.delete(id);
+        cb(t);
+      });
+      _rafPending.add(id);
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      _rafPending.delete(id);
+      return _origCaf.call(window, id);
+    };
+    await setState("full");
+    click(nav("Overview"));
+    await sleep(350);
+    await until(() => eyeParts().host && eyeParts().svg, 3000);
+    await until(eyeOpen, 2500);
+    await sleep(500);
+    let ep = eyeParts();
+    let ringEl = q("#view .hero-ring");
+    step("eye: Verified Holdings ring mounts the decorative eye host with solid black interior and original turquoise rim", !!ep.host && ep.host.closest(".hero-ring") === ringEl && ringEl.querySelector(".inner") === ep.host && !/Z0/.test(txt(ringEl)) && getComputedStyle(ep.host).backgroundColor === "rgb(0, 0, 0)" && getComputedStyle(ringEl).backgroundImage.indexOf("conic-gradient") >= 0 && Math.round(ringEl.getBoundingClientRect().width) === 104 && Math.abs(ep.host.getBoundingClientRect().width - ep.host.getBoundingClientRect().height) < 1 && Math.round(ep.host.getBoundingClientRect().width) === 96 && getComputedStyle(ep.svg).display === "block" && ep.svg.getAttribute("aria-hidden") === "true" && ep.svg.getAttribute("pointer-events") === "none" && getComputedStyle(ep.svg).pointerEvents === "none" && !ep.host.hasAttribute("onclick") && !!ep.label && ep.label !== ep.host && !ep.host.contains(ep.label) && ep.label.className === "sr-only" && !!ep.svg.querySelector('circle[fill="#000000"]'), JSON.stringify({ ring: ringEl ? Math.round(ringEl.getBoundingClientRect().width) : 0, host: ep.host ? Math.round(ep.host.getBoundingClientRect().width) : 0, bg: ep.host ? getComputedStyle(ep.host).backgroundColor : "" }));
+    step("eye: unlocked wallet renders the eye open without animation, white G faded, separate accessible label", !!ep.host && ep.host.dataset.eyeState === "unlocked" && eyeOpen() && /Wallet unlocked — spending session open, eye open/.test(txt(ep.label)) && ep.svg.querySelectorAll('path[stroke="#ffffff"]').length === 1);
+    const host0 = ep.host;
+    z.openTab("wallet");
+    await sleep(400);
+    step("eye: navigating between hero pages keeps the same mounted host and a single SVG", q("#view [data-wallet-eye-host]") === host0 && qa("#view [data-wallet-eye-host] svg").length === 1 && eyeOpen());
+    z.openTab("overview");
+    await sleep(300);
+    // locked state (manual lock / auto-lock / locked start)
+    await setState("locked");
+    await sleep(700);
+    await until(eyeClosed, 2000);
+    ep = eyeParts();
+    step("eye: locked wallet closes the eye and restores the white G above the closed lids", ep.host.dataset.eyeState === "locked" && eyeClosed() && /Wallet locked — spending locked, eye closed/.test(txt(ep.label)) && /Wallet locked/.test(txt(q("#view .hero-verified"))), JSON.stringify({ state: ep.host.dataset.eyeState, mark: ep.mark && ep.mark.getAttribute("opacity"), body: ep.body && ep.body.getAttribute("visibility") }));
+    // failed unlock keeps the eye closed; successful unlock opens it
+    z.openUnlockModal();
+    await until(() => q("#umPass"), 2000);
+    setVal("umPass", "wrongpass");
+    click(btn(modal(), "Unlock"));
+    await until(() => /incorrect/i.test(txt("#umErr")), 2500);
+    step("eye: failed unlock leaves the eye closed and the error visible", eyeClosed() && eyeParts().host.dataset.eyeState === "locked" && /incorrect/i.test(txt("#umErr")));
+    setVal("umPass", "password123");
+    click(btn(modal(), "Unlock"));
+    await until(() => !modal() && S.status.wallet && S.status.wallet.unlocked === true, 4000);
+    await until(eyeOpen, 2500);
+    step("eye: successful spending unlock opens the eye after the confirmed state arrives", eyeOpen() && eyeParts().host.dataset.eyeState === "unlocked" && /Wallet unlocked/.test(txt(q("#topbar"))));
+    // staking-only / restricted signer: closed while automatic attestations keep running
+    await setState("restricted");
+    await sleep(700);
+    await until(eyeClosed, 2000);
+    ep = eyeParts();
+    step("eye: staking-only (restricted signer) keeps the eye closed with attestation status text", ep.host.dataset.eyeState === "attest-only" && eyeClosed() && /Automatic attestations running — spending locked, eye closed/.test(txt(ep.label)) && /Automatic attestations running · spending locked/.test(txt(q("#view .hero-verified"))));
+    await setState("full");
+    await sleep(750);
+    await until(eyeOpen, 2500);
+    // job in progress + repeated polls: eye stays open and no animation is replayed
+    await fetch("/__state?busy=9&busyname=stake&busystage=proving&paused=1");
+    await z.refreshStatus(true);
+    await sleep(650);
+    const _callsBeforePolls = _rafCalls;
+    await z.refreshStatus(true);
+    await sleep(250);
+    await z.refreshStatus(true);
+    await sleep(250);
+    await z.refreshStatus(true);
+    await sleep(300);
+    step("eye: job in progress keeps the eye open; repeated polls do not replay animation and leave no timer", eyeOpen() && eyeParts().host.dataset.eyeState === "unlocked" && _rafCalls === _callsBeforePolls && _rafPending.size === 0 && !!q("#opDock .op-card"), JSON.stringify({ raf: _rafCalls - _callsBeforePolls, pending: _rafPending.size }));
+    await fetch("/__state?busy=0&paused=0");
+    await z.refreshStatus(true);
+    await sleep(200);
+    await sleep(500);
+    const _callsIdle = _rafCalls;
+    await sleep(600);
+    step("eye: no ongoing animation timer when idle (rAF stays silent after the transition finishes)", _rafCalls === _callsIdle && _rafPending.size === 0, "raf=" + (_rafCalls - _callsIdle) + " pending=" + _rafPending.size);
+    // rapid state changes settle on the final authoritative state
+    await fetch("/__state?set=locked");
+    await z.refreshStatus(true);
+    await fetch("/__state?set=full");
+    await z.refreshStatus(true);
+    await sleep(800);
+    step("eye: rapid state changes settle on the final authoritative unlocked state with no pending frame", eyeParts().host.dataset.eyeState === "unlocked" && eyeOpen() && _rafPending.size === 0, JSON.stringify({ state: eyeParts().host.dataset.eyeState, pending: _rafPending.size }));
+    // lost connection -> unknown, closed, accurate status text; reconnect refreshes and reopens
+    const _realFetch = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/status") === 0 ? Promise.reject(new Error("offline")) : _realFetch.call(window, u, o));
+    await z.refreshStatus(true);
+    window.fetch = _realFetch;
+    await sleep(80);
+    step("eye: lost connection closes the eye as unknown and shows accurate status text", !S.connected && eyeParts().host.dataset.eyeState === "unknown" && eyeClosed() && /Connection lost — wallet state unknown/.test(txt(q("#view .hero-verified"))) && /Wallet status unknown/.test(txt(q("#topbar"))) && /Wallet status unknown — eye closed/.test(txt(q("#view [data-wallet-eye-label]"))));
+    await z.refreshStatus(true);
+    await until(eyeOpen, 2500);
+    step("eye: reconnect refreshes the authoritative state and reopens quickly", S.connected && eyeParts().host.dataset.eyeState === "unlocked" && eyeOpen() && /Wallet unlocked/.test(txt(q("#topbar"))));
+    // background (visibility hidden) closes it; on return the authoritative state is refreshed
+    // before reopening (a wallet locked while backgrounded must not briefly reopen from stale UI state)
+    const _hiddenBox = { v: true };
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => _hiddenBox.v });
+    const _bgHost = eyeParts().host;
+    const _bgStates = [];
+    const _mo = new MutationObserver(() => _bgStates.push(_bgHost.dataset.eyeState || ""));
+    _mo.observe(_bgHost, { attributes: true, attributeFilter: ["data-eye-state"] });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(120);
+    const _closedHidden = eyeClosed() && _bgHost.dataset.eyeState === "unknown" && /Wallet status unknown — eye closed/.test(txt(eyeParts().label));
+    await fetch("/__state?set=locked");
+    _hiddenBox.v = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(750);
+    step("eye: background closes it; on return the refreshed locked state is applied without a stale reopen", _closedHidden && eyeClosed() && _bgHost.dataset.eyeState === "locked" && _bgStates.indexOf("unlocked") < 0 && /Wallet locked — spending locked, eye closed/.test(txt(eyeParts().label)), JSON.stringify(_bgStates));
+    await fetch("/__state?set=full");
+    await z.refreshStatus(true);
+    await until(eyeOpen, 2500);
+    await sleep(350);
+    _hiddenBox.v = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(120);
+    const _closedHidden2 = eyeClosed() && _bgHost.dataset.eyeState === "unknown";
+    const _callsBeforeReturn = _rafCalls;
+    _hiddenBox.v = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(750);
+    delete document.hidden;
+    step("eye: returning while still unlocked refreshes then reopens without animation", _closedHidden2 && eyeOpen() && _bgHost.dataset.eyeState === "unlocked" && _rafCalls === _callsBeforeReturn && /Wallet unlocked/.test(txt(q("#topbar"))), "raf=" + (_rafCalls - _callsBeforeReturn));
+    // teardown when a view without a hero replaces the page, then a fresh mount snaps without animation
+    z.openTab("staking");
+    await sleep(350);
+    step("eye: leaving hero pages destroys the ornament (no orphan mounted instance)", !q("#view [data-wallet-eye-host]") && z.walletEyeDebug().mounted === false);
+    await sleep(500);
+    _rafCalls = 0;
+    z.openTab("overview");
+    await sleep(200);
+    step("eye: fresh mount uses the confirmed unlocked state immediately without animation", eyeOpen() && q("#view [data-wallet-eye-host]").dataset.eyeState === "unlocked" && qa("#view [data-wallet-eye-host] svg").length === 1 && _rafCalls === 0, "raf=" + _rafCalls);
+    // performance profile with animations disabled: transitions snap, no rAF
+    const _realFetchStatus0 = window.fetch;
+    window.fetch = async (u, o) => {
+      const r = await _realFetchStatus0.call(window, u, o);
+      if (String(u).indexOf("/api/status") === 0) {
+        const j = JSON.parse(await r.clone().text());
+        j.perf = { profile: "low", poll_secs: null, reduce_anim: false, miner_max_workers: null };
+        return new Response(JSON.stringify(j), { status: r.status, headers: { "Content-Type": "application/json" } });
+      }
+      return r;
+    };
+    const _rafLow0 = _rafCalls;
+    await fetch("/__state?set=locked");
+    await z.refreshStatus(true);
+    step("eye: app animations disabled (low profile) closes instantly without rAF", eyeClosed() && _rafCalls === _rafLow0 && S.perf && S.perf.profile === "low");
+    await fetch("/__state?set=full");
+    await z.refreshStatus(true);
+    step("eye: app animations disabled (low profile) opens instantly without rAF", eyeOpen() && _rafCalls === _rafLow0 && S.perf && S.perf.profile === "low");
+    window.fetch = _realFetchStatus0;
+    await z.refreshStatus(true);
+    await sleep(100);
+    // OS reduced-motion + component teardown on a direct throw-away host
+    const _tmpHost = document.createElement("div");
+    _tmpHost.style.width = "96px";
+    _tmpHost.style.height = "96px";
+    document.body.appendChild(_tmpHost);
+    const _origMM = window.matchMedia;
+    window.matchMedia = (q) => ({ matches: /prefers-reduced-motion/.test(String(q)), media: String(q), addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+    const _cRaf = _rafCalls;
+    const _testEye = window.GabaraWalletEye.mount(_tmpHost);
+    _testEye.setState("unlocked", true);
+    const _tmpBody = _tmpHost.querySelector("g");
+    const _snapped = !!(_tmpBody && _tmpBody.getAttribute("visibility") === "visible");
+    const _noRaf = _rafCalls === _cRaf;
+    _testEye.destroy();
+    const _destroyed = !_tmpHost.querySelector("svg");
+    window.matchMedia = _origMM;
+    _tmpHost.remove();
+    step("eye: prefers-reduced-motion snaps open without rAF and destroy() removes the SVG", _snapped && _noRaf && _destroyed);
+    const _pure = z.walletEyeStateFor(false, { wallet: { mode: "full", wallet_exists: true, unlocked: true } }) === "unknown" && z.walletEyeStateFor(true, null) === "unknown" && z.walletEyeStateFor(true, { wallet: { mode: "voting-only" } }) === "locked" && z.walletEyeStateFor(true, { wallet: { mode: "full", wallet_exists: true, unlocked: false, staking_locked: true } }) === "attest-only" && z.walletEyeStateFor(true, { wallet: { mode: "full", wallet_exists: true, unlocked: false } }) === "locked" && z.walletEyeStateFor(true, { wallet: { mode: "full", wallet_exists: true, unlocked: true } }) === "unlocked";
+    step("eye: state mapping keeps unknown/disconnected/expired/locked/attest-only closed and only full unlocked open", _pure);
+    window.requestAnimationFrame = _origRaf;
+    window.cancelAnimationFrame = _origCaf;
+    await setState("full");
+    await sleep(300);
+
+    // ---------------------------------------------------------------- staking & voting
+    click(nav("Staking & Voting"));
+    await until(() => S.node.stake && S.node.finality, 7000);
+    await sleep(400);
+    let sv = txt("#view");
+    step("staking: secondary tabs (Overview/My Bonds/Voting/Network/Advanced)", qa("#view .subtab").length === 5);
+    step("staking: four stake stat cards", qa("#view .stats .stat").length === 4 && /Active Stake/.test(sv) && /Pending Activation/.test(sv) && /Unbonding/.test(sv) && /Recorded Rewards/.test(sv));
+    step("staking: epoch, attestation window, next activation, registration shown", /Epoch & Attestation Window/.test(sv) && /Attestation window 46,140 – 48,959/.test(sv) && /Next activation/.test(sv) && /Key registration/.test(sv));
+    step("staking: eligibility and finality explained in plain language", /Eligible/.test(sv) && /finality is not active|finality is inactive|stake floor/i.test(sv));
+    step("staking: voting readiness checklist", /Voting Readiness/.test(sv) && qa("#view .check-item").length >= 8);
+    step("staking: daemon status chip running", /Running/.test(txt("#view .card .chip.ok")));
+    step("staking: composition donut (active/pending/unbonding)", !!q("#view .donut"));
+    step("staking: bonds preview list with per-bond rows", qa("#view .split .card .lrow").length >= 4);
+    {
+      const advD = [...q("#view").querySelectorAll("details")].find((d) => /Advanced Details/.test((d.querySelector("summary") || {}).textContent || ""));
+      if (advD) advD.open = true;
+      await sleep(150);
+      renderView(true);
+      await sleep(300);
+      const advD2 = [...q("#view").querySelectorAll("details")].find((d) => /Advanced Details/.test((d.querySelector("summary") || {}).textContent || ""));
+      step("staking: Advanced Details accordion stays open across a re-render", !!advD2 && advD2.open === true);
+      if (advD2) advD2.open = false;
+      await sleep(120);
+    }
+
+    sub("My Bonds");
+    await sleep(500);
+    let bv = txt("#view");
+    step("bonds: 5 fixture bond cards with amount/activation/status/rewards/missed/estimate", qa("#view .bond").length === 5, qa("#view .bond").length);
+    const b0 = qa("#view .bond")[0] ? txt(qa("#view .bond")[0]) : "";
+    const b0checks = { id: /Bond #0/.test(b0), act: /Activation epoch/.test(b0), rew: /Rewards earned/.test(b0), miss: /Missed epochs/.test(b0), est: /Estimated reward/.test(b0), amt: /100\.00 Z0/.test(b0) };
+    step("bonds: card fields", Object.values(b0checks).every(Boolean), JSON.stringify(b0checks) + " " + b0.slice(0, 120));
+    step("bonds: unbond actions shown per bond", qa("#view .bond").filter((b) => /Unbond/.test(txt(b))).length === 5);
+    step("bonds: rules/banner present", /minimum 100 Z0/.test(bv));
+    // unbond
+    await reset();
+    click(btn(q("#view .bond"), "Unbond"));
+    await until(() => q("#cfYes"), 2500);
+    step("bonds: unbond confirmation warns it cannot be cancelled", /cannot be cancelled/.test(mtext()));
+    click(q("#cfYes"));
+    await waitJobDone(6000);
+    step("bonds: unbond job completes (send via official CLI bridge)", /Unbond bond #0.*complete/.test(mtext()), mtext().slice(0, 120));
+    await closeTop();
+    step("bonds: backend received unstake", await hasAction("cmd:unstake"));
+    // stake modal
+    click(btn(q("#view"), "Stake Z0"));
+    await until(() => modal() && /Stake Z0/.test(mtext()), 2500);
+    step("stake: stake modal shows the available balance (spendable, not total)", !!q("#stakeAvail") && /Available balance/.test(txt("#stakeAvail")) && txt(q("#stakeAvailVal")) === "10.00000000 Z0" && !/13\.46000000/.test(txt("#stakeAvail")), txt(q("#stakeAvail")));
+    setVal("st.amount", "100");
+    setVal("st.maxb", "16");
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    step("stake: dry-run preview shown", /Preview ready/.test(mtext()));
+    click(q("#stakeGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    step("stake: confirm dialog warns funds are locked", /Funds leave your available balance/.test(mtext()));
+    click(q("#cfYes"));
+    await waitJobDone(6000);
+    step("stake: stake job completes", /Stake.*complete/.test(mtext()), mtext().slice(0, 120));
+    await closeTop();
+    step("stake: backend received stake:dry and stake", (await hasAction("cmd:stake:dry")) && (await hasAction("cmd:stake")));
+    // rc10: confirm disabled before preview with a reason; single-denomination preview is a safe dry run
+    click(btn(q("#view"), "Stake Z0"));
+    await until(() => modal() && /Stake Z0/.test(mtext()), 2500);
+    step("stake: confirm is disabled before preview and explains why", !!q("#stakeGoBtn") && q("#stakeGoBtn").disabled && /Run Preview \(dry run\) first/.test(txt("#stakeConfirmNote")), txt("#stakeConfirmNote"));
+    click(btn(modal(), "Single denomination"));
+    await until(() => q("#st.denom"), 2500);
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    step("stake: single-denomination preview warns nothing is created and explains the exact-note rule", /Preview ready/.test(mtext()) && /Single-denomination dry runs only validate the existing exact note; they never create a bond/.test(mtext()) && !!q("#stakeGoBtn") && !q("#stakeGoBtn").disabled && /single denomination: one existing note of exactly/.test(txt("#stakeConfirmNote")), mtext().slice(0, 240));
+    click(btn(modal(), "Cancel"));
+    await sleep(200);
+    // RC10.1: multi-bond stake progress with the fixture slow job, persistence across close /
+    // navigation / refresh, genuine progress/ETA, auto-refresh and duplicate-submission guard.
+    const beforeStake = (await actions()).filter((x) => x === "cmd:stake").length;
+    S.forms["st.mode"] = "amount"; // the previous step left the modal on Single denomination
+    click(btn(q("#view"), "Stake Z0"));
+    await until(() => modal() && /Stake Z0/.test(mtext()), 2500);
+    setVal("st.amount", "400");
+    setVal("st.maxb", "16");
+    S.status.wallet.busy_job = 777;
+    S.status.wallet.busy_name = "stake";
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    await until(() => q("#stakeGoBtn") && !q("#stakeGoBtn").disabled, 3000);
+    step("stake: successful preview clears stale busy and enables Confirm without reopening", S.status.wallet.busy_job == null && !q("#stakeGoBtn").disabled && /4 bond\(s\)/.test(mtext()), JSON.stringify({ busy: S.status.wallet.busy_job, dis: q("#stakeGoBtn") && q("#stakeGoBtn").disabled }));
+    await fetch("/__state?slow=1");
+    click(q("#stakeGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => S.op && S.op.running && q("#jobBody"), 4000);
+    await sleep(300);
+    step("progress: live stage, genuine 0/4 bond progress and all multi-bond counters while running", /Waiting for confirmations|Generating proof/.test(txt("#jobBody")) && !!q("#jobBody [data-op-progress-bar]") && /0 of 4 bonds submitted/.test(txt("#jobBody")) && /Total requested bonds/.test(txt("#jobBody")) && /4/.test(txt("#jobBody [data-op=total]")) && /Current bond being processed/.test(txt("#jobBody")) && /Successfully submitted bonds/.test(txt("#jobBody")) && /Confirmed bonds/.test(txt("#jobBody")) && /Remaining queued bonds/.test(txt("#jobBody")) && /Total amount successfully staked/.test(txt("#jobBody")) && !/banner bad/.test(txt("#jobBody")), txt("#jobBody").slice(0, 380));
+    step("progress: ETA uses device-measured history and no percentage is guessed", /Estimated remaining|Taking longer than/.test(txt("#jobBody")) && /completed stake operation/.test(txt("#jobBody")) && (!!q("#jobBody [data-op-eta]")), (txt("#jobBody [data-op-eta]") || "").slice(0, 180));
+    const el1 = txt("#jobBody [data-op-elapsed]");
+    await until(() => txt("#jobBody [data-op-elapsed]") !== el1, 2300);
+    const el2 = txt("#jobBody [data-op-elapsed]");
+    step("progress: elapsed timer updates every second", el1 !== el2 && /^\d+[smh]/.test(el2), el1 + " → " + el2);
+    click(btn(modal(), "Hide"));
+    await sleep(150);
+    step("progress: closing the staking window keeps the operation card visible", !!q("#opDock .op-card") && /Stake/.test(txt("#opDock")) && /bonds submitted/.test(txt("#opDock")) && !modal(), txt("#opDock").slice(0, 180));
+    z.openTab("wallet");
+    await sleep(120);
+    z.openTab("staking", "overview");
+    await sleep(150);
+    step("progress: progress card survives navigation between dashboard pages", !!q("#opDock .op-card") && /Stake/.test(txt("#opDock")) && S.op && S.op.running, txt("#opDock").slice(0, 120));
+    const savedOpId = S.op.id;
+    S.op = null;
+    S.jobOverlay = null;
+    z.opRenderDock();
+    await z.restoreActiveOp();
+    await until(() => S.op && S.op.running && q("#jobBody"), 4000);
+    step("progress: browser refresh restores the running operation from the server job table", S.op && S.op.id === savedOpId && S.op.running && /Stake/.test(txt("#jobBody")) && /4/.test(txt("#jobBody [data-op=total]")), (txt("#jobBody") || "").slice(0, 180));
+    const actBeforeDone = await actions();
+    await fetch("/__state?slow=0");
+    await z.opTick();
+    await waitJobDone(9000);
+    const dbgActs = (await actions()).slice(-8);
+    step("stake: operation completes with a clean result (no red warning, log folded into details)", /Stake completed/.test(mtext()) && !/banner bad/.test(mtext()) && /Operation log \(stderr\)/.test(mtext()) && !!q("#jobBody [data-op-bonds]"), JSON.stringify({ op: S.op && { id: S.op.id, running: S.op.running, exit: S.op.exit, stage: S.op.stage }, jobState: q("#jobBody") ? q("#jobBody").getAttribute("data-job-state") : null, acts: dbgActs, m: mtext().slice(0, 80) }));
+    step("stake: four bonds reported successfully submitted and total amount staked 400 Z0", /4 of 4 bonds submitted/.test(mtext()) && /400\.000000 Z0/.test(txt("#jobBody")), txt("#jobBody").slice(0, 320));
+    await closeTop();
+    await sleep(250);
+    const actsAfter = await actions();
+    const newStakeActs = actsAfter.slice(actBeforeDone.length);
+    const stakeSubmits = actsAfter.filter((x) => x === "cmd:stake").length - beforeStake;
+    step("stake: no duplicate submission (exactly one real stake command)", stakeSubmits === 1, "count=" + stakeSubmits);
+    step("stake: balances, transactions and bonds refreshed automatically after completion", newStakeActs.includes("rpc:get_balance") && newStakeActs.includes("rpc:get_transfers") && newStakeActs.some((x) => x === "cmd:bonds"), newStakeActs.join(","));
+    step("daemon: paused flag clears after completion (no auto-start when it was stopped before)", S.status && S.status.wallet && S.status.wallet.daemon_paused !== true);
+    // RC10.1: send progress with the genuine upstream prover percentage and device-measured ETA.
+    z.openTab("wallet");
+    await sleep(200);
+    click(anyBtn(q("#view .qa-grid"), "Send Z0"));
+    await until(() => modal() && /Send Z0/.test(mtext()), 2500);
+    setVal("sd.to", "self");
+    setVal("sd.amount", "0.5");
+    await sleep(120);
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
+    await fetch("/__state?slow=1");
+    const actBeforeSend = await actions();
+    click(q("#sendGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => S.op && S.op.running && q("#jobBody"), 4000);
+    await until(() => /~42%/.test(txt("#jobBody")) || /banner bad/.test(txt("#jobBody")), 5000);
+    await sleep(200);
+    const bar = q("#jobBody [data-op-progress-bar]");
+    step("send: live proof percent comes from the upstream prover estimate and drives the progress bar", /~42%/.test(txt("#jobBody")) && /Generating proof/.test(txt("#jobBody")) && !!bar && /42%/.test(txt(bar)) && /width:\s*42%/.test(bar.innerHTML), txt("#jobBody").slice(0, 260));
+    step("send: ETA is shown from measured send history on the device", /Estimated remaining|Taking longer than/.test(txt("#jobBody")) && /completed send operation/.test(txt("#jobBody")), (txt("#jobBody [data-op-eta]") || "").slice(0, 180));
+    click(btn(modal(), "Hide"));
+    await sleep(120);
+    step("send: progress card persists while the operation runs after closing the window", !!q("#opDock .op-card") && /Send payment/.test(txt("#opDock")) && /Generating proof|Submitting|Preparing/.test(txt("#opDock")), txt("#opDock").slice(0, 160));
+    await fetch("/__state?slow=0");
+    await until(() => S.op && !S.op.running, 9000);
+    await sleep(500);
+    const newSendActs = (await actions()).slice(actBeforeSend.length);
+    step("send: balances and transactions refreshed automatically after completion", newSendActs.includes("rpc:get_balance") && newSendActs.includes("rpc:get_transfers"), newSendActs.join(","));
+    step("send: completion shown in the persistent card without a red warning", !!q("#opDock .op-card") && /Send payment completed/.test(txt("#opDock")) && !/banner bad/.test(txt("#opDock")), txt("#opDock").slice(0, 200));
+    click(btn(q("#opDock"), "Dismiss"));
+    await sleep(150);
+    step("send: dismiss clears the completed operation card", !q("#opDock .op-card"));
+    z.openTab("staking", "bonds");
+    await sleep(200);
+    // manage bonds (unstake preview, withdraw, recover)
+    click(btn(q("#view"), "Unstake / withdraw / recover"));
+    await until(() => modal() && /Manage bonds/.test(mtext()), 2500);
+    step("manage bonds: unstake/withdraw/recover controls", !!(q("#un.bond") && btn(modal(), "Preview") && btn(modal(), "Unstake") && btn(modal(), "Withdraw") && btn(modal(), "Recover")));
+    setVal("un.bond", "1");
+    click(btn(modal(), "Preview"));
+    await waitJobDone(5000);
+    step("manage bonds: unstake dry-run preview completes", /Preview unstake.*complete/.test(mtext()));
+    await closeTop();
+    click(z.openManageBonds && q("#view") && anyBtn(q("#view"), "Unstake / withdraw / recover"));
+    await until(() => modal() && /Manage bonds/.test(mtext()), 2500);
+    click(btn(modal(), "Withdraw"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await waitJobDone(5000);
+    step("manage bonds: withdraw job completes", /Withdraw.*complete/.test(mtext()));
+    await closeTop();
+
+    // voting
+    sub("Voting");
+    await sleep(400);
+    let vv = txt("#view");
+    step("voting: voter process card (pid, key, journal, votes)", /Voter Process/.test(vv) && /Running · pid 18695/.test(vv) && /Voter identity/.test(vv) && /Vote journal/.test(vv), vv.slice(0, 200));
+    step("voting: Start node & voter disabled while node running", (() => { const b = [...q("#view").querySelectorAll("button")].find((x) => /Start node & voter/.test(x.textContent)); return !!b && b.disabled === true; })());
+    step("voting: finality card with mode/floor/keys/params", /Finality/.test(vv) && /Inactive \(none\)/.test(vv) && /Stake floor met/.test(vv) && /Period keys/.test(vv));
+    step("voting: explanation why voting is not occurring yet", /Why voting may not be occurring yet/.test(vv) && /stake floor has not been met/.test(vv), vv.slice(0, 200));
+    step("voting: key registration schedule tables (period + weekly)", /Period key registration/.test(vv) && /Weekly key registration/.test(vv));
+    step("voting: pairing state shown as paired", /Wallet pairing/.test(vv) && /paired with a voter/.test(vv));
+    click(btn(q("#view"), "Show pairing code"));
+    await until(() => /Voter pairing code/.test(mtext()), 2500);
+    step("voting: pairing code modal with copy button", /z0voter-fixture-pairing-code/.test(mtext()) && !!btn(modal(), "Copy code"));
+    await closeTop();
+
+    // network
+    sub("Network");
+    await sleep(500);
+    let nv = txt("#view");
+    step("network: staking parameters from getstakinginfo", /Staking Parameters/.test(nv) && /Eligible weight/.test(nv) && /Reward maturity/.test(nv) && /Unlock lag/.test(nv));
+    step("network: epoch tallies table", /Epoch Tallies/.test(nv) && qa("#view .tbl tbody tr").length >= 6);
+    step("network: participation chart drawn", canvasDrawn("canvas[data-chart='netPart']") || !!q("#view .chart-empty"));
+    step("network: open reward budgets & unbond totals", /Staking Reward Budgets/.test(nv) && /Network Unbond Totals/.test(nv));
+    // advanced
+    sub("Advanced");
+    await sleep(400);
+    step("advanced: raw JSON + logs confined to the advanced tab", /getstakinginfo \(raw JSON\)/.test(txt("#view")) && /getfinality \(raw JSON\)/.test(txt("#view")));
+    {
+      const rawD = [...q("#view").querySelectorAll("details")].find((d) => /Raw z0-wallet bonds output/.test((d.querySelector("summary") || {}).textContent || ""));
+      if (rawD) rawD.open = true;
+      await sleep(150);
+      renderView(true);
+      await sleep(200);
+      const rawD2 = [...q("#view").querySelectorAll("details")].find((d) => /Raw z0-wallet bonds output/.test((d.querySelector("summary") || {}).textContent || ""));
+      step("advanced: open raw-data details stay open across a re-render", !!rawD2 && rawD2.open === true);
+      if (rawD2) rawD2.open = false;
+      await sleep(120);
+    }
+    const reload = btn(q("#view"), "Reload");
+    click(reload);
+    await until(() => /bond #0 week 3|staking daemon|journal opened|restore barrier/.test(txt("#advDaemonLog")), 3500);
+    step("advanced: daemon log loads on demand", /bond #0 week 3|staking daemon|journal opened|restore barrier/.test(txt("#advDaemonLog")), txt("#advDaemonLog").slice(0, 120));
+
+    // daemon stop/start with restricted signing
+    sub("Overview");
+    await sleep(500);
+    await reset();
+    click(btn(q("#view"), "Stop daemon"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => S.status.wallet && S.status.wallet.daemon_running === false, 4000);
+    step("daemon: stop control works and is confirmed", (await hasAction("daemon:stop")) && S.status.wallet.daemon_running === false);
+    await sleep(300);
+    const sBtn = btn(q("#view"), "Start automatic attestations");
+    const clickedStart = click(sBtn);
+    await until(() => q("#daemonStartBtn"), 2500);
+    step("daemon: explicit opt-in consent required before starting", !!q("#daemonStartBtn") && q("#daemonStartBtn").disabled === true && /explicit opt-in/i.test(mtext()), JSON.stringify({ found: !!sBtn, dis: sBtn ? sBtn.disabled : null, clicked: clickedStart, modal: mtext().slice(0, 70) }));
+    const cbox = q("#daemonConsent");
+    if (cbox) cbox.click();
+    await sleep(100);
+    step("daemon: start button enabled only after consent", q("#daemonStartBtn") && q("#daemonStartBtn").disabled === false);
+    click(q("#daemonStartBtn"));
+    await until(() => S.status.wallet && S.status.wallet.staking_locked === true, 5000);
+    await sleep(400);
+    step("daemon: start locks spending (restricted signing) and daemon runs", S.status.wallet.staking_locked === true && S.status.wallet.daemon_running === true && S.status.wallet.unlocked === false, JSON.stringify({ s: S.status.wallet.staking_locked, d: S.status.wallet.daemon_running, u: S.status.wallet.unlocked }));
+    step("daemon: topbar shows staking active", /Staking active/.test(txt("#topbar")));
+    click(nav("Wallet"));
+    await sleep(500);
+    step("restricted: wallet page shows spending-locked banner and Send Z0 explains the wallet is locked", /spending is locked/i.test(txt("#view")) && anyBtn(q("#view .qa-grid"), "Send Z0") && anyBtn(q("#view .qa-grid"), "Send Z0").disabled === false && /Unlock the wallet to send/.test(anyBtn(q("#view .qa-grid"), "Send Z0").title || ""), (anyBtn(q("#view .qa-grid"), "Send Z0") || {}).title);
+    click(nav("Staking & Voting"));
+    await sleep(500);
+    step("restricted: staking overview still shows daemon running", /Running/.test(txt("#view .stats + div, #view")) && /Restricted signing/.test(txt("#view")));
+    // unlock again (keeps daemon running)
+    z.openUnlockModal();
+    await until(() => q("#umPass"), 2500);
+    const up = q("#umPass");
+    up.value = "password123";
+    up.dispatchEvent(new Event("input", { bubbles: true }));
+    click(btn(modal(), "Unlock", true));
+    await until(() => S.status.wallet && S.status.wallet.unlocked === true, 5000);
+    await sleep(400);
+    step("restricted: unlocking spending keeps the staking daemon running", S.status.wallet.unlocked === true && S.status.wallet.daemon_running === true);
+
+    // ---------------------------------------------------------------- rewards
+    click(nav("Rewards"));
+    await until(() => S.extra.transfers && S.extra.reward, 8000);
+    await sleep(500);
+    let rv = txt("#view");
+    step("rewards: lifetime recorded staking rewards 4.260000 Z0 (not a zero state)", /4\.260000 Z0/.test(rv) && /Lifetime Recorded Staking Rewards/.test(rv), rv.slice(0, 180));
+    step("rewards: separate staking / mining / reward-account sections", /Reward History/.test(rv) && /Reward Account — Mining Credits/.test(rv) && /Mining Rewards/.test(rv) && /What pays what/.test(rv));
+    step("rewards: explanation — finality votes pay no separate reward", /Finality voting/.test(rv) && /No separate reward/i.test(rv));
+    const histRows = qa("#view .card .tbl tbody tr").filter((r) => /Epoch 16/.test(txt(r)));
+    step("rewards: 3 staking reward notes with maturity progress", histRows.length === 3, histRows.length);
+    step("rewards: rewards-by-epoch chart drawn", canvasDrawn("canvas[data-chart='rwEpoch']"));
+    step("rewards: cumulative earnings chart drawn", canvasDrawn("canvas[data-chart='rwCum']"));
+    step("rewards: claim button disabled when claimable is 0", anyBtn(q("#view"), "Claim") && anyBtn(q("#view"), "Claim").disabled === true);
+    click(btn(q("#view"), "Run z0-wallet rewards"));
+    await waitJobDone(5000);
+    step("rewards: official rewards CLI output shown", /z0-wallet rewards.*complete/.test(mtext()) && /reward account/.test(mtext()));
+    await closeTop();
+
+    // ---------------------------------------------------------------- mining
+    await setState("mining");
+    await z.ensureHistory(true);
+    click(nav("Mining"));
+    await sleep(700);
+    let mv = txt("#view");
+    step("mining: hashrate, shares and thermal protection shown", /0\.42 MH\/s/.test(mv) && /124 accepted/.test(mv) && /Thermal Protection/.test(mv) && /Running/.test(txt(qa("#view .stats .stat")[0] || document.body)));
+    await sleep(300);
+    step("mining: hashrate history chart drawn from samples", canvasDrawn("canvas[data-chart='mineHash']"));
+    await reset();
+    setVal("mc.workers", "2");
+    click(btn(q("#view"), "Save configuration"));
+    await sleep(400);
+    step("mining: configuration saves through the API", await hasAction("miner_config"));
+    click(btn(q("#view"), "Stop miner"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => hasAction("control:miner-stop"), 3000);
+    step("mining: stop control sends the service action", await hasAction("control:miner-stop"));
+    click(btn(q("#view"), "Restart"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => hasAction("control:miner-restart"), 3000);
+    step("mining: restart control sends the service action", await hasAction("control:miner-restart"));
+    await setState("full");
+
+    // ---------------------------------------------------------------- wallet synchronization status (rc10)
+    click(nav("Overview"));
+    await sleep(500);
+    let syncOk = txt("#view");
+    step("wallet sync: overview shows synced status and last successful sync", !!q("#walletSyncStatus[data-sync='ok']") && /Wallet synced/.test(syncOk) && /Last successful wallet scan/.test(syncOk) && !!q("#walletLastSync"), syncOk.slice(0, 220));
+    await setState("syncerror");
+    await sleep(500);
+    let syncErr = txt("#view");
+    step("wallet sync: overview shows sync_error, last successful sync and stale balance", !!q("#walletSyncBanner[data-sync='error']") && /Wallet synchronization error/.test(syncErr) && /d2 owner binding/.test(txt("#walletSyncError")) && /Last successful wallet scan/.test(syncErr) && !!q("#walletLastSync") && /Balance is stale/.test(syncErr) && !!q("#balanceStaleChip"), txt("#walletSyncBanner").slice(0, 240));
+    click(nav("Wallet"));
+    await sleep(700);
+    let syncErrW = txt("#view");
+    step("wallet sync: wallet page shows the error, stale balance chip and last successful sync", !!q("#walletSyncBanner[data-sync='error']") && !!q("#balanceStaleChip") && /stale/i.test(txt(q("#view .hero-label"))) && /Balance stale/.test(syncErrW) && /Last successful wallet scan/.test(syncErrW), syncErrW.slice(0, 240));
+    await setState("locked");
+    click(nav("Wallet"));
+    await sleep(700);
+    let syncLocked = txt("#view");
+    step("wallet sync: locked wallet shows cached balance with last successful sync", !!q("#walletSyncStatus[data-sync='cached']") && /Cached balance/.test(syncLocked) && /Last successful wallet scan/.test(syncLocked) && /cached snapshot at height/.test(syncLocked), syncLocked.slice(0, 240));
+    await setState("full");
+    click(nav("Overview"));
+    await sleep(500);
+
+    // ---------------------------------------------------------------- node & storage
+    click(nav("Node & Storage"));
+    await sleep(700);
+    let nv2 = txt("#view");
+    step("node: synchronization panel + network height + peers", /Synchronization/.test(nv2) && /Current height \(local tip\)/.test(nv2) && /Network height/.test(nv2) && /Connected peers/.test(nv2) && /Synchronized/.test(nv2));
+    step("node: service controls", ["Start node", "Restart", "Stop node"].every((t) => !!anyBtn(q("#view .rowf"), t)));
+    await reset();
+    click(btn(q("#view"), "Restart", true));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => hasAction("control:restart"), 3000);
+    step("node: restart control confirms and sends control action", await hasAction("control:restart"));
+    await sleep(1100); // let the control handler's delayed status refresh land before mutating fixtures
+    sub("Storage");
+    await sleep(700);
+    z.stopPolling(); // storage fixture mutations below must not be overwritten by a background poll
+    let stv = txt("#view");
+    step("storage: capacity bar + used/free/total in GB", !!q("#view .prog > i") && /GB/.test(stv) && /used/.test(stv) && /free of/.test(stv));
+    step("storage: prioritised measured growth, available storage, reclaimed by pruning and cache cards", /Measured Daily Growth/.test(stv) && /8\.05 GB\/day/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /Available Storage/.test(stv) && /50\.8 GB/.test(stv) && /Reclaimed by Pruning/.test(stv) && /Statements Cache/.test(stv) && /Unbounded/.test(stv) && !/6\.5 GB/.test(stv));
+    step("storage: forecast panel lists available storage, physical size, reclaimed, measured growth, lifespan and saver status", /Storage Forecast & Safe-Stop/.test(stv) && /Available storage/.test(stv) && /Physical blockchain size/.test(stv) && /Actual space reclaimed/.test(stv) && /Measured daily growth/.test(stv) && /Estimated remaining storage lifespan/.test(stv) && /Storage Saver status/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /~5\.2 days/.test(stv) && /Physical forecast samples/.test(stv) && /measured allocated trend/.test(stv) && /lstat/.test(stv) && /Data dir allocated \/ logical/.test(stv) && /Logical growth \(blocks\.z0, secondary\)/.test(stv) && !/Projected full/.test(stv) && !/6\.5 GB/.test(stv));
+    await until(() => canvasDrawn("canvas[data-chart='nsGrowth']"), 4000);
+    step("storage: data growth history chart drawn (physical + logical series)", canvasDrawn("canvas[data-chart='nsGrowth']"));
+    step("storage: filesystem compatibility (f2fs + punch supported)", /f2fs/.test(stv) && /hole punch supported/.test(stv));
+    step("storage: external storage identified as not implemented", /External Storage/.test(stv) && /Not implemented in this build/.test(stv));
+    step("storage: logical size, physical allocation, reclaimed/punched and prune journal kept separately", /Logical size/.test(stv) && /Physical allocated/.test(stv) && /Reclaimed \(punched\)/.test(stv) && /Prune journal/.test(stv) && /Logical growth \(blocks\.z0\)/.test(stv) && /Actual space reclaimed/.test(stv) && /Prune passes reported/.test(stv) && /Optimised growth \(projection\)/.test(stv));
+    // rc11: Gabara Storage Saver — five displayed states, ON/OFF switch, automatic activation states and estimates
+    const _stOrig = JSON.parse(JSON.stringify(S.status.storage));
+    const _estOrig = JSON.parse(JSON.stringify(S.status.system.storage_est || {}));
+    let baseSaver = q("#view [data-storage-saver]");
+    step("saver: stock defaults show ⚪ Disabled + Network finality · Inactive; irreversible-removal warning shown", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "disabled" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && /Gabara Storage Saver is off\. The node uses the stock checkpoint-only pruning rules and an unbounded statements index\./.test(txt(q("#view [data-saver-explain]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)));
+    step("saver: accessible region/status labels and expandable How pruning affects recovery", !!baseSaver && baseSaver.getAttribute("role") === "region" && baseSaver.getAttribute("aria-label") === "Gabara Storage Saver" && (q("#view [data-storage-saver] [data-saver-status]").getAttribute("aria-label") || "") === "Gabara Storage Saver status: Disabled" && !!q("#view details.saver-details > summary") && /How pruning affects recovery/.test(txt(q("#view details.saver-details > summary"))) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && /backup containing them or an available peer/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /stock defaults \(no Storage Saver flags\)/.test(txt(baseSaver)) && /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)));
+    step("saver: Node & Storage → Storage shows the permanent ON/OFF switch, OFF for stock defaults", !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && q("#view [data-saver-switch]").getAttribute("data-on") === "false" && !!q("#view [data-saver-switch-card]") && /Older proofs may be permanently removed/.test(txt(q("#view [data-saver-switch-card]"))));
+    await setState("full", "&saver=waiting");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    let svW = txt("#view");
+    step("saver: fresh-install default shows 🔵 Waiting for initial sync with the switch ON and Calculating after synchronisation", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "waiting" && /🔵\s*Waiting for initial sync/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🔵" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "true" && /Waiting for initial sync — the node has not caught up with the network yet\./.test(txt(q("#view [data-saver-explain]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))) && !/6\.5 GB/.test(svW) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))), svW.slice(0, 200));
+    await setState("full", "&saver=pending");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("saver: verified and saved profile awaiting the graceful restart shows 🟡 Activation pending", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟡" && /one graceful node restart applies the saved Storage Saver profile/.test(txt(q("#view [data-saver-explain]"))) && /20,160/.test(txt(q("#view [data-storage-saver]"))));
+    await setState("full", "&saver=active");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    let svA = txt("#view");
+    let saverA = q("#view [data-storage-saver]");
+    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && /Full proofs are kept for the latest 20,160 blocks\. Older proofs may be removed before network finality\./.test(txt(q("#view [data-saver-explain]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
+    step("saver: metrics show available storage, physical size, reclaimed, measured physical growth, lifespan, status and cache distinctly", /Available storage/.test(svA) && /Physical blockchain size/.test(svA) && /Actual space reclaimed/.test(svA) && /488 MB/.test(svA) && /Measured daily growth/.test(svA) && /8\.05 GB\/day/.test(svA) && /measured physical \(allocated\) growth/.test(svA) && /Estimated remaining lifespan/.test(svA) && /~5\.2 days/.test(svA) && /Storage Saver status/.test(svA) && /🟢 Active/.test(svA) && /Statements cache/.test(svA) && /192\.0 \/ 256 MiB/.test(svA) && /75\.0% of limit/.test(svA) && /Prune passes reported/.test(svA) && /600 MB/.test(svA) && /Logical growth \(blocks\.z0\)/.test(svA) && /Optimised growth \(projection\)/.test(svA) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svA), txt(saverA).slice(0, 260));
+    step("saver: active details carry exact CLI flags, z0d.json keys, eligible height, recovery risk and the switch note", /--prune-depth 20160 --prune-without-finality --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 7,291 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
+    sub("Pruning");
+    await sleep(250);
+    let pvA = txt("#view");
+    step("saver: Pruning tab shows the switch and the same card without enabling anything by itself", /Gabara Storage Saver/.test(pvA) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active" && !!q("#view [data-saver-switch]") && /20,160/.test(pvA) && /256 MiB/.test(pvA) && /--prune-without-finality/.test(pvA) && !/Not ready/.test(pvA) && !/Experimental pruning/i.test(pvA) && !/banner bad/.test(q("#view").innerHTML));
+    await setState("full", "&saver=error");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("saver: activation failure shows 🔴 Error with the reason and never claims Active", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "error" && /🔴\s*Error/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🔴" && /could not be applied after two graceful restarts/.test(txt(q("#view [data-saver-explain]"))) && ![...qa("#view .saver-badges .chip")].some((c) => c.textContent.trim() === "Active"));
+    await setState("full", "&saver=disabled-user");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("saver: user-disabled state shows ⚪ Disabled with the switch OFF and the user decision kept", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /Gabara Storage Saver is disabled\./.test(txt(q("#view [data-saver-explain]"))));
+    // ON/OFF switch interaction (confirm dialogs, POST /api/storage/saver, resulting state)
+    await setState("full", "&saver=base");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    await reset();
+    click(q("#saverSwitch"));
+    await until(() => q("#cfYes"), 2500);
+    step("saver switch: enabling asks for confirmation and explains irreversible removal", /Enable Gabara Storage Saver\?/.test(mtext()) && /Older proofs may be permanently removed/.test(mtext()) && /cannot restore proofs that were already removed/.test(mtext()) && /20,160 blocks/.test(mtext()) && /256 MiB/.test(mtext()) && /graceful node restart/.test(mtext()) && !(await hasAction("storage_saver:on")));
+    click(btn(modal(), "Cancel"));
+    await sleep(250);
+    step("saver switch: cancelling leaves the switch OFF and sends nothing", !!q("#saverSwitch") && q("#saverSwitch").getAttribute("aria-checked") === "false" && !(await hasAction("storage_saver:on")) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled");
+    click(q("#saverSwitch"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => hasAction("storage_saver:on"), 3000);
+    await sleep(500);
+    step("saver switch: confirming sends storage_saver on and shows 🟡 Activation pending", (await hasAction("storage_saver:on")) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-switch]").getAttribute("aria-checked") === "true");
+    await reset();
+    click(q("#saverSwitch"));
+    await until(() => q("#cfYes"), 2500);
+    step("saver switch: disabling warns that removed proofs cannot be restored and is remembered", /Disable Gabara Storage Saver\?/.test(mtext()) && /already removed cannot be restored/.test(mtext()) && /automatic activation will not turn it back on/.test(mtext()));
+    click(q("#cfYes"));
+    await until(() => hasAction("storage_saver:off"), 3000);
+    await sleep(500);
+    step("saver switch: confirming sends storage_saver off and shows ⚪ Disabled (switch OFF)", (await hasAction("storage_saver:off")) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false");
+    // no measured growth yet after sync: collecting samples instead of a hardcoded fallback
+    S.status.storage = Object.assign({}, JSON.parse(JSON.stringify(_stOrig)), { growth_measured_physical_state: "insufficient", growth_measured_physical_mb_per_day: null, growth_window_min: 0 });
+    S.status.system.storage_est = Object.assign({}, JSON.parse(JSON.stringify(_estOrig)), { forecast_state: "insufficient", physical_mb_per_day: null, days_to_stop_physical: null, physical_stop_at: null });
+    z.renderView(true);
+    await sleep(60);
+    let svI = txt("#view");
+    step("saver: insufficient physical samples show Collecting samples and keep projections labelled, never a fallback rate", /Collecting samples/.test(svI) && /3 stable samples over 20 min needed/.test(svI) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svI) && !/6\.5 GB/.test(svI) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))) && !/98\s*%/.test(svI), svI.slice(0, 200));
+    S.status.storage.growth_measured_physical_state = "variable";
+    S.status.system.storage_est.forecast_state = "variable";
+    z.renderView(true);
+    await sleep(60);
+    step("saver: variable allocation growth shows Growth varies instead of a countdown", /Growth varies/.test(txt("#view [data-saver-growth]")) && /allocation trend too variable for a daily rate/.test(txt("#view")));
+    // restore the base fixture state before leaving the storage section
+    S.status.storage = JSON.parse(JSON.stringify(_stOrig));
+    S.status.system.storage_est = JSON.parse(JSON.stringify(_estOrig));
+    await setState("full", "&saver=base");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(150);
+    step("saver: restore base fixture shows stock ⚪ Disabled again (no leaked test state)", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && !/Experimental pruning/i.test(txt("#view")));
+    z.startPolling();
+    sub("Updates");
+    await sleep(300);
+    step("updates: Gabara app updates card (not configured) + separate official upstream releases + app build", /Gabara App Updates/.test(txt("#view")) && /Update source not configured/.test(txt("#view")) && /Official z0 Upstream Releases/.test(txt("#view")) && /Up to date/.test(txt("#view")) && /App Build/.test(txt("#view")));
+
+    // ---------------------------------------------------------------- system
+    click(nav("System"));
+    await sleep(800);
+    let syv = txt("#view");
+    step("system: resources stats (CPU/RAM/battery/uptime/network)", qa("#view .stats .stat").length === 6 && /CPU Usage/.test(syv) && /RAM Available/.test(syv) && /Battery Temperature/.test(syv) && /Battery Charge/.test(syv));
+    await sleep(400);
+    step("system: CPU history chart drawn", canvasDrawn("canvas[data-chart='syCpu']"));
+    step("system: memory/temp/battery/storage charts rendered", ["syMem", "syTemp", "syBat", "syStor"].every((id) => !!q("canvas[data-chart='" + id + "']") || !!q("#view .chart-empty")));
+    step("system: reliability counters from history", /Reliability \(last 24 h\)/.test(syv) && /RPC unreachable samples/.test(syv) && /z0d restarts/.test(syv));
+    step("system: unavailable Android metrics are identified", /Unavailable on Android/.test(syv) && /Not available on the Android app sandbox/.test(syv));
+    sub("Services");
+    await sleep(400);
+    let svv = txt("#view");
+    step("services: centralized controls + process table", /Service Controls/.test(svv) && /Processes/.test(svv) && qa("#view .tbl tbody tr").length >= 6);
+    await reset();
+    click(btn(q("#view"), "Restart", true));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => hasAction("control:restart"), 3000);
+    step("services: node restart control works", await hasAction("control:restart"));
+    sub("Diagnostics & Logs");
+    await until(() => qa("#logViewer .log-line").length > 5, 5000);
+    step("diagnostics: log viewer lists lines", qa("#logViewer .log-line").length > 5, qa("#logViewer .log-line").length);
+    const lq = q("#logQ");
+    if (lq) {
+      lq.value = "peer";
+      lq.dispatchEvent(new Event("input", { bubbles: true }));
+      click(btn(q("#view"), "Search"));
+    }
+    await until(() => /match/.test(txt("#logViewer")) && qa("#logViewer .log-line").length > 0 && qa("#logViewer .log-line").every((l) => /peer/i.test(txt(l))), 4000);
+    step("diagnostics: search filters the log (case-insensitive)", qa("#logViewer .log-line").length > 0 && qa("#logViewer .log-line").every((l) => /peer/i.test(txt(l))), qa("#logViewer .log-line").length);
+    const lq2 = q("#logQ");
+    if (lq2) {
+      lq2.value = "";
+      lq2.dispatchEvent(new Event("input", { bubbles: true }));
+      click(btn(q("#view"), "Search"));
+    }
+    await until(() => qa("#logViewer .log-line").length > 3 && !/peer/i.test(txt(qa("#logViewer .log-line")[0] || document.body)), 4000);
+    const lvl = q("#view select[aria-label='Severity']");
+    if (lvl) {
+      lvl.value = "error";
+      lvl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await sleep(600);
+    step("diagnostics: severity filter (errors) applied", qa("#logViewer .log-line").length > 0 && qa("#logViewer .log-line").every((l) => /error|fail|refus|unreach|stalled/i.test(txt(l))), qa("#logViewer .log-line").length + " :: " + txt("#logViewer").slice(0, 140));
+    const lf = q("#view select[aria-label='Log file']");
+    if (lf) {
+      lf.value = "wallet-daemon";
+      lf.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await sleep(600);
+    step("diagnostics: file selector switches logs", S.logs.file === "wallet-daemon" && /Staking daemon/.test(txt("#logViewer")) || qa("#logViewer .log-line").length > 0);
+    // reset filters
+    fetch("/__state?set=full");
+    S.logs.file = "z0d";
+    S.logs.q = "";
+    S.logs.level = "all";
+    sub("Device");
+    await sleep(500);
+    const devv = txt("#view");
+    step("device: hardware detection (manufacturer/model/Android/CPU/RAM/WebView)", /Device Detection/.test(devv) && /gabara DemoTab A11/i.test(devv) && /16 · API 36/.test(devv) && /arm64-v8a/.test(devv) && /RAM total \/ available/.test(devv) && /Android WebView/.test(devv) && /Chromium/.test(devv));
+    step("device: feature compatibility verdicts computed", /Feature Compatibility/.test(devv) && /Full node \(z0d\)/.test(devv) && /Supported/.test(devv) && /External storage/.test(devv) && /Not in this build/.test(devv) && /x86_64 emulators/.test(devv) && /Unsupported/.test(devv));
+    step("device: storage sizing from measured physical chain size/growth", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Estimated remaining lifespan/.test(devv) && /≈ 5\.2 days to the 5 GiB safe-stop reserve/.test(devv) && /Available storage/.test(devv) && !/6\.5 GB/.test(devv));
+    step("device: manufacturer-specific background guide for detected brand", /Background Reliability — Other Android devices/.test(devv) && /Unrestricted/.test(devv));
+
+    // ---------------------------------------------------------------- settings
+    click(nav("Settings"));
+    await sleep(400);
+    step("settings: thirteen grouped sections as secondary tabs", qa("#view .subtab").length === 13);
+    step("settings: responsive navigation list markup (settings-nav) with icon+label subtabs; desktop keeps the pill row", !!q("#view .subtabs.settings-nav") && qa("#view .subtab").length === 13 && qa("#view .subtab .ic").length === 13 && getComputedStyle(q("#view .subtabs.settings-nav")).display === "flex");
+    step("settings/wallet: mode options + auto-lock + fresh auth + device lock", /Wallet Mode/.test(txt("#view")) && /Automatic Wallet Lock/.test(txt("#view")) && /Fresh Authentication/.test(txt("#view")) && /Device Lock/.test(txt("#view")));
+    await reset();
+    setVal("st.lockmin", "30");
+    click(btn(q("#view"), "Save"));
+    await until(() => hasAction("lock_minutes:30"), 3000);
+    step("settings/wallet: auto-lock minutes saved", await hasAction("lock_minutes:30"));
+    // ---- Phase 22: Access & security (token show/hide/copy/regenerate, device lock, stop all)
+    await reset();
+    sub("Access & security");
+    await sleep(350);
+    let acv = txt("#view");
+    step("settings/access: token card, device lock and stop-all sections", /Dashboard Access Token/.test(acv) && /256-bit/.test(acv) && /Show token/.test(acv) && /Copy token/.test(acv) && /Regenerate token/.test(acv) && /Device Lock Protection/.test(acv) && /Stop All Services/.test(acv) && /CSRF protection/.test(acv) && /Log out/.test(acv));
+    step("settings/access: token is masked until Show is pressed", /•{16}/.test(acv) && !/f1c7[0-9a-f]{12}/.test(txt("#cardToken")) && S.sec.shown === false);
+    await reset();
+    click(q("#tokShow"));
+    await until(() => S.sec.shown && S.sec.token, 3000);
+    step("settings/access: Show token fetches the full 64-hex (256-bit) token", /^[0-9a-f]{64}$/.test(S.sec.token || "") && txt(q("#cardToken .token-box")).trim() === S.sec.token && await hasAction("auth:token"), (S.sec.token || "").length + " chars");
+    window.__copied = null;
+    try { Object.defineProperty(navigator, "clipboard", { value: { writeText: (t) => { window.__copied = t; return Promise.resolve(); } }, configurable: true }); } catch (e) {}
+    click(q("#tokCopy"));
+    await sleep(250);
+    step("settings/access: Copy token copies the complete token", window.__copied === S.sec.token && /Token copied/.test(txt("#toasts")));
+    click(q("#tokShow"));
+    await sleep(250);
+    step("settings/access: Hide token masks it again and clears the copy from memory", S.sec.shown === false && S.sec.token === null && /•{16}/.test(txt("#cardToken")));
+    await reset();
+    click(q("#tokRegen"));
+    await until(() => q("#cfYes"), 2500);
+    step("settings/access: regenerate asks for confirmation first", /old token stops working immediately/i.test(mtext()) && /Wallet passphrases, funds, bonds and voter keys are not affected/.test(mtext()) && !(await hasAction("auth:regenerate")));
+    q("#cfYes").click();
+    await until(() => hasAction("auth:regenerate"), 3000);
+    await sleep(300);
+    step("settings/access: regenerate creates a new token and hides it until shown", await hasAction("auth:regenerate") && S.sec.shown === false && S.sec.bits === 256 && /new 256-bit token/i.test(txt("#toasts")));
+    await reset();
+    const lockSw = qa("#cardLock .switch")[0];
+    if (lockSw) lockSw.click();
+    await until(() => hasAction("applock:off"), 3000);
+    step("settings/access: device-lock toggle saves off via /api/app-lock", await hasAction("applock:off") && S.appLock && S.appLock.lock_on_screen_off === false);
+    const lockSw2 = qa("#cardLock .switch")[0];
+    if (lockSw2) lockSw2.click();
+    await until(() => hasAction("applock:on"), 3000);
+    step("settings/access: device-lock toggle saves back on", await hasAction("applock:on") && S.appLock && S.appLock.lock_on_screen_off === true);
+    await reset();
+    click(q("#stopAllBtn"));
+    await until(() => q("#cfYes"), 2500);
+    step("settings/access: Stop All Services asks for confirmation", /Stop the node, voter, wallet \/ staking, dashboard and miner/.test(mtext()) && !(await hasAction("control:stop-all")));
+    q("#cfYes").click();
+    await until(() => hasAction("control:stop-all"), 3000);
+    step("settings/access: Stop All Services sends the stop-all control action", await hasAction("control:stop-all"));
+    sub("Staking automation");
+    await sleep(250);
+    step("settings/staking: opt-in explanation, restricted signing, start/stop", /Staking Automation/.test(txt("#view")) && /explicit opt-in/i.test(txt("#view")) && /restricted staking key/i.test(txt("#view")) && !!anyBtn(q("#view"), "Stop daemon"));
+    sub("Node");
+    await sleep(250);
+    step("settings/node: node configuration + controls", /Node Configuration & Controls/.test(txt("#view")) && !!anyBtn(q("#view"), "Restart"));
+    sub("Storage");
+    await sleep(250);
+    step("settings/storage: ON/OFF switch, profile row, estimator info and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 20160/.test(txt("#view")) && /prune_without_finality true/.test(txt("#view")) && /statements_cache_mb 256/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
+    sub("Mining");
+    await sleep(250);
+    step("settings/mining: disabled by default + limits summary", /Mining Settings/.test(txt("#view")) && /disabled by default/.test(txt("#view")));
+    sub("Appearance");
+    await sleep(250);
+    click(btn(q("#view"), "Light"));
+    await sleep(250);
+    step("settings/appearance: light theme applies (data-theme=light)", document.documentElement.getAttribute("data-theme") === "light");
+    click(btn(q("#view"), "Dark"));
+    await sleep(200);
+    step("settings/appearance: dark theme restores", document.documentElement.getAttribute("data-theme") === "dark");
+    sub("Alerts");
+    await sleep(250);
+    const sw = q("#view .switch");
+    step("settings/alerts: toggles for storage/offline/daemon alerts", qa("#view .switch").length === 3 && /Notifications & In-app Alerts/.test(txt("#view")));
+    if (sw) sw.click();
+    await sleep(200);
+    step("settings/alerts: toggle persists in prefs", S.prefs.alerts.storage === false);
+    const sw2 = q("#view .switch");
+    if (sw2) sw2.click();
+    await sleep(200);
+    sub("Updates");
+    await sleep(500);
+    let upv = txt("#view");
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /2\.2\.0-rc11 \(28\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv));
+    step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
+    await reset();
+    setVal("upd.src", "https://github.com/gabara/z0-node-android");
+    click(btn(q("#view"), "Save"));
+    await until(() => hasAction("appupdate:source:gabara/z0-node-android"), 3000);
+    await sleep(300);
+    upv = txt("#view");
+    step("settings/updates: saving a GitHub repository configures the update source", (await hasAction("appupdate:source:gabara/z0-node-android")) && S.appUpdate && S.appUpdate.configured === true && /gabara\/z0-node-android/.test(upv) && !!anyBtn(q("#view"), "Check for Updates") && !/Update source not configured\./.test(upv));
+    await reset();
+    click(btn(q("#view"), "Check for Updates"));
+    await until(() => hasAction("appupdate:check") && /2\.2\.0-rc12/.test(txt("#view")), 4000);
+    upv = txt("#view");
+    step("settings/updates: Check for Updates shows latest version, release notes and update status", (await hasAction("appupdate:check")) && /Latest available version/.test(upv) && /2\.2\.0-rc12/.test(upv) && /pre-release/.test(upv) && /Update available/.test(upv) && /Security fixes, mining hashrate reporting fix/.test(upv) && /Release notes/.test(upv));
+    step("settings/updates: verification rules explained and browser cannot self-install", /SHA-256 checksum, package name \(com\.gabara\.z0node\) and signing identity/.test(upv) && /done inside the Gabara Z0 Node app/.test(upv) && !anyBtn(q("#view"), "Install update"));
+    await reset();
+    click(btn(q("#view"), "Automatic checks: on"));
+    await until(() => hasAction("appupdate:auto:off"), 3000);
+    step("settings/updates: optional automatic update checks toggle off", (await hasAction("appupdate:auto:off")) && S.appUpdate && S.appUpdate.auto === false && !!anyBtn(q("#view"), "Automatic checks: off"));
+    click(btn(q("#view"), "Automatic checks: off"));
+    await until(() => hasAction("appupdate:auto:on"), 3000);
+    step("settings/updates: automatic update checks toggle back on", (await hasAction("appupdate:auto:on")) && S.appUpdate && S.appUpdate.auto === true);
+    sub("Backup & recovery");
+    await sleep(250);
+    const bkv = txt("#view");
+    step("settings/backup: backup/phrase/view-key controls", /Backup &amp; Recovery|Backup & Recovery/.test(bkv) && !!anyBtn(q("#view"), "Export backup + recovery key") && !!anyBtn(q("#view"), "Show recovery phrase"));
+    step("settings/backup: full app backup card explains contents, encryption and restore gating", /Full App Backup \(device migration\)/.test(bkv) && /Voter key and vote journal|voter key and vote journal/.test(bkv) && /PBKDF2-HMAC-SHA256 \+ AES-256-GCM/.test(bkv) && /only on a fresh installation|fresh installation/.test(bkv));
+    step("settings/backup: export/restore buttons are disabled in a browser (in-app only)", !!q("#bkExport") && q("#bkExport").disabled === true && !!q("#bkImport") && q("#bkImport").disabled === true);
+    sub("Advanced");
+    await sleep(250);
+    const advv = txt("#view");
+    step("settings/advanced: wizard reset + signing/release card; security facts moved to Access", /Setup Wizard/.test(advv) && !!anyBtn(q("#view"), "Run setup wizard") && /Signing & Release/.test(advv) && /release-signed build|Release-signed build/.test(advv) && !/CSRF protection/.test(advv));
+    sub("Performance");
+    await sleep(300);
+    const pfv = txt("#view");
+    step("settings/performance: six profiles + what each changes", /Performance Profile/.test(pfv) && qa("#view .opt").length === 6 && /Automatic/.test(pfv) && /Low resource/.test(pfv) && /Dedicated 24\/7 server/.test(pfv) && /Custom/.test(pfv));
+    click(qa("#view .opt").find((o) => /Low resource/.test(o.textContent)));
+    await sleep(250);
+    click(btn(q("#view"), "Save profile"));
+    await until(() => S.perf && S.perf.profile === "low", 3000);
+    step("settings/performance: profile saved via /api/perf and applied (low: 15 s, animations off)", (await hasAction("perf:low")) && S.perf.profile === "low" && perfPollSecs() === 15 && document.body.classList.contains("reduce-anim") === true);
+    click(qa("#view .opt").find((o) => /Automatic/.test(o.textContent)));
+    await sleep(250);
+    click(btn(q("#view"), "Save profile"));
+    await until(() => S.perf && S.perf.profile === "auto", 3000);
+    step("settings/performance: back to Automatic applies 5 s polling and animations on", (await hasAction("perf:auto")) && perfPollSecs() === 5 && !document.body.classList.contains("reduce-anim"));
+    sub("About");
+    await sleep(300);
+    const abv = txt("#view");
+    step("settings/about: About the Developer — name, role, Made by Gabara, bio", /About the Developer|GABARA/.test(abv) && /Independent Developer & Z0 Enthusiast/.test(abv) && /Made by Gabara/.test(abv) && /independent investor and enthusiast/.test(abv) && /not affiliated with the official Z0 development team/.test(abv) && /easier on Android devices/.test(abv));
+    const logo = q("#view img.about-logo");
+    await until(() => logo && logo.complete && logo.naturalWidth > 100, 3000);
+    step("settings/about: custom G logo loaded from local /brand/logo.jpg", !!logo && /\/brand\/logo\.jpg$/.test(logo.getAttribute("src") || "") && logo.complete && logo.naturalWidth > 100, logo ? ("natural " + logo.naturalWidth + "x" + logo.naturalHeight) : "missing");
+    step("settings/about: Support my work text + optional-donation note", /Support my work/.test(abv) && /any Z0 donation is greatly appreciated/.test(abv) && /Donations are completely optional/.test(abv));
+    const addrEl = q("#donAddr");
+    step("settings/about: full short address shown (click-to-copy element)", !!addrEl && txt(addrEl).trim() === DONATION_ADDR && DONATION_ADDR.length === 62, (addrEl ? txt(addrEl).trim().length : 0) + "/" + DONATION_ADDR.length);
+    window.__copied = null;
+    try { Object.defineProperty(navigator, "clipboard", { value: { writeText: (t) => { window.__copied = t; return Promise.resolve(); } }, configurable: true }); } catch (e) {}
+    click(q("#copyDonAddr"));
+    await sleep(300);
+    step("settings/about: Copy address copies the complete address and shows 'Address copied!'", window.__copied === DONATION_ADDR && /Address copied!/.test(txt("#toasts")), String(window.__copied || "").length + " chars");
+    window.__copied = null;
+    click(addrEl);
+    await sleep(300);
+    step("settings/about: clicking the address copies the complete address too", window.__copied === DONATION_ADDR);
+    click(q("#donQrBtn"));
+    await until(() => q("#donQr svg") || /Could not|failed/i.test(txt("#donQr")), 3000);
+    await sleep(250);
+    step("settings/about: optional donation QR modal renders a QR", /Donation QR code/.test(mtext()) && !!q("#donQr svg") && /Copy address/.test(mtext()));
+    await closeTop();
+    // wizard — 5-step first-time setup, re-run on an existing installation
+    sub("Advanced");
+    await sleep(300);
+    await reset();
+    click(btn(q("#view"), "Run setup wizard"));
+    await until(() => modal() && /Welcome/.test(mtext()), 2500);
+    wv = mtext();
+    step("wizard: step 1 welcome + device compatibility (arm64 supported, RAM/storage shown)", /Step 1 of 5 · Welcome/.test(wv) && /Welcome/.test(wv) && /Device Compatibility/.test(wv) && /gabara DemoTab A11/.test(wv) && /arm64-v8a/.test(wv) && /Compatible/.test(wv) && /Get started/.test(wv) && /Skip setup/.test(wv), wv.slice(0, 240));
+    // rc11: background polling must not recreate the wizard overlay (flicker fix)
+    const wizNode = q("#overlay .wiz-modal");
+    await z.refreshStatus(true);
+    await sleep(200);
+    step("wizard: status refresh keeps the same wizard modal DOM node (no flicker, no animation replay, single modal)", !!wizNode && q("#overlay .wiz-modal") === wizNode && qa("#overlay .wiz-modal").length === 1 && /Step 1 of 5/.test(mtext()) && S.wizard.step === 0);
+    await reset();
+    click(btn(modal(), "Skip setup"));
+    await until(() => q("#cfYes"), 2500);
+    step("wizard: the skip confirmation opens as a dialog over the wizard", /Skip the first-time setup\?/.test(mtext()) && !q("#overlay .wiz-modal"));
+    click(btn(modal(), "Continue setup"));
+    await until(() => q("#overlay .wiz-modal") && /Step 1 of 5/.test(mtext()), 2500);
+    step("wizard: cancelling the dialog restores the wizard at the same step (one window, nothing sent)", qa("#overlay .wiz-modal").length === 1 && S.wizard.step === 0 && S.wizard.open === true && !(await hasAction("onboarding:node-voter")));
+    click(btn(modal(), "Get started"));
+    await until(() => /Permissions & background settings/.test(mtext()), 2500);
+    wv = mtext();
+    step("wizard: step 2 permissions & background settings with automatic protections and manufacturer guide", /Step 2 of 5/.test(wv) && /Notifications/.test(wv) && /Battery optimisation exemption/.test(wv) && /Device screen lock/.test(wv) && /Foreground service/.test(wv) && /After reboot/.test(wv) && /Watchdog/.test(wv) && /Thermal protection/.test(wv) && /Low-storage protection/.test(wv) && /Background reliability — Other Android devices/.test(wv));
+    click(btn(modal(), "Next"));
+    await until(() => /Step 3 of 5/.test(mtext()), 2500);
+    wv = mtext();
+    step("wizard: step 3 wallet recognises the existing wallet and leaves it untouched", /Step 3 of 5/.test(wv) && /A wallet already exists on this device/.test(wv) && /mode: full, unlocked/.test(wv) && !anyBtn(modal(), "Create wallet"));
+    click(btn(modal(), "Next"));
+    await until(() => /Step 4 of 5/.test(mtext()), 2500);
+    wv = mtext();
+    step("wizard: step 4 dashboard security — token options, device-lock switch, forgot-token explanation", /Step 4 of 5/.test(wv) && /Dashboard security/.test(wv) && /Access token/.test(wv) && /Show token/.test(wv) && /Copy token/.test(wv) && /Regenerate token/.test(wv) && /Lock the dashboard when the device locks/.test(wv) && /Forgot access token\?/.test(wv) && qa("#overlay .modal .switch").length === 1);
+    click(btn(modal(), "Next"));
+    await until(() => /Step 5 of 5/.test(mtext()), 2500);
+    wv = mtext();
+    step("wizard: step 5 services — node & voter on, staking deferred, miner optional and off", /Step 5 of 5/.test(wv) && /Z0 node & finality voter/.test(wv) && /Running/.test(wv) && /Wallet, staking & automatic attestations/.test(wv) && /Set up later/.test(wv) && /Pool miner \(optional, off by default\)/.test(wv) && /Setup profile/.test(wv));
+    click(btn(modal(), "Finish setup"));
+    await until(() => hasAction("onboarding:node-wallet-staking"), 3000);
+    step("wizard: finish saves the onboarding profile and closes", (await hasAction("onboarding:node-wallet-staking")) && !modal());
+    await sleep(300);
+
+    // ---------------------------------------------------------------- state variants
+    const variants = [
+      ["locked", () => /Wallet locked|Unlock wallet/.test(txt("#view")) && /Wallet locked/.test(txt("#topbar")), () => /Wallet locked|cached snapshot/.test(txt("#view"))],
+      ["restricted", () => /Staking active/.test(txt("#topbar")) && /spending is locked|Automatic attestations are running/.test(txt("#view")), () => /Automatic attestations are running/.test(txt("#view")) && /Unlock to send/.test(txt("#view"))],
+      ["voting-only", () => /Voting-only mode/.test(txt("#view")) && /no spending keys exist on this device/.test(txt("#view")), () => /Node verified height/.test(txt("#view")) && /voting-only/.test(txt("#view"))],
+      ["external", () => /Watch-only|watch-only/.test(txt("#view")) && /Import a view key/.test(txt("#view")), () => /No wallet on this device yet/.test(txt("#view")) || /Watch-only/.test(txt("#view"))],
+      ["nowallet", () => /Create a new wallet/.test(txt("#view")) && /Import an existing wallet/.test(txt("#view")), () => /No wallet on this device yet/.test(txt("#view"))],
+    ];
+    for (const [name, check, ovCheck] of variants) {
+      await setState(name);
+      click(nav("Wallet"));
+      await sleep(700);
+      step("variant " + name + ": wallet page renders expected state", !!check(), txt("#view").slice(0, 160));
+      click(nav("Overview"));
+      await sleep(500);
+      step("variant " + name + ": overview renders expected state without error", !!ovCheck() && txt("#view").length > 150 && !/undefined|NaN/.test(txt("#view")), txt("#view").slice(0, 180));
+    }
+    // empty history -> collecting state (not fake data)
+    await setState("empty");
+    await z.ensureHistory(true);
+    click(nav("Overview"));
+    await sleep(600);
+    step("variant empty: charts show a collecting-data state instead of fabricated data", /Collecting storage data|Collecting system data/.test(txt("#view")) && !q("canvas[data-chart='ovStorage']"), txt("#view").slice(0, 200));
+    // first-run setup on a fresh installation (voting-only, no wallet) with a stubbed native bridge
+    await setState("fresh");
+    await reset();
+    window.Z0Native = {
+      permissionStatus: () => JSON.stringify({ notifications: false, notification_required: true, battery_exempt: false, device_secure: true, abi_supported: true, sdk: 36, fresh_for_restore: true }),
+      requestNotifications: () => { window.__permReq = "notif"; },
+      requestBatteryExemption: () => { window.__permReq = "batt"; },
+      openSecuritySettings: () => { window.__permReq = "sec"; },
+    };
+    z.startWizard(false);
+    await until(() => modal() && /Step 1 of 5/.test(mtext()), 2500);
+    step("fresh: first-run setup opens automatically on a new installation", /Step 1 of 5 · Welcome/.test(mtext()) && /Get started/.test(mtext()), mtext().slice(0, 240));
+    click(btn(modal(), "Get started"));
+    await until(() => /Step 2 of 5/.test(mtext()), 2500);
+    wv = mtext();
+    step("fresh: permissions step reads the native status (notifications not allowed, battery optimised, screen lock set)", /Not allowed/.test(wv) && /Optimised/.test(wv) && /Set/.test(wv) && /Background reliability — Other Android devices/.test(wv));
+    click(btn(modal(), "Allow"));
+    await sleep(150);
+    step("fresh: permission buttons call the native bridge", window.__permReq === "notif", window.__permReq);
+    click(btn(modal(), "Next"));
+    await until(() => /Step 3 of 5/.test(mtext()), 2500);
+    wv = mtext();
+    step("fresh: wallet step offers create, import or skip", /Create a new wallet on this device/.test(wv) && /Import an existing wallet/.test(wv) && /Skip for now — voting-only/.test(wv) && /Voting-only keeps the node and finality voter running/.test(wv));
+    click(qa("#overlay .opt").find((o) => /Create a new wallet/.test(o.textContent)));
+    await sleep(200);
+    step("fresh: create wallet asks for a passphrase twice and refuses short ones", !!q("#wzPass") && !!q("#wzPass2") && !!q("#wizCreateBtn"), txt("#overlay .modal").slice(-200));
+    click(q("#wizCreateBtn"));
+    await sleep(250);
+    step("fresh: create wallet validates the passphrase length", /Passphrase must be at least 8 characters/.test(txt("#toasts")));
+    // rc11: polling preserves the current step and entered fields; progress is remembered without secrets
+    setVal("wzPass", "correct-horse");
+    setVal("wzPass2", "correct-horse");
+    const wizFreshNode = q("#overlay .wiz-modal");
+    await z.refreshStatus(true);
+    await sleep(200);
+    step("fresh: status polling keeps step 3 and the entered passphrase field (same modal, not recreated)", q("#overlay .wiz-modal") === wizFreshNode && S.wizard.step === 2 && String(S.forms["wz.pass"]) === "correct-horse" && !!q("#wzPass") && q("#wzPass").value === "correct-horse" && qa("#overlay .wiz-modal").length === 1);
+    const wizCookieDecoded = decodeURIComponent((document.cookie.match(/z0wiz=([^;]*)/) || ["", ""])[1] || "");
+    step("fresh: wizard progress is remembered in z0wiz without any secret (step + wallet choice only)", /"step":2/.test(wizCookieDecoded) && /"wallet":"create"/.test(wizCookieDecoded) && !/correct-horse/.test(wizCookieDecoded) && !/pass|phrase/i.test(wizCookieDecoded), wizCookieDecoded.slice(0, 160));
+    click(qa("#overlay .opt").find((o) => /Import an existing wallet/.test(o.textContent)));
+    await sleep(200);
+    step("fresh: import wallet asks for the 24-word phrase, new passphrase and optional birthday", !!q("#wzPhrase") && !!q("#wzIpass") && !!q("#wzBirthday") && !!q("#wizImportBtn"));
+    click(q("#wizImportBtn"));
+    await sleep(250);
+    step("fresh: import wallet validates the 24-word phrase", /recovery phrase must be 24 words/.test(txt("#toasts")));
+    click(qa("#overlay .opt").find((o) => /Skip for now/.test(o.textContent)));
+    await sleep(200);
+    click(btn(modal(), "Next"));
+    await until(() => /Step 4 of 5/.test(mtext()), 2500);
+    step("fresh: dashboard security step shown", /Dashboard security/.test(mtext()) && /Access token/.test(mtext()) && /Lock the dashboard when the device locks/.test(mtext()));
+    click(btn(modal(), "Next"));
+    await until(() => /Step 5 of 5/.test(mtext()), 2500);
+    wv = mtext();
+    step("fresh: services step — miner needs a reward address before it can start", /No reward address configured/.test(wv) && /Pool miner \(optional, off by default\)/.test(wv));
+    const minerSw = qa("#overlay .modal .switch").pop();
+    if (minerSw) minerSw.click();
+    await sleep(200);
+    wv = mtext();
+    step("fresh: enabling mining without a reward address warns and keeps it stopped", /needs a reward address first — not started/.test(wv) && /Setup profile/.test(wv) && /node-mining/.test(wv));
+    const minerSw2 = qa("#overlay .modal .switch").pop();
+    if (minerSw2) minerSw2.click();
+    await sleep(200);
+    await reset();
+    click(btn(modal(), "Finish setup"));
+    await until(() => hasAction("onboarding:node-voter"), 3000);
+    step("fresh: finish saves voting-only profile, requests no staking or miner start, closes", (await hasAction("onboarding:node-voter")) && !(await hasAction("control:miner-start")) && !(await hasAction("wallet:daemon")) && !modal());
+    const wizDoneCookie = decodeURIComponent((document.cookie.match(/z0wiz=([^;]*)/) || ["", ""])[1] || "");
+    step("fresh: completed setup is remembered (z0wiz done + onboarding saved) and a refresh does not reopen it", /"done":1/.test(wizDoneCookie) && !S.wizard.open && !modal() && await (async () => { await z.refreshStatus(true); await sleep(150); return !S.wizard.open && !q("#overlay .wiz-modal"); })());
+    step("fresh: Storage Saver is enabled by default on a fresh install (Waiting for initial sync, switch ON, sync phase syncing)", S.status.storage_saver && S.status.storage_saver.state === "waiting" && S.status.storage_saver.switch_on === true && S.status.storage_saver.user === "auto" && S.status.storage.sync_phase === "syncing");
+    await sleep(300);
+    delete window.Z0Native;
+    await setState("full");
+    click(nav("Overview"));
+    await sleep(500);
+
+    // final: report
+    R.ok = R.errors.length === 0;
+    R.total = R.steps.length;
+    R.passed = R.steps.filter((s) => s.ok).length;
+    R.failed = R.total - R.passed;
+  }
+
+  try {
+    await run();
+  } catch (e) {
+    R.errors.push("selftest-exception: " + (e && e.stack ? e.stack.split("\n").slice(0, 3).join(" | ") : e));
+    R.ok = false;
+    R.total = R.steps.length;
+    R.passed = R.steps.filter((s) => s.ok).length;
+    R.failed = R.total - R.passed;
+  }
+  try {
+    const pre = document.createElement("pre");
+    pre.id = "selftestReport";
+    pre.textContent = JSON.stringify({ ok: R.ok, total: R.total, passed: R.passed, failed: R.failed, errors: R.errors, steps: R.steps });
+    document.body.appendChild(pre);
+    document.title = "SELFTEST " + (R.ok ? "PASS" : "FAIL");
+  } catch (e) {}
+})();

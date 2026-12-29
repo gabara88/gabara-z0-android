@@ -1,0 +1,8 @@
+# ACCEPTANCE-TEST HOOK ONLY — do not leave this file on a node you rely on.
+# Copy to files/z0/run/storage.sim-mb on the tablet to make the app treat the free space as the
+# given number of MiB instead of the real StatFs value. Used to exercise the storage warnings
+# (30 / 20 / 10 / 5 GB), the graceful stop below 5 GB and the resume above 8 GB without filling
+# the device. Delete the file to return to the real free-space reading.
+#
+# Example: simulate 4 GB free (below the 5 GB stop threshold):
+4000

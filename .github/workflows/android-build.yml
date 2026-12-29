@@ -1,0 +1,106 @@
+name: android-build
+
+# Builds every ARM64 Android binary and the Gabara Z0 Node APK on a GitHub-hosted Ubuntu runner
+# from the sources in this repository (native/ is pristine upstream; scripts/build_android.sh
+# applies patches/ and cross-compiles; scripts/build_apk.sh assembles and signs the APK).
+# STATUS: authored 2026-12-28 - not yet executed on a CI runner.
+# Expect to adjust SDK package names on the first run.
+#
+# Trigger: manual, or push a tag like android-v*.
+# Signing: repository secrets KEYSTORE_B64 (base64 of a keystore), KEYSTORE_PASS, KEY_PASS,
+# KEY_ALIAS; without them the build uses a throw-away debug keystore generated locally.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_version:
+        description: "App build version embedded in the dashboard (default 2.2.0-rc11)"
+        required: false
+        default: "2.2.0-rc11"
+  push:
+    tags: ['android-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      ANDROID_NDK_VERSION: "r28c"
+      ANDROID_API_LEVEL: "36"
+      ANDROID_BUILD_TOOLS: "37.0.0"
+      Z0_BUILD_VERSION: ${{ inputs.build_version || '2.2.0-rc11' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust 1.96.0 + aarch64-linux-android target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          rustc +"$RUSTUP_TOOLCHAIN" --version
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK r28c + build-tools/platform
+        run: |
+          NDK_ZIP=android-ndk-${ANDROID_NDK_VERSION}-linux.zip
+          curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/${NDK_ZIP}"
+          sudo unzip -q /tmp/ndk.zip -d /opt
+          echo "ANDROID_NDK_HOME=/opt/android-ndk-${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "platforms;android-${ANDROID_API_LEVEL}" "build-tools;${ANDROID_BUILD_TOOLS}"
+
+      - name: Configure tool paths for the build scripts
+        run: |
+          {
+            echo "Z0_JDK_BIN=$JAVA_HOME/bin"
+            echo "Z0_BUILD_TOOLS_DIR=$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}"
+            echo "Z0_ANDROID_JAR=$ANDROID_HOME/platforms/android-${ANDROID_API_LEVEL}/android.jar"
+          } >> "$GITHUB_ENV"
+
+      - name: Build ARM64 binaries (scripts/build_android.sh)
+        run: bash scripts/build_android.sh
+
+      - name: Prepare optional release signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/z0.keystore"
+            {
+              echo "Z0_KEYSTORE=$RUNNER_TEMP/z0.keystore"
+              echo "Z0_KS_PASS=$KEYSTORE_PASS"
+              echo "Z0_KEY_PASS=$KEY_PASS"
+              echo "Z0_KS_ALIAS=$KEY_ALIAS"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Build APK (scripts/build_apk.sh)
+        run: bash scripts/build_apk.sh
+
+      - name: Collect artifacts
+        run: |
+          cat dist/apk/z0node.apk.sha256
+          cp dist/android-arm64/SHA256SUMS dist/checksums/android-arm64-SHA256SUMS
+
+      - name: Upload ARM64 binaries + APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: gabara-z0-node-android-arm64
+          if-no-files-found: error
+          path: |
+            dist/apk/z0node.apk
+            dist/apk/z0node.apk.sha256
+            dist/android-arm64/
+            dist/checksums/android-arm64-SHA256SUMS

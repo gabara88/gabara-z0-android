@@ -1,0 +1,4450 @@
+//! z0-dashboard: lightweight management dashboard for the Gabara Z0 Node app (z0 node + voter).
+//! Pure std (no external crates). Appends one full status JSON line per minute to
+//! `<base>/logs/soak.jsonl` (the stability-test record) and writes control actions to
+//! `<base>/run/ctl`, which the Android app's NodeService executes. Started by the app with
+//! `--base <files/z0> --listen 127.0.0.1:8080` (loopback only).
+//!
+//! Auth: the token is in `<base>/run/dashboard-token` (generated on first start, 0600).
+//! Every route requires the `z0dash` cookie except GET / (login page) and POST /login.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{Read, Seek, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod insights;
+mod sha256;
+mod wallet;
+
+// ---------------------------------------------------------------------------------------------
+// Minimal JSON
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum J {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+
+impl J {
+    fn get(&self, k: &str) -> Option<&J> {
+        match self {
+            J::Obj(v) => v.iter().find(|(a, _)| a == k).map(|(_, b)| b),
+            _ => None,
+        }
+    }
+    fn idx(&self, i: usize) -> Option<&J> {
+        match self {
+            J::Arr(v) => v.get(i),
+            _ => None,
+        }
+    }
+    fn f(&self) -> Option<f64> {
+        match self {
+            J::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn s(&self) -> Option<&str> {
+        match self {
+            J::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn b(&self) -> Option<bool> {
+        match self {
+            J::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    /// Path lookup: "a.b.0.c"
+    #[allow(dead_code)]
+    fn path(&self, p: &str) -> Option<&J> {
+        let mut cur = self;
+        for part in p.split('.') {
+            cur = match part.parse::<usize>() {
+                Ok(i) => cur.idx(i)?,
+                Err(_) => cur.get(part)?,
+            };
+        }
+        Some(cur)
+    }
+    fn to_json(&self) -> String {
+        match self {
+            J::Null => "null".into(),
+            J::Bool(b) => b.to_string(),
+            J::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            J::Str(s) => jstr(s),
+            J::Arr(v) => format!("[{}]", v.iter().map(|x| x.to_json()).collect::<Vec<_>>().join(",")),
+            J::Obj(v) => format!("{{{}}}", v.iter().map(|(k, x)| format!("{}:{}", jstr(k), x.to_json())).collect::<Vec<_>>().join(",")),
+        }
+    }
+}
+
+fn jstr(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+struct P<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> P<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+            self.i += 1;
+        }
+    }
+    fn val(&mut self) -> Result<J, String> {
+        self.ws();
+        let c = *self.b.get(self.i).ok_or("eof")?;
+        match c {
+            b'{' => {
+                self.i += 1;
+                let mut v = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return Ok(J::Obj(v));
+                }
+                loop {
+                    self.ws();
+                    let k = match self.val()? {
+                        J::Str(s) => s,
+                        _ => return Err("key".into()),
+                    };
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b':') {
+                        return Err(":".into());
+                    }
+                    self.i += 1;
+                    let x = self.val()?;
+                    v.push((k, x));
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(J::Obj(v));
+                        }
+                        _ => return Err("obj".into()),
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut v = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return Ok(J::Arr(v));
+                }
+                loop {
+                    v.push(self.val()?);
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(J::Arr(v));
+                        }
+                        _ => return Err("arr".into()),
+                    }
+                }
+            }
+            b'"' => {
+                self.i += 1;
+                let mut s = String::new();
+                loop {
+                    let c = *self.b.get(self.i).ok_or("eof str")?;
+                    self.i += 1;
+                    match c {
+                        b'"' => return Ok(J::Str(s)),
+                        b'\\' => {
+                            let e = *self.b.get(self.i).ok_or("eof esc")?;
+                            self.i += 1;
+                            match e {
+                                b'"' => s.push('"'),
+                                b'\\' => s.push('\\'),
+                                b'/' => s.push('/'),
+                                b'n' => s.push('\n'),
+                                b'r' => s.push('\r'),
+                                b't' => s.push('\t'),
+                                b'b' => s.push('\u{8}'),
+                                b'f' => s.push('\u{c}'),
+                                b'u' => {
+                                    let h = std::str::from_utf8(self.b.get(self.i..self.i + 4).ok_or("eof u")?).map_err(|_| "u")?;
+                                    let n = u32::from_str_radix(h, 16).map_err(|_| "hex")?;
+                                    self.i += 4;
+                                    s.push(char::from_u32(n).unwrap_or('\u{fffd}'));
+                                }
+                                _ => return Err("esc".into()),
+                            }
+                        }
+                        _ => {
+                            // copy a run of plain bytes (UTF-8 safe: push bytes then validate)
+                            let start = self.i - 1;
+                            let mut end = self.i;
+                            while end < self.b.len() && !matches!(self.b[end], b'"' | b'\\') {
+                                end += 1;
+                            }
+                            let chunk = std::str::from_utf8(&self.b[start..end]).map_err(|_| "utf8")?;
+                            s.push_str(chunk);
+                            self.i = end;
+                        }
+                    }
+                }
+            }
+            b't' => {
+                if self.b[self.i..].starts_with(b"true") {
+                    self.i += 4;
+                    Ok(J::Bool(true))
+                } else {
+                    Err("t".into())
+                }
+            }
+            b'f' => {
+                if self.b[self.i..].starts_with(b"false") {
+                    self.i += 5;
+                    Ok(J::Bool(false))
+                } else {
+                    Err("f".into())
+                }
+            }
+            b'n' => {
+                if self.b[self.i..].starts_with(b"null") {
+                    self.i += 4;
+                    Ok(J::Null)
+                } else {
+                    Err("n".into())
+                }
+            }
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    self.i += 1;
+                }
+                let t = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "num")?;
+                t.parse::<f64>().map(J::Num).map_err(|_| "num".into())
+            }
+        }
+    }
+}
+
+fn parse_json(s: &str) -> Result<J, String> {
+    let mut p = P { b: s.as_bytes(), i: 0 };
+    let v = p.val()?;
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Build version embedded at compile time (`Z0_BUILD_VERSION=2.0.0-rc1 cargo build`); the live
+/// value comes from `<base>/run/app-version`, written by the Android app on every service start.
+const BUILD_VERSION: &str = match option_env!("Z0_BUILD_VERSION") {
+    Some(v) => v,
+    None => "dev",
+};
+
+/// Start time of a process in clock ticks since boot, from `/proc/<pid>/stat` field 22. The
+/// command name (field 2) can contain spaces and parentheses, so parse from the last ')'.
+fn parse_stat_starttime(stat: &str) -> Option<u64> {
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Seconds since boot: `/proc/uptime` when readable; Android forbids it to apps, so fall back
+/// to the kernel boot time in `/proc/stat` (`btime <unix seconds>`) against the wall clock.
+fn uptime_secs(now: u64) -> Option<f64> {
+    if let Ok(s) = fs::read_to_string("/proc/uptime") {
+        if let Some(v) = s.split_whitespace().next().and_then(|x| x.parse::<f64>().ok()) {
+            return Some(v);
+        }
+    }
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let btime: f64 = stat.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse().ok())?;
+    let up = now as f64 - btime;
+    (up >= -2.0).then(|| up.max(0.0))
+}
+
+/// Seconds a process has been running (boot uptime minus `/proc/<pid>/stat` starttime, USER_HZ 100
+/// on Linux and Android aarch64/x86_64). None when the process is gone or unreadable.
+fn proc_uptime_secs(pid: u32) -> Option<f64> {
+    let up = uptime_secs(now_unix())?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let start_ticks = parse_stat_starttime(&stat)?;
+    let secs = up - start_ticks as f64 / 100.0;
+    (secs >= -2.0).then(|| secs.max(0.0))
+}
+
+fn cmd_out(prog: &str, args: &[&str]) -> String {
+    std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+fn pids_named(substr: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Ok(pid) = s.parse::<u32>() else { continue };
+            if let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) {
+                let first = cmd.split(|b| *b == 0).next().unwrap_or(&[]);
+                let first = String::from_utf8_lossy(first);
+                let base = first.rsplit('/').next().unwrap_or("");
+                if base == substr {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn tail_file(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut f) = fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        use std::io::{Seek, SeekFrom};
+        let _ = f.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let s = String::from_utf8_lossy(&buf).to_string();
+    // if we seeked mid-file, drop the partial first line
+    if len > max_bytes {
+        match s.find('\n') {
+            Some(i) => s[i + 1..].to_string(),
+            None => s,
+        }
+    } else {
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// z0d RPC over loopback
+// ---------------------------------------------------------------------------------------------
+
+fn rpc(token: &str, method: &str) -> Option<J> {
+    let addr = "127.0.0.1:9930".parse().ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let body = format!("{{\"method\":\"{method}\",\"params\":{{}}}}");
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:9930\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).ok()?;
+    let txt = String::from_utf8_lossy(&resp);
+    let (head, rest) = txt.split_once("\r\n\r\n")?;
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(rest)? } else { rest.to_string() };
+    let j = parse_json(body.trim()).ok()?;
+    if let Some(e) = j.get("error") {
+        if !matches!(e, J::Null) {
+            return None;
+        }
+    }
+    j.get("result").cloned()
+}
+
+fn dechunk(mut s: &str) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        let (sz, rest) = s.split_once("\r\n")?;
+        let n = usize::from_str_radix(sz.trim().split(';').next()?, 16).ok()?;
+        if n == 0 {
+            break;
+        }
+        out.push_str(rest.get(..n)?);
+        s = rest.get(n + 2..)?;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------------------------
+
+struct Base {
+    root: PathBuf,
+    token: String,
+    /// Device dashboard access token. Fresh installations get 256 bits (64 hex chars) from
+    /// /dev/urandom; an existing valid token file is preserved across updates and restarts.
+    /// Mutable so Settings → Access & security can regenerate it (old token and all sessions
+    /// are invalidated atomically in `regenerate_dash_token`).
+    dash_token: Mutex<String>,
+    /// Per-process CSRF token embedded in the served pages; every authenticated POST must send
+    /// it in the `X-Z0-CSRF` header (cross-site pages cannot read it, and the SameSite=Strict
+    /// cookie is not sent cross-site either).
+    csrf: String,
+    /// Browser login sessions: SHA-256(session id) -> (created, last seen). Only the hash is
+    /// kept here and in run/dashboard-sessions.json, so the persisted file never contains a
+    /// usable session cookie. The Android WebView keeps using the device token cookie directly
+    /// (loopback only).
+    sessions: Mutex<HashMap<String, (u64, u64)>>,
+    /// Last time the session map was written to run/dashboard-sessions.json (unix seconds).
+    sessions_saved: Mutex<u64>,
+    /// Failed login throttle: (window start, failures).
+    login_fails: Mutex<(u64, u32)>,
+    /// Composed pages (CSRF token injected once at start).
+    ui_html: String,
+    classic_html: String,
+    cpu: Mutex<Option<(Instant, u64, u64)>>,
+    storage: StorageMon,
+    wallet: Arc<wallet::WalletMon>,
+    /// Serialises the Storage Saver auto-activation tick (run/saver.auto.json, data/z0d.json
+    /// edits and the single controlled graceful restart request in run/ctl).
+    saver_lock: Mutex<()>,
+}
+
+const SESSION_IDLE_SECS: u64 = 12 * 3600;
+const SESSION_ABS_SECS: u64 = 24 * 3600;
+/// Fresh device tokens are 256-bit (32 random bytes, 64 hex chars).
+const DASH_TOKEN_BYTES: usize = 32;
+/// Browser session ids are 256-bit random values; only their SHA-256 is stored on disk.
+const SESSION_ID_BYTES: usize = 32;
+/// Minimum accepted token length in hex chars (an older 128-bit installation token has 32).
+const MIN_TOKEN_HEX: usize = 32;
+const MAX_TOKEN_HEX: usize = 128;
+
+/// `n` random bytes from /dev/urandom. On Android and Linux the kernel CSPRNG always answers;
+/// the splitmix64 fallback below only exists so non-unix test hosts without /dev/urandom still
+/// get distinct values (it is NOT a cryptographic generator and is never used on Android).
+fn rand_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0x243f6a8885a308d3);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ COUNTER.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+    for chunk in buf.chunks_mut(8) {
+        x = x.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^= z >> 31;
+        let b = z.to_le_bytes();
+        for (i, out) in chunk.iter_mut().enumerate() {
+            *out = b[i];
+        }
+    }
+    buf
+}
+
+fn rand_hex16() -> String {
+    hex(&rand_bytes(16))
+}
+
+/// `n` random bytes as lower-case hex (2n characters).
+fn rand_hex(n: usize) -> String {
+    hex(&rand_bytes(n))
+}
+
+/// A fresh 256-bit device dashboard token (64 lower-case hex characters).
+fn fresh_dash_token() -> String {
+    hex(&rand_bytes(DASH_TOKEN_BYTES))
+}
+
+/// A token file is accepted only when it is plain ASCII hex of a sane length (legacy 128-bit
+/// tokens are 32 chars; fresh 256-bit tokens are 64). Anything else (empty, corrupt, cookie
+/// syntax) is replaced by a fresh 256-bit token on start.
+fn valid_dash_token(t: &str) -> bool {
+    t.len() >= MIN_TOKEN_HEX && t.len() <= MAX_TOKEN_HEX && t.len() % 2 == 0 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Atomically write `<root>/run/dashboard-token` with owner-only permissions (0600 on unix).
+fn write_token_file(root: &Path, token: &str) -> Result<(), String> {
+    let run = root.join("run");
+    fs::create_dir_all(&run).map_err(|e| format!("cannot create run dir: {e}"))?;
+    let tmp = run.join("dashboard-token.tmp");
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(format!("{token}\n").as_bytes()).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+        drop(f);
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, format!("{token}\n")).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, run.join("dashboard-token")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// In-memory cache for the storage & pruning monitoring (Phase 14.7).
+struct StorageMon {
+    /// One sample per minute of (unix time, blocks.z0 logical bytes, df avail KB), 6 h kept.
+    samples: Mutex<VecDeque<(u64, u64, u64)>>,
+    /// Cached blocks.z0 record scan: (unix time, scan).
+    scan: Mutex<Option<(u64, StoreScan)>>,
+    /// Cached hole-punch capability probe: (unix time, supported).
+    punch: Mutex<Option<(u64, bool)>>,
+    /// Whether the soak.jsonl seeding was attempted.
+    seeded: Mutex<bool>,
+}
+
+impl Default for StorageMon {
+    fn default() -> Self {
+        StorageMon { samples: Mutex::new(VecDeque::new()), scan: Mutex::new(None), punch: Mutex::new(None), seeded: Mutex::new(false) }
+    }
+}
+
+fn read_token(root: &Path) -> String {
+    fs::read_to_string(root.join("data/rpc-token")).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// Load `<root>/run/dashboard-token`, or create it:
+///  - an existing valid token file (plain hex, 32..128 chars) is preserved exactly, so tokens
+///    survive every restart and app update;
+///  - a fresh installation (or a missing/corrupt file) gets a new 256-bit token from
+///    /dev/urandom, written atomically with mode 0600.
+/// The token is never printed or logged.
+fn load_or_make_dash_token(root: &Path) -> String {
+    let p = root.join("run/dashboard-token");
+    if let Ok(s) = fs::read_to_string(&p) {
+        let t = s.trim().to_string();
+        if valid_dash_token(&t) {
+            // make sure an older file is not group/world readable
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            }
+            return t;
+        }
+    }
+    let t = fresh_dash_token();
+    if let Err(e) = write_token_file(root, &t) {
+        eprintln!("z0-dashboard: could not persist the new dashboard token: {e}");
+    }
+    t
+}
+
+/// Hash a session id for storage/lookup: the map key and the persisted file only ever hold
+/// SHA-256(session id), never the cookie value itself.
+fn session_key(sid: &str) -> String {
+    sha256::sha256_hex(sid.as_bytes())
+}
+
+fn prune_sessions(map: &mut HashMap<String, (u64, u64)>, nowu: u64) {
+    map.retain(|_, v| nowu.saturating_sub(v.1) < SESSION_IDLE_SECS && nowu.saturating_sub(v.0) < SESSION_ABS_SECS);
+}
+
+/// Load browser sessions saved by a previous dashboard process (same base dir). The file holds
+/// `{"sessions":[{"h":"<sha256(sid)>","c":created,"s":last_seen"}]}` with mode 0600.
+fn sessions_load(root: &Path) -> HashMap<String, (u64, u64)> {
+    let mut out: HashMap<String, (u64, u64)> = HashMap::new();
+    let Ok(raw) = fs::read_to_string(root.join("run/dashboard-sessions.json")) else { return out };
+    let Ok(j) = parse_json(&raw) else { return out };
+    let Some(J::Arr(items)) = j.get("sessions") else { return out };
+    for it in items {
+        let h = it.get("h").and_then(|v| v.s()).unwrap_or("");
+        let c = it.get("c").and_then(|v| v.f()).unwrap_or(0.0) as u64;
+        let s = it.get("s").and_then(|v| v.f()).unwrap_or(0.0) as u64;
+        if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) && c > 0 && s >= c {
+            out.insert(h.to_ascii_lowercase(), (c, s));
+        }
+    }
+    prune_sessions(&mut out, now_unix());
+    out
+}
+
+/// Persist the session map (hashes only) atomically with mode 0600.
+fn sessions_save(root: &Path, map: &HashMap<String, (u64, u64)>) -> bool {
+    let items: Vec<J> = map.iter().map(|(h, (c, s))| J::Obj(vec![("h".into(), J::Str(h.clone())), ("c".into(), J::Num(*c as f64)), ("s".into(), J::Num(*s as f64))])).collect();
+    let body = J::Obj(vec![("sessions".into(), J::Arr(items))]).to_json();
+    let run = root.join("run");
+    let _ = fs::create_dir_all(&run);
+    let tmp = run.join("dashboard-sessions.tmp");
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let ok = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(body.as_bytes())).is_ok();
+        if !ok {
+            return false;
+        }
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::write(&tmp, &body).is_err() {
+            return false;
+        }
+    }
+    fs::rename(&tmp, run.join("dashboard-sessions.json")).is_ok()
+}
+
+/// Remember the current session map if it has not been written in the last 60 s (the login,
+/// logout and regenerate paths always save immediately).
+fn sessions_maybe_save(b: &Base, nowu: u64) {
+    let mut last = b.sessions_saved.lock().unwrap_or_else(|e| e.into_inner());
+    if nowu.saturating_sub(*last) < 60 {
+        return;
+    }
+    *last = nowu;
+    let snapshot = b.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let _ = sessions_save(&b.root, &snapshot);
+}
+
+/// Rotate the device dashboard token: a fresh 256-bit token is written atomically, the old
+/// token stops being accepted, and every existing browser session is dropped. Returns the new
+/// session id created for the caller so it stays signed in.
+fn regenerate_dash_token(b: &Base) -> Result<String, String> {
+    let newtok = fresh_dash_token();
+    write_token_file(&b.root, &newtok)?;
+    *b.dash_token.lock().unwrap_or_else(|e| e.into_inner()) = newtok;
+    let mut s = b.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    s.clear();
+    let sid = rand_hex(SESSION_ID_BYTES);
+    let nowu = now_unix();
+    s.insert(session_key(&sid), (nowu, nowu));
+    *b.sessions_saved.lock().unwrap_or_else(|e| e.into_inner()) = nowu;
+    let _ = sessions_save(&b.root, &s);
+    Ok(sid)
+}
+
+/// Current device token (copy).
+fn cur_dash_token(b: &Base) -> String {
+    b.dash_token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// App-lock setting (Settings → Access & security; read by the Android DashboardActivity):
+/// run/app-lock.json = {"lock_on_screen_off": true}. Default: enabled.
+fn app_lock_load(root: &Path) -> J {
+    let lock = fs::read_to_string(root.join("run/app-lock.json"))
+        .ok()
+        .and_then(|s| parse_json(&s).ok())
+        .and_then(|j| j.get("lock_on_screen_off").and_then(|v| v.b()))
+        .unwrap_or(true);
+    J::Obj(vec![("lock_on_screen_off".into(), J::Bool(lock))])
+}
+
+fn app_lock_save(root: &Path, body: &str) -> Result<String, String> {
+    let j = parse_json(body).map_err(|_| "invalid JSON".to_string())?;
+    let lock = j.get("lock_on_screen_off").and_then(|v| v.b()).ok_or("lock_on_screen_off must be true or false")?;
+    let out = J::Obj(vec![("lock_on_screen_off".into(), J::Bool(lock))]).to_json();
+    let run = root.join("run");
+    let _ = fs::create_dir_all(&run);
+    let tmp = run.join("app-lock.json.tmp");
+    fs::write(&tmp, &out).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, run.join("app-lock.json")).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Gabara app update source: a GitHub repository (https://github.com/OWNER/REPO or OWNER/REPO),
+/// stored in run/app-update-source.txt. Empty (or missing) = "Update source not configured".
+const APP_UPDATE_SOURCE_FILE: &str = "run/app-update-source.txt";
+
+fn normalize_update_repo(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_end_matches('/');
+    let s = s.strip_prefix("https://github.com/").or_else(|| s.strip_prefix("http://github.com/")).or_else(|| s.strip_prefix("github.com/")).unwrap_or(s);
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    let mut parts = s.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    // Accept the bare repository and its releases pages (…/releases, …/releases/latest, …/releases/tag/<tag>).
+    let rest_ok = rest.is_empty()
+        || rest == ["releases"]
+        || rest == ["releases", "latest"]
+        || (rest.len() >= 3 && rest[0] == "releases" && rest[1] == "tag");
+    if !rest_ok || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let ok = |x: &str| x.len() <= 100 && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') && !x.starts_with('.');
+    if ok(owner) && ok(repo) {
+        Some(format!("{owner}/{repo}"))
+    } else {
+        None
+    }
+}
+
+fn app_update_source(root: &Path) -> String {
+    fs::read_to_string(root.join(APP_UPDATE_SOURCE_FILE)).ok().and_then(|s| normalize_update_repo(&s)).unwrap_or_default()
+}
+
+fn app_update_auto(root: &Path) -> bool {
+    // default on; run/app-update-auto = "0" turns the periodic check off
+    fs::read_to_string(root.join("run/app-update-auto")).map(|s| s.trim() != "0").unwrap_or(true)
+}
+
+/// Current Gabara app-update state for Settings → Updates and Node → Updates.
+fn app_update_state(root: &Path) -> String {
+    let source = app_update_source(root);
+    let report = json_or_null(fs::read_to_string(root.join("run/app-updates.json")).ok());
+    J::Obj(vec![
+        ("configured".into(), J::Bool(!source.is_empty())),
+        ("source".into(), if source.is_empty() { J::Null } else { J::Str(source) }),
+        ("auto".into(), J::Bool(app_update_auto(root))),
+        ("report".into(), report),
+    ])
+    .to_json()
+}
+
+fn app_update_save_source(root: &Path, body: &str) -> Result<String, String> {
+    let j = parse_json(body).map_err(|_| "invalid JSON".to_string())?;
+    let raw = j.get("source").and_then(|v| v.s()).unwrap_or("").trim().to_string();
+    let run = root.join("run");
+    let _ = fs::create_dir_all(&run);
+    if raw.is_empty() {
+        let _ = fs::remove_file(root.join(APP_UPDATE_SOURCE_FILE));
+        let _ = fs::remove_file(root.join("run/app-updates.json"));
+        return Ok(app_update_state(root));
+    }
+    let repo = normalize_update_repo(&raw).ok_or("use a GitHub repository URL like https://github.com/OWNER/REPO")?;
+    let tmp = run.join("app-update-source.tmp");
+    fs::write(&tmp, format!("{repo}\n")).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, root.join(APP_UPDATE_SOURCE_FILE)).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(root.join("run/app-updates.json"));
+    Ok(app_update_state(root))
+}
+
+fn app_update_set_auto(root: &Path, body: &str) -> Result<String, String> {
+    let j = parse_json(body).map_err(|_| "invalid JSON".to_string())?;
+    let auto = j.get("auto").and_then(|v| v.b()).ok_or("auto must be true or false")?;
+    let run = root.join("run");
+    let _ = fs::create_dir_all(&run);
+    let tmp = run.join("app-update-auto.tmp");
+    fs::write(&tmp, if auto { "1\n" } else { "0\n" }).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, run.join("app-update-auto")).map_err(|e| e.to_string())?;
+    Ok(app_update_state(root))
+}
+
+/// Run `bin/z0-updater --app` synchronously (up to ~25 s) and return the refreshed state.
+fn app_update_check(root: &Path) -> Result<String, String> {
+    let source = app_update_source(root);
+    if source.is_empty() {
+        return Ok(app_update_state(root));
+    }
+    let bin = root.join("bin").join(if cfg!(windows) { "z0-updater.exe" } else { "z0-updater" });
+    if !bin.is_file() {
+        return Err("the bundled updater binary (bin/z0-updater) is missing".into());
+    }
+    let out = root.join("run/app-updates.json");
+    let mut child = std::process::Command::new(&bin)
+        .arg("--app")
+        .arg("--out")
+        .arg(&out)
+        .arg("--source-file")
+        .arg(root.join(APP_UPDATE_SOURCE_FILE))
+        .arg("--version-file")
+        .arg(root.join("run/app-version"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start the updater: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(120)),
+            Ok(None) => {
+                let _ = child.kill();
+                return Err("the update check timed out".into());
+            }
+            Err(e) => return Err(format!("update check failed: {e}")),
+        }
+    }
+    Ok(app_update_state(root))
+}
+
+fn json_or_null(o: Option<String>) -> J {
+    o.and_then(|s| parse_json(&s).ok()).unwrap_or(J::Null)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Storage & pruning monitoring (Phase 14.7) — read-only; separate from production deployment
+// ---------------------------------------------------------------------------------------------
+
+const BLOCKS_MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
+const DEFAULT_PRUNE_DEPTH: u64 = 40_320; // two weeks at 30 s blocks (upstream default_depth)
+const MAIN_COMPILED_CHECKPOINT: u64 = 28_700; // compiled assume-valid checkpoint of z0 2.0.0
+const REORG_HORIZON_DASH: u64 = 20_160; // z0-node votes::REORG_HORIZON (prune depth floor, reorg base)
+
+/// Heights closer than this to the scanned tip are the "recent" window used by the growth model
+/// (2,880 blocks = one day of 30 s blocks).
+const RECENT_BLOCKS: u64 = 2_880;
+/// Kind + header (181) + seal length (4): the fixed prefix of every record payload.
+const RECORD_HEAD: u64 = 1 + 181 + 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct StoreScan {
+    records: u64,
+    whole: u64,
+    digest: u64,
+    max_digest_height: u64,
+    min_whole_height: u64,
+    truncated: bool,
+    /// Sum of the on-disk length of every whole (kind 1) record (`8 + len + 64`).
+    whole_bytes: u64,
+    /// Sum of the digest-form payload length of every digest (kind 2) record:
+    /// `8 + RECORD_HEAD + seal + 8 + body_len + 64` (excludes the unused hole of a rewritten record).
+    digest_actual_bytes: u64,
+    /// Sum of the seal bytes of every digest record (for the statements-size estimate).
+    digest_seal_bytes: u64,
+    /// Whole records whose height is within the last RECENT_BLOCKS heights of the tip.
+    recent_whole_count: u64,
+    recent_whole_bytes: u64,
+    /// Digest records in the same recent window, their actual bytes and their seal bytes.
+    recent_digest_count: u64,
+    recent_digest_bytes: u64,
+    recent_digest_seal_bytes: u64,
+}
+
+fn read_at_exact<R: Read + Seek>(f: &mut R, at: u64, buf: &mut [u8]) -> bool {
+    f.seek(std::io::SeekFrom::Start(at)).is_ok() && f.read_exact(buf).is_ok()
+}
+
+/// Walk the record headers of a blocks.z0 store (reading only the fixed head of each record and,
+/// for digest records, the 8-byte body length): the file is a 16-byte magic followed by records
+/// `len u64 BE | payload (kind u8 = 1 whole / 2 digest, header 181 B with the height u64 LE at
+/// header offset 69) | check 64 B`. Stops at the first record that does not fit or decode;
+/// `truncated` is true when the walk did not reach the end. Besides counting records it sums the
+/// whole-record sizes and the actual digest-form sizes and keeps the last RECENT_BLOCKS heights
+/// for the original-vs-optimised growth estimate.
+fn scan_store_bytes<R: Read + Seek>(f: &mut R, file_len: u64) -> StoreScan {
+    let mut out = StoreScan { min_whole_height: u64::MAX, truncated: true, ..Default::default() };
+    let mut magic = [0u8; 16];
+    if f.read_exact(&mut magic).is_err() || &magic != BLOCKS_MAGIC {
+        return out;
+    }
+    let mut at: u64 = 16;
+    let mut head = [0u8; RECORD_HEAD as usize];
+    // (height, actual record bytes, seal bytes, is_whole) for the recent-window aggregation.
+    let mut recs: Vec<(u64, u64, u64, bool)> = Vec::new();
+    let mut max_height: u64 = 0;
+    let mut complete = true;
+    while at + 8 <= file_len {
+        let mut lb = [0u8; 8];
+        if !read_at_exact(f, at, &mut lb) {
+            complete = false;
+            break;
+        }
+        let len = u64::from_be_bytes(lb);
+        if len < RECORD_HEAD || len > (2u64 << 30) || at.saturating_add(8 + len + 64) > file_len {
+            complete = false;
+            break;
+        }
+        if !read_at_exact(f, at + 8, &mut head) {
+            complete = false;
+            break;
+        }
+        let kind = head[0];
+        let height = u64::from_le_bytes(head[70..78].try_into().unwrap_or([0u8; 8]));
+        let mut actual = 8 + len + 64;
+        let mut seal_len = 0u64;
+        match kind {
+            1 => {}
+            2 => {
+                seal_len = u32::from_be_bytes(head[182..186].try_into().unwrap_or([0; 4])) as u64;
+                let mut bb = [0u8; 8];
+                if !read_at_exact(f, at + 8 + RECORD_HEAD + seal_len, &mut bb) {
+                    complete = false;
+                    break;
+                }
+                let body_len = u64::from_be_bytes(bb);
+                let Some(used) = RECORD_HEAD.checked_add(seal_len).and_then(|x| x.checked_add(8)).and_then(|x| x.checked_add(body_len)) else {
+                    complete = false;
+                    break;
+                };
+                if used > len {
+                    complete = false;
+                    break;
+                }
+                actual = 8 + used + 64;
+            }
+            _ => {
+                complete = false;
+                break;
+            }
+        }
+        out.records += 1;
+        if kind == 1 {
+            out.whole += 1;
+            out.whole_bytes += actual;
+            if height < out.min_whole_height {
+                out.min_whole_height = height;
+            }
+        } else {
+            out.digest += 1;
+            out.digest_actual_bytes += actual;
+            out.digest_seal_bytes += seal_len;
+            if height > out.max_digest_height {
+                out.max_digest_height = height;
+            }
+        }
+        if height > max_height {
+            max_height = height;
+        }
+        recs.push((height, actual, seal_len, kind == 1));
+        at += 8 + len + 64;
+    }
+    out.truncated = !complete || at != file_len;
+    let recent_from = max_height.saturating_sub(RECENT_BLOCKS - 1);
+    for (height, actual, seal, whole) in recs {
+        if height == 0 || height < recent_from {
+            continue;
+        }
+        if whole {
+            out.recent_whole_count += 1;
+            out.recent_whole_bytes += actual;
+        } else {
+            out.recent_digest_count += 1;
+            out.recent_digest_bytes += actual;
+            out.recent_digest_seal_bytes += seal;
+        }
+    }
+    out
+}
+
+fn scan_store(path: &Path) -> Option<StoreScan> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    Some(scan_store_bytes(&mut f, len))
+}
+
+/// (logical size in bytes, allocated bytes on disk). On Unix the allocated size comes from
+/// st_blocks (512-byte units), so logical − allocated = bytes released by hole punching.
+fn file_sizes(p: &Path) -> (u64, u64) {
+    match fs::metadata(p) {
+        Ok(m) => {
+            let logical = m.len();
+            #[cfg(unix)]
+            let alloc = {
+                use std::os::unix::fs::MetadataExt;
+                m.blocks() * 512
+            };
+            #[cfg(not(unix))]
+            let alloc = logical;
+            (logical, alloc)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+#[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
+extern "C" {
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+}
+
+/// Probe whether hole punching releases space on the data directory's file system: a 256 KiB
+/// temporary file is written, 192 KiB aligned are punched, st_blocks compared, and the probe
+/// file removed. Touches no node file.
+fn probe_punch(dir: &Path) -> bool {
+    #[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        let probe = dir.join(format!(".dash-punch-probe-{}", std::process::id()));
+        let _ = fs::remove_file(&probe);
+        let r = (|| -> std::io::Result<bool> {
+            let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&probe)?;
+            f.write_all(&vec![0xA5u8; 256 * 1024])?;
+            f.sync_data()?;
+            let before = f.metadata()?.blocks();
+            let ok = unsafe { fallocate(f.as_raw_fd(), 0x02 | 0x01, 4096, 192 * 1024) } == 0;
+            let after = f.metadata()?.blocks();
+            Ok(ok && after < before)
+        })();
+        let _ = fs::remove_file(&probe);
+        r.unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+/// File system type of `path` from /proc/mounts (longest mount point that is a prefix).
+fn fs_type_of(path: &Path) -> String {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.to_string_lossy().into_owned();
+    let mut best: Option<(usize, String)> = None;
+    for line in fs::read_to_string("/proc/mounts").unwrap_or_default().lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 3 {
+            continue;
+        }
+        let (mp, fst) = (p[1], p[2]);
+        let hit = s == mp || (s.starts_with(mp) && (mp == "/" || s.as_bytes().get(mp.len()) == Some(&b'/')));
+        if hit && best.as_ref().map_or(true, |(l, _)| mp.len() > *l) {
+            best = Some((mp.len(), fst.to_string()));
+        }
+    }
+    best.map(|(_, t)| t).unwrap_or_default()
+}
+
+/// Storage-related options of the running z0d (RC9: the four storage patches' options).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct NodeArgs {
+    prune_depth: Option<u64>,
+    archive: bool,
+    prune_without_finality: bool,
+    statements_cache_mb: Option<u64>,
+}
+
+/// `--prune-depth N`, `--prune-depth=N`, `--archive`, `--prune-without-finality`,
+/// `--statements-cache-mb N` and `--statements-cache-mb=N` from a command line.
+fn parse_node_args(args: &[String]) -> NodeArgs {
+    let mut out = NodeArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--archive" {
+            out.archive = true;
+        } else if a == "--prune-without-finality" {
+            out.prune_without_finality = true;
+        } else if a == "--prune-depth" {
+            if let Some(v) = args.get(i + 1).and_then(|x| x.parse::<u64>().ok()) {
+                out.prune_depth = Some(v);
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--prune-depth=") {
+            if let Ok(n) = v.parse::<u64>() {
+                out.prune_depth = Some(n);
+            }
+        } else if a == "--statements-cache-mb" {
+            if let Some(v) = args.get(i + 1).and_then(|x| x.parse::<u64>().ok()) {
+                out.statements_cache_mb = Some(v);
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--statements-cache-mb=") {
+            if let Ok(n) = v.parse::<u64>() {
+                out.statements_cache_mb = Some(n);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Effective storage configuration of the running z0d: its /proc/<pid>/cmdline, then
+/// `data/z0d.json` (same precedence as z0d itself: a command-line value wins over the file).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PruneConfig {
+    /// Configured prune depth; `None` means z0d's compiled default (40,320 blocks).
+    depth: Option<u64>,
+    archive: bool,
+    /// True when an explicit `--prune-depth`/`prune_depth` was given.
+    explicit: bool,
+    /// Experimental `--prune-without-finality` (`prune_without_finality` in z0d.json).
+    without_finality: bool,
+    /// Bounded statements cache limit in MiB; `None` or 0 = stock unbounded index.
+    cache_mb: Option<u64>,
+}
+
+fn prune_config(root: &Path, z0d_pids: &[u32]) -> PruneConfig {
+    let mut c = PruneConfig::default();
+    if let Some(p) = z0d_pids.first() {
+        if let Ok(raw) = fs::read(format!("/proc/{p}/cmdline")) {
+            let args: Vec<String> = raw.split(|&b| b == 0).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+            let a = parse_node_args(&args);
+            c.depth = a.prune_depth;
+            c.archive = a.archive;
+            c.without_finality = a.prune_without_finality;
+            c.cache_mb = a.statements_cache_mb;
+        }
+    }
+    if let Ok(j) = parse_json(&fs::read_to_string(root.join("data/z0d.json")).unwrap_or_default()) {
+        if matches!(j.get("archive"), Some(J::Bool(true))) {
+            c.archive = true;
+        }
+        if matches!(j.get("prune_without_finality"), Some(J::Bool(true))) {
+            c.without_finality = true;
+        }
+        if c.depth.is_none() {
+            if let Some(n) = j.get("prune_depth").and_then(|v| v.f()) {
+                c.depth = Some(n as u64);
+            }
+        }
+        if c.cache_mb.is_none() {
+            if let Some(n) = j.get("statements_cache_mb").and_then(|v| v.f()) {
+                c.cache_mb = Some(n as u64);
+            }
+        }
+    }
+    c.explicit = c.depth.is_some();
+    if c.archive {
+        c.depth = None;
+        c.explicit = false;
+        c.without_finality = false;
+    }
+    if c.cache_mb == Some(0) {
+        c.cache_mb = None;
+    }
+    c
+}
+
+/// Effective storage policy the *running* z0d announced in its startup log. `known` is false
+/// when no startup block is present (z0d just started, log rotated/removed, or process not
+/// ours): the dashboard then reports the storage status as unavailable instead of trusting the
+/// config file as if it were already applied.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RunningPruneConfig {
+    known: bool,
+    archive: bool,
+    /// Effective prune depth printed by z0d (None when archive mode).
+    depth: Option<u64>,
+    /// True when an explicit `--prune-depth` / `prune_depth` was loaded (not the stock default).
+    explicit: bool,
+    without_finality: bool,
+    cache_mb: Option<u64>,
+}
+
+/// Parse the startup banner z0d writes right after loading its configuration. Only the block
+/// after the last "z0d: P2P identity …" line is passed in, so old runs in the appended log are
+/// never confused with the current process.
+fn parse_running_prune_block(block: &str) -> RunningPruneConfig {
+    let mut p = RunningPruneConfig::default();
+    for line in block.lines() {
+        let l = line.trim_end_matches('\r');
+        if !p.known {
+            if l.starts_with("z0d: archive node:") {
+                p.known = true;
+                p.archive = true;
+                p.depth = None;
+                p.explicit = false;
+                p.without_finality = false;
+            } else if let Some(rest) = l.strip_prefix("z0d: proofs of blocks ") {
+                if let Some(d) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    p.known = true;
+                    p.depth = Some(d);
+                    if l.contains("experimental --prune-without-finality") {
+                        p.without_finality = true;
+                        p.explicit = true;
+                    } else if l.contains("or the finalized height") {
+                        p.explicit = true;
+                    }
+                }
+            }
+        }
+        if let Some(rest) = l.strip_prefix("z0d: statements cache bounded to ") {
+            if let Some(mb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                p.cache_mb = Some(mb);
+            }
+        }
+    }
+    p
+}
+
+/// Read the block starting at the last "z0d: P2P identity " line of z0d.log (searching backwards
+/// in chunks so a long-running node does not require reading the whole log). Returns None when
+/// the marker is absent or the file cannot be read.
+fn read_last_startup_block(path: &Path) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    const NEEDLE: &[u8] = b"z0d: P2P identity ";
+    let chunk: u64 = 64 * 1024;
+    let overlap = NEEDLE.len() as u64 - 1;
+    let mut end = len;
+    loop {
+        let start = end.saturating_sub(chunk);
+        let mut buf = vec![0u8; (end - start) as usize];
+        f.seek(std::io::SeekFrom::Start(start)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+        if let Some(pos) = buf.windows(NEEDLE.len()).rposition(|w| w == NEEDLE) {
+            let marker = start + pos as u64;
+            let take = (len - marker).min(48 * 1024) as usize;
+            let mut out = vec![0u8; take];
+            f.seek(std::io::SeekFrom::Start(marker)).ok()?;
+            f.read_exact(&mut out).ok()?;
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        if start == 0 {
+            return None;
+        }
+        end = start + overlap;
+    }
+}
+
+/// True when the running z0d loaded exactly the configured storage policy (so no restart is
+/// pending and no setting is only partially applied).
+fn prune_policy_matches(c: &PruneConfig, r: &RunningPruneConfig) -> bool {
+    if !r.known {
+        return false;
+    }
+    let c_depth = if c.archive { None } else { Some(c.depth.unwrap_or(DEFAULT_PRUNE_DEPTH)) };
+    let r_depth = if r.archive { None } else { r.depth };
+    c.archive == r.archive
+        && c.explicit == r.explicit
+        && c_depth == r_depth
+        && c.without_finality == r.without_finality
+        && c.cache_mb == r.cache_mb
+}
+
+/// Bytes the prune passes of the z0d log tail reported as reclaimed: every
+/// `z0d: dropped the proofs of N stored blocks (M MiB reclaimed)` line contributes M MiB.
+fn parse_reclaimed_log_bytes(log: &str) -> u64 {
+    let mut total = 0u64;
+    for line in log.lines() {
+        if !line.contains("dropped the proofs of") || !line.contains("MiB reclaimed") {
+            continue;
+        }
+        let Some(before) = line.split("MiB reclaimed").next() else { continue };
+        let before = before.trim_end();
+        let Some(num) = before.rsplit(|c: char| !c.is_ascii_digit()).next() else { continue };
+        if let Ok(mb) = num.parse::<f64>() {
+            if mb.is_finite() && mb > 0.0 {
+                total = total.saturating_add((mb * 1_048_576.0) as u64);
+            }
+        }
+    }
+    total
+}
+
+/// Record one growth sample (throttled to one per minute; the last 6 h are kept). On the first
+/// call after start, existing samples are seeded from the new-format lines of logs/soak.jsonl.
+fn note_sample(b: &Base, logical: u64, avail_kb: u64) {
+    let now = now_unix();
+    {
+        let mut seeded = b.storage.seeded.lock().unwrap_or_else(|e| e.into_inner());
+        if !*seeded {
+            *seeded = true;
+            let raw = fs::read_to_string(b.root.join("logs/soak.jsonl")).unwrap_or_default();
+            let lines: Vec<&str> = raw.lines().rev().take(400).collect();
+            let mut q = b.storage.samples.lock().unwrap_or_else(|e| e.into_inner());
+            for line in lines.into_iter().rev() {
+                if let Ok(j) = parse_json(line) {
+                    let t = j.get("now").and_then(|v| v.f());
+                    let l = j.get("storage").and_then(|s| s.get("chain_logical_bytes")).and_then(|v| v.f());
+                    let kb = j.get("system").and_then(|s| s.get("storage_avail_kb")).and_then(|v| v.f());
+                    if let (Some(t), Some(l)) = (t, l) {
+                        if now.saturating_sub(t as u64) <= 6 * 3600 {
+                            q.push_back((t as u64, l as u64, kb.unwrap_or(0.0) as u64));
+                        }
+                    }
+                }
+            }
+            while let Some(&(t, _, _)) = q.front() {
+                if now.saturating_sub(t) > 6 * 3600 {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if logical == 0 {
+        return;
+    }
+    let mut q = b.storage.samples.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(t, _, _)) = q.back() {
+        if now.saturating_sub(t) < 55 {
+            return;
+        }
+    }
+    q.push_back((now, logical, avail_kb));
+    while let Some(&(t, _, _)) = q.front() {
+        if now.saturating_sub(t) > 6 * 3600 {
+            q.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Growth rate over the samples within the last 6 h: (MiB per day, window minutes).
+fn growth_rate(samples: &VecDeque<(u64, u64, u64)>, now: u64) -> Option<(f64, u64)> {
+    let first = samples.iter().find(|&&(t, _, _)| now.saturating_sub(t) <= 6 * 3600)?;
+    let last = samples.back()?;
+    let span = last.0.checked_sub(first.0)?;
+    if span < 120 {
+        return None;
+    }
+    let grew = last.1.saturating_sub(first.1);
+    if grew == 0 {
+        return None;
+    }
+    Some((grew as f64 / 1_048_576.0 * 86_400.0 / span as f64, span / 60))
+}
+
+/// Hashrate from one official z0-miner log line, in MH/s. The miner prints the number and the
+/// unit as two tokens followed by an average:
+///   [2026-01-01T00:00:00Z INFO  z0_miner::miner::cli] 210.50 KH/s (avg 205.25 KH/s, up 600s) | shares sent 12 ok 12 bad 0 | quantus blocks 0 | z0 blocks 0
+/// Both "210.50 KH/s" and the combined "210.50KH/s" forms are accepted; units are H/s, KH/s,
+/// MH/s and GH/s. Returns None when the line carries no hashrate (e.g. startup lines).
+fn parse_hashrate_mh(line: &str) -> Option<f64> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    for (i, tok) in toks.iter().enumerate() {
+        let lower = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/').to_ascii_lowercase();
+        let Some(pre) = lower.strip_suffix("h/s") else { continue };
+        // pre is "<number><unit>" ("251.45k") or only "<unit>" ("k", "m", "g", "").
+        let (num_s, mult) = match pre.chars().last() {
+            Some('k') => (&pre[..pre.len() - 1], 1.0 / 1000.0),
+            Some('m') => (&pre[..pre.len() - 1], 1.0),
+            Some('g') => (&pre[..pre.len() - 1], 1000.0),
+            _ => (pre, 1.0 / 1_000_000.0),
+        };
+        if let Ok(v) = num_s.parse::<f64>() {
+            if v.is_finite() && v >= 0.0 {
+                return Some(v * mult);
+            }
+        }
+        // split form: the unit was its own token and the number is the previous token
+        if num_s.is_empty() && i > 0 {
+            let num = toks[i - 1].trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if let Ok(v) = num.parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v * mult);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse the tail of logs/miner.log into (hashrate MH/s, shares sent, accepted, rejected,
+/// z0 blocks). Hashrate is the last real value the miner reported; shares come from the last
+/// "shares sent N ok N bad N | ... | z0 blocks N" status line. Nothing is ever synthesised:
+/// absent lines stay None and the UI shows "—".
+fn parse_miner_log(mlog: &str) -> (Option<f64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut hashrate_mh = None;
+    for line in mlog.lines() {
+        if let Some(h) = parse_hashrate_mh(line) {
+            hashrate_mh = Some(h);
+        }
+    }
+    let (mut m_sent, mut m_ok, mut m_bad, mut m_z0blk) = (None::<u64>, None::<u64>, None::<u64>, None::<u64>);
+    for line in mlog.lines().rev() {
+        if let Some(p) = line.split("shares sent").nth(1) {
+            let t: Vec<&str> = p.split_whitespace().collect();
+            if t.len() >= 5 {
+                m_sent = t[0].parse().ok();
+                m_ok = t[2].parse().ok();
+                m_bad = t[4].parse().ok();
+                if let Some(z) = line.split("z0 blocks").nth(1) {
+                    m_z0blk = z.trim().split_whitespace().next().and_then(|x| x.parse::<u64>().ok());
+                }
+                break;
+            }
+        }
+    }
+    (hashrate_mh, m_sent, m_ok, m_bad, m_z0blk)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gabara Storage Saver (rc11): default-on automatic activation on fresh installations after the
+// first full sync is reliably caught up, the permanent ON/OFF switch state, and at most one
+// controlled graceful restart per activation attempt (run/ctl "restart" handled by NodeService).
+// ---------------------------------------------------------------------------------------------
+const SAVER_DEPTH: u64 = 20_160;
+const SAVER_CACHE_MB: u64 = 256;
+/// Tip block age (seconds) below which the node counts as caught up with the network.
+const SAVER_SYNC_TIP_MAX_AGE_SECS: f64 = 600.0;
+/// Auto activation requires the caught-up conditions to hold for this long, with height advancing.
+const SAVER_SYNC_VERIFY_SECS: u64 = 600;
+/// An observation gap longer than this restarts the auto verification window.
+const SAVER_SYNC_MAX_GAP_SECS: u64 = 180;
+const SAVER_RESTART_MIN_INTERVAL_SECS: u64 = 120;
+const SAVER_MAX_RESTART_ATTEMPTS: u32 = 2;
+const SAVER_RESTART_CONFIRM_SECS: u64 = 300;
+/// Restarts are deferred while the voter journal changed within this many seconds.
+const SAVER_VOTE_QUIET_SECS: u64 = 120;
+const SAVER_AUTO_FILE: &str = "run/saver.auto.json";
+
+/// Persisted Storage Saver auto state (`run/saver.auto.json`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SaverAuto {
+    /// True on a fresh installation: Storage Saver is enabled by default and activates after sync.
+    auto: bool,
+    /// None = no explicit user choice (auto, or untouched existing install), Some(true) = ON, Some(false) = OFF.
+    user_on: Option<bool>,
+    verify_since: u64,
+    verify_height: u64,
+    verify_last_at: u64,
+    verified_at: u64,
+    attempts: u32,
+    attempt_last_at: u64,
+    activated_at: u64,
+    error: String,
+    error_at: u64,
+    initialized_at: u64,
+}
+
+fn saver_auto_json(a: &SaverAuto) -> J {
+    J::Obj(vec![
+        ("v".into(), J::Num(1.0)),
+        ("auto".into(), J::Bool(a.auto)),
+        ("user".into(), J::Str(match a.user_on { Some(true) => "on".into(), Some(false) => "off".into(), None => "auto".into() })),
+        ("verify_since".into(), J::Num(a.verify_since as f64)),
+        ("verify_height".into(), J::Num(a.verify_height as f64)),
+        ("verify_last_at".into(), J::Num(a.verify_last_at as f64)),
+        ("verified_at".into(), J::Num(a.verified_at as f64)),
+        ("attempts".into(), J::Num(a.attempts as f64)),
+        ("attempt_last_at".into(), J::Num(a.attempt_last_at as f64)),
+        ("activated_at".into(), J::Num(a.activated_at as f64)),
+        ("error".into(), if a.error.is_empty() { J::Null } else { J::Str(a.error.clone()) }),
+        ("error_at".into(), J::Num(a.error_at as f64)),
+        ("initialized_at".into(), J::Num(a.initialized_at as f64)),
+    ])
+}
+
+fn saver_auto_load(root: &Path) -> Option<SaverAuto> {
+    let raw = fs::read_to_string(root.join(SAVER_AUTO_FILE)).ok()?;
+    let j = parse_json(&raw).ok()?;
+    let n = |k: &str| j.get(k).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64).unwrap_or(0);
+    let user_on = match j.get("user").and_then(|v| v.s()) { Some("on") => Some(true), Some("off") => Some(false), _ => None };
+    Some(SaverAuto {
+        auto: j.get("auto").and_then(|v| v.b()).unwrap_or(false),
+        user_on,
+        verify_since: n("verify_since"),
+        verify_height: n("verify_height"),
+        verify_last_at: n("verify_last_at"),
+        verified_at: n("verified_at"),
+        attempts: j.get("attempts").and_then(|v| v.f()).unwrap_or(0.0).max(0.0) as u32,
+        attempt_last_at: n("attempt_last_at"),
+        activated_at: n("activated_at"),
+        error: j.get("error").and_then(|v| v.s()).unwrap_or("").to_string(),
+        error_at: n("error_at"),
+        initialized_at: n("initialized_at"),
+    })
+}
+
+fn saver_write_atomic(path: &Path, content: &str) -> bool {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, content).is_ok() && fs::rename(&tmp, path).is_ok()
+}
+
+fn saver_auto_save(root: &Path, a: &SaverAuto) -> bool {
+    saver_write_atomic(&root.join(SAVER_AUTO_FILE), &saver_auto_json(a).to_json())
+}
+
+/// `run/install.json` written by NodeService on first start: `fresh` is true only when the app
+/// data directory did not exist before (a brand-new installation). None on older builds/tests.
+fn read_install_fresh(root: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(root.join("run/install.json")).ok()?;
+    parse_json(&raw).ok()?.get("fresh").and_then(|v| v.b())
+}
+
+fn prune_is_saver(c: &PruneConfig) -> bool {
+    !c.archive && c.explicit && c.depth == Some(SAVER_DEPTH) && c.without_finality && c.cache_mb == Some(SAVER_CACHE_MB)
+}
+fn running_is_saver(r: &RunningPruneConfig) -> bool {
+    r.known && !r.archive && r.explicit && r.depth == Some(SAVER_DEPTH) && r.without_finality && r.cache_mb == Some(SAVER_CACHE_MB)
+}
+fn running_pruning_on(r: &RunningPruneConfig) -> bool {
+    r.known && !r.archive && r.explicit
+}
+fn config_pruning_on(c: &PruneConfig) -> bool {
+    !c.archive && c.explicit
+}
+fn saver_custom_config_present(c: &PruneConfig) -> bool {
+    c.explicit || c.archive || c.cache_mb.is_some()
+}
+
+fn saver_z0d_read(root: &Path) -> Result<Option<Vec<(String, J)>>, String> {
+    let p = root.join("data/z0d.json");
+    if !p.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&p).map_err(|e| format!("cannot read data/z0d.json: {e}"))?;
+    if raw.trim().is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    match parse_json(&raw)? {
+        J::Obj(v) => Ok(Some(v)),
+        _ => Err("data/z0d.json is not a JSON object".into()),
+    }
+}
+
+fn obj_set(v: &mut Vec<(String, J)>, k: &str, val: J) {
+    if let Some(slot) = v.iter_mut().find(|(a, _)| a == k) {
+        slot.1 = val;
+    } else {
+        v.push((k.to_string(), val));
+    }
+}
+
+fn obj_remove(v: &mut Vec<(String, J)>, k: &str) {
+    v.retain(|(a, _)| a != k);
+}
+
+fn saver_z0d_set_profile(root: &Path) -> Result<(), String> {
+    let mut v = saver_z0d_read(root)?.unwrap_or_default();
+    if matches!(v.iter().find(|(a, _)| a == "archive").map(|(_, b)| b), Some(J::Bool(true))) {
+        obj_remove(&mut v, "archive");
+    }
+    obj_set(&mut v, "prune_depth", J::Num(SAVER_DEPTH as f64));
+    obj_set(&mut v, "prune_without_finality", J::Bool(true));
+    obj_set(&mut v, "statements_cache_mb", J::Num(SAVER_CACHE_MB as f64));
+    if saver_write_atomic(&root.join("data/z0d.json"), &J::Obj(v).to_json()) {
+        Ok(())
+    } else {
+        Err("cannot write data/z0d.json".into())
+    }
+}
+
+fn saver_z0d_clear_profile(root: &Path) -> Result<(), String> {
+    let Some(mut v) = saver_z0d_read(root)? else { return Ok(()) };
+    let had = v.iter().any(|(k, _)| matches!(k.as_str(), "prune_depth" | "prune_without_finality" | "statements_cache_mb"));
+    for k in ["prune_depth", "prune_without_finality", "statements_cache_mb"] {
+        obj_remove(&mut v, k);
+    }
+    if !had {
+        return Ok(());
+    }
+    if v.is_empty() {
+        match fs::remove_file(root.join("data/z0d.json")) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("cannot remove data/z0d.json: {e}")),
+        }
+    } else if saver_write_atomic(&root.join("data/z0d.json"), &J::Obj(v).to_json()) {
+        Ok(())
+    } else {
+        Err("cannot write data/z0d.json".into())
+    }
+}
+
+fn saver_write_ctl_restart(root: &Path) -> bool {
+    let tmp = root.join("run/ctl.tmp");
+    let dst = root.join("run/ctl");
+    fs::write(&tmp, "restart").is_ok() && fs::rename(&tmp, &dst).is_ok()
+}
+
+/// Observation inputs of one Storage Saver evaluation (all read-only; unit tests build these).
+#[derive(Clone, Debug)]
+struct SaverObs {
+    now: u64,
+    install_fresh: Option<bool>,
+    node_running: bool,
+    rpc_ok: bool,
+    height: u64,
+    peers_out: u64,
+    tip_age: Option<f64>,
+    stalled: Option<bool>,
+    wallet_busy: bool,
+    voter_voting_recent: bool,
+    node_user_stopped: bool,
+    low_storage_stop: bool,
+    running_known: bool,
+    running: RunningPruneConfig,
+    configured: PruneConfig,
+}
+
+/// Caught up with the network: node running and answering, at least one outbound peer, the tip
+/// block recent (not an old block being replayed during initial sync), not stalled, not paused.
+fn saver_caught_up(o: &SaverObs) -> bool {
+    if !(o.node_running && o.rpc_ok && o.height > 0 && o.peers_out >= 1) {
+        return false;
+    }
+    if o.stalled == Some(true) || o.low_storage_stop {
+        return false;
+    }
+    matches!(o.tip_age, Some(a) if a.is_finite() && a >= 0.0 && a <= SAVER_SYNC_TIP_MAX_AGE_SECS)
+}
+
+/// One Storage Saver evaluation. Returns the updated state and whether data/z0d.json changed.
+fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
+    let mut cfg_changed = false;
+    let mut a = match saver_auto_load(root) {
+        Some(a) => a,
+        None => match o.install_fresh {
+            Some(f) => SaverAuto { auto: f, initialized_at: o.now, ..Default::default() },
+            None => return (SaverAuto::default(), false),
+        },
+    };
+    let mut dirty = a.initialized_at == 0;
+    if a.initialized_at == 0 {
+        a.initialized_at = o.now;
+    }
+    // Auto mode never overrides an existing custom storage configuration: stand down once.
+    if a.user_on.is_none() && a.auto && a.verified_at == 0 && !prune_is_saver(&o.configured) && saver_custom_config_present(&o.configured) {
+        a.auto = false;
+        dirty = true;
+    }
+    let desired: Option<bool> = match a.user_on {
+        Some(v) => Some(v),
+        None if a.auto => Some(true),
+        None => None,
+    };
+    let mut requests_restart = false;
+    match desired {
+        None => {}
+        Some(true) => {
+            if a.verified_at == 0 {
+                let caught = saver_caught_up(o);
+                if a.user_on == Some(true) {
+                    // Explicit user switch: verify immediately when the node is caught up.
+                    if caught {
+                        a.verified_at = o.now;
+                        dirty = true;
+                    }
+                    if a.verify_since != 0 || a.verify_height != 0 {
+                        a.verify_since = 0;
+                        a.verify_height = 0;
+                        dirty = true;
+                    }
+                    if a.verify_last_at != o.now {
+                        a.verify_last_at = o.now;
+                        dirty = true;
+                    }
+                } else if caught {
+                    if a.verify_since == 0 || o.now < a.verify_since || o.now.saturating_sub(a.verify_last_at) > SAVER_SYNC_MAX_GAP_SECS {
+                        a.verify_since = o.now;
+                        a.verify_height = o.height;
+                        dirty = true;
+                    }
+                    if a.verify_last_at != o.now {
+                        a.verify_last_at = o.now;
+                        dirty = true;
+                    }
+                    if o.now.saturating_sub(a.verify_since) >= SAVER_SYNC_VERIFY_SECS {
+                        if o.height > a.verify_height {
+                            a.verified_at = o.now;
+                            dirty = true;
+                        } else {
+                            // no new block during the window: stalled sync, keep verifying
+                            a.verify_since = o.now;
+                            a.verify_height = o.height;
+                            dirty = true;
+                        }
+                    }
+                } else {
+                    if a.verify_since != 0 || a.verify_height != 0 {
+                        a.verify_since = 0;
+                        a.verify_height = 0;
+                        dirty = true;
+                    }
+                    if a.verify_last_at != o.now {
+                        a.verify_last_at = o.now;
+                        dirty = true;
+                    }
+                }
+            }
+            if a.verified_at > 0 {
+                let mut cfg_now_saver = prune_is_saver(&o.configured);
+                if !cfg_now_saver {
+                    match saver_z0d_set_profile(root) {
+                        Ok(_) => {
+                            cfg_now_saver = true;
+                            cfg_changed = true;
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            if a.error != e {
+                                a.error = e;
+                                a.error_at = o.now;
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+                if cfg_now_saver {
+                    if running_is_saver(&o.running) {
+                        if a.activated_at == 0 {
+                            a.activated_at = o.now;
+                            dirty = true;
+                        }
+                        if a.attempts != 0 || a.attempt_last_at != 0 {
+                            a.attempts = 0;
+                            a.attempt_last_at = 0;
+                            dirty = true;
+                        }
+                        if !a.error.is_empty() || a.error_at != 0 {
+                            a.error.clear();
+                            a.error_at = 0;
+                            dirty = true;
+                        }
+                    } else if o.node_running && !o.node_user_stopped && !o.low_storage_stop {
+                        let defer = o.wallet_busy || o.voter_voting_recent;
+                        let in_flight = a.attempt_last_at > 0 && o.now.saturating_sub(a.attempt_last_at) < SAVER_RESTART_CONFIRM_SECS;
+                        if !defer && !in_flight {
+                            if a.attempts >= SAVER_MAX_RESTART_ATTEMPTS {
+                                if a.error.is_empty() {
+                                    a.error = "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log".into();
+                                    a.error_at = o.now;
+                                    dirty = true;
+                                }
+                            } else if a.attempt_last_at == 0 || o.now.saturating_sub(a.attempt_last_at) >= SAVER_RESTART_MIN_INTERVAL_SECS {
+                                requests_restart = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(false) => {
+            if saver_custom_config_present(&o.configured) {
+                match saver_z0d_clear_profile(root) {
+                    Ok(_) => {
+                        cfg_changed = true;
+                        dirty = true;
+                    }
+                    Err(e) => {
+                        if a.error != e {
+                            a.error = e;
+                            a.error_at = o.now;
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if o.node_running && !o.node_user_stopped && !o.low_storage_stop && running_pruning_on(&o.running) {
+                let defer = o.wallet_busy || o.voter_voting_recent;
+                let in_flight = a.attempt_last_at > 0 && o.now.saturating_sub(a.attempt_last_at) < SAVER_RESTART_CONFIRM_SECS;
+                if !defer && !in_flight {
+                    if a.attempts >= SAVER_MAX_RESTART_ATTEMPTS {
+                        if a.error.is_empty() {
+                            a.error = "Could not stop Storage Saver after two graceful restarts — check the running node".into();
+                            a.error_at = o.now;
+                            dirty = true;
+                        }
+                    } else if a.attempt_last_at == 0 || o.now.saturating_sub(a.attempt_last_at) >= SAVER_RESTART_MIN_INTERVAL_SECS {
+                        requests_restart = true;
+                    }
+                }
+            } else if !running_pruning_on(&o.running) && (a.attempts != 0 || a.attempt_last_at != 0) {
+                a.attempts = 0;
+                a.attempt_last_at = 0;
+                dirty = true;
+            }
+        }
+    }
+    if requests_restart {
+        if saver_write_ctl_restart(root) {
+            a.attempts = a.attempts.saturating_add(1);
+            a.attempt_last_at = o.now;
+            if !a.error.is_empty() {
+                a.error.clear();
+                a.error_at = 0;
+            }
+            dirty = true;
+        } else if a.error.is_empty() {
+            a.error = "cannot request a graceful node restart (run/ctl)".into();
+            a.error_at = o.now;
+            dirty = true;
+        }
+    }
+    if dirty {
+        saver_auto_save(root, &a);
+    }
+    (a, cfg_changed)
+}
+
+/// Status object exposed as `storage_saver` in /api/status (five displayed states: active,
+/// waiting, pending, disabled, error) and written to run/storage-saver.json for the native screen.
+fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_supported: bool) -> J {
+    let caught = saver_caught_up(o);
+    let running_saver = running_is_saver(&o.running);
+    let running_prune = running_pruning_on(&o.running);
+    let cfg_saver = prune_is_saver(&o.configured);
+    let cfg_prune = config_pruning_on(&o.configured);
+    let pending_restart = o.node_running && o.running_known && !prune_policy_matches(&o.configured, &o.running);
+    let desired: Option<bool> = match a.user_on {
+        Some(v) => Some(v),
+        None if a.auto => Some(true),
+        None => None,
+    };
+    let switch_on = match desired {
+        Some(v) => v,
+        None => running_prune || cfg_prune,
+    };
+    let has_err = a.error_at > 0 && !a.error.is_empty();
+    let active_detail = |is_saver: bool| -> String {
+        if is_saver {
+            "Full proofs are kept for the latest 20,160 blocks. Older proofs may be removed before network finality.".into()
+        } else {
+            "Proof pruning is active with a custom storage policy — see Effective policy.".into()
+        }
+    };
+    let unsupported = "The data filesystem does not support hole punching, so pruning cannot release space on this volume.";
+    let (state, sub, detail): (&str, &str, String) = if desired == Some(false) {
+        if cfg_prune || running_prune {
+            if !o.node_running && !cfg_prune {
+                ("disabled", "disabled", "Gabara Storage Saver is disabled.".into())
+            } else {
+                ("pending", "pending-restart", "Restart required to finish disabling Storage Saver.".into())
+            }
+        } else if o.configured.cache_mb.is_some() && o.node_running && !pending_restart {
+            ("disabled", "cache-only", "Statements cache is limited; proof pruning is off.".into())
+        } else {
+            ("disabled", "disabled", "Gabara Storage Saver is disabled.".into())
+        }
+    } else if desired == Some(true) {
+        if running_prune && !pending_restart && (running_saver || !cfg_saver) {
+            if !last_prune_error.is_empty() {
+                ("error", "failing", last_prune_error.to_string())
+            } else if !punch_supported {
+                ("error", "unsupported", unsupported.into())
+            } else if o.low_storage_stop {
+                ("pending", "pending-restart", "Low-storage stop is active — the node is paused to protect your data; Storage Saver applies when it resumes.".into())
+            } else {
+                ("active", "active", active_detail(running_saver))
+            }
+        } else if has_err && !running_saver {
+            ("error", "error", a.error.clone())
+        } else if a.verified_at == 0 {
+            let d = if !o.node_running {
+                "Waiting for the node to start and finish its initial sync with the network."
+            } else if !o.rpc_ok {
+                "Waiting for the node RPC — initial sync has not finished yet."
+            } else if !caught {
+                "Waiting for initial sync — the node has not caught up with the network yet."
+            } else {
+                "Verifying the caught-up node before activating Storage Saver (peers connected, fresh tip, blocks advancing)."
+            };
+            ("waiting", "waiting-sync", d.into())
+        } else {
+            let d = if o.wallet_busy {
+                "Activation pending — deferred while a wallet operation is in progress.".into()
+            } else if o.voter_voting_recent {
+                "Activation pending — deferred during voting duties.".into()
+            } else if !o.node_running {
+                "Activation pending — the saved Storage Saver profile applies when the node starts.".into()
+            } else if o.node_user_stopped || o.low_storage_stop {
+                "Activation pending — the node is stopped; Storage Saver applies when it starts again.".into()
+            } else {
+                "Activation pending — one graceful node restart applies the saved Storage Saver profile.".into()
+            };
+            ("pending", "pending-activate", d)
+        }
+    } else if running_prune {
+        if !last_prune_error.is_empty() {
+            ("error", "failing", last_prune_error.to_string())
+        } else if !punch_supported {
+            ("error", "unsupported", unsupported.into())
+        } else if pending_restart {
+            ("pending", "pending-restart", "Saved settings differ from the running node. Restart the node to apply the saved profile.".into())
+        } else {
+            ("active", "active", active_detail(running_saver))
+        }
+    } else if cfg_prune {
+        let d = if o.node_running { "Saved settings differ from the running node. Restart the node to apply the saved profile." } else { "The saved Storage Saver profile applies when the node starts." };
+        ("pending", "pending-restart", d.into())
+    } else if o.configured.cache_mb.is_some() {
+        ("disabled", "cache-only", "Statements cache is limited; proof pruning is off.".into())
+    } else {
+        ("disabled", "disabled", "Gabara Storage Saver is off. The node uses the stock checkpoint-only pruning rules and an unbounded statements index.".into())
+    };
+    let label = match state {
+        "active" => "Active",
+        "waiting" => "Waiting for initial sync",
+        "pending" => "Activation pending",
+        "error" => "Error",
+        _ => "Disabled",
+    };
+    let user = match a.user_on {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "auto",
+    };
+    J::Obj(vec![
+        ("state".into(), J::Str(state.into())),
+        ("label".into(), J::Str(label.into())),
+        ("sub".into(), J::Str(sub.into())),
+        ("detail".into(), J::Str(detail)),
+        ("switch_on".into(), J::Bool(switch_on)),
+        ("auto".into(), J::Bool(a.auto)),
+        ("user".into(), J::Str(user.into())),
+        ("verified".into(), J::Bool(a.verified_at > 0)),
+        ("attempts".into(), J::Num(a.attempts as f64)),
+        ("error".into(), if has_err { J::Str(a.error.clone()) } else { J::Null }),
+        ("caught_up".into(), J::Bool(caught)),
+        ("profile".into(), J::Obj(vec![
+            ("prune_depth".into(), J::Num(SAVER_DEPTH as f64)),
+            ("prune_without_finality".into(), J::Bool(true)),
+            ("statements_cache_mb".into(), J::Num(SAVER_CACHE_MB as f64)),
+        ])),
+    ])
+}
+
+/// The permanent ON/OFF switch: persist the explicit user decision. The tick (run by status())
+/// applies or removes the profile and performs at most one controlled graceful restart.
+fn saver_set_enabled(b: &Arc<Base>, enabled: bool) -> Result<(), String> {
+    let _g = b.saver_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let root = &b.root;
+    let now = now_unix();
+    let mut a = saver_auto_load(root).unwrap_or_else(|| SaverAuto { auto: read_install_fresh(root) == Some(true), initialized_at: now, ..Default::default() });
+    a.user_on = Some(enabled);
+    a.attempts = 0;
+    a.attempt_last_at = 0;
+    a.error.clear();
+    a.error_at = 0;
+    if !enabled {
+        a.verified_at = 0;
+        a.verify_since = 0;
+        a.verify_height = 0;
+    }
+    if a.initialized_at == 0 {
+        a.initialized_at = now;
+    }
+    if saver_auto_save(root, &a) {
+        Ok(())
+    } else {
+        Err("cannot write run/saver.auto.json".into())
+    }
+}
+
+fn status(b: &Arc<Base>) -> String {
+    let root = &b.root;
+    let rpc_tok = read_token(root);
+    let info = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getinfo") };
+    let stall = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getstallreport") };
+    let staking_rpc = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getstakinginfo") };
+    // Active payment/stake-air suites for the wallet's prover-readiness display (and the CLI
+    // job builder uses the same parser).
+    let pay_suites = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getpaymentsuites") };
+    let stake_suites = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getstakesuites") };
+    let node_pa2_active = pay_suites.as_ref().and_then(|r| wallet::parse_active_suite(r, "pa2"));
+    let node_sa2_active = stake_suites.as_ref().and_then(|r| wallet::parse_active_suite(r, "sa2"));
+    // The Android app's watchdog writes run/manager.state every 30 s with the battery, thermal,
+    // uptime and CPU telemetry that the app sandbox can read (the dashboard's own /proc/stat,
+    // /proc/uptime and dumpsys calls are denied on Android 16 and simply come back empty).
+    let mstate = json_or_null(fs::read_to_string(root.join("run/manager.state")).ok());
+    let mnum = |k: &str| mstate.get(k).and_then(|v| v.f());
+    let mbool = |k: &str| mstate.get(k).and_then(|v| v.b()).unwrap_or(false);
+    let mstr = |k: &str| mstate.get(k).and_then(|v| v.s().map(|s| s.to_string())).unwrap_or_default();
+
+    let z0d_pids = pids_named("z0d");
+    let voter_pids = pids_named("z0-voter");
+    let miner_pids = pids_named("z0-miner");
+    let dash_pids = pids_named("z0-dashboard");
+    // Build information: the app version (run/app-version written by NodeService, else the
+    // compile-time Z0_BUILD_VERSION) and the upstream z0 release the app was bundled against.
+    let app_version = fs::read_to_string(root.join("run/app-version"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| BUILD_VERSION.to_string());
+    let upstream_z0 = fs::read_to_string(root.join("data/installed-releases.json"))
+        .ok()
+        .and_then(|s| parse_json(&s).ok())
+        .and_then(|j| j.get("z0-Network/z0").and_then(|v| v.s().map(|s| s.to_string())))
+        .unwrap_or_default();
+    let z0d_uptime = z0d_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("z0d_uptime_s"));
+    let voter_uptime = voter_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("voter_uptime_s"));
+    let dash_uptime = dash_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("dash_uptime_s"));
+
+    // --- CPU: delta of /proc/stat ---
+    let mut cpu_pct = J::Null;
+    if let Ok(stat) = fs::read_to_string("/proc/stat") {
+        if let Some(line) = stat.lines().next() {
+            let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            if v.len() >= 4 {
+                let idle = v[3] + v.get(4).copied().unwrap_or(0);
+                // Fields: user nice system idle iowait irq softirq steal guest guest_nice. guest is
+                // already included in user/nice, so summing all fields double counted it (CPU% > 100).
+                let total: u64 = v.iter().take(8).sum();
+                let mut g = b.cpu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((t0, tot0, id0)) = *g {
+                    let dt = total.saturating_sub(tot0);
+                    let di = idle.saturating_sub(id0);
+                    if dt > 0 && t0.elapsed() >= Duration::from_millis(200) {
+                        cpu_pct = J::Num(((dt - di) as f64) * 100.0 / dt as f64);
+                        *g = Some((Instant::now(), total, idle));
+                    } else if let Some(n) = cpu_pct.f() {
+                        cpu_pct = J::Num(n);
+                    }
+                } else {
+                    *g = Some((Instant::now(), total, idle));
+                }
+            }
+        }
+    }
+
+    let cpu_pct = if cpu_pct.f().is_some() { cpu_pct } else { mnum("cpu_percent").map(J::Num).unwrap_or(J::Null) };
+
+    // --- memory ---
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kv = |k: &str| -> Option<f64> {
+        meminfo.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<f64>().ok())
+    };
+    let mem_total = kv("MemTotal:").unwrap_or(0.0);
+    let mem_avail = kv("MemAvailable:").unwrap_or(0.0);
+    let swap_total = kv("SwapTotal:").unwrap_or(0.0);
+    let swap_free = kv("SwapFree:").unwrap_or(0.0);
+
+    // --- uptime / load ---
+    let uptime: f64 = uptime_secs(now_unix()).filter(|v| *v > 1.0).or_else(|| mnum("uptime_secs")).unwrap_or(0.0);
+    let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+
+    // --- storage (df -k of the base dir) ---
+    let df = cmd_out("df", &["-k", &root.to_string_lossy()]);
+    let (stor_total, stor_used, stor_avail) = df.lines().last().map(|l| {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        let g = |i: usize| p.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        (g(1), g(2), g(3))
+    }).unwrap_or((0.0, 0.0, 0.0));
+
+    // --- battery ---
+    // On Android the app sandbox cannot run dumpsys/ip (they always come back empty) and the
+    // app's manager.state already carries battery, thermal and power telemetry. Skipping the
+    // forks there avoids spawning short-lived helper children on every status request (each fork
+    // briefly carries the z0-dashboard cmdline, which the service's duplicate check must ignore).
+    let on_android = cfg!(target_os = "android");
+    let bat = if on_android { String::new() } else { cmd_out("dumpsys", &["battery"]) };
+    let bfield = |k: &str| -> Option<String> {
+        bat.lines().find(|l| l.trim_start().starts_with(k)).and_then(|l| l.split(':').nth(1)).map(|s| s.trim().to_string())
+    };
+    let bat_level = bfield("level:").and_then(|s| s.parse::<f64>().ok()).or_else(|| mnum("battery_level"));
+    let bat_temp = bfield("temperature:").and_then(|s| s.parse::<f64>().ok()).map(|t| t / 10.0).or_else(|| mnum("battery_temp"));
+    let bat_status = bfield("status:").and_then(|s| s.parse::<u32>().ok()).map(|s| match s {
+        2 => "charging",
+        3 => "discharging",
+        4 => "not charging",
+        5 => "full",
+        _ => "unknown",
+    }).or_else(|| {
+        let s = mstr("battery_status");
+        match s.as_str() {
+            "" => None,
+            "charging" => Some("charging"),
+            "discharging" => Some("discharging"),
+            "not charging" => Some("not charging"),
+            "full" => Some("full"),
+            _ => Some("unknown"),
+        }
+    });
+    let bat_usb = bat.lines().any(|l| l.contains("USB powered: true")) || mbool("usb_powered");
+    let bat_ac = bat.lines().any(|l| l.contains("AC powered: true")) || mbool("ac_powered");
+
+    // --- thermal ---
+    let therm = if on_android { String::new() } else { cmd_out("dumpsys", &["thermalservice"]) };
+    let mut tstatus: Option<f64> = None;
+    let mut temps: Vec<(String, f64)> = Vec::new();
+    let mut in_hal = false;
+    for l in therm.lines() {
+        let t = l.trim();
+        if let Some(r) = t.strip_prefix("Thermal Status:") {
+            tstatus = r.trim().parse::<f64>().ok();
+        }
+        if t.starts_with("Current temperatures from HAL") {
+            in_hal = true;
+            continue;
+        }
+        if in_hal && t.starts_with("TemperatureThreshold") {
+            in_hal = false;
+        }
+        if in_hal && t.contains("mValue=") {
+            let val = t.split("mValue=").nth(1).and_then(|x| x.split(',').next()).and_then(|x| x.parse::<f64>().ok());
+            let name = t.split("mName=").nth(1).and_then(|x| x.split(',').next()).map(|s| s.to_string());
+            if let (Some(v), Some(n)) = (val, name) {
+                if v > -10.0 {
+                    temps.push((n, v));
+                }
+            }
+        }
+    }
+    let tstatus = tstatus.or_else(|| mnum("thermal"));
+
+    // --- wifi ip ---
+    let ipout = if on_android { String::new() } else { cmd_out("ip", &["-o", "-4", "addr", "show", "wlan0"]) };
+    let ip = ipout.split("inet ").nth(1).and_then(|x| x.split('/').next()).unwrap_or("").to_string();
+
+    // --- logs ---
+    let zlog = tail_file(&root.join("logs/z0d.log"), 60_000);
+    let last_lines: Vec<&str> = zlog.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+    let err_lines: Vec<&str> = zlog
+        .lines()
+        .filter(|l| {
+            let l = l.to_ascii_lowercase();
+            l.contains("error") || l.contains("refused") || l.contains("failed") || l.contains("panic") || l.contains("stalled") || l.contains("warn") || l.contains("fatal")
+        })
+        .rev()
+        .take(25)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    // voter output is inherited into z0d.log: lines "key <n>: <status>"
+    let mut votes_lines: Vec<&str> = zlog.lines().filter(|l| l.trim_start().starts_with("key ")).collect();
+    votes_lines.sort();
+    votes_lines.dedup();
+    let last_vote = zlog.lines().rev().find(|l| l.trim_start().starts_with("key ")).unwrap_or("").trim().to_string();
+    let voter_waiting = zlog.lines().rev().take(50).any(|l| l.contains("waiting for z0d"));
+    // miner hashrate / shares from logs/miner.log (real z0-miner output only — see the parser)
+    let mlog = tail_file(&root.join("logs/miner.log"), 40_000);
+    let (hashrate_mh, m_sent, m_ok, m_bad, m_z0blk) = parse_miner_log(&mlog);
+    let miner_has_address = fs::read_to_string(root.join("run/miner.json"))
+        .ok()
+        .and_then(|s| parse_json(&s).ok())
+        .and_then(|j| j.get("address").and_then(|v| v.s()).map(|a| !a.trim().is_empty()))
+        .unwrap_or(false);
+
+    // finality from getinfo
+    let fin = info.as_ref().and_then(|i| i.get("finality"));
+    let weekly = fin.and_then(|f| f.get("weekly"));
+    let staking = info.as_ref().and_then(|i| i.get("staking"));
+    let height = info.as_ref().and_then(|i| i.get("height")).cloned().unwrap_or(J::Null);
+    let peers = info.as_ref().and_then(|i| i.get("peers")).cloned().unwrap_or(J::Null);
+    let lane_age = stall.as_ref().and_then(|s| s.get("lanes")).and_then(|l| {
+        let mut ages: Vec<f64> = Vec::new();
+        if let J::Arr(a) = l {
+            for x in a {
+                if let Some(age) = x.get("age").and_then(|v| v.f()) {
+                    ages.push(age);
+                }
+            }
+        }
+        ages.into_iter().fold(None, |m: Option<f64>, a| Some(m.map_or(a, |m| m.min(a))))
+    });
+    let moving = stall.as_ref().and_then(|s| s.get("stalled")).cloned();
+
+    // ---- storage & pruning monitoring (Phase 14.7) ----
+    let chain_path = root.join("data/blocks.z0");
+    let (chain_logical, chain_alloc) = file_sizes(&chain_path);
+    let reclaimed = chain_logical.saturating_sub(chain_alloc);
+    let (stmts_bytes, _) = file_sizes(&root.join("data/blocks.z0.statements"));
+    let (ckpt_bytes, _) = file_sizes(&root.join("data/checkpoint.z0"));
+    let (prune_journal_bytes, _) = file_sizes(&root.join("data/blocks.z0.prune"));
+    note_sample(b, chain_logical, stor_avail as u64);
+    let (growth_mbd, growth_win) = {
+        let q = b.storage.samples.lock().unwrap_or_else(|e| e.into_inner());
+        growth_rate(&q, now_unix()).map_or((None, 0u64), |(r, w)| (Some(r), w))
+    };
+    let scan = {
+        let mut g = b.storage.scan.lock().unwrap_or_else(|e| e.into_inner());
+        let nowu = now_unix();
+        if g.as_ref().map_or(true, |(t, _)| nowu.saturating_sub(*t) > 300) {
+            if let Some(s) = scan_store(&chain_path) {
+                *g = Some((nowu, s));
+            }
+        }
+        g.as_ref().map(|(_, s)| *s)
+    };
+    let punch_ok = {
+        let mut g = b.storage.punch.lock().unwrap_or_else(|e| e.into_inner());
+        let nowu = now_unix();
+        if g.as_ref().map_or(true, |(t, _)| nowu.saturating_sub(*t) > 600) {
+            let ok = probe_punch(&root.join("data"));
+            *g = Some((nowu, ok));
+        }
+        g.as_ref().map(|(_, ok)| *ok).unwrap_or(false)
+    };
+    // Storage Saver (Gabara storage feature): the configured policy comes from the z0d command
+    // line + data/z0d.json; the policy actually loaded by the running node comes from its latest
+    // startup banner in logs/z0d.log. Active state is reported only when the running node agrees
+    // with the configuration; a difference is "restart required", never a fully active profile.
+    let configured = prune_config(root, &z0d_pids);
+    let running = if z0d_pids.is_empty() {
+        RunningPruneConfig::default()
+    } else {
+        read_last_startup_block(&root.join("logs/z0d.log"))
+            .map(|b| parse_running_prune_block(&b))
+            .unwrap_or_default()
+    };
+    let running_known = !z0d_pids.is_empty() && running.known;
+    let pending_restart = !z0d_pids.is_empty() && running_known && !prune_policy_matches(&configured, &running);
+    let cfg_depth: Option<u64> = if configured.archive { None } else { Some(configured.depth.unwrap_or(DEFAULT_PRUNE_DEPTH)) };
+    let applied = if running_known {
+        PruneConfig {
+            depth: if running.explicit { running.depth } else { None },
+            archive: running.archive,
+            explicit: running.explicit,
+            without_finality: running.without_finality,
+            cache_mb: running.cache_mb,
+        }
+    } else {
+        configured.clone()
+    };
+    let (archive, explicit_depth) = (applied.archive, applied.explicit);
+    let without_finality = applied.without_finality;
+    let prune_depth: Option<u64> = if archive { None } else { Some(applied.depth.unwrap_or(DEFAULT_PRUNE_DEPTH)) };
+    let cache_mb: Option<u64> = applied.cache_mb;
+    let fin_h = fin.and_then(|f| f.get("finalized_height")).and_then(|v| v.f()).map(|v| v as u64).unwrap_or(0);
+    let tip_h = info.as_ref().and_then(|i| i.get("height")).and_then(|v| v.f()).map(|v| v as u64).unwrap_or(0);
+    // Pruning is effective only when an explicit depth is configured and either finality has
+    // advanced or the experimental --prune-without-finality switch lifts the checkpoint cap.
+    let prune_experimental = !archive && explicit_depth && without_finality;
+    let prune_enabled = !archive && explicit_depth && (without_finality || fin_h > 0);
+    let eligible = if archive || tip_h == 0 {
+        None
+    } else {
+        let d = prune_depth.unwrap_or(DEFAULT_PRUNE_DEPTH);
+        let deep = tip_h.saturating_sub(d);
+        Some(if without_finality && explicit_depth {
+            // bounds(): without finality main = side = min(tip - depth, reorg base tip - 20,160).
+            tip_h.saturating_sub(d.max(crate::REORG_HORIZON_DASH))
+        } else if explicit_depth {
+            if fin_h > 0 {
+                deep.min(fin_h)
+            } else {
+                0
+            }
+        } else {
+            deep.min(MAIN_COMPILED_CHECKPOINT)
+        })
+    };
+    let plog = tail_file(&root.join("logs/z0d.log"), 400_000);
+    let prune_events: Vec<&str> = plog.lines().filter(|l| l.contains("dropped the proofs of") || l.contains("proof pruning")).collect();
+    let last_prune_event = prune_events.last().map(|s| s.trim().to_string()).unwrap_or_default();
+    let reclaimed_logged = parse_reclaimed_log_bytes(&plog);
+    let prune_errs: Vec<&str> = plog
+        .lines()
+        .filter(|l| l.contains("z0d: proof pruning") || l.contains("released no space") || l.contains("proof pruning skipped"))
+        .collect();
+    let last_prune_error = prune_errs.last().map(|s| s.trim().to_string()).unwrap_or_default();
+    let fs_type = fs_type_of(&root.join("data"));
+    let free_mb = stor_avail / 1024.0;
+    let (days_left, full_at) = match growth_mbd {
+        Some(r) if r > 0.0 && free_mb > 0.0 => (J::Num(free_mb / r), J::Num(now_unix() as f64 + free_mb / r * 86_400.0)),
+        _ => (J::Null, J::Null),
+    };
+    let num_or_null = |v: Option<u64>| v.map(|x| J::Num(x as f64)).unwrap_or(J::Null);
+    let os_s = |v: &str| if v.is_empty() { J::Null } else { J::Str(v.to_string()) };
+
+    // ---- storage optimisation model (RC9): original vs optimised growth and lifespan ----
+    // The app's StoragePolicy (manager.state.storage) measures physical allocated growth; the
+    // dashboard's own samples measure the logical file growth (every appended block lengthens
+    // blocks.z0 even when old records are rewritten in place, so the logical rate is the
+    // unpruned append rate). When pruning is active and the allocated forecast is stable
+    // ("estimate"), that measured physical rate is the optimised growth; otherwise the optimised
+    // rate is modelled from the digest-form records in the store's recent window:
+    //   per day = (digest record bytes + statements index bytes) x blocks/day
+    // where statements bytes/block = digest record bytes - seal bytes + 23 (header + entry check
+    // overhead; measured 36,647 B against 39,549.5 - 2,925.6 + 23 = 36,646.9 B on 2026-12-29).
+    let est = mstate.get("storage");
+    let est_f = |k: &str| est.and_then(|e| e.get(k)).and_then(|v| v.f()).filter(|v| v.is_finite());
+    let est_s = |k: &str| est.and_then(|e| e.get(k)).and_then(|v| v.s().map(|s| s.to_string())).unwrap_or_default();
+    let phys_state = est_s("forecast_state");
+    let phys_mbd = est_f("physical_mb_per_day").filter(|v| *v > 0.0);
+    let phys_days_stop = est_f("days_to_stop_physical").filter(|v| *v > 0.0);
+    let est_days_stop = est_f("days_to_stop").filter(|v| *v > 0.0);
+    let stop_threshold_mb = est_f("stop_threshold_mb").unwrap_or(5120.0);
+    let avail_mb = est_f("available_mb").unwrap_or(free_mb);
+    let bps = info
+        .as_ref()
+        .and_then(|i| i.get("block_target_seconds"))
+        .and_then(|v| v.f())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(30.0);
+    let blocks_per_day = 86_400.0 / bps;
+    let recent_whole_mean = scan.and_then(|s| (s.recent_whole_count > 0).then(|| s.recent_whole_bytes as f64 / s.recent_whole_count as f64));
+    let recent_digest_mean = scan.and_then(|s| (s.recent_digest_count > 0).then(|| s.recent_digest_bytes as f64 / s.recent_digest_count as f64));
+    let recent_digest_seal_mean = scan.and_then(|s| (s.recent_digest_count > 0).then(|| s.recent_digest_seal_bytes as f64 / s.recent_digest_count as f64));
+    // When no digest record is in the recent window (stock pruning: the existing digest records
+    // are old), fall back to the mean over all stored digest records for the projection and
+    // label that source distinctly (they are an older, smaller cohort).
+    let all_digest_mean = scan.and_then(|s| (s.digest > 0).then(|| s.digest_actual_bytes as f64 / s.digest as f64));
+    let all_digest_seal_mean = scan.and_then(|s| (s.digest > 0).then(|| s.digest_seal_bytes as f64 / s.digest as f64));
+    let (digest_mean_used, digest_seal_used, digest_src): (Option<f64>, Option<f64>, &'static str) = if recent_digest_mean.is_some() {
+        (recent_digest_mean, recent_digest_seal_mean, "model_digest")
+    } else {
+        (all_digest_mean, all_digest_seal_mean, "model_digest_all")
+    };
+    let growth_original: Option<(f64, &'static str)> = if let Some(g) = growth_mbd {
+        Some((g, "measured_logical"))
+    } else {
+        recent_whole_mean.map(|m| (m * blocks_per_day / 1_048_576.0, "model_whole_blocks"))
+    };
+    let optimised_model: Option<f64> = match (digest_mean_used, digest_seal_used) {
+        (Some(d), Some(seal)) => {
+            let per_block = d + (d - seal + 23.0).max(0.0);
+            Some(per_block * blocks_per_day / 1_048_576.0)
+        }
+        _ => None,
+    };
+    let growth_optimised: Option<(f64, &'static str)> = if prune_enabled && phys_state == "estimate" && phys_mbd.is_some() {
+        Some((phys_mbd.unwrap_or(0.0), "measured_physical"))
+    } else {
+        optimised_model.map(|v| (v, digest_src))
+    };
+    let usable_mb = (avail_mb - stop_threshold_mb).max(0.0);
+    let lifespan: Option<(f64, &'static str)> = if prune_enabled {
+        if phys_state == "estimate" && phys_days_stop.is_some() {
+            Some((phys_days_stop.unwrap_or(0.0), "measured_physical"))
+        } else {
+            optimised_model.filter(|v| *v > 0.0).map(|v| (usable_mb / v, "model_optimised"))
+        }
+    } else if let Some(d) = est_days_stop {
+        Some((d, "measured_logical"))
+    } else {
+        growth_mbd.filter(|v| *v > 0.0).map(|g| (usable_mb / g, "measured_logical"))
+    };
+    let num_opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map(J::Num).unwrap_or(J::Null);
+    let growth_measured_physical = if phys_state == "estimate" { phys_mbd } else { None };
+    let mut storage_json = J::Obj(vec![
+        ("chain_file".into(), J::Str("data/blocks.z0".into())),
+        ("chain_logical_bytes".into(), J::Num(chain_logical as f64)),
+        ("chain_allocated_bytes".into(), J::Num(chain_alloc as f64)),
+        ("reclaimed_bytes".into(), J::Num(reclaimed as f64)),
+        ("statements_bytes".into(), J::Num(stmts_bytes as f64)),
+        ("checkpoint_bytes".into(), J::Num(ckpt_bytes as f64)),
+        ("prune_journal_bytes".into(), J::Num(prune_journal_bytes as f64)),
+        ("fs_type".into(), os_s(&fs_type)),
+        ("punch_supported".into(), J::Bool(punch_ok)),
+        ("prune_depth".into(), num_or_null(prune_depth)),
+        ("archive".into(), J::Bool(archive)),
+        ("past_checkpoint".into(), J::Bool(explicit_depth)),
+        ("prune_without_finality".into(), J::Bool(without_finality)),
+        ("prune_experimental".into(), J::Bool(prune_experimental)),
+        ("prune_enabled".into(), J::Bool(prune_enabled)),
+        ("prune_mode".into(), J::Str(if archive { "archive" } else if prune_experimental { "experimental" } else if prune_enabled { "finality" } else { "disabled" }.into())),
+        ("statements_cache_enabled".into(), J::Bool(cache_mb.is_some())),
+        ("statements_cache_limit_mb".into(), num_or_null(cache_mb)),
+        ("statements_cache_limit_bytes".into(), cache_mb.map(|mb| J::Num(mb as f64 * 1_048_576.0)).unwrap_or(J::Null)),
+        // Running-vs-configured storage policy (derived from z0d's latest startup block).
+        ("prune_running_known".into(), J::Bool(running_known)),
+        ("prune_running_source".into(), J::Str(if running_known { "z0d-startup-log".into() } else { "unavailable".into() })),
+        ("prune_running_archive".into(), J::Bool(running_known && running.archive)),
+        ("prune_running_depth".into(), num_or_null(if running_known && !running.archive { running.depth } else { None })),
+        ("prune_running_explicit".into(), J::Bool(running_known && running.explicit)),
+        ("prune_running_without_finality".into(), J::Bool(running_known && running.without_finality)),
+        ("statements_cache_running_mb".into(), num_or_null(if running_known { running.cache_mb } else { None })),
+        ("prune_pending_restart".into(), J::Bool(pending_restart)),
+        ("prune_configured_archive".into(), J::Bool(configured.archive)),
+        ("prune_configured_depth".into(), num_or_null(cfg_depth)),
+        ("prune_configured_explicit".into(), J::Bool(configured.explicit)),
+        ("prune_configured_without_finality".into(), J::Bool(configured.without_finality)),
+        ("statements_cache_configured_mb".into(), num_or_null(configured.cache_mb)),
+        ("reclaimed_logged_bytes".into(), J::Num(reclaimed_logged as f64)),
+        ("finalized_height".into(), J::Num(fin_h as f64)),
+        ("tip_height".into(), J::Num(tip_h as f64)),
+        ("eligible_height".into(), num_or_null(eligible)),
+        ("whole_blocks".into(), num_or_null(scan.map(|s| s.whole))),
+        ("digest_blocks".into(), num_or_null(scan.map(|s| s.digest))),
+        ("max_digest_height".into(), num_or_null(scan.map(|s| s.max_digest_height))),
+        ("min_whole_height".into(), num_or_null(scan.and_then(|s| (s.min_whole_height != u64::MAX).then_some(s.min_whole_height)))),
+        ("scan_truncated".into(), scan.map(|s| J::Bool(s.truncated)).unwrap_or(J::Null)),
+        ("growth_mb_per_day".into(), growth_mbd.map(J::Num).unwrap_or(J::Null)),
+        ("growth_window_min".into(), J::Num(growth_win as f64)),
+        ("free_mb".into(), J::Num(free_mb)),
+        ("days_left".into(), days_left),
+        ("full_at".into(), full_at),
+        ("last_prune_event".into(), os_s(&last_prune_event)),
+        ("last_prune_error".into(), os_s(&last_prune_error)),
+        ("prune_events_in_log".into(), J::Num(prune_events.len() as f64)),
+        ("blocks_per_day".into(), J::Num(blocks_per_day)),
+        ("recent_whole_count".into(), num_or_null(scan.map(|s| s.recent_whole_count))),
+        ("recent_whole_bytes".into(), num_or_null(scan.map(|s| s.recent_whole_bytes))),
+        ("recent_whole_mean_bytes".into(), num_opt(recent_whole_mean)),
+        ("recent_digest_count".into(), num_or_null(scan.map(|s| s.recent_digest_count))),
+        ("recent_digest_bytes".into(), num_or_null(scan.map(|s| s.recent_digest_bytes))),
+        ("recent_digest_mean_bytes".into(), num_opt(recent_digest_mean)),
+        ("recent_digest_seal_mean_bytes".into(), num_opt(recent_digest_seal_mean)),
+        ("digest_mean_bytes_all".into(), num_opt(all_digest_mean)),
+        ("digest_mean_seal_bytes_all".into(), num_opt(all_digest_seal_mean)),
+        ("digest_model_cohort".into(), os_s(digest_src)),
+        ("growth_original_mb_per_day".into(), num_opt(growth_original.map(|(v, _)| v))),
+        ("growth_original_source".into(), os_s(growth_original.map(|(_, s)| s).unwrap_or(""))),
+        ("growth_optimised_mb_per_day".into(), num_opt(growth_optimised.map(|(v, _)| v))),
+        ("growth_optimised_source".into(), os_s(growth_optimised.map(|(_, s)| s).unwrap_or(""))),
+        ("growth_measured_logical_mb_per_day".into(), growth_mbd.filter(|v| v.is_finite()).map(J::Num).unwrap_or(J::Null)),
+        ("growth_measured_physical_mb_per_day".into(), num_opt(growth_measured_physical)),
+        ("growth_measured_physical_state".into(), os_s(&phys_state)),
+        ("lifespan_days".into(), num_opt(lifespan.map(|(v, _)| v))),
+        ("lifespan_source".into(), os_s(lifespan.map(|(_, s)| s).unwrap_or(""))),
+    ]);
+
+    // ---- rc11: Storage Saver auto-activation evaluation and status object ----
+    let wallet_summary_str = b.wallet.summary_json(height.f().map(|v| v as u64), node_pa2_active.clone(), node_sa2_active.clone());
+    let wallet_json = parse_json(&wallet_summary_str).unwrap_or(J::Null);
+    let wallet_busy = wallet_json.get("busy_job").map_or(false, |v| !matches!(v, J::Null));
+    let votes_mtime = fs::metadata(root.join("data/voter/votes"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let saver_now = now_unix();
+    let obs0 = SaverObs {
+        now: saver_now,
+        install_fresh: read_install_fresh(root),
+        node_running: !z0d_pids.is_empty(),
+        rpc_ok: info.is_some(),
+        height: tip_h,
+        peers_out: peers.get("outbound").and_then(|v| v.f()).unwrap_or(0.0).max(0.0) as u64,
+        tip_age: stall.as_ref().and_then(|s| s.get("tip_age")).and_then(|v| v.f()).or(lane_age),
+        stalled: moving.as_ref().and_then(|v| v.b()),
+        wallet_busy,
+        voter_voting_recent: !voter_pids.is_empty() && votes_mtime > 0 && saver_now.saturating_sub(votes_mtime) <= SAVER_VOTE_QUIET_SECS,
+        node_user_stopped: root.join("run/stopped").exists() || root.join("run/user-stopped").exists(),
+        low_storage_stop: root.join("run/low_storage.flag").exists() || est.and_then(|e| e.get("low_storage_stop")).and_then(|v| v.b()).unwrap_or(false),
+        running_known,
+        running: running.clone(),
+        configured: configured.clone(),
+    };
+    let (saver_a, saver_cfg_changed) = {
+        let _g = b.saver_lock.lock().unwrap_or_else(|e| e.into_inner());
+        saver_tick(root, &obs0)
+    };
+    let mut obs = obs0;
+    if saver_cfg_changed {
+        obs.configured = prune_config(root, &z0d_pids);
+    }
+    let saver_j = saver_view(&saver_a, &obs, &last_prune_error, punch_ok);
+    if let J::Obj(ref mut v) = storage_json {
+        let sync_phase = if saver_caught_up(&obs) { "synced" } else if obs.node_running && obs.rpc_ok { "syncing" } else { "offline" };
+        v.push(("sync_phase".into(), J::Str(sync_phase.into())));
+    }
+    // Compact state file read by the Android native node screen (run/storage-saver.json).
+    {
+        let mut mini = match &saver_j { J::Obj(v) => v.clone(), _ => Vec::new() };
+        mini.retain(|(k, _)| matches!(k.as_str(), "state" | "label" | "sub" | "detail" | "switch_on" | "auto" | "user"));
+        mini.push(("updated".into(), J::Num(saver_now as f64)));
+        mini.push(("chain_height".into(), J::Num(tip_h as f64)));
+        let content = J::Obj(mini).to_json();
+        let p = root.join("run/storage-saver.json");
+        let same = fs::read_to_string(&p).map(|s| s == content).unwrap_or(false);
+        if !same {
+            let _ = saver_write_atomic(&p, &content);
+        }
+    }
+
+    let voter_key = root.join("data/voter/voter.key").exists();
+    let voter_paired = root.join("data/voter/voter.json").exists();
+
+    // ---- wallet / staking daemon (wallet mode) ----
+    let wallet_pids = pids_named("z0-wallet");
+    let wallet_want = root.join("run/wallet.want").exists();
+    let wallet_file = root.join("data/wallet/wallet.json").exists();
+    let wallet_pass = root.join("data/wallet/passphrase").exists();
+    let job_done = fs::read_to_string(root.join("run/job.done")).unwrap_or_default().trim().to_string();
+    let job_cmd = job_done.strip_prefix("cmd=").and_then(|r| r.split_whitespace().next()).unwrap_or("").to_string();
+    let tail_chars = |s: String, n: usize| -> String {
+        let len = s.chars().count();
+        if len > n {
+            s.chars().skip(len - n).collect()
+        } else {
+            s
+        }
+    };
+    let job_out = if job_cmd.is_empty() { String::new() } else { tail_chars(fs::read_to_string(root.join(format!("logs/job-{job_cmd}.out"))).unwrap_or_default(), 6000) };
+    let job_err = if job_cmd.is_empty() { String::new() } else { tail_chars(fs::read_to_string(root.join(format!("logs/job-{job_cmd}.err"))).unwrap_or_default(), 2500) };
+    let wlog = tail_file(&root.join("logs/wallet.log"), 12_000);
+    let wlog_tail: Vec<&str> = wlog.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect();
+    // ---- updates report (written by z0-updater every 6 h) and keeper watchdog state ----
+    let updates = json_or_null(fs::read_to_string(root.join("run/updates.json")).ok());
+    let keeper_alive = fs::read_to_string(root.join("run/keeper.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|p| Path::new(&format!("/proc/{p}")).exists())
+        .unwrap_or(false);
+
+    let o = |v: Option<f64>| v.map(J::Num).unwrap_or(J::Null);
+    let os = |v: &str| if v.is_empty() { J::Null } else { J::Str(v.to_string()) };
+
+    let obj = J::Obj(vec![
+        ("now".into(), J::Num(now_unix() as f64)),
+        ("app_version".into(), J::Str(app_version)),
+        // Strength of the device dashboard token (128 = legacy 32-hex token, 256 = fresh install).
+        ("auth_bits".into(), J::Num((cur_dash_token(b).len() * 4) as f64)),
+        ("upstream_z0_version".into(), os(&upstream_z0)),
+        ("keeper_alive".into(), J::Bool(keeper_alive)),
+        ("updates".into(), updates),
+        ("storage".into(), storage_json),
+        ("storage_saver".into(), saver_j),
+        ("node".into(), J::Obj(vec![
+            ("running".into(), J::Bool(!z0d_pids.is_empty())),
+            ("pid".into(), o(z0d_pids.first().map(|p| *p as f64))),
+            ("uptime_secs".into(), o(z0d_uptime)),
+            ("rpc_ok".into(), J::Bool(info.is_some())),
+            ("version".into(), info.as_ref().and_then(|i| i.get("version")).cloned().unwrap_or(J::Null)),
+            ("network".into(), info.as_ref().and_then(|i| i.get("network")).cloned().unwrap_or(J::Null)),
+            ("genesis_time".into(), info.as_ref().and_then(|i| i.get("genesis_time")).cloned().unwrap_or(J::Null)),
+            ("block_target_seconds".into(), info.as_ref().and_then(|i| i.get("block_target_seconds")).cloned().unwrap_or(J::Null)),
+            ("height".into(), height.clone()),
+            ("mempool".into(), info.as_ref().and_then(|i| i.get("mempool")).cloned().unwrap_or(J::Null)),
+            ("peers".into(), peers.clone()),
+            ("finalized_height".into(), info.as_ref().and_then(|i| i.get("finalized_height")).cloned().unwrap_or(J::Null)),
+            ("epoch".into(), staking.and_then(|s| s.get("epoch")).cloned().unwrap_or(J::Null)),
+            ("next_epoch".into(), staking.and_then(|s| s.get("epoch")).and_then(|e| e.f()).map(|e| J::Num(e + 1.0)).unwrap_or(J::Null)),
+            ("eligible_weight_atoms".into(), staking.and_then(|s| s.get("eligible_weight")).cloned().unwrap_or(J::Null)),
+            ("tip_lane_age_secs".into(), o(lane_age)),
+            ("stalled".into(), moving.clone().unwrap_or(J::Null)),
+        ])),
+        ("finality".into(), J::Obj(vec![
+            ("enabled".into(), fin.and_then(|f| f.get("enabled")).cloned().unwrap_or(J::Null)),
+            ("active".into(), fin.and_then(|f| f.get("active")).cloned().unwrap_or(J::Null)),
+            ("mode".into(), fin.and_then(|f| f.get("mode")).cloned().unwrap_or(J::Null)),
+            ("justified_height".into(), fin.and_then(|f| f.get("justified_height")).cloned().unwrap_or(J::Null)),
+            ("finalized_height".into(), fin.and_then(|f| f.get("finalized_height")).cloned().unwrap_or(J::Null)),
+            ("period".into(), fin.and_then(|f| f.get("period")).cloned().unwrap_or(J::Null)),
+            ("period_keys".into(), fin.and_then(|f| f.get("period_keys")).cloned().unwrap_or(J::Null)),
+            ("denominator".into(), fin.and_then(|f| f.get("denominator")).cloned().unwrap_or(J::Null)),
+            ("stake_floor_met".into(), fin.and_then(|f| f.get("stake_floor_met")).cloned().unwrap_or(J::Null)),
+            ("offences".into(), fin.and_then(|f| f.get("offences")).cloned().unwrap_or(J::Null)),
+            ("vote_pool".into(), fin.and_then(|f| f.get("vote_pool")).cloned().unwrap_or(J::Null)),
+            ("weekly".into(), weekly.cloned().unwrap_or(J::Null)),
+        ])),
+        ("voter".into(), J::Obj(vec![
+            ("running".into(), J::Bool(!voter_pids.is_empty())),
+            ("pid".into(), o(voter_pids.first().map(|p| *p as f64))),
+            ("uptime_secs".into(), o(voter_uptime)),
+            ("key_exists".into(), J::Bool(voter_key)),
+            ("initialized".into(), J::Bool(voter_paired)),
+            ("waiting_for_node".into(), J::Bool(voter_waiting)),
+            ("votes_reported".into(), J::Num(votes_lines.len() as f64)),
+            ("last_vote_line".into(), os(&last_vote)),
+        ])),
+        ("miner".into(), J::Obj(vec![
+            ("running".into(), J::Bool(!miner_pids.is_empty())),
+            ("pid".into(), o(miner_pids.first().map(|p| *p as f64))),
+            // On Android /proc/uptime is unreadable to apps, so the app's watchdog writes
+            // miner_uptime_s into manager.state (same fallback as z0d / voter / dashboard).
+            ("uptime_secs".into(), o(miner_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("miner_uptime_s")))),
+            ("configured".into(), J::Bool(!cmd_args(root).is_empty() || miner_has_address)),
+            ("hashrate_mh".into(), o(hashrate_mh)),
+            ("shares_sent".into(), m_sent.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("shares_ok".into(), m_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("shares_bad".into(), m_bad.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("z0_blocks".into(), m_z0blk.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+            ("config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
+        ])),
+        ("miner_config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
+        ("onboarding".into(), json_or_null(fs::read_to_string(root.join("run/onboarding.json")).ok())),
+        ("wallet".into(), wallet_json),
+        ("staking".into(), staking_rpc.clone().unwrap_or(J::Null)),
+        // Phase 21: hardware/OS details written by NodeService into manager.state.
+        ("device".into(), mstate.get("device").cloned().unwrap_or(J::Null)),
+        ("perf".into(), perf_load(root)),
+        ("wallet_legacy".into(), J::Obj(vec![
+            ("want".into(), J::Bool(wallet_want)),
+            ("file".into(), J::Bool(wallet_file)),
+            ("passphrase_file".into(), J::Bool(wallet_pass)),
+            ("daemon_running".into(), J::Bool(!wallet_pids.is_empty())),
+            ("daemon_pid".into(), o(wallet_pids.first().map(|p| *p as f64))),
+            ("job".into(), J::Str(job_done.clone())),
+            ("job_out".into(), J::Str(job_out)),
+            ("job_err".into(), J::Str(job_err)),
+            ("log_tail".into(), J::Arr(wlog_tail.iter().map(|s| J::Str(s.to_string())).collect())),
+        ])),
+        ("system".into(), J::Obj(vec![
+            ("cpu_percent".into(), cpu_pct),
+            ("loadavg".into(), os(load.trim())),
+            ("mem_total_kb".into(), J::Num(mem_total)),
+            ("mem_available_kb".into(), J::Num(mem_avail)),
+            ("swap_total_kb".into(), J::Num(swap_total)),
+            ("swap_free_kb".into(), J::Num(swap_free)),
+            ("storage_total_kb".into(), J::Num(stor_total)),
+            ("storage_used_kb".into(), J::Num(stor_used)),
+            ("storage_avail_kb".into(), J::Num(stor_avail)),
+            ("uptime_secs".into(), J::Num(uptime)),
+            ("battery_level".into(), o(bat_level)),
+            ("battery_temp_c".into(), o(bat_temp)),
+            ("battery_status".into(), bat_status.map(|s| J::Str(s.into())).unwrap_or(J::Null)),
+            ("usb_powered".into(), J::Bool(bat_usb)),
+            ("ac_powered".into(), J::Bool(bat_ac)),
+            ("thermal_status".into(), o(tstatus)),
+            ("temps".into(), J::Obj(temps.iter().map(|(n, v)| (n.clone(), J::Num(*v))).collect())),
+            ("ip".into(), os(&ip)),
+            ("dashboard_pids".into(), J::Num(dash_pids.len() as f64)),
+            ("dashboard_uptime_secs".into(), o(dash_uptime)),
+            // Android app telemetry (run/manager.state written by NodeService every 30 s)
+            ("restarts_z0d".into(), mstate.get("restarts_z0d").cloned().unwrap_or(J::Null)),
+            ("network_up".into(), mstate.get("net").cloned().unwrap_or(J::Null)),
+            ("storage_est".into(), mstate.get("storage").cloned().unwrap_or(J::Null)),
+        ])),
+        ("log_tail".into(), J::Arr(last_lines.iter().map(|s| J::Str(s.to_string())).collect())),
+        ("error_lines".into(), J::Arr(err_lines.iter().map(|s| J::Str(s.to_string())).collect())),
+    ]);
+    obj.to_json()
+}
+
+fn cmd_args(root: &Path) -> String {
+    fs::read_to_string(root.join("run/miner.args")).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------------------------
+
+struct Req {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let h = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|x| u8::from_str_radix(x, 16).ok());
+                match h {
+                    Some(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for kv in q.split('&') {
+        if kv.is_empty() {
+            continue;
+        }
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        m.insert(pct_decode(k), pct_decode(v));
+    }
+    m
+}
+
+fn read_req(s: &mut TcpStream) -> Option<Req> {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = p + 4;
+            break;
+        }
+        if buf.len() > 65_536 {
+            return None;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let mut rl = lines.next()?.split_whitespace();
+    let method = rl.next()?.to_string();
+    let target = rl.next()?.to_string();
+    let (path_s, query_s) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let path = path_s.to_string();
+    let query = parse_query(query_s);
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let clen: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < clen {
+        let n = s.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(clen);
+    Some(Req { method, path, query, headers, body: String::from_utf8_lossy(&body).to_string() })
+}
+
+fn cookie_token(r: &Req) -> Option<String> {
+    let c = r.headers.get("cookie")?;
+    for part in c.split(';') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix("z0dash=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Constant-time byte comparison (tokens, passphrases).
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut d = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        d |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+    }
+    d == 0
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    ct_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
+/// Authenticated if the cookie is a live browser session (looked up by SHA-256 of the cookie
+/// value, so the raw session id is never stored), or the device dashboard token itself (the
+/// Android WebView bridge sets `z0dash=<dashboard-token>` for the loopback origin).
+fn authed(b: &Base, r: &Req) -> bool {
+    let Some(t) = cookie_token(r) else { return false };
+    if ct_eq(&t, &cur_dash_token(b)) {
+        return true;
+    }
+    let nowu = now_unix();
+    let key = session_key(&t);
+    let hit = {
+        let mut s = b.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        prune_sessions(&mut s, nowu);
+        if let Some(v) = s.get_mut(&key) {
+            v.1 = nowu;
+            true
+        } else {
+            false
+        }
+    };
+    if hit {
+        sessions_maybe_save(b, nowu);
+    }
+    hit
+}
+
+/// Create a new browser session (256-bit random id; only its SHA-256 hash is kept in memory
+/// and written to run/dashboard-sessions.json so the session survives dashboard restarts).
+fn new_session(b: &Base) -> String {
+    let sid = rand_hex(SESSION_ID_BYTES);
+    let nowu = now_unix();
+    let mut s = b.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    prune_sessions(&mut s, nowu);
+    s.insert(session_key(&sid), (nowu, nowu));
+    *b.sessions_saved.lock().unwrap_or_else(|e| e.into_inner()) = nowu;
+    let _ = sessions_save(&b.root, &s);
+    sid
+}
+
+/// Same-origin guard for state-changing requests: the browser/WebView Origin (when sent) must be
+/// the loopback dashboard. Combined with the SameSite=Strict cookie and the CSRF header.
+fn origin_ok(r: &Req) -> bool {
+    match r.headers.get("origin") {
+        None => true,
+        Some(o) => o == "http://127.0.0.1:8080" || o == "http://localhost:8080" || o == "http://127.0.0.1:18080" || o.starts_with("http://127.0.0.1:") || o.starts_with("http://localhost:"),
+    }
+}
+
+fn respond(s: &mut TcpStream, status: &str, ctype: &str, extra: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n{extra}\r\n{body}",
+        body.len()
+    );
+    let _ = s.write_all(resp.as_bytes());
+    let _ = s.flush();
+}
+
+/// Binary response (bundled brand logo); same security headers as `respond`.
+fn respond_bytes(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(body);
+    let _ = s.flush();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Performance profiles (Phase 21): run/perf.json
+// ------------------------------------------------------------------------------------------------
+
+/// Profiles offered in Settings → Performance. They tune only non-essential app behaviour
+/// (dashboard refresh interval, animations, chart refresh, optional miner thread cap and log
+/// retention) — consensus verification, syncing, attestation and voting are never touched.
+pub const PERF_PROFILES: &[&str] = &["auto", "low", "balanced", "high", "server", "custom"];
+
+fn perf_default() -> J {
+    J::Obj(vec![
+        ("profile".into(), J::Str("auto".into())),
+        ("poll_secs".into(), J::Null),
+        ("reduce_anim".into(), J::Bool(false)),
+        ("miner_max_workers".into(), J::Null),
+    ])
+}
+
+/// Current performance profile (defaults + clamped fields; never fails).
+fn perf_load(root: &Path) -> J {
+    let Some(j) = fs::read_to_string(root.join("run/perf.json")).ok().and_then(|raw| parse_json(&raw).ok()) else {
+        return perf_default();
+    };
+    let prof = j.get("profile").and_then(|v| v.s()).unwrap_or("auto").to_string();
+    let profile = if PERF_PROFILES.contains(&prof.as_str()) { prof } else { "auto".into() };
+    let poll = j.get("poll_secs").and_then(|v| v.f()).filter(|p| (3.0..=60.0).contains(p)).map(|p| J::Num(p.floor()));
+    let reduce = j.get("reduce_anim").and_then(|v| v.b()).unwrap_or(false);
+    let mw = j.get("miner_max_workers").and_then(|v| v.f()).filter(|p| (1.0..=64.0).contains(p)).map(|p| J::Num(p.floor()));
+    J::Obj(vec![
+        ("profile".into(), J::Str(profile)),
+        ("poll_secs".into(), poll.unwrap_or(J::Null)),
+        ("reduce_anim".into(), J::Bool(reduce)),
+        ("miner_max_workers".into(), mw.unwrap_or(J::Null)),
+    ])
+}
+
+/// Validate and persist a performance profile from Settings → Performance.
+fn perf_save(root: &Path, body: &str) -> Result<String, String> {
+    let j = parse_json(body).map_err(|_| "invalid JSON".to_string())?;
+    let profile = j.get("profile").and_then(|v| v.s()).unwrap_or("").to_string();
+    if !PERF_PROFILES.contains(&profile.as_str()) {
+        return Err("profile must be auto, low, balanced, high, server or custom".into());
+    }
+    let poll = match j.get("poll_secs") {
+        None | Some(J::Null) => J::Null,
+        Some(v) => {
+            let p = v.f().ok_or("poll_secs must be a number")?;
+            if !(3.0..=60.0).contains(&p) {
+                return Err("poll_secs must be between 3 and 60".into());
+            }
+            J::Num(p.floor())
+        }
+    };
+    let reduce = match j.get("reduce_anim") {
+        None => false,
+        Some(v) => v.b().ok_or("reduce_anim must be true or false")?,
+    };
+    let mw = match j.get("miner_max_workers") {
+        None | Some(J::Null) => J::Null,
+        Some(v) => {
+            let p = v.f().ok_or("miner_max_workers must be a number")?;
+            if !(1.0..=64.0).contains(&p) {
+                return Err("miner_max_workers must be between 1 and 64".into());
+            }
+            J::Num(p.floor())
+        }
+    };
+    let obj = J::Obj(vec![
+        ("profile".into(), J::Str(profile)),
+        ("poll_secs".into(), poll),
+        ("reduce_anim".into(), J::Bool(reduce)),
+        ("miner_max_workers".into(), mw),
+    ]);
+    let out = obj.to_json();
+    let _ = fs::create_dir_all(root.join("run"));
+    let tmp = root.join("run/perf.json.tmp");
+    fs::write(&tmp, &out).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, root.join("run/perf.json")).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn handle(b: &Arc<Base>, mut s: TcpStream) {
+    let Some(r) = read_req(&mut s) else { return };
+    let path = r.path.as_str();
+    if r.method == "POST" && path == "/login" {
+        // body: token=<hex> (form) or {"token":"..."}
+        let token = if r.body.trim_start().starts_with('{') {
+            parse_json(&r.body).ok().and_then(|j| j.get("token").and_then(|t| t.s().map(|x| x.to_string()))).unwrap_or_default()
+        } else {
+            r.body
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("token="))
+                .map(|v| pct_decode(v))
+                .unwrap_or_default()
+        };
+        let token = token.trim().to_string();
+        // Throttle guessing: after 8 failures in 10 minutes the login waits 1.5 s per attempt.
+        let fails = {
+            let mut g = b.login_fails.lock().unwrap_or_else(|e| e.into_inner());
+            if now_unix().saturating_sub(g.0) > 600 {
+                *g = (now_unix(), 0);
+            }
+            g.1
+        };
+        if fails >= 8 {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        if ct_eq(&token, &cur_dash_token(b)) {
+            let mut g = b.login_fails.lock().unwrap_or_else(|e| e.into_inner());
+            *g = (now_unix(), 0);
+            let sid = new_session(b);
+            // Max-Age matches the absolute session lifetime; the server expires idle sessions.
+            let extra = format!("Set-Cookie: z0dash={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_ABS_SECS}\r\nLocation: /");
+            respond(&mut s, "303 See Other", "text/plain", &extra, "");
+            return;
+        } else {
+            let mut g = b.login_fails.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = g.1.saturating_add(1);
+            drop(g);
+            std::thread::sleep(Duration::from_millis(350));
+            respond(&mut s, "401 Unauthorized", "text/html; charset=utf-8", "", LOGIN_HTML_ERR);
+            return;
+        }
+    }
+    if path == "/logout" {
+        if let Some(t) = cookie_token(&r) {
+            let mut sess = b.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sess.remove(&session_key(&t));
+            *b.sessions_saved.lock().unwrap_or_else(|e| e.into_inner()) = now_unix();
+            let _ = sessions_save(&b.root, &sess);
+        }
+        respond(&mut s, "303 See Other", "text/plain", "Set-Cookie: z0dash=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\nLocation: /", "");
+        return;
+    }
+    if !authed(b, &r) {
+        if path.starts_with("/api/") {
+            respond(&mut s, "401 Unauthorized", "application/json", "", "{\"error\":\"auth\"}");
+        } else {
+            respond(&mut s, "200 OK", "text/html; charset=utf-8", "", LOGIN_HTML);
+        }
+        return;
+    }
+    // CSRF guard for every authenticated state-changing request: the per-process token from the
+    // page's <meta name="csrf"> must be echoed in X-Z0-CSRF, and a browser Origin must be loopback.
+    if r.method != "GET" && r.method != "HEAD" {
+        let hdr_ok = r.headers.get("x-z0-csrf").map(|v| ct_eq(v, &b.csrf)).unwrap_or(false);
+        if !hdr_ok || !origin_ok(&r) {
+            respond(&mut s, "403 Forbidden", "application/json", "", "{\"error\":\"csrf\"}");
+            return;
+        }
+    }
+    match (r.method.as_str(), path) {
+        ("GET", "/") => respond(&mut s, "200 OK", "text/html; charset=utf-8", "", &b.ui_html),
+        ("GET", "/classic") => respond(&mut s, "200 OK", "text/html; charset=utf-8", "", &b.classic_html),
+        ("GET", "/brand/logo.jpg") => respond_bytes(&mut s, "200 OK", "image/jpeg", LOGO_JPG),
+        ("GET", "/api/history") => {
+            let j = insights::history_json(&b.root, &r.query);
+            respond(&mut s, "200 OK", "application/json", "", &j);
+        }
+        ("GET", "/api/logs") => {
+            let j = insights::logs_json(&b.root, &r.query);
+            respond(&mut s, "200 OK", "application/json", "", &j);
+        }
+        ("GET", "/api/wallet/bonds") => jreply(&mut s, Ok(b.wallet.bonds_cache())),
+        ("GET", "/api/addressbook") => {
+            let p = b.root.join("run/addressbook.json");
+            let body = fs::read_to_string(&p).ok().and_then(|s| parse_json(&s).ok()).map(|j| j.to_json()).unwrap_or_else(|| "{\"contacts\":[]}".into());
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/addressbook") => match insights::validate_addressbook(&r.body) {
+            Ok(body) => {
+                let tmp = b.root.join("run/addressbook.json.tmp");
+                let ok = fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, b.root.join("run/addressbook.json")).is_ok();
+                if ok {
+                    respond(&mut s, "200 OK", "application/json", "", &body);
+                } else {
+                    jreply(&mut s, Err("cannot save the address book".into()));
+                }
+            }
+            Err(e) => jreply(&mut s, Err(e)),
+        },
+        ("POST", "/api/auth/fresh") => {
+            let pass = parse_json(&r.body).ok().and_then(|j| j.get("passphrase").and_then(|p| p.s().map(|x| x.to_string()))).unwrap_or_default();
+            jreply(&mut s, b.wallet.fresh_auth(&pass));
+        }
+        // ---- Dashboard access token (Settings → Access & security) ----
+        ("GET", "/api/auth/token") => {
+            let t = cur_dash_token(b);
+            let bits = t.len() * 4;
+            let body = J::Obj(vec![("token".into(), J::Str(t)), ("bits".into(), J::Num(bits as f64)), ("chars".into(), J::Num(bits as f64 / 4.0))]).to_json();
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/auth/regenerate") => match regenerate_dash_token(b) {
+            Ok(sid) => {
+                // The caller keeps working through a fresh session cookie; every other session
+                // and the old device token are invalid from this moment on.
+                let extra = format!("Set-Cookie: z0dash={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_ABS_SECS}\r\n");
+                let bits = cur_dash_token(b).len() * 4;
+                let body = J::Obj(vec![
+                    ("ok".into(), J::Bool(true)),
+                    ("token_bits".into(), J::Num(bits as f64)),
+                    ("sessions_invalidated".into(), J::Bool(true)),
+                ])
+                .to_json();
+                respond(&mut s, "200 OK", "application/json", &extra, &body);
+            }
+            Err(e) => jreply(&mut s, Err(e)),
+        },
+        // ---- Device-lock dashboard protection (read natively by DashboardActivity) ----
+        ("GET", "/api/app-lock") => respond(&mut s, "200 OK", "application/json", "", &app_lock_load(&b.root).to_json()),
+        ("POST", "/api/app-lock") => jreply(&mut s, app_lock_save(&b.root, &r.body)),
+        // ---- Gabara application updates (separate from official z0 upstream releases) ----
+        ("GET", "/api/app-update") => respond(&mut s, "200 OK", "application/json", "", &app_update_state(&b.root)),
+        ("POST", "/api/app-update/source") => jreply(&mut s, app_update_save_source(&b.root, &r.body)),
+        ("POST", "/api/app-update/auto") => jreply(&mut s, app_update_set_auto(&b.root, &r.body)),
+        ("POST", "/api/app-update/check") => jreply(&mut s, app_update_check(&b.root)),
+        ("GET", "/api/perf") => respond(&mut s, "200 OK", "application/json", "", &perf_load(&b.root).to_json()),
+        ("POST", "/api/perf") => jreply(&mut s, perf_save(&b.root, &r.body)),
+        ("GET", "/api/status") => {
+            let j = status(b);
+            respond(&mut s, "200 OK", "application/json", "", &j);
+        }
+        ("POST", "/api/control") => {
+            let action = parse_json(&r.body).ok().and_then(|j| j.get("action").and_then(|a| a.s().map(|x| x.to_string()))).unwrap_or_default();
+            // wallet-enable / wallet-disable are written directly by the dashboard
+            if action == "wallet-enable" || action == "wallet-disable" {
+                let want = b.root.join("run/wallet.want");
+                let done = if action == "wallet-enable" { fs::write(&want, b"1\n").is_ok() } else { fs::remove_file(&want).is_ok() || !want.exists() };
+                let body = if done { format!("{{\"ok\":true,\"action\":{}}}", jstr(&action)) } else { "{\"ok\":false}".into() };
+                respond(&mut s, "200 OK", "application/json", "", &body);
+                return;
+            }
+            let ok = matches!(action.as_str(), "start" | "stop" | "restart" | "miner-start" | "miner-stop" | "miner-restart" | "stop-all");
+            if !ok {
+                respond(&mut s, "400 Bad Request", "application/json", "", "{\"error\":\"bad action\"}");
+                return;
+            }
+            // "start" while the node is already running is a no-op: it must never trigger a
+            // restart of anything (an accidental Start tap while staking is active used to reach
+            // the service and, via its duplicate-dashboard handling, could orphan the daemon).
+            if action == "start" && !pids_named("z0d").is_empty() {
+                let body = format!("{{\"ok\":true,\"action\":{},\"noop\":true}}", jstr(&action));
+                respond(&mut s, "200 OK", "application/json", "", &body);
+                return;
+            }
+            let tmp = b.root.join("run/ctl.tmp");
+            let dst = b.root.join("run/ctl");
+            let done = fs::write(&tmp, &action).is_ok() && fs::rename(&tmp, &dst).is_ok();
+            let body = if done { format!("{{\"ok\":true,\"action\":{}}}", jstr(&action)) } else { "{\"ok\":false}".into() };
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/storage/saver") => {
+            // Permanent ON/OFF switch for Gabara Storage Saver (rc11): persists the user's
+            // decision, then runs the normal status evaluation so the profile is written or
+            // removed and at most one controlled graceful restart is requested when safe.
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            match j.get("enabled").and_then(|v| v.b()) {
+                None => respond(&mut s, "400 Bad Request", "application/json", "", "{\"error\":\"enabled must be true or false\"}"),
+                Some(en) => match saver_set_enabled(b, en) {
+                    Ok(_) => {
+                        let st = status(b);
+                        let sv = parse_json(&st).ok().and_then(|x| x.get("storage_saver").cloned()).unwrap_or(J::Null);
+                        let body = J::Obj(vec![("ok".into(), J::Bool(true)), ("enabled".into(), J::Bool(en)), ("storage_saver".into(), sv)]).to_json();
+                        respond(&mut s, "200 OK", "application/json", "", &body);
+                    }
+                    Err(e) => jreply(&mut s, Err(e)),
+                },
+            }
+        }
+        ("POST", "/api/walletjob") => {
+            let cmd = parse_json(&r.body).ok().and_then(|j| j.get("cmd").and_then(|a| a.s().map(|x| x.to_string()))).unwrap_or_default();
+            let ok = matches!(cmd.as_str(), "balance" | "bonds" | "transfers" | "notes" | "addresses" | "address" | "pending");
+            if !ok {
+                respond(&mut s, "400 Bad Request", "application/json", "", "{\"error\":\"bad cmd\"}");
+                return;
+            }
+            let tmp = b.root.join("run/walletjob.tmp");
+            let dst = b.root.join("run/walletjob");
+            // remove the previous done marker so the UI can tell the new job's result apart
+            let _ = fs::remove_file(b.root.join("run/job.done"));
+            let done = fs::write(&tmp, &cmd).is_ok() && fs::rename(&tmp, &dst).is_ok();
+            let body = if done { format!("{{\"ok\":true,\"cmd\":{}}}", jstr(&cmd)) } else { "{\"ok\":false}".into() };
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        // ---- Phase 17: wallet bridge, node read proxy, QR, miner/onboarding/settings ----
+        ("POST", "/api/wallet/unlock") => {
+            let pass = parse_json(&r.body).ok().and_then(|j| j.get("passphrase").and_then(|p| p.s().map(|x| x.to_string()))).unwrap_or_default();
+            jreply(&mut s, b.wallet.unlock(&pass));
+        }
+        ("POST", "/api/wallet/lock") => jreply(&mut s, b.wallet.lock()),
+        ("POST", "/api/wallet/rpc") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            jreply(&mut s, b.wallet.rpc(&j));
+        }
+        ("POST", "/api/wallet/cmd") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            jreply(&mut s, b.wallet.cmd(&j));
+        }
+        ("POST", "/api/wallet/job") => {
+            let id = parse_json(&r.body).ok().and_then(|j| j.get("id").and_then(|v| v.f())).unwrap_or(0.0) as u64;
+            jreply(&mut s, b.wallet.job(id));
+        }
+        ("GET", "/api/wallet/jobs") => jreply(&mut s, Ok(b.wallet.jobs_list())),
+        ("POST", "/api/wallet/daemon") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            jreply(&mut s, b.wallet.daemon_action(&j));
+        }
+        ("POST", "/api/wallet/mode") => {
+            let m = parse_json(&r.body).ok().and_then(|j| j.get("mode").and_then(|v| v.s().map(|x| x.to_string()))).unwrap_or_default();
+            jreply(&mut s, b.wallet.set_mode(&m));
+        }
+        ("POST", "/api/node/rpc") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            jreply(&mut s, b.wallet.node_rpc(&j));
+        }
+        ("POST", "/api/qr") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            let text = j.get("text").and_then(|v| v.s()).unwrap_or("").to_string();
+            let byte = j.get("byte").and_then(|v| v.b()).unwrap_or(false);
+            match wallet::qr_svg(&text, byte) {
+                Ok(svg) => jreply(&mut s, Ok(J::Obj(vec![("svg".into(), J::Str(svg))]).to_json())),
+                Err(e) => jreply(&mut s, Err(e)),
+            }
+        }
+        ("POST", "/api/settings/lock_minutes") => {
+            let v = (parse_json(&r.body).ok().and_then(|j| j.get("minutes").and_then(|x| x.f())).unwrap_or(15.0) as u64).min(240);
+            let done = fs::write(b.root.join("run/wallet.lock_minutes"), format!("{v}\n")).is_ok();
+            let body = J::Obj(vec![("ok".into(), J::Bool(done)), ("minutes".into(), J::Num(v as f64))]).to_json();
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("GET", "/api/miner/config") => {
+            let body = fs::read_to_string(b.root.join("run/miner.json")).unwrap_or_else(|_| "{}".into());
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/miner/config") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            match write_miner_config(&b.root, &j) {
+                Ok(cfg) => jreply(&mut s, Ok(cfg)),
+                Err(e) => jreply(&mut s, Err(e)),
+            }
+        }
+        ("GET", "/api/onboarding") => {
+            let body = fs::read_to_string(b.root.join("run/onboarding.json")).unwrap_or_else(|_| "{\"done\":false}".into());
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/onboarding") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            let profile = j.get("profile").and_then(|v| v.s()).unwrap_or("").to_string();
+            let ok_profile = matches!(profile.as_str(), "node" | "node-voter" | "node-wallet-staking" | "node-mining" | "complete");
+            if !ok_profile {
+                jreply(&mut s, Err("unknown onboarding profile".into()));
+                return;
+            }
+            if let Some(m) = j.get("wallet_mode").and_then(|v| v.s()) {
+                if let Err(e) = b.wallet.set_mode(m) {
+                    jreply(&mut s, Err(e));
+                    return;
+                }
+            }
+            let obj = J::Obj(vec![("done".into(), J::Bool(true)), ("profile".into(), J::Str(profile)), ("at".into(), J::Num(now_unix() as f64))]);
+            let tmp = b.root.join("run/onboarding.json.tmp");
+            let done = fs::write(&tmp, obj.to_json()).is_ok() && fs::rename(&tmp, b.root.join("run/onboarding.json")).is_ok();
+            jreply(&mut s, if done { Ok(obj.to_json()) } else { Err("cannot write onboarding state".into()) });
+        }
+        ("POST", "/api/onboarding/reset") => {
+            let _ = fs::remove_file(b.root.join("run/onboarding.json"));
+            jreply(&mut s, Ok("{\"ok\":true}".into()));
+        }
+        ("GET", "/api/wallet/logs") => {
+            let obj = J::Obj(vec![
+                ("daemon".into(), J::Str(b.wallet.daemon_log_tail(5000))),
+                ("rpc".into(), J::Str(b.wallet.rpc_log_tail(3000))),
+            ]);
+            respond(&mut s, "200 OK", "application/json", "", &obj.to_json());
+        }
+        _ => respond(&mut s, "404 Not Found", "text/plain", "", "not found"),
+    }
+}
+
+fn jreply(s: &mut TcpStream, r: Result<String, String>) {
+    match r {
+        Ok(body) => respond(s, "200 OK", "application/json", "", &body),
+        Err(e) => {
+            let body = J::Obj(vec![("error".into(), J::Str(e))]).to_json();
+            respond(s, "200 OK", "application/json", "", &body);
+        }
+    }
+}
+
+/// Validate and store `run/miner.json` for the optional pool miner (NodeService reads it).
+fn write_miner_config(root: &Path, j: &J) -> Result<String, String> {
+    let s = |k: &str| j.get(k).and_then(|v| v.s()).map(|x| x.trim().to_string());
+    let b = |k: &str, d: bool| j.get(k).and_then(|v| v.b()).unwrap_or(d);
+    let address = s("address").unwrap_or_default();
+    if address.is_empty() {
+        return Err("mining needs a reward address (copy it from your wallet's Receive page)".into());
+    }
+    if address.len() > 4300 || !address.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("the reward address contains unexpected characters".into());
+    }
+    let pool_site = s("pool_site").filter(|x| !x.is_empty()).unwrap_or_else(|| "https://pool.z0.network".into());
+    if pool_site.len() > 200 || !(pool_site.starts_with("https://") || pool_site.starts_with("http://")) || !pool_site.chars().all(|c| c.is_ascii_alphanumeric() || ".:/_-".contains(c)) {
+        return Err("pool site must be an http(s) URL (letters, digits, . : / _ - only)".into());
+    }
+    let rig = s("rig").filter(|x| !x.is_empty()).unwrap_or_else(|| "rig1".into());
+    if rig.len() > 24 || !rig.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("rig name: up to 24 letters, digits, _ or -".into());
+    }
+    let cpu_workers = (j.get("cpu_workers").and_then(|v| v.f()).unwrap_or(1.0) as u64).clamp(1, 64);
+    let temp_limit_c = (j.get("temp_limit_c").and_then(|v| v.f()).unwrap_or(40.0) as u64).clamp(30, 70);
+    let charging_only = b("charging_only", true);
+    let obj = J::Obj(vec![
+        ("address".into(), J::Str(address)),
+        ("pool_site".into(), J::Str(pool_site)),
+        ("rig".into(), J::Str(rig)),
+        ("cpu_workers".into(), J::Num(cpu_workers as f64)),
+        ("temp_limit_c".into(), J::Num(temp_limit_c as f64)),
+        ("charging_only".into(), J::Bool(charging_only)),
+    ]);
+    let tmp = root.join("run/miner.json.tmp");
+    fs::write(&tmp, obj.to_json()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, root.join("run/miner.json")).map_err(|e| e.to_string())?;
+    Ok(J::Obj(vec![("ok".into(), J::Bool(true)), ("config".into(), obj)]).to_json())
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTML
+// ---------------------------------------------------------------------------------------------
+
+/// Gabara brand emblem for the Settings → About (About the Developer) section: a 720×405 JPEG
+/// compiled into the binary so the page never needs the network (master artwork lives in
+/// `design/branding/gabara-logo-original.png`; the served copy is `dashboard/src/ui_logo.jpg`).
+const LOGO_JPG: &[u8] = include_bytes!("ui_logo.jpg");
+
+const LOGIN_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark"><title>Gabara z0 Node — sign in</title><style>
+:root{--bg:#070b14;--card:#0e1524;--bd:rgba(148,163,184,.16);--fg:#e8eefc;--mut:#8ea0bd;--em:#34d399;--eb:#4f8cff}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:radial-gradient(1100px 620px at 12% -10%,rgba(52,211,153,.16),transparent 60%),radial-gradient(900px 560px at 105% 105%,rgba(79,140,255,.18),transparent 55%),var(--bg)}
+.card{width:min(400px,100%);background:linear-gradient(180deg,rgba(20,30,50,.92),rgba(13,20,36,.96));border:1px solid var(--bd);border-radius:22px;padding:30px 26px 24px;box-shadow:0 30px 80px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05)}
+.brand{display:flex;align-items:center;gap:13px;margin-bottom:22px}
+.logo{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;font-weight:800;font-size:15px;letter-spacing:.02em;color:#04150f;background:linear-gradient(135deg,#a7f3d0,#34d399 55%,#22d3ee);box-shadow:0 8px 24px rgba(52,211,153,.35)}
+.brand h1{font-size:19px;margin:0;letter-spacing:-.01em}
+.brand p{margin:1px 0 0;color:var(--mut);font-size:12.5px}
+label{display:block;font-size:12.5px;color:var(--mut);margin:0 0 6px}
+input{width:100%;padding:12px 13px;border-radius:12px;border:1px solid var(--bd);background:rgba(5,9,17,.75);color:var(--fg);font-size:16px;outline:none}
+input:focus{border-color:rgba(52,211,153,.6);box-shadow:0 0 0 3px rgba(52,211,153,.16)}
+button{margin-top:14px;width:100%;padding:12px 14px;border-radius:12px;border:0;background:linear-gradient(135deg,#22c55e,#10b981);color:#03130c;font-weight:700;font-size:15px;cursor:pointer;letter-spacing:.01em}
+button:active{transform:translateY(1px)}
+.err{color:#fca5a5;font-size:13px;margin-top:12px;background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.3);border-radius:10px;padding:8px 10px}
+.help{margin-top:18px;padding-top:14px;border-top:1px solid var(--bd);color:var(--mut);font-size:12px;line-height:1.5}
+.help code{display:block;margin-top:6px;padding:8px 10px;border-radius:9px;background:rgba(5,9,17,.8);border:1px solid var(--bd);color:#cbd5e1;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;word-break:break-all}
+.forgot{margin:0 0 0 6px;width:auto;padding:0;border:0;background:none;color:#7dd3fc;font-weight:500;font-size:12px;text-decoration:underline;cursor:pointer}
+.fh{margin-top:8px;color:#cbd5e1;line-height:1.5;font-size:12px}
+</style></head><body>
+<form class="card" method="post" action="/login">
+<div class="brand"><div class="logo">Z0</div><div><h1>Gabara z0 Node</h1><p>Local control panel · wallet, staking &amp; voting, node</p></div></div>
+<label for="tok">Dashboard access token</label>
+<input id="tok" name="token" type="password" placeholder="Paste the token from this device" autocomplete="current-password" autofocus>
+<button type="submit">Sign in</button>
+<div class="help">Access is limited to this device (127.0.0.1) and needs the per-device token, which never leaves the device. In the Gabara Z0 Node app the dashboard signs in automatically; the token is shown in the app under Settings &rarr; Access &amp; security.<button type="button" class="forgot" onclick="z0Forgot()">Forgot access token?</button><div id="forgotHelp" class="fh" hidden></div></div>
+</form>
+<script>
+function z0Forgot(){var h=document.getElementById('forgotHelp');try{if(window.Z0Native&&typeof Z0Native.recoverAccess==='function'){h.hidden=false;h.textContent='Confirm your device PIN, password or biometric…';Z0Native.recoverAccess();return;}}catch(e){}h.hidden=false;h.textContent='Open the Gabara Z0 Node app on this device: it signs in automatically. Inside the app, tap “Forgot access token?” on this sign-in page and confirm your device PIN, password or biometric, or open Settings → Access & security.';}
+window.z0RecoverFailed=function(m){var h=document.getElementById('forgotHelp');if(h){h.hidden=false;h.textContent=m||'Device lock was not confirmed.';}};
+</script></body></html>"#;
+
+const LOGIN_HTML_ERR: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark"><title>Gabara z0 Node — sign in</title><style>
+:root{--bg:#070b14;--card:#0e1524;--bd:rgba(148,163,184,.16);--fg:#e8eefc;--mut:#8ea0bd}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:radial-gradient(1100px 620px at 12% -10%,rgba(52,211,153,.16),transparent 60%),radial-gradient(900px 560px at 105% 105%,rgba(79,140,255,.18),transparent 55%),var(--bg)}
+.card{width:min(400px,100%);background:linear-gradient(180deg,rgba(20,30,50,.92),rgba(13,20,36,.96));border:1px solid var(--bd);border-radius:22px;padding:30px 26px 24px;box-shadow:0 30px 80px rgba(0,0,0,.5)}
+.brand{display:flex;align-items:center;gap:13px;margin-bottom:22px}
+.logo{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;font-weight:800;font-size:15px;color:#04150f;background:linear-gradient(135deg,#a7f3d0,#34d399 55%,#22d3ee);box-shadow:0 8px 24px rgba(52,211,153,.35)}
+.brand h1{font-size:19px;margin:0}.brand p{margin:1px 0 0;color:var(--mut);font-size:12.5px}
+label{display:block;font-size:12.5px;color:var(--mut);margin:0 0 6px}
+input{width:100%;padding:12px 13px;border-radius:12px;border:1px solid var(--bd);background:rgba(5,9,17,.75);color:var(--fg);font-size:16px;outline:none}
+input:focus{border-color:rgba(52,211,153,.6);box-shadow:0 0 0 3px rgba(52,211,153,.16)}
+button{margin-top:14px;width:100%;padding:12px 14px;border-radius:12px;border:0;background:linear-gradient(135deg,#22c55e,#10b981);color:#03130c;font-weight:700;font-size:15px;cursor:pointer}
+.err{color:#fca5a5;font-size:13px;margin-top:12px;background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.3);border-radius:10px;padding:8px 10px}
+.help{margin-top:18px;padding-top:14px;border-top:1px solid var(--bd);color:var(--mut);font-size:12px;line-height:1.5}
+.forgot{margin:0 0 0 6px;width:auto;padding:0;border:0;background:none;color:#7dd3fc;font-weight:500;font-size:12px;text-decoration:underline;cursor:pointer}
+.fh{margin-top:8px;color:#cbd5e1;line-height:1.5;font-size:12px}
+</style></head><body>
+<form class="card" method="post" action="/login">
+<div class="brand"><div class="logo">Z0</div><div><h1>Gabara z0 Node</h1><p>Local control panel</p></div></div>
+<label for="tok">Dashboard access token</label>
+<input id="tok" name="token" type="password" placeholder="Dashboard token" autocomplete="current-password" autofocus>
+<button type="submit">Sign in</button>
+<div class="err">That token was not accepted — check it and try again.</div>
+<div class="help"><button type="button" class="forgot" onclick="z0Forgot()">Forgot access token?</button><div id="forgotHelp" class="fh" hidden></div></div>
+</form>
+<script>
+function z0Forgot(){var h=document.getElementById('forgotHelp');try{if(window.Z0Native&&typeof Z0Native.recoverAccess==='function'){h.hidden=false;h.textContent='Confirm your device PIN, password or biometric…';Z0Native.recoverAccess();return;}}catch(e){}h.hidden=false;h.textContent='Open the Gabara Z0 Node app on this device: it signs in automatically. Inside the app, tap “Forgot access token?” on this sign-in page and confirm your device PIN, password or biometric, or open Settings → Access & security.';}
+window.z0RecoverFailed=function(m){var h=document.getElementById('forgotHelp');if(h){h.hidden=false;h.textContent=m||'Device lock was not confirmed.';}};
+</script></body></html>"#;
+
+/// Dashboard v7 (Phase 18, v2.2.0-rc1): the design-system interface. `ui.html` is the page
+/// template with placeholders for the bundled local assets (no CDN, no external fonts, no
+/// network requests): `ui.css` (design tokens + components), `ui_icons.svg` (inline icon
+/// sprite), `ui.js` (state layer, components, charts, views) and the per-process CSRF token.
+fn compose_ui(csrf: &str) -> String {
+    include_str!("ui.html")
+        .replace("/*__Z0_CSS__*/", include_str!("ui.css"))
+        .replace("<!--__Z0_ICONS__-->", include_str!("ui_icons.svg"))
+        .replace("/*__Z0_WALLET_EYE_JS__*/", include_str!("gabara-wallet-eye.js"))
+        .replace("/*__Z0_JS__*/", include_str!("ui.js"))
+        .replace("__Z0_CSRF__", csrf)
+}
+
+fn compose_classic(csrf: &str) -> String {
+    DASH_HTML.replace("__Z0_CSRF__", csrf)
+}
+
+/// Dashboard v5 (v2.0.0-rc1), still reachable at `/classic`.
+const DASH_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gabara Z0 Node</title><style>
+:root{--bg:#0e1116;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--mut:#8b949e;--ok:#3fb950;--bad:#f85149;--warn:#d29922;--acc:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,sans-serif;font-size:14px}
+header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--bd);position:sticky;top:0;background:var(--bg);z-index:2}
+header h1{font-size:16px;margin:0;flex:1}main{padding:14px;max-width:1100px;margin:0 auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px 14px;min-width:0}
+.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 8px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-bottom:1px dashed #21262d;font-size:13.5px}
+.row:last-child{border-bottom:0}.row span:first-child{color:var(--mut)}.row span:last-child{font-variant-numeric:tabular-nums;text-align:right;word-break:break-word}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.mut{color:var(--mut)}
+.btn{padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:#21262d;color:var(--fg);font-size:13px;cursor:pointer}
+.btn.pri{background:#238636;border-color:#2ea043}.btn.dan{background:#8b2c2c;border-color:#b03a3a}.btn:active{opacity:.7}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+pre{background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px;overflow:auto;font-size:11.5px;line-height:1.45;max-height:280px;margin:0;white-space:pre-wrap;word-break:break-all}
+.errlist{color:#ffb3ad}.big{font-size:20px;font-weight:600}
+.muted{color:var(--mut);font-size:12px}input.tok{padding:7px;border-radius:8px;border:1px solid var(--bd);background:#0d1117;color:var(--fg)}
+</style></head><body>
+<header><h1>Gabara z0 Node</h1><span id="ver" class="muted"></span><span id="clock" class="muted"></span><a href="/logout" class="btn" style="text-decoration:none">Log out</a></header>
+<main>
+<div class="ctl">
+  <button class="btn pri" onclick="ctl('start')">Start node</button>
+  <button class="btn" onclick="ctl('restart')">Restart</button>
+  <button class="btn dan" onclick="if(confirm('Stop the z0 node and voter?'))ctl('stop')">Stop node</button>
+  <span style="flex:1"></span>
+  <button class="btn" onclick="ctl('miner-start')">Start miner</button>
+  <button class="btn dan" onclick="ctl('miner-stop')">Stop miner</button>
+</div>
+<div class="grid" id="grid"></div>
+<h2 style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:16px 0 6px">Wallet console — read-only z0-wallet commands (the staking daemon is paused for the job)</h2>
+<div class="ctl">
+  <button class="btn" onclick="wjob('balance')">Balance</button>
+  <button class="btn" onclick="wjob('bonds')">Bonds</button>
+  <button class="btn" onclick="wjob('transfers')">Transfers</button>
+  <button class="btn" onclick="wjob('notes')">Notes</button>
+  <button class="btn" onclick="wjob('addresses')">Addresses</button>
+  <button class="btn" onclick="wjob('pending')">Pending</button>
+</div>
+<div class="muted" id="jobinfo">no job yet</div>
+<pre id="jobout">—</pre>
+<pre class="errlist" id="joberr" style="margin-top:8px;display:none"></pre>
+<h2 style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:16px 0 6px">Staking daemon log (logs/wallet.log)</h2>
+<pre id="wlog">—</pre>
+<h2 style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:16px 0 6px">Recent errors / warnings</h2>
+<pre class="errlist" id="errs">—</pre>
+<h2 style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:16px 0 6px">Log tail (z0d + voter)</h2>
+<pre id="log">—</pre>
+<p class="muted">Figures come from the node RPC, the z0-wallet CLI on the tablet (wallet mode) and Android battery/thermal services. The tablet keeps the encrypted wallet only when you put it in data/wallet; no spending happens without your passphrase file.</p>
+</main>
+<script>
+const CSRF="__Z0_CSRF__";
+const $=id=>document.getElementById(id);
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function row(k,v,cls){return `<div class="row"><span>${esc(k)}</span><span class="${cls||''}">${v}</span></div>`}
+function card(t,body){return `<div class="card"><h2>${esc(t)}</h2>${body}</div>`}
+function fmtBytes(kb){if(!kb)return '—';const u=['KB','MB','GB','TB'];let i=0,v=kb;while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(i?1:0)+' '+u[i]}
+function fmtDur(s){if(s==null)return '—';s=Math.floor(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'}
+function z0(atoms){if(atoms==null)return '—';return (atoms/1e8).toLocaleString(undefined,{maximumFractionDigits:2})+' Z0'}
+async function ctl(a){try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Z0-CSRF':CSRF},body:JSON.stringify({action:a})});if(!r.ok)throw 0}catch(e){alert('control failed')}}
+async function wjob(cmd){
+ try{
+  const r=await fetch('/api/walletjob',{method:'POST',headers:{'Content-Type':'application/json','X-Z0-CSRF':CSRF},body:JSON.stringify({cmd})});
+  if(!r.ok) throw 0;
+  $('jobinfo').textContent='job queued: '+cmd+' …'; $('jobout').textContent='…'; $('joberr').style.display='none';
+  let n=0; const iv=setInterval(()=>{ tick(); if(++n>14) clearInterval(iv); },1500);
+ }catch(e){alert('wallet job failed')}
+}
+async function tick(){
+ try{
+  const r=await fetch('/api/status');if(r.status===401){location.reload();return}
+  const s=await r.json();const n=s.node,f=s.finality,v=s.voter,m=s.miner,y=s.system,wal=s.wallet_legacy||{};
+  $('clock').textContent=new Date().toLocaleTimeString();
+  $('ver').textContent='app '+(s.app_version||'?')+(s.upstream_z0_version?' · z0 '+s.upstream_z0_version:'');
+  let h='';
+  h+=card('Node', row('Status', n.running?(n.rpc_ok?'<span class="ok">running · RPC ok</span>':'<span class="warn">running · RPC starting/unreachable</span>'):'<span class="bad">stopped</span>')
+    +row('App build', esc(s.app_version||'—')+' · upstream z0 '+esc(s.upstream_z0_version||'—'))
+    +row('Node uptime', n.uptime_secs!=null?fmtDur(n.uptime_secs):'—')
+    +row('Height', n.height!=null?Number(n.height).toLocaleString():'—')
+    +row('Finalized', n.finalized_height!=null?Number(n.finalized_height).toLocaleString():'—')
+    +row('Connected peers', n.peers&&n.peers.count!=null?`${n.peers.count} (in ${n.peers.inbound} / out ${n.peers.outbound})`:'—')
+    +row('Last block age', n.tip_lane_age_secs!=null?fmtDur(n.tip_lane_age_secs):'—', n.tip_lane_age_secs!=null&&n.tip_lane_age_secs<120?'ok':'warn')
+    +row('Mempool', n.mempool!=null?n.mempool+' tx':'—')
+    +row('Version / net', (n.version||'—')+' · '+(n.network||'—'))
+    +row('Epoch', (n.epoch!=null?n.epoch+' → next '+(n.epoch+1):'—'))
+    +row('Eligible stake', n.eligible_weight_atoms!=null?z0(n.eligible_weight_atoms):'—')
+  );
+  const w=f.weekly||{};
+  const reg=w.registration;
+  h+=card('Voter & finality', row('Voter process', v.running?'<span class="ok">running (pid '+v.pid+')</span>':'<span class="bad">not running</span>')
+    +row('Voter uptime', v.uptime_secs!=null?fmtDur(v.uptime_secs):'—')
+    +row('Voter key', v.key_exists?'<span class="ok">created</span>':'<span class="warn">not created</span>')
+    +row('Voter journal', v.initialized?'<span class="ok">votes journal present</span>':'<span class="warn">not initialized</span>')
+    +row('Votes reported', v.votes_reported)
+    +row('Last vote line', v.last_vote_line?esc(v.last_vote_line):'—')
+    +row('Finality mode', f.mode?esc(f.mode):'—', f.mode==='checkpoint'?'ok':(f.mode==='conflict'?'bad':'warn'))
+    +row('Justified height', f.justified_height!=null?Number(f.justified_height).toLocaleString():'—')
+    +row('Period keys', f.period_keys!=null?f.period_keys+' registered':'—')
+    +row('Weekly keys from block', w.from_height!=null?Number(w.from_height).toLocaleString():'—')
+    +row('Weekly keys registered', w.registration? `${reg.registered} this week (week ${reg.week}, blocks ${reg.first_height}–${reg.last_height})`:'—')
+    +row('Offences', Array.isArray(f.offences)?f.offences.length:0, (f.offences&&f.offences.length)?'bad':'ok')
+  );
+  h+=card('System', row('Keeper watchdog', s.keeper_alive?'<span class="ok">running</span>':'<span class="bad">NOT running</span>', s.keeper_alive?'ok':'bad')
+    +row('CPU', y.cpu_percent!=null?y.cpu_percent.toFixed(1)+' %':'—')
+    +row('Load average', y.loadavg||'—')
+    +row('RAM available', fmtBytes(y.mem_available_kb)+' of '+fmtBytes(y.mem_total_kb))
+    +row('Swap free', fmtBytes(y.swap_free_kb)+' of '+fmtBytes(y.swap_total_kb))
+    +row('Storage free', fmtBytes(y.storage_avail_kb)+' of '+fmtBytes(y.storage_total_kb))
+    +row('Uptime', fmtDur(y.uptime_secs))
+    +row('IP (wlan0)', y.ip||'—')
+  );
+  const st=s.storage||{};
+  h+=card('Storage & pruning — Gabara Storage Saver', row('Chain logical', st.chain_logical_bytes!=null?fmtBytes(st.chain_logical_bytes/1024):'—')
+    +row('Allocated on disk', st.chain_allocated_bytes!=null?fmtBytes(st.chain_allocated_bytes/1024):'—')
+    +row('Reclaimed (punched)', st.reclaimed_bytes>0?fmtBytes(st.reclaimed_bytes/1024):(st.reclaimed_bytes!=null?'0 KB':'—'), st.reclaimed_bytes>0?'ok':'mut')
+    +row('Statements index', fmtBytes((st.statements_bytes||0)/1024))
+    +row('Checkpoint', fmtBytes((st.checkpoint_bytes||0)/1024))
+    +row('Filesystem', (st.fs_type?esc(st.fs_type):'—')+' · hole punch '+(st.punch_supported?'<span class="ok">supported</span>':'<span class="warn">not supported</span>'))
+    +row('Prune depth', st.archive?'<span class="mut">archive (no pruning)</span>':(st.prune_depth!=null?Number(st.prune_depth).toLocaleString()+' blocks'+(st.past_checkpoint?' (past checkpoint)':' (checkpoint only)'):'—'))
+    +row('Finalized height', st.finalized_height!=null?Number(st.finalized_height).toLocaleString():'—')
+    +row('Prune-eligible ≤', st.eligible_height!=null?Number(st.eligible_height).toLocaleString():'—')
+    +row('Whole / digest blocks', (st.whole_blocks!=null?Number(st.whole_blocks).toLocaleString():'—')+' / '+(st.digest_blocks!=null?Number(st.digest_blocks).toLocaleString():'—'))
+    +row('Digest up to height', st.digest_blocks>0&&st.max_digest_height!=null?Number(st.max_digest_height).toLocaleString():'—')
+    +row('Growth', st.growth_mb_per_day!=null?st.growth_mb_per_day.toFixed(1)+' MB/day'+(st.growth_window_min?` (${st.growth_window_min} min)`:''):'— (warming up)')
+    +row('Est. full', st.days_left!=null?st.days_left.toFixed(1)+' days':'—', st.days_left!=null&&st.days_left<3?'bad':(st.days_left!=null&&st.days_left<8?'warn':''))
+    +row('Prune events', st.last_prune_event?esc(st.last_prune_event):'none')
+    +(st.last_prune_error?row('Prune error', esc(st.last_prune_error),'bad'):'')
+  );
+  const t=y.temps||{};
+  const ts=['AP','SKIN','BAT','USB'].filter(k=>t[k]!=null).map(k=>`${k} ${t[k]}°C`).join(' · ')||'—';
+  const batOk=y.ac_powered||y.usb_powered;
+  h+=card('Battery & thermal', row('Battery', y.battery_level!=null?y.battery_level+' %'+(y.battery_status?' ('+y.battery_status+')':''):'—', batOk?'ok':'warn')
+    +row('Battery temp', y.battery_temp_c!=null?y.battery_temp_c+' °C':'—')
+    +row('Thermal status', y.thermal_status!=null?y.thermal_status+' (0 nominal)':'—', y.thermal_status>0?'warn':'ok')
+    +row('Temps', ts)
+    +row('Power', y.ac_powered?'AC powered':(y.usb_powered?'USB powered':'battery only'), batOk?'ok':'bad')
+  );
+  h+=card('Miner (optional)', row('Miner process', m.running?'<span class="ok">running</span>':'<span class="mut">stopped</span>')
+    +row('Configured', m.configured?'<span class="ok">yes (run/miner.args)</span>':'<span class="mut">no</span>')
+    +row('Hashrate', m.hashrate_mh!=null?m.hashrate_mh.toFixed(2)+' MH/s':'—')
+  );
+  {
+    const u=s.updates||null;
+    let uh='';
+    if(u && Array.isArray(u.items)){
+      uh+=row('Last checked', u.checked_at?new Date(u.checked_at*1000).toLocaleString():'—');
+      u.items.forEach(it=>{
+        if(it.latest==null){ uh+=row(it.repo, '<span class="warn">check failed (installed '+(esc(it.installed)||'?')+')</span>'); }
+        else {
+          const st = it.update_available===true ? ' <span class="warn">UPDATE AVAILABLE</span>' : (it.update_available===false ? ' <span class="ok">up to date</span>' : '');
+          uh+=row(it.repo, esc(it.installed||'?')+' → '+esc(it.latest)+st);
+        }
+      });
+      if(u.error) uh+=row('Error', esc(u.error), 'bad');
+      if(u.update_available) uh+='<div class="warn" style="margin-top:6px">A newer official release exists. Official releases ship x86_64 binaries only — rebuild and deploy for the tablet on the PC with: <code>bash scripts/update_android.sh --build</code></div>';
+      else uh+='<div class="muted" style="margin-top:6px">Checked every 6 h. Official releases are x86_64 — a newer tag is rebuilt for the tablet on the PC (<code>scripts/update_android.sh --build</code>).</div>';
+    } else {
+      uh='<div class="muted">no check yet — the supervisor runs z0-updater within 2 minutes of start</div>';
+    }
+    h+=card('Updates', uh);
+  }
+  h+=card('Wallet & staking', row('Wallet mode', wal.want?'<span class="ok">on</span>':'<span class="mut">off</span>')
+    +row('Wallet file', wal.file?'<span class="ok">present</span>':'<span class="warn">missing</span>')
+    +row('Passphrase file', wal.passphrase_file?'<span class="ok">present</span>':'<span class="warn">missing</span>')
+    +row('Staking daemon', wal.daemon_running?'<span class="ok">running (pid '+wal.daemon_pid+')</span>':'<span class="mut">stopped</span>')
+    +row('Last job', wal.job?esc(wal.job):'—')
+    +(wal.want
+      ? '<div class="ctl" style="margin:8px 0 0"><button class="btn dan" onclick="if(confirm(\'Disable wallet mode and stop the staking daemon?\'))ctl(\'wallet-disable\')">Disable wallet daemon</button></div>'
+      : '<div class="ctl" style="margin:8px 0 0"><button class="btn pri" onclick="ctl(\'wallet-enable\')">Enable wallet daemon</button></div>')
+  );
+  $('grid').innerHTML=h;
+  $('log').textContent=(s.log_tail||[]).join('\n')||'—';
+  $('errs').textContent=(s.error_lines||[]).join('\n')||'—';
+  if(wal.job){ $('jobinfo').textContent='last job: '+wal.job; }
+  $('jobout').textContent=(wal.job_out&&wal.job_out.length)?wal.job_out:'—';
+  if(wal.job_err&&wal.job_err.length){ $('joberr').style.display='block'; $('joberr').textContent=wal.job_err; } else { $('joberr').style.display='none'; }
+  $('wlog').textContent=(wal.log_tail||[]).join('\n')||'—';
+ }catch(e){$('clock').textContent='connection lost'}
+}
+tick();setInterval(tick,3000);
+</script></body></html>"##;
+
+// ---------------------------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------------------------
+
+fn main() {
+    let mut root = PathBuf::from("/data/local/tmp/z0");
+    // Loopback by default: the dashboard is never reachable from other devices unless an
+    // operator explicitly passes --listen. The Android service also passes 127.0.0.1:8080.
+    let mut listen = "127.0.0.1:8080".to_string();
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                root = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--listen" if i + 1 < args.len() => {
+                listen = args[i + 1].clone();
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let _ = fs::create_dir_all(root.join("run"));
+    let dash_token = load_or_make_dash_token(&root);
+    let csrf = rand_hex16();
+    let ui_html = compose_ui(&csrf);
+    let classic_html = compose_classic(&csrf);
+    let seeded = insights::seed_history(&root);
+    if seeded > 0 {
+        eprintln!("z0-dashboard: telemetry history seeded from soak.jsonl ({seeded} samples)");
+    }
+    let saved_sessions = sessions_load(&root);
+    if !saved_sessions.is_empty() {
+        eprintln!("z0-dashboard: restored {} remembered browser session(s)", saved_sessions.len());
+    }
+    let base = Arc::new(Base {
+        root: root.clone(),
+        token: String::new(),
+        dash_token: Mutex::new(dash_token),
+        csrf,
+        sessions: Mutex::new(saved_sessions),
+        sessions_saved: Mutex::new(now_unix()),
+        login_fails: Mutex::new((0, 0)),
+        ui_html,
+        classic_html,
+        cpu: Mutex::new(None),
+        storage: StorageMon::default(),
+        wallet: Arc::new(wallet::WalletMon::new(&root)),
+        saver_lock: Mutex::new(()),
+    });
+    let _ = &base.token;
+    eprintln!("z0-dashboard: listening on {listen} (base {}, token file {})", root.display(), root.join("run/dashboard-token").display());
+    // Soak log: one JSON status line per minute into logs/soak.jsonl (kept for the 24 h test
+    // and later); rotated to soak.jsonl.1 at 5 MB. The same sample is compacted into
+    // logs/history.jsonl for the dashboard's historical charts (Phase 18).
+    {
+        let b = base.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let line = status(&b);
+            let p = b.root.join("logs/soak.jsonl");
+            if let Ok(md) = fs::metadata(&p) {
+                if md.len() > 5_000_000 {
+                    let _ = fs::rename(&p, b.root.join("logs/soak.jsonl.1"));
+                }
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.write_all(b"\n");
+            }
+            insights::write_history(&b.root, &line);
+        });
+    }
+    let listener = match TcpListener::bind(&listen) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("z0-dashboard: bind {listen}: {e}");
+            std::process::exit(1);
+        }
+    };
+    for conn in listener.incoming() {
+        match conn {
+            Ok(s) => {
+                let b = base.clone();
+                std::thread::spawn(move || handle(&b, s));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A minimal blocks.z0 image: magic + records of (kind, height, payload len).
+    fn min_store(recs: &[(u8, u64, u64)]) -> Vec<u8> {
+        let mut v = BLOCKS_MAGIC.to_vec();
+        for &(kind, height, len) in recs {
+            let mut payload = vec![0u8; len as usize];
+            payload[0] = kind;
+            payload[70..78].copy_from_slice(&height.to_le_bytes());
+            v.extend_from_slice(&len.to_be_bytes());
+            v.extend_from_slice(&payload);
+            v.extend_from_slice(&[0u8; 64]);
+        }
+        v
+    }
+
+    #[test]
+    fn counts_whole_and_digest_records_by_kind_and_height() {
+        let buf = min_store(&[(1, 10, 200), (2, 11, 300), (1, 12, 256)]);
+        let n = buf.len() as u64;
+        let s = scan_store_bytes(&mut Cursor::new(buf.clone()), n);
+        assert_eq!((s.records, s.whole, s.digest, s.max_digest_height, s.min_whole_height, s.truncated), (3, 2, 1, 11, 10, false));
+        // a cut record stops the walk and marks the scan truncated
+        let s = scan_store_bytes(&mut Cursor::new(buf.clone()), n - 10);
+        assert_eq!((s.records, s.truncated), (2, true));
+        // a wrong magic walks nothing
+        let mut bad = buf.clone();
+        bad[0] = b'X';
+        let s = scan_store_bytes(&mut Cursor::new(bad), n);
+        assert_eq!((s.records, s.truncated), (0, true));
+    }
+
+    #[test]
+    fn growth_rate_over_the_window() {
+        let mut q: VecDeque<(u64, u64, u64)> = VecDeque::new();
+        assert_eq!(growth_rate(&q, 1000), None);
+        q.push_back((1000, 1_000_000_000, 0));
+        q.push_back((1060, 1_100_000_000, 0));
+        assert_eq!(growth_rate(&q, 1060), None, "under two minutes is not enough");
+        q.push_back((4600, 1_000_000_000 + 300 * 1_048_576, 0));
+        let (mbd, win) = growth_rate(&q, 4600).unwrap();
+        assert!((mbd - 7200.0).abs() < 1.0, "{mbd}");
+        assert_eq!(win, 60);
+        // samples older than 6 h are ignored: a lone recent sample gives no rate
+        let mut q2: VecDeque<(u64, u64, u64)> = VecDeque::new();
+        q2.push_back((0, 1, 0));
+        q2.push_back((30000, 1_100_000, 0));
+        assert_eq!(growth_rate(&q2, 30000), None);
+    }
+
+    #[test]
+    fn node_args_are_read_from_the_command_line() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_node_args(&a(&["z0d", "--network", "main", "data"])), NodeArgs::default());
+        assert_eq!(parse_node_args(&a(&["z0d", "--prune-depth", "20160"])), NodeArgs { prune_depth: Some(20160), ..Default::default() });
+        assert_eq!(parse_node_args(&a(&["z0d", "--prune-depth=40320"])), NodeArgs { prune_depth: Some(40320), ..Default::default() });
+        assert_eq!(parse_node_args(&a(&["z0d", "--archive"])), NodeArgs { archive: true, ..Default::default() });
+        assert_eq!(
+            parse_node_args(&a(&["z0d", "--prune-depth", "20160", "--prune-without-finality", "--statements-cache-mb", "256"])),
+            NodeArgs { prune_depth: Some(20160), prune_without_finality: true, statements_cache_mb: Some(256), ..Default::default() }
+        );
+        assert_eq!(
+            parse_node_args(&a(&["z0d", "--statements-cache-mb=512", "--prune-without-finality"])),
+            NodeArgs { statements_cache_mb: Some(512), prune_without_finality: true, ..Default::default() }
+        );
+    }
+
+    #[test]
+    fn prune_config_reads_z0d_json_with_command_line_precedence() {
+        let dir = std::env::temp_dir().join(format!("z0-prune-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        // no file: z0d defaults
+        assert_eq!(prune_config(&dir, &[]), PruneConfig::default());
+        // the RC9 optimised configuration from z0d.json
+        fs::write(dir.join("data/z0d.json"), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#).unwrap();
+        let c = prune_config(&dir, &[]);
+        assert_eq!((c.depth, c.explicit, c.archive, c.without_finality, c.cache_mb), (Some(20160), true, false, true, Some(256)));
+        // archive wins and hides pruning; 0 cache MiB means unbounded (stock)
+        fs::write(dir.join("data/z0d.json"), r#"{"archive":true,"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":0}"#).unwrap();
+        let c = prune_config(&dir, &[]);
+        assert_eq!((c.depth, c.explicit, c.archive, c.without_finality, c.cache_mb), (None, false, true, false, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn running_prune_banner_parses_stock_explicit_finality_and_cache() {
+        let stock = "z0d: P2P identity aa (data/p2p-identity)\n\
+                     z0d: proofs of blocks 40320 below the tip and under the checkpoint are dropped (--archive keeps them)\n\
+                     z0d: mempool up to 64 MiB\n";
+        assert_eq!(
+            parse_running_prune_block(stock),
+            RunningPruneConfig { known: true, archive: false, depth: Some(40320), explicit: false, without_finality: false, cache_mb: None }
+        );
+        let with_finality = "z0d: P2P identity aa\n\
+                             z0d: proofs of blocks 20160 below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)\n\
+                             z0d: statements cache bounded to 512 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
+        assert_eq!(
+            parse_running_prune_block(with_finality),
+            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: false, cache_mb: Some(512) }
+        );
+        let active = "z0d: P2P identity aa\n\
+                      z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n\
+                      z0d: statements cache bounded to 256 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
+        assert_eq!(
+            parse_running_prune_block(active),
+            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: true, cache_mb: Some(256) }
+        );
+        let archive = "z0d: archive node: every block is kept with its proofs\n";
+        assert_eq!(
+            parse_running_prune_block(archive),
+            RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, cache_mb: None }
+        );
+        // an arbitrary log fragment is not mistaken for a startup banner
+        assert!(!parse_running_prune_block("z0d: peer 1.2.3.4:9931 is full\n").known);
+    }
+
+    #[test]
+    fn active_storage_saver_profile_matches_running_node_and_detects_restart_needed() {
+        let dir = std::env::temp_dir().join(format!("z0-saver-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let json = r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        fs::write(dir.join("data/z0d.json"), json).unwrap();
+        let cfg = prune_config(&dir, &[123]);
+        let startup = "z0d: P2P identity aa\n\
+                       z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n\
+                       z0d: statements cache bounded to 256 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
+        // first run in the appended log: an older stock start followed by 70 KB of peer chatter
+        let mut log = String::from("z0d: P2P identity old\n");
+        log.push_str("z0d: proofs of blocks 40320 below the tip and under the checkpoint are dropped (--archive keeps them)\n");
+        for i in 0..700 {
+            log.push_str(&format!("z0d: peer 10.0.0.{}:9931 is full; trying the peers it named\n", i % 250));
+        }
+        log.push_str(startup);
+        for i in 0..1500 {
+            log.push_str(&format!("z0d: peer 10.1.0.{}:9931 is full; trying the peers it named\n", i % 250));
+        }
+        fs::write(dir.join("logs/z0d.log"), &log).unwrap();
+        let block = read_last_startup_block(&dir.join("logs/z0d.log")).expect("startup block");
+        let running = parse_running_prune_block(&block);
+        assert_eq!((running.depth, running.explicit, running.without_finality, running.cache_mb), (Some(20160), true, true, Some(256)));
+        assert!(prune_policy_matches(&cfg, &running), "all three configured settings are active on the running node");
+        // a config-preserving refresh/restart leaves z0d.json byte-identical and still matching
+        assert_eq!(fs::read_to_string(dir.join("data/z0d.json")).unwrap(), json);
+        assert_eq!(prune_config(&dir, &[123]), cfg);
+        // partial application: running node has depth + without finality but no bounded cache
+        let partial = "z0d: P2P identity aa\n\
+                       z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n";
+        assert!(!prune_policy_matches(&cfg, &parse_running_prune_block(partial)));
+        // changed config while the old process still runs: restart pending, not active
+        fs::write(dir.join("data/z0d.json"), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":512}"#).unwrap();
+        let changed = prune_config(&dir, &[123]);
+        assert!(!prune_policy_matches(&changed, &running));
+        // after restart the new banner matches the new configuration again
+        let restarted = "z0d: P2P identity aa\n\
+                         z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n\
+                         z0d: statements cache bounded to 512 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
+        assert!(prune_policy_matches(&changed, &parse_running_prune_block(restarted)));
+        // stopped node / no startup marker: unknown, never assumed active
+        assert!(!parse_running_prune_block("").known);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaimed_bytes_are_summed_from_the_prune_log_lines() {
+        let log = "z0d: dropped the proofs of 100 stored blocks (348 MiB reclaimed)\n\
+                   z0d: dropped the proofs of 5 stored blocks but the file system released no space\n\
+                   z0d: proofs of blocks 20160 below the tip are dropped\n\
+                   z0d: dropped the proofs of 34 stored blocks (117 MiB reclaimed)\n";
+        assert_eq!(parse_reclaimed_log_bytes(log), (348 + 117) * 1_048_576);
+        assert_eq!(parse_reclaimed_log_bytes("no prune events here"), 0);
+        assert_eq!(parse_reclaimed_log_bytes("z0d: dropped the proofs of 1 stored blocks (0 MiB reclaimed)\n"), 0);
+    }
+
+    #[test]
+    fn scan_store_reports_sizes_and_recent_window_means() {
+        // kind 1 height 10 len 2000; kind 2 height 11 len 1000 seal 5 body 700; kind 1 height 12 len 3000
+        let mut v = BLOCKS_MAGIC.to_vec();
+        let mut push = |kind: u8, height: u64, len: usize, seal: u32, body: u64| {
+            let mut payload = vec![0u8; len];
+            payload[0] = kind;
+            payload[70..78].copy_from_slice(&height.to_le_bytes());
+            if kind == 2 {
+                payload[182..186].copy_from_slice(&seal.to_be_bytes());
+                payload[186 + seal as usize..194 + seal as usize].copy_from_slice(&body.to_be_bytes());
+            }
+            v.extend_from_slice(&(len as u64).to_be_bytes());
+            v.extend_from_slice(&payload);
+            v.extend_from_slice(&[0u8; 64]);
+        };
+        push(1, 10, 2000, 0, 0);
+        push(2, 11, 1000, 5, 700);
+        push(1, 12, 3000, 0, 0);
+        drop(push);
+        let n = v.len() as u64;
+        let s = scan_store_bytes(&mut Cursor::new(v), n);
+        assert!(!s.truncated);
+        assert_eq!((s.records, s.whole, s.digest), (3, 2, 1));
+        assert_eq!(s.whole_bytes, (8 + 2000 + 64) + (8 + 3000 + 64));
+        let digest_actual = 8 + (186 + 5 + 8 + 700) + 64;
+        assert_eq!(s.digest_actual_bytes, digest_actual);
+        assert_eq!(s.digest_seal_bytes, 5);
+        // all three heights are within the last 2,880 of tip 12
+        assert_eq!((s.recent_whole_count, s.recent_whole_bytes), (2, s.whole_bytes));
+        assert_eq!((s.recent_digest_count, s.recent_digest_bytes, s.recent_digest_seal_bytes), (1, digest_actual, 5));
+    }
+
+    #[test]
+    fn starttime_is_read_from_proc_stat_after_the_command_name() {
+        // fields 1..: pid, (comm with spaces and parens), state, ppid ... itrealvalue (fields
+        // 4..21 = 18 numbers), starttime = field 22 = 424242, vsize, rss
+        let stat = "1234 (z0d (node) x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 999 100";
+        assert_eq!(parse_stat_starttime(stat), Some(424_242));
+        assert_eq!(parse_stat_starttime("no parens 1 2 3"), None);
+        assert_eq!(parse_stat_starttime("1 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn query_strings_are_parsed_and_decoded() {
+        let q = parse_query("file=wallet-daemon&q=hello+world%21&level=error&limit=50&empty=");
+        assert_eq!(q.get("file").map(|s| s.as_str()), Some("wallet-daemon"));
+        assert_eq!(q.get("q").map(|s| s.as_str()), Some("hello world!"));
+        assert_eq!(q.get("level").map(|s| s.as_str()), Some("error"));
+        assert_eq!(q.get("limit").map(|s| s.as_str()), Some("50"));
+        assert_eq!(q.get("empty").map(|s| s.as_str()), Some(""));
+        assert_eq!(pct_decode("a%2Fb%zz%"), "a/b%zz%");
+        assert!(parse_query("").is_empty());
+    }
+
+    #[test]
+    fn constant_time_compare_works_for_tokens_and_passphrases() {
+        assert!(ct_eq_bytes(b"secret-token", b"secret-token"));
+        assert!(!ct_eq_bytes(b"secret-token", b"secret-tokeN"));
+        assert!(!ct_eq_bytes(b"short", b"longer-value"));
+        assert!(ct_eq_bytes(b"", b""));
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+    }
+
+    #[test]
+    fn origin_and_csrf_helpers() {
+        let req = |origin: Option<&str>, csrf: Option<&str>| {
+            let mut h = HashMap::new();
+            if let Some(o) = origin {
+                h.insert("origin".to_string(), o.to_string());
+            }
+            if let Some(c) = csrf {
+                h.insert("x-z0-csrf".to_string(), c.to_string());
+            }
+            Req { method: "POST".into(), path: "/api/x".into(), query: HashMap::new(), headers: h, body: String::new() }
+        };
+        assert!(origin_ok(&req(None, None)));
+        assert!(origin_ok(&req(Some("http://127.0.0.1:8080"), None)));
+        assert!(origin_ok(&req(Some("http://localhost:8080"), None)));
+        assert!(!origin_ok(&req(Some("http://evil.example"), None)));
+        assert!(!origin_ok(&req(Some("https://127.0.0.1:8080"), None)));
+        let r = req(Some("http://127.0.0.1:8080"), Some("abc"));
+        assert!(ct_eq(r.headers.get("x-z0-csrf").map(|s| s.as_str()).unwrap_or(""), "abc"));
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn perf_profile_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!("z0-perf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // default when no file exists
+        let d = perf_load(&dir);
+        assert_eq!(d.get("profile").and_then(|v| v.s()), Some("auto"));
+        // save a custom profile and read it back
+        let out = perf_save(&dir, r#"{"profile":"custom","poll_secs":12.9,"reduce_anim":true,"miner_max_workers":2.7}"#).unwrap();
+        assert!(out.contains("\"poll_secs\":12"));
+        let l = perf_load(&dir);
+        assert_eq!(l.get("profile").and_then(|v| v.s()), Some("custom"));
+        assert_eq!(l.get("poll_secs").and_then(|v| v.f()), Some(12.0));
+        assert_eq!(l.get("reduce_anim").and_then(|v| v.b()), Some(true));
+        assert_eq!(l.get("miner_max_workers").and_then(|v| v.f()), Some(2.0));
+        // validation errors
+        assert!(perf_save(&dir, r#"{"profile":"turbo"}"#).is_err());
+        assert!(perf_save(&dir, r#"{"profile":"custom","poll_secs":1}"#).is_err());
+        assert!(perf_save(&dir, r#"{"profile":"custom","poll_secs":999}"#).is_err());
+        assert!(perf_save(&dir, r#"{"profile":"low","miner_max_workers":0}"#).is_err());
+        assert!(perf_save(&dir, r#"{"profile":"low","reduce_anim":"yes"}"#).is_err());
+        // a corrupt file falls back to the defaults
+        fs::write(dir.join("run/perf.json"), "not json").unwrap();
+        assert_eq!(perf_load(&dir).get("profile").and_then(|v| v.s()), Some("auto"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("z0-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fresh_token_is_256_bit_hex_and_persists_across_restarts() {
+        let dir = temp_dir("token");
+        // Fresh installation: no token file -> 32 random bytes = 64 hex chars (256 bits).
+        let t1 = load_or_make_dash_token(&dir);
+        assert_eq!(t1.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(fs::read_to_string(dir.join("run/dashboard-token")).unwrap().trim(), t1);
+        // A restart (or app update that keeps app data) preserves the token exactly.
+        let t2 = load_or_make_dash_token(&dir);
+        assert_eq!(t1, t2);
+        // Two fresh installations get different tokens.
+        let dir2 = temp_dir("token2");
+        let t3 = load_or_make_dash_token(&dir2);
+        assert_eq!(t3.len(), 64);
+        assert_ne!(t1, t3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("run/dashboard-token")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "token file must be owner-only");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn existing_valid_tokens_are_preserved_and_corrupt_ones_replaced() {
+        let dir = temp_dir("legacy");
+        // An older 128-bit installation token (32 hex chars) is kept: rotating the live tablet's
+        // token on upgrade would break the saved token file / open PC sessions.
+        let legacy = "0123456789abcdef0123456789abcdef";
+        fs::write(dir.join("run/dashboard-token"), format!("{legacy}\n")).unwrap();
+        assert_eq!(load_or_make_dash_token(&dir), legacy);
+        // Garbage (non-hex, too short, cookie syntax) is replaced by a fresh 256-bit token.
+        for bad in ["short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "abc; Path=/; evil", ""] {
+            fs::write(dir.join("run/dashboard-token"), bad).unwrap();
+            let t = load_or_make_dash_token(&dir);
+            assert_eq!(t.len(), 64, "bad token {bad:?} should be replaced");
+            assert!(valid_dash_token(&t));
+        }
+        assert!(valid_dash_token("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_dash_token("not-hex-but-long-enough-0123456789"));
+        assert!(!valid_dash_token("abc"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regenerate_replaces_file_and_invalidates_old_sessions() {
+        let dir = temp_dir("regen");
+        let old = load_or_make_dash_token(&dir);
+        let old_sid = rand_hex(SESSION_ID_BYTES);
+        let mut map: HashMap<String, (u64, u64)> = HashMap::new();
+        let nowu = now_unix();
+        map.insert(session_key(&old_sid), (nowu, nowu));
+        assert!(sessions_save(&dir, &map));
+        // The persisted file holds hashes only — never the raw session id.
+        let disk = fs::read_to_string(dir.join("run/dashboard-sessions.json")).unwrap();
+        assert!(!disk.contains(&old_sid), "raw session id must not be persisted");
+        assert!(disk.contains(&session_key(&old_sid)));
+        // Simulate the rotation: new token file written, sessions cleared, new session added.
+        let new = fresh_dash_token();
+        write_token_file(&dir, &new).unwrap();
+        assert_ne!(old, new);
+        map.clear();
+        let new_sid = rand_hex(SESSION_ID_BYTES);
+        map.insert(session_key(&new_sid), (nowu, nowu));
+        assert!(sessions_save(&dir, &map));
+        // Reload: only the new session survives; the old session hash is gone.
+        let loaded = sessions_load(&dir);
+        assert!(loaded.contains_key(&session_key(&new_sid)));
+        assert!(!loaded.contains_key(&session_key(&old_sid)));
+        assert_eq!(fs::read_to_string(dir.join("run/dashboard-token")).unwrap().trim(), new);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = fs::metadata(dir.join("run/dashboard-sessions.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o600, "session file must be owner-only");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_roundtrip_and_expiry() {
+        let dir = temp_dir("sessions");
+        let nowu = now_unix();
+        let mut map: HashMap<String, (u64, u64)> = HashMap::new();
+        let fresh_sid = rand_hex(SESSION_ID_BYTES);
+        let idle_sid = rand_hex(SESSION_ID_BYTES);
+        let old_sid = rand_hex(SESSION_ID_BYTES);
+        map.insert(session_key(&fresh_sid), (nowu, nowu));
+        map.insert(session_key(&idle_sid), (nowu - SESSION_IDLE_SECS - 5, nowu - SESSION_IDLE_SECS - 5));
+        map.insert(session_key(&old_sid), (nowu - SESSION_ABS_SECS - 5, nowu - 10));
+        assert!(sessions_save(&dir, &map));
+        let loaded = sessions_load(&dir);
+        assert_eq!(loaded.len(), 1, "idle and expired sessions are dropped on load");
+        assert!(loaded.contains_key(&session_key(&fresh_sid)));
+        // malformed files are ignored, not fatal
+        fs::write(dir.join("run/dashboard-sessions.json"), "not json").unwrap();
+        assert!(sessions_load(&dir).is_empty());
+        fs::write(dir.join("run/dashboard-sessions.json"), r#"{"sessions":[{"h":"../../etc/passwd","c":1,"s":2},{"h":"zz","c":1,"s":2}]}"#).unwrap();
+        assert!(sessions_load(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_updates_are_unconfigured_until_a_github_repo_is_set() {
+        let dir = temp_dir("appupdate");
+        // Fresh install: not configured, automatic checks on by default, no report yet.
+        let st = app_update_state(&dir);
+        let j = parse_json(&st).unwrap();
+        assert_eq!(j.get("configured").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.get("source").cloned(), Some(J::Null));
+        assert_eq!(j.get("auto").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("report").cloned(), Some(J::Null));
+        // A check while unconfigured is a no-op (never spawns anything, never hits the network).
+        let st2 = app_update_check(&dir).unwrap();
+        assert!(st2.contains("\"configured\":false"));
+        assert!(!dir.join("run/app-updates.json").exists());
+        // Setting a source accepts a GitHub URL or OWNER/REPO and normalises it.
+        let st3 = app_update_save_source(&dir, r#"{"source":"https://github.com/Gabara/z0-node-android/releases"}"#).unwrap();
+        assert!(st3.contains("\"configured\":true"));
+        assert!(st3.contains("\"source\":\"Gabara/z0-node-android\""));
+        assert_eq!(fs::read_to_string(dir.join("run/app-update-source.txt")).unwrap().trim(), "Gabara/z0-node-android");
+        assert_eq!(app_update_save_source(&dir, r#"{"source":"gabara/z0-node-android.git"}"#).unwrap().contains("\"source\":\"gabara/z0-node-android\""), true);
+        assert_eq!(app_update_save_source(&dir, r#"{"source":"owner/repo"}"#).unwrap().contains("\"source\":\"owner/repo\""), true);
+        // Rejections: other hosts, paths, spaces, missing repo.
+        for bad in ["https://evil.example/owner/repo", "owner", "owner/repo/extra", "https://github.com/owner/re po", "owner/..", ""] {
+            let r = app_update_save_source(&dir, &format!("{{\"source\":{}}}", jstr(bad)));
+            if bad.is_empty() {
+                // empty clears the source back to "not configured"
+                assert!(r.is_ok());
+                assert_eq!(app_update_source(&dir), "");
+                let _ = app_update_save_source(&dir, r#"{"source":"owner/repo"}"#);
+            } else {
+                assert!(r.is_err(), "bad source {bad:?} should be rejected");
+                assert_eq!(app_update_source(&dir), "owner/repo");
+            }
+        }
+        // Auto-check toggle.
+        let a = app_update_set_auto(&dir, r#"{"auto":false}"#).unwrap();
+        assert!(a.contains("\"auto\":false"));
+        assert!(!app_update_auto(&dir));
+        assert!(app_update_set_auto(&dir, r#"{"auto":"yes"}"#).is_err());
+        assert!(app_update_set_auto(&dir, r#"{"auto":true}"#).unwrap().contains("\"auto\":true"));
+        // Clearing removes the source and any stale report.
+        fs::write(dir.join("run/app-updates.json"), "{}").unwrap();
+        let cleared = app_update_save_source(&dir, r#"{"source":""}"#).unwrap();
+        assert!(cleared.contains("\"configured\":false"));
+        assert!(!dir.join("run/app-update-source.txt").exists());
+        assert!(!dir.join("run/app-updates.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_lock_setting_defaults_on_and_validates() {
+        let dir = temp_dir("applock");
+        assert_eq!(app_lock_load(&dir).get("lock_on_screen_off").and_then(|v| v.b()), Some(true));
+        let off = app_lock_save(&dir, r#"{"lock_on_screen_off":false}"#).unwrap();
+        assert!(off.contains("false"));
+        assert_eq!(app_lock_load(&dir).get("lock_on_screen_off").and_then(|v| v.b()), Some(false));
+        assert!(app_lock_save(&dir, r#"{"lock_on_screen_off":"no"}"#).is_err());
+        assert!(app_lock_save(&dir, "nope").is_err());
+        assert_eq!(app_lock_load(&dir).get("lock_on_screen_off").and_then(|v| v.b()), Some(false));
+        // corrupt file falls back to the safe default (locked)
+        fs::write(dir.join("run/app-lock.json"), "garbage").unwrap();
+        assert_eq!(app_lock_load(&dir).get("lock_on_screen_off").and_then(|v| v.b()), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn miner_log_hashrate_and_shares_are_parsed_from_miner_output() {
+        // Synthetic sample lines with the official z0-miner output format.
+        let log = "\
+[2026-01-01T00:00:00Z INFO  z0_miner::miner::cli] network z0-main, pool https://pool.z0.network, lane mine.z0.network:7777, worker example-worker.rig1
+[2026-01-01T00:00:00Z INFO  z0_miner::miner::cli] engine cpu: 1 worker thread(s)
+[2026-01-01T00:00:10Z INFO  z0_miner::miner::cli] 180.25 KH/s (avg 180.25 KH/s, up 10s) | shares sent 0 ok 0 bad 0 | quantus blocks 0 | z0 blocks 0
+[2026-01-01T00:10:00Z INFO  z0_miner::miner::cli] 240.50 KH/s (avg 238.75 KH/s, up 600s) | shares sent 12 ok 12 bad 0 | quantus blocks 0 | z0 blocks 0
+";
+        let (h, sent, ok, bad, zblk) = parse_miner_log(log);
+        let h = h.expect("hashrate must be parsed (number and unit are separate tokens)");
+        assert!((h - 0.24050).abs() < 1e-9, "240.50 KH/s = 0.24050 MH/s, got {h}");
+        assert_eq!((sent, ok, bad, zblk), (Some(12), Some(12), Some(0), Some(0)));
+        // No status lines at all -> nothing is invented.
+        assert_eq!(parse_miner_log("[INFO] connecting to pool 1.2.3.4:7777"), (None, None, None, None, None));
+        // Unit variants, combined and split forms, and the last value wins.
+        assert_eq!(parse_hashrate_mh("1.5 MH/s"), Some(1.5));
+        assert_eq!(parse_hashrate_mh("0.5GH/s"), Some(500.0));
+        assert_eq!(parse_hashrate_mh("250 KH/s"), Some(0.25));
+        assert_eq!(parse_hashrate_mh("250KH/s"), Some(0.25));
+        assert!((parse_hashrate_mh("1234 H/s").unwrap() - 0.001234).abs() < 1e-12);
+        assert_eq!(parse_hashrate_mh("no rate here"), None);
+        let multi = " 100 KH/s | x\n 200.5 KH/s | shares sent 7 ok 6 bad 1 | quantus blocks 0 | z0 blocks 2\n";
+        let (h, sent, ok, bad, zblk) = parse_miner_log(multi);
+        assert_eq!(h, Some(0.2005));
+        assert_eq!((sent, ok, bad, zblk), (Some(7), Some(6), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn update_repo_normalisation() {
+        assert_eq!(normalize_update_repo("https://github.com/owner/repo"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("https://github.com/owner/repo/"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("https://github.com/owner/repo/releases"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("https://github.com/owner/repo/releases/latest"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("https://github.com/owner/repo/releases/tag/v2.2.0"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("github.com/owner/repo.git"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("owner/repo"), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("  owner/repo  "), Some("owner/repo".into()));
+        assert_eq!(normalize_update_repo("https://gitlab.com/owner/repo"), None);
+        assert_eq!(normalize_update_repo("https://github.com/owner"), None);
+        assert_eq!(normalize_update_repo("https://github.com/owner/repo/tree/main"), None);
+        assert_eq!(normalize_update_repo("owner/re po"), None);
+        assert_eq!(normalize_update_repo(""), None);
+    }
+}
+
+#[cfg(test)]
+mod saver_tests {
+    use super::*;
+
+    fn tdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("z0-saver-{}-{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("data")).unwrap();
+        fs::create_dir_all(d.join("run")).unwrap();
+        d
+    }
+
+    fn saver_running() -> RunningPruneConfig {
+        RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: true, cache_mb: Some(SAVER_CACHE_MB) }
+    }
+
+    fn saver_config() -> PruneConfig {
+        PruneConfig { depth: Some(SAVER_DEPTH), archive: false, explicit: true, without_finality: true, cache_mb: Some(SAVER_CACHE_MB) }
+    }
+
+    fn obs(now: u64) -> SaverObs {
+        SaverObs {
+            now,
+            install_fresh: Some(true),
+            node_running: true,
+            rpc_ok: true,
+            height: 100,
+            peers_out: 2,
+            tip_age: Some(30.0),
+            stalled: Some(false),
+            wallet_busy: false,
+            voter_voting_recent: false,
+            node_user_stopped: false,
+            low_storage_stop: false,
+            running_known: false,
+            running: RunningPruneConfig::default(),
+            configured: PruneConfig::default(),
+        }
+    }
+
+    fn tick_and_refresh(root: &Path, o: &mut SaverObs) -> SaverAuto {
+        let (a, changed) = saver_tick(root, o);
+        if changed {
+            o.configured = prune_config(root, &[]);
+        }
+        a
+    }
+
+    #[test]
+    fn saver_profile_writes_and_clears_z0d_json_preserving_other_keys() {
+        let d = tdir("profile");
+        // Existing custom keys are preserved; archive is turned off by the Storage Saver profile.
+        fs::write(d.join("data/z0d.json"), r#"{"p2p_port":9931,"archive":true,"note":"keep me"}"#).unwrap();
+        saver_z0d_set_profile(&d).unwrap();
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("p2p_port").and_then(|v| v.f()), Some(9931.0));
+        assert_eq!(j.get("note").and_then(|v| v.s()), Some("keep me"));
+        assert!(j.get("archive").is_none());
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(SAVER_DEPTH as f64));
+        assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("statements_cache_mb").and_then(|v| v.f()), Some(SAVER_CACHE_MB as f64));
+        // Clearing removes only the Storage Saver keys; other custom keys stay.
+        saver_z0d_clear_profile(&d).unwrap();
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("p2p_port").and_then(|v| v.f()), Some(9931.0));
+        assert_eq!(j.get("note").and_then(|v| v.s()), Some("keep me"));
+        assert!(j.get("prune_depth").is_none() && j.get("prune_without_finality").is_none() && j.get("statements_cache_mb").is_none());
+        // A file that held only the Storage Saver profile is removed when cleared.
+        fs::remove_file(d.join("data/z0d.json")).unwrap();
+        saver_z0d_set_profile(&d).unwrap();
+        saver_z0d_clear_profile(&d).unwrap();
+        assert!(!d.join("data/z0d.json").exists());
+        // Invalid JSON is never overwritten.
+        fs::write(d.join("data/z0d.json"), "{not json").unwrap();
+        assert!(saver_z0d_set_profile(&d).is_err());
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), "{not json");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_view_maps_all_five_display_states() {
+        let d = tdir("view");
+        let mut o = obs(1_000);
+        // Fresh install, node not running yet: Waiting for initial sync.
+        o.node_running = false;
+        o.rpc_ok = false;
+        let a = SaverAuto { auto: true, verified_at: 0, initialized_at: 1, ..Default::default() };
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("waiting"));
+        assert_eq!(v.get("label").and_then(|x| x.s()), Some("Waiting for initial sync"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
+        // Verified, config saved but the running node still has the stock policy: Activation pending.
+        o.node_running = true;
+        o.rpc_ok = true;
+        o.configured = saver_config();
+        o.running_known = true;
+        let a2 = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, ..Default::default() };
+        let v = saver_view(&a2, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
+        assert_eq!(v.get("label").and_then(|x| x.s()), Some("Activation pending"));
+        // Running node loaded the profile: Active.
+        o.running = saver_running();
+        let v = saver_view(&a2, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        assert_eq!(v.get("label").and_then(|x| x.s()), Some("Active"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
+        // Prune error or an unsupported filesystem: Error.
+        let v = saver_view(&a2, &o, "z0d: proof pruning failed: disk error", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
+        assert_eq!(v.get("label").and_then(|x| x.s()), Some("Error"));
+        let v = saver_view(&a2, &o, "", false);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("unsupported"));
+        // Existing installation with stock defaults: Disabled, switch off.
+        let mut e = obs(1_000);
+        e.install_fresh = Some(false);
+        e.running_known = true;
+        let a3 = SaverAuto { auto: false, initialized_at: 1, ..Default::default() };
+        let v = saver_view(&a3, &e, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("label").and_then(|x| x.s()), Some("Disabled"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        // Existing installation with a custom pruning config stays intact and reads Active.
+        let mut c = e.clone();
+        c.running_known = true;
+        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, cache_mb: Some(512) };
+        c.configured = PruneConfig { depth: Some(40_320), archive: false, explicit: true, without_finality: true, cache_mb: Some(512) };
+        let v = saver_view(&a3, &c, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
+        // User switched OFF while the node still prunes: Activation pending (restart needed).
+        let mut off = c.clone();
+        off.configured = PruneConfig::default();
+        let a4 = SaverAuto { auto: true, user_on: Some(false), initialized_at: 1, ..Default::default() };
+        let v = saver_view(&a4, &off, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        off.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: false, without_finality: false, cache_mb: None };
+        let v = saver_view(&a4, &off, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_waits_for_sustained_caught_up_sync_then_requests_one_restart() {
+        let d = tdir("verify");
+        fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
+        let mut o = obs(10_000);
+        // Not caught up yet: peers 0, old tip, stalled, missing RPC or height 0 never verify.
+        for case in 0..5 {
+            let mut x = o.clone();
+            match case {
+                0 => x.peers_out = 0,
+                1 => x.tip_age = Some(2_000.0),
+                2 => x.stalled = Some(true),
+                3 => x.rpc_ok = false,
+                _ => x.height = 0,
+            }
+            for i in 0..8 {
+                x.now = 10_000 + i * 100;
+                x.height = match case { 2 => x.height, 4 => 0, _ => x.height.max(1) + i };
+                let a = tick_and_refresh(&d, &mut x);
+                assert_eq!(a.verified_at, 0, "case {case} must not verify");
+            }
+        }
+        assert!(!d.join("data/z0d.json").exists() && !d.join("run/ctl").exists());
+        // Stalled height (no block during the window) never verifies.
+        let mut st = o.clone();
+        for i in 0..10 {
+            st.now = 20_000 + i * 100;
+            let a = tick_and_refresh(&d, &mut st);
+            assert_eq!(a.verified_at, 0);
+        }
+        // Reset the state for the real verification run.
+        let _ = fs::remove_file(d.join("run/saver.auto.json"));
+        let mut t = obs(30_000);
+        let mut a = SaverAuto::default();
+        for i in 0..=6u64 {
+            t.now = 30_000 + i * 100;
+            t.height = 100 + i;
+            a = tick_and_refresh(&d, &mut t);
+            if i < 6 {
+                assert_eq!(a.verified_at, 0, "verified too early at step {i}");
+            }
+        }
+        assert!(a.verified_at > 0, "verified after 600 s of caught-up observations");
+        assert_eq!(a.attempts, 1, "one graceful restart requested");
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        assert!(saver_config() == t.configured, "Storage Saver profile saved to data/z0d.json");
+        // Before the running node reports the new profile, no second restart is requested
+        // inside the confirmation window.
+        let j1 = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j1.get("prune_depth").and_then(|v| v.f()), Some(20_160.0));
+        let _ = fs::remove_file(d.join("run/ctl"));
+        t.running_known = true; // old stock startup banner still the latest one
+        t.now += 60;
+        t.height += 1;
+        let a = tick_and_refresh(&d, &mut t);
+        assert_eq!(a.attempts, 1);
+        assert!(!d.join("run/ctl").exists());
+        // New z0d start reports the profile: Active, attempts cleared, no error.
+        t.now += 30;
+        t.running = saver_running();
+        let a = tick_and_refresh(&d, &mut t);
+        assert_eq!(a.attempts, 0);
+        assert!(a.error.is_empty());
+        assert!(a.activated_at > 0);
+        let v = saver_view(&a, &t, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_defers_restart_during_wallet_ops_and_voting_duties() {
+        let d = tdir("defer");
+        fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
+        let mut o = obs(40_000);
+        o.wallet_busy = true;
+        let mut a = SaverAuto::default();
+        for i in 0..=6u64 {
+            o.now = 40_000 + i * 100;
+            o.height = 100 + i;
+            a = tick_and_refresh(&d, &mut o);
+        }
+        assert!(a.verified_at > 0);
+        assert!(saver_config() == o.configured, "profile saved while deferring the restart");
+        assert_eq!(a.attempts, 0);
+        assert!(!d.join("run/ctl").exists(), "no restart during a wallet operation");
+        o.wallet_busy = false;
+        o.voter_voting_recent = true;
+        o.now += 60;
+        o.height += 1;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 0);
+        assert!(!d.join("run/ctl").exists(), "no restart during voting duties");
+        o.voter_voting_recent = false;
+        o.now += 60;
+        o.height += 1;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_restart_loop_guard_stops_after_two_attempts() {
+        let d = tdir("loop");
+        fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
+        let mut o = obs(50_000);
+        // Explicit ON on a caught-up node verifies immediately and requests the first restart.
+        let mut a = saver_set_enabled_for_test(&d, true);
+        a = tick_and_refresh(&d, &mut o);
+        assert!(a.verified_at > 0);
+        assert_eq!(a.attempts, 1);
+        assert!(saver_config() == o.configured);
+        // The node runs with the OLD stock policy forever (startup banner still known).
+        o.running_known = true;
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: false, without_finality: false, cache_mb: None };
+        let _ = fs::remove_file(d.join("run/ctl"));
+        // Inside the confirmation window: no new request, no error.
+        o.now += 120;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert!(a.error.is_empty());
+        assert!(!d.join("run/ctl").exists());
+        // After the confirmation window the second (and last) restart is requested.
+        o.now += 200;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 2);
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        let _ = fs::remove_file(d.join("run/ctl"));
+        // Still not applied after the second window: Error, and no further restart loops.
+        o.now += 400;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 2);
+        assert!(!a.error.is_empty());
+        assert!(!d.join("run/ctl").exists(), "no restart loop after the second attempt");
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
+        assert_eq!(v.get("label").and_then(|x| x.s()), Some("Error"));
+        // The switch resets the attempt budget so the user can retry deliberately.
+        saver_set_enabled_for_test(&d, true);
+        o.now += 10;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert!(a.error.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn saver_set_enabled_for_test(root: &Path, enabled: bool) -> SaverAuto {
+        let now = now_unix();
+        let mut a = saver_auto_load(root).unwrap_or_else(|| SaverAuto { auto: read_install_fresh(root) == Some(true), initialized_at: now, ..Default::default() });
+        a.user_on = Some(enabled);
+        a.attempts = 0;
+        a.attempt_last_at = 0;
+        a.error.clear();
+        a.error_at = 0;
+        if !enabled {
+            a.verified_at = 0;
+            a.verify_since = 0;
+            a.verify_height = 0;
+        }
+        saver_auto_save(root, &a);
+        a
+    }
+
+    #[test]
+    fn saver_tick_never_overrides_disable_or_existing_custom_config() {
+        // User disabled: the auto default never re-enables it and no profile is written.
+        let d = tdir("off");
+        fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
+        let mut o = obs(60_000);
+        let mut a = saver_set_enabled_for_test(&d, false);
+        for i in 0..20u64 {
+            o.now = 60_000 + i * 100;
+            o.height = 100 + i;
+            a = tick_and_refresh(&d, &mut o);
+        }
+        assert_eq!(a.verified_at, 0);
+        assert!(!d.join("data/z0d.json").exists());
+        assert!(!d.join("run/ctl").exists());
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        let _ = fs::remove_dir_all(&d);
+        // Existing custom storage config: auto stands down once and never overwrites it.
+        let d2 = tdir("custom");
+        fs::write(d2.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
+        let custom = r#"{"prune_depth":40320,"prune_without_finality":true,"statements_cache_mb":512}"#;
+        fs::write(d2.join("data/z0d.json"), custom).unwrap();
+        let mut c = obs(70_000);
+        c.configured = prune_config(&d2, &[]);
+        c.running_known = true;
+        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, cache_mb: Some(512) };
+        let a = tick_and_refresh(&d2, &mut c);
+        assert!(!a.auto, "auto stood down for the custom configuration");
+        assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), custom);
+        assert!(!d2.join("run/ctl").exists());
+        let v = saver_view(&a, &c, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
+        let _ = fs::remove_dir_all(&d2);
+    }
+}

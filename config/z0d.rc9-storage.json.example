@@ -1,0 +1,5 @@
+{
+  "prune_depth": 20160,
+  "prune_without_finality": true,
+  "statements_cache_mb": 256
+}

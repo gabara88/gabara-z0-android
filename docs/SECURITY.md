@@ -1,0 +1,144 @@
+# Security model
+
+Gabara Z0 Node runs an official Z0 full node, voter, wallet, staking daemon and optional miner on
+an Android device under a foreground service, with a loopback-only control panel. This document
+describes the threat model, the key handling and the protections in the source.
+
+## Assets and threats
+
+| Asset | Protection |
+|---|---|
+| Spending keys / wallet file | Official `z0-wallet` encryption (Argon2id + AES-256-GCM); passphrase never stored in plaintext, never logged, never returned by status; memory-only while the spending session is unlocked; zeroized on lock; fresh re-authentication (120 s) before signing, export or daemon start |
+| Staking hot key (restricted signer) | The official `staking-daemon` uses a restricted keystore key that can attest but not spend; starting it requires explicit consent and a fresh passphrase; the bridge then stops `z0-wallet-rpc` and wipes the passphrase |
+| Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API |
+| Dashboard/RPC/wallet-RPC tokens | Random 256-bit tokens in app-private files (0600); cookies are hashed in memory/disk; tokens are never printed by the UI, logs or APIs |
+| Paired wallet / voter pairing secret | App-private files; pairing output is shown once during pairing and not re-exposed |
+| Chain database | App-private storage; pruning is irreversible and only acts on old whole blocks as configured |
+
+**In scope:** a malicious web page or local network attacker reaching the dashboard (mitigated by
+loopback binding, token login, CSRF + Origin checks, session expiry, throttling), a lost or
+stolen device (mitigated by the system screen lock, optional Keystore-sealed passphrase and the
+dashboard device-lock screen), a malicious app on the same device (mitigated by Android app
+sandboxing and private storage), and accidental leakage in published builds (mitigated by the
+privacy scan and build hygiene).
+
+**Out of scope / accepted risks:** a rooted or compromised device or a malicious keyboard/OS can
+read app memory while the wallet is unlocked; a user who shares the 24-word recovery phrase or
+passphrase loses the funds; the node software itself (upstream z0) and the proving circuits are
+trusted as published; this is release-candidate software — review the source before relying on it
+for significant funds.
+
+## Wallet modes
+
+- **Voting-only (default):** no wallet file on the device; node and finality voter run with the
+  device's own voter key. Wallet APIs are refused.
+- **Full local wallet:** official `z0-wallet` file in `data/wallet/`; create/import through the
+  wizard or Settings. Lock/unlock with the passphrase; optional "remember passphrase" seals it
+  with an Android Keystore key unlocked by the device screen lock (ciphertext only at rest).
+- **External / watch-only:** import a view key from an externally signed wallet; balances and
+  history are shown, every signing operation stays on the external wallet.
+- **Restricted signing for automatic attestations:** the staking daemon runs with only the
+  staking key K_s. While it runs the spending session is locked (`staking_locked: true`) and
+  the wallet RPC is stopped; the daemon keeps attesting. Spending requires stopping the daemon or
+  unlocking a full session. Swapping wallet modes locks the wallet and stops the daemon first.
+
+## Dashboard and API security
+
+- **Loopback only.** The dashboard binds `127.0.0.1:8080`, node RPC `127.0.0.1:9930`, wallet RPC
+  `127.0.0.1:9940` (only while unlocked) and the voter endpoint `127.0.0.1:39771`. The P2P port
+  `9931` is the only network-facing listener. Do not expose the dashboard port to the internet.
+- **Login and sessions.** The device token (256-bit for fresh installs; an existing valid token
+  is preserved) is exchanged at `POST /login` for a random session cookie (`HttpOnly`,
+  `SameSite=Strict`; idle 12 h, absolute 24 h; logout invalidates; login failures throttled).
+  Only `SHA-256(session)` is stored (`run/dashboard-sessions.json`, 0600) so sessions survive a
+  dashboard restart without a usable cookie at rest. Settings → Access & security can show,
+  copy and regenerate the token (regeneration invalidates old sessions and does not echo the
+  token in JSON). "Forgot access token?" recovers access offline after the system
+  device-credential prompt. The in-app WebView sets the device cookie in-process; navigation is
+  restricted to loopback and the native bridge (`Z0Native`) is exposed only to that page.
+- **CSRF and Origin.** Every non-GET `/api/*` request must carry the per-process `X-Z0-CSRF`
+  token and a loopback `Origin`.
+- **Fresh authentication.** Sensitive operations (send/transfer/consolidate, stake/unstake/withdraw,
+  claim rewards, backup, show recovery phrase, export view key, voter pairing, starting the
+  staking daemon) require a passphrase confirmation within the last 120 s (`POST /api/auth/fresh`).
+  Dry-run previews never submit anything; Confirm stays disabled until a matching Preview
+  succeeded.
+- **Read-only node RPC proxy.** The dashboard exposes a whitelist of read methods only (no
+  explorer or signing methods such as `getblockinfo`).
+- **Device-lock screen.** When the screen turns off or the device locks, a native "Dashboard
+  locked" screen covers the WebView and pauses rendering/polling; unlock uses the system
+  PIN/pattern/password/biometric. Node, voter, staking and mining keep running.
+- **Native startup screen.** Shows status cards and a collapsed Advanced section (PIDs, device,
+  RPC, loopback URL, log paths). It never prints the dashboard token.
+- **Constant-time comparisons** are used for tokens and passphrases.
+
+## Permissions
+
+| Permission | Why |
+|---|---|
+| `INTERNET`, `ACCESS_NETWORK_STATE` | node networking, loopback dashboard, upstream/app update checks |
+| `WAKE_LOCK`, `FOREGROUND_SERVICE`, `RECEIVE_BOOT_COMPLETED`, `POST_NOTIFICATIONS` | keep node/voter/wallet/dashboard alive 24/7 with a visible foreground notification; restart after reboot |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | ask the user to exempt the app so Android does not freeze it |
+| `REQUEST_INSTALL_PACKAGES` | install a verified app update through Android's PackageInstaller (user confirms) |
+| `CAMERA` | optional QR scanning in the app (no image stored or sent) |
+
+## Secrets and files
+
+| Path (app-private `files/z0/`) | Content | Protection |
+|---|---|---|
+| `data/wallet/z0-wallet.json` (+ `.staking`, `.stakesign`, `.votes`, `.registrations`, pairing file) | official encrypted wallet state | created only when a full wallet is chosen; app-private |
+| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext) | 0600 |
+| `data/voter/voter.key`, `data/voter/votes`, `voter.json` | voter key, vote journal, pairing | 0600, locked |
+| `run/dashboard-token`, `data/rpc-token`, `run/wallet-rpc-token` | random tokens | 0600 |
+| `run/dashboard-sessions.json` | SHA-256 hashes of sessions | 0600 |
+| `data/p2p-identity` | node P2P identity key | app-private |
+| `run/install.json`, `run/saver.auto.json` | Storage Saver fresh-install flag and decision state (no secrets) | app-private |
+| `data/z0d.json` | optional node/storage profile | app-private |
+
+Never commit any of these to a repository, paste them into an issue or include them in a
+screenshot. Logs redact tokens; the dashboard does not write tokens to logs or URLs.
+
+## Update and backup security
+
+- **PC-side deployment** (`scripts/update_android.sh --deploy`): verifies the `.sha256` sidecar
+  and APK signature, backs up the installed APK, snapshots voter key/journal hashes, optionally
+  stops the node gracefully, runs `pm install -r`, checks the node comes back healthy (RPC,
+  height not regressed, voter files unchanged) and rolls back to the backup APK on failure.
+- **In-app updates:** the updater only reads release metadata; the app downloads an APK only over
+  https from GitHub hosts after the release's SHA-256 matches, the package name is
+  `com.gabara.z0node`, the versionCode is strictly newer and the signing certificate matches the
+  installed app, then asks Android's PackageInstaller to install (the user confirms).
+- **Encrypted app backup:** PBKDF2-HMAC-SHA256 + AES-256-GCM archive of an allowlist (wallet,
+  staking keystore, voter key/journal, token, settings; 64 MB cap; chain DB/logs excluded).
+  Restore is offered on a fresh installation only. Wallet recovery phrase and view-key export
+  are separate, fresh-authenticated one-time outputs; delete exported files after use.
+
+## Storage Saver safety (v2.2.0-rc11)
+
+Fresh installations arm automatic Storage Saver; it writes the three profile keys and requests
+one graceful restart only after a sustained caught-up sync, and defers while a wallet job is busy
+or a voting duty is recent. It never overrides an explicit OFF, never modifies a custom storage
+configuration, caps restart attempts at two, and reports an error instead of looping. Pruning
+drops old proof bodies irreversibly — see [PRUNING.md](PRUNING.md), [DATABASE_RECOVERY.md](DATABASE_RECOVERY.md)
+and [RECOVERY.md](RECOVERY.md) before enabling it on data you may need to verify later.
+
+## Privacy and release hygiene
+
+- No keystore, keystore password, token, voter key, journal, wallet file or production database
+  is committed. Build scripts remap and strip builder paths out of compiled binaries and refuse
+  to package a binary that still contains one.
+- Test fixtures contain only fictitious wallet and device data (placeholder addresses containing
+  `fixture`, sample balances, a fictional demo device). Screenshots are captured from the fixture
+  server, not from a real wallet.
+- `scripts/secret_scan.sh` (see [BUILD_GUIDE.md](BUILD_GUIDE.md)) scans the tree and Git history,
+  the entire project folder including ignored/untracked files (`--all-files`), the compiled
+  binaries and both APKs, including TAR/TAR.GZ/GZ/XZ/BZ2 archives, nested archives, image metadata
+  and UTF-16 text, against credential patterns, personal path patterns and an optional private
+  terms file. Run it before any publication; its hit output never prints secret values.
+- The only wallet address shipped in the app is the developer's public donation address shown
+  in Settings → About ("Made by Gabara"); it is the only address intended to be public.
+
+## Disclosure
+
+Report security issues privately as described in [../SECURITY.md](../SECURITY.md). Never attach
+real keys, tokens, passphrases, personal data or unredacted logs.

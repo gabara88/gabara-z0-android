@@ -1,0 +1,1361 @@
+//! The staking daemon (P5/P6, dev-native): attests and claims automatically for
+//! every active bond in the staking keystore. It runs inside the wallet (CLI `staking-daemon`,
+//! or a thread of the GUI), never inside z0d, so the node stays generic.
+//!
+//! Each [`StakingDaemon::step`] (called every few seconds):
+//!
+//! 1. reads `getstakinginfo` from the wallet's own node; the attestation context is present only
+//!    inside the window of the next block's epoch E (`E*1440 + 60 ... (E+1)*1440 - 1`);
+//! 2. for every keystore bond active in E that the wallet holds and the node's registry knows
+//!    (others, such as bonds of an earlier chain or creations never mined, are passed over):
+//!    skips it if its vote for E is already on the best
+//!    chain (`getvote`), otherwise waits until a RANDOM target height inside the window (drawn
+//!    once per bond and epoch, uniform over the first [`DaemonConfig::window_fraction`] of the
+//!    window, so a staker's attestations do not leave at the same block every day; proposal section 5.2);
+//! 3. builds the attestation + claim with the P1 transport against the node's context: the
+//!    bond's membership path under the epoch's snapshot anchor (`getnotepath` at `E*1440`), a
+//!    claim of exactly `floor(D*B/W_elig)` to the bond's fresh claim capability for E, and a
+//!    session key, claim serial and blinding DERIVED from the bond secrets, the epoch and the
+//!    checkpoint, so the statement for one checkpoint is always the same message;
+//! 4. signs it through the anti-double-sign journal ([`crate::stake_signer`] /
+//!    [`crate::stake_history`]): reserve `(chain, duty, E, bond) -> (vote nullifier, checkpoint,
+//!    message)` with fsync BEFORE the signature exists; a different checkpoint for the same
+//!    epoch and bond is refused forever (also after a crash, a reorg or a restart);
+//! 5. checks the transport against the relation locally and submits it (`submitattestation`; the
+//!    node relays it along the Dandelion stem). A node that verifies OpenVM stake proofs (P2)
+//!    gets a proof of the stake guest instead ([`StakingDaemon::set_prover`],
+//!    [`crate::stake_prover`]): the transport stays on this machine; proving takes minutes and
+//!    blocks the step (the window is about a day long).
+//!
+//! # Anti-double-sign
+//!
+//! * **Crash between sign and submit:** the next step rebuilds the identical statement (it is
+//!   deterministic given the checkpoint), the journal accepts it as idempotent, and it is
+//!   submitted. Signatures are hedged (randomized), the signed MESSAGE is not.
+//! * **Reorg to another checkpoint for E:** the journal refuses; the bond misses epoch E's
+//!   reward instead of equivocating (which would forfeit the whole bond).
+//! * **Restore / lost or rolled back journal:** the daemon records the journal tip in its own
+//!   encrypted log (`<wallet>.staking-log`). On start it opens the journal at that tip; if the
+//!   journal is missing, damaged, or does not contain the tip (rolled back or replaced), it is
+//!   moved aside and a NEW journal is started with a restore barrier at the current epoch
+//!   (the epoch of the node's next block, plus one when the node's tip block is old; never the
+//!   wall clock since genesis): no epoch at or below it is ever
+//!   signed from this journal. An attestation for epoch E is only valid inside E's window, so
+//!   anything an older copy of the keys signed is in the past and can no longer be contradicted.
+//!   The first epoch after such a restart is skipped (no reward).
+//! * **On-chain check:** before signing, the bond's vote nullifier for E is looked up; a vote on
+//!   the best chain means E is done.
+//! * **Not covered:** the same staking keys running on TWO machines at once. Each has its own
+//!   journal; if their nodes see different checkpoints for one epoch, both sign and the bond is
+//!   slashed. While their nodes agree, both build the same statement and the second is only a
+//!   repeat. A vote on chain that this journal never reserved means another machine: the step
+//!   reports it ([`StepReport::elsewhere`]) and the bond attests only late in the window for
+//!   [`ELSEWHERE_EPOCHS`] epochs, after the other machine. (Finality votes are covered: see
+//!   [`crate::vote_duty`], one registered key per bond and period.)
+//!
+//! # Finality (S2a)
+//!
+//! When the node reports `getfinality.enabled`, every step also
+//! * when a bond's weekly key was ejected (proven double or surround vote), registers its
+//!   per-period keys for the rest of that week, its own even when a paired voter held the
+//!   weekly key, and goes back to weekly keys with the next week's registration
+//! * registers each active bond's session key for the key periods the next block may register
+//!   (`getfinality.registration`): an attestation with duty `session_key_duty_id(q)`, the
+//!   session key derived by [`crate::vote_duty`] (bond secrets, period, installation id), and a
+//!   throwaway claim capability, serial and blinding derived per period (the claim is never
+//!   paid). With `getfinality.params.bond_forfeit` the registration names the bond: checkpoint
+//!   id = its end tag, ended root pinned to that tag. It goes through the same
+//!   reservation journal (duty q is its own reservation key);
+//! * runs the voting duty ([`crate::vote_duty::VoteDuty`], journal `<wallet>.votes`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha3::{Digest, Sha3_256};
+use z0_core::Amount;
+use z0_crypto::AuthorizationKey;
+use z0_relation::{ChainId, Digest64, MerklePath};
+use z0_stake::{
+    check_transport_attestation_for_duty, checkpoint_duty_id, claim_amount, decode_transport_attestation_input, encode_private_transport_attestation,
+    AttestationContext, AttestationStatement, AttestationWitness, BondNote, ClaimOpening, TransportAttestationContext, StakeSecret,
+    EPOCH_BLOCKS,
+};
+use zeroize::Zeroizing;
+
+use crate::node::{CallFailure, NodeRpc};
+use crate::scan::hex64;
+use crate::stake::{daemon_log_path, journal_path, open_file, read_keystore, rfield, rsiblings, seal_file, staking_info, HeldBonds, HotBond, StakingInfo};
+use crate::stake_history::{HistoryError, HistoryTip, ReservationKey, StakeHistory};
+use crate::stake_signer::{RestrictedStakeSigner, SigningError};
+use crate::vote_duty::{KeyTerm, RegistrationQueue, VoteDuty, VoteJournal, VoterBond};
+use crate::WalletError;
+
+const SESSION_DOMAIN: &[u8] = b"z0.wallet.stake-attestation.v1";
+/// Events kept in the daemon log.
+pub const MAX_EVENTS: usize = 4096;
+
+/// The step message when another installation of the same keys attested a bond.
+pub const ATTESTED_ELSEWHERE: &str = "attested from another computer with these keys; run auto attest on one computer only";
+
+/// Daemon policy (not consensus).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DaemonConfig {
+    /// Random submission target: uniform over the first `window_fraction` of the window
+    /// (0 = at the window start, for tests; default 0.5 leaves half the window for retries).
+    pub window_fraction: f64,
+    /// Resubmit an attestation that is not on chain this many blocks after submitting it.
+    pub resubmit_after_blocks: u64,
+    /// Sleep between steps in [`StakingDaemon::run`].
+    pub poll: Duration,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self { window_fraction: 0.5, resubmit_after_blocks: 30, poll: Duration::from_secs(10) }
+    }
+}
+
+/// One thing the daemon did for a bond and epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestEvent {
+    pub epoch: u64,
+    pub bond: u32,
+    /// `submitted`, `included`, `refused`, `barrier`, `failed`.
+    pub status: String,
+    /// Hex checkpoint id (first 16 bytes).
+    pub checkpoint: String,
+    pub claim_amount: u64,
+    /// Hex claim note commitment.
+    pub claim_commitment: String,
+    /// Node height when it happened.
+    pub height: u64,
+    pub detail: String,
+}
+
+/// The daemon's encrypted log (`<wallet>.staking-log`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonLog {
+    /// Last journal tip this daemon saw (entries, hex digest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_tip: Option<(u64, String)>,
+    /// Restore barrier of the current journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier: Option<u64>,
+    #[serde(default)]
+    pub events: Vec<AttestEvent>,
+}
+
+impl DaemonLog {
+    fn tip(&self) -> Option<HistoryTip> {
+        let (entries, digest) = self.journal_tip.as_ref()?;
+        Some(HistoryTip { entries: *entries, digest: hex::decode(digest).ok()?.try_into().ok()? })
+    }
+
+    fn last(&self, bond: u32, epoch: u64) -> Option<&AttestEvent> {
+        self.events.iter().rev().find(|e| e.bond == bond && e.epoch == epoch)
+    }
+
+    fn push(&mut self, e: AttestEvent) {
+        self.events.push(e);
+        if self.events.len() > MAX_EVENTS {
+            let extra = self.events.len() - MAX_EVENTS;
+            self.events.drain(..extra);
+        }
+    }
+}
+
+/// Read the daemon log (empty if absent).
+pub fn read_daemon_log(wallet_path: &Path, key: &[u8; 32], chain: &ChainId) -> Result<DaemonLog, WalletError> {
+    match std::fs::read(daemon_log_path(wallet_path)) {
+        Ok(bytes) => {
+            let plain = open_file(key, chain, b"daemon-log", &bytes)?;
+            serde_json::from_slice(&plain).map_err(|e| WalletError::Format(format!("staking log: {e}")))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonLog::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How the daemon started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartReport {
+    /// A new journal was started (first use, restore, or a missing/damaged/rolled-back one).
+    pub new_journal: bool,
+    /// Its restore barrier (no signing at or below this epoch).
+    pub barrier: Option<u64>,
+    /// What was found, for the user.
+    pub note: String,
+}
+
+/// What one step did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepReport {
+    pub height: u64,
+    /// Epoch of the next block.
+    pub epoch: u64,
+    pub window: (u64, u64),
+    pub window_open: bool,
+    /// Bonds active in `epoch`.
+    pub active_bonds: usize,
+    /// `(bond, epoch, claim amount)` submitted in this step.
+    pub submitted: Vec<(u32, u64, u64)>,
+    /// `(bond, target height)` still waiting for their random target.
+    pub waiting: Vec<(u32, u64)>,
+    pub messages: Vec<String>,
+    /// Bonds whose vote another installation of these keys put on chain in this or the last
+    /// [`ELSEWHERE_EPOCHS`] epochs.
+    pub elsewhere: Vec<u32>,
+}
+
+/// After a vote of another installation, a bond attests only in the part of the window after
+/// the random targets ([`DaemonConfig::window_fraction`]) for this many epochs: the other
+/// computer, if it still runs, has attested by then and this one leaves the epoch to it.
+pub const ELSEWHERE_EPOCHS: u64 = 2;
+
+/// The running daemon: holds the keystore key and the journal (file-locked: one daemon per
+/// wallet).
+pub struct StakingDaemon {
+    /// External OpenVM prover for nodes that verify stake proofs (P2).
+    prover: Option<crate::stake_prover::StakeProver>,
+    wallet_path: PathBuf,
+    chain: ChainId,
+    key: Zeroizing<[u8; 32]>,
+    signer: RestrictedStakeSigner,
+    log: DaemonLog,
+    targets: BTreeMap<(u32, u64), u64>,
+    cfg: DaemonConfig,
+    rand: fn() -> f64,
+    /// Finality voting duty (when the node has finality).
+    votes: Option<VoteDuty>,
+    /// The chain's staking epoch length (`getstakinginfo.epoch_blocks`: 1440 dev, 2880 main).
+    epoch_blocks: u64,
+    /// The session-key registration being proven on the worker thread (at most one).
+    registration: Option<RegistrationJob>,
+    /// Registration prover override (tests, custom provers); runs on the worker thread.
+    registration_prove: Option<RegistrationProve>,
+    /// The chain has open-ended bonds (stake statement v3): attestations name the ended set.
+    open_bonds: bool,
+    /// The ended set fetched this step: `(epoch, root, set)`.
+    ended: Option<(u64, Digest64, z0_stake::EndedSet)>,
+    /// Registrations name their bond (`getfinality.params.bond_forfeit`).
+    bond_forfeit: bool,
+    /// The wallet's bonds: keystore entries outside them are passed over.
+    held: Option<HeldBonds>,
+    /// Commitments the registry held in this epoch: `(epoch, set)`.
+    registered: (u64, BTreeSet<String>),
+    /// A paired voter that holds the weekly keys (`<wallet>.voter`).
+    pairing: Option<crate::voter::Pairing>,
+    /// Bond -> the last epoch another installation attested it.
+    elsewhere: BTreeMap<u32, u64>,
+}
+
+/// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
+/// the daemon's worker thread, holding the prover slot.
+pub type RegistrationProve = Arc<dyn Fn(&[u8], &[u8; 32], &AtomicBool) -> Result<(Vec<u8>, u16), WalletError> + Send + Sync>;
+
+/// Worker thread -> daemon.
+enum WorkerMsg {
+    /// The worker holds the prover slot: the daemon builds the witness now and sends it.
+    SlotHeld,
+    Proved(Result<(Vec<u8>, u16), WalletError>),
+}
+
+/// A registration proof on the worker thread. The worker takes the prover slot (waiting as long
+/// as it takes), the daemon then builds the witness in its own step (so the witness is never
+/// older than the slot) and the worker proves it. The steps in between keep voting. Dropping the
+/// job cancels it: the worker stops proving and releases the slot.
+struct RegistrationJob {
+    bond: u32,
+    term: KeyTerm,
+    period: u64,
+    window: (u64, u64),
+    to_worker: Option<Sender<Zeroizing<Vec<u8>>>>,
+    statement: Option<Vec<u8>>,
+    from_worker: Receiver<WorkerMsg>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for RegistrationJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn unit_random() -> f64 {
+    let mut b = [0u8; 8];
+    if getrandom::fill(&mut b).is_err() {
+        return 0.0;
+    }
+    (u64::from_be_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn derived32(parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha3_256::new();
+    for p in parts {
+        h.update((p.len() as u32).to_be_bytes());
+        h.update(p);
+    }
+    Zeroizing::new(h.finalize().into())
+}
+
+fn history_err(e: HistoryError) -> WalletError {
+    WalletError::Format(format!("anti-double-sign journal: {e}"))
+}
+
+impl StakingDaemon {
+    /// Open the journal for `wallet_path` (see the module docs for the restore rule) and
+    /// return the daemon. `key` is the keystore key `K_s`.
+    pub fn start(wallet_path: &Path, key: Zeroizing<[u8; 32]>, chain: ChainId, rpc: &mut dyn NodeRpc, cfg: DaemonConfig) -> Result<(Self, StartReport), WalletError> {
+        Self::start_with_rng(wallet_path, key, chain, rpc, cfg, unit_random)
+    }
+
+    /// As [`start`](Self::start) with a given source of uniform `[0, 1)` numbers (tests).
+    pub fn start_with_rng(wallet_path: &Path, key: Zeroizing<[u8; 32]>, chain: ChainId, rpc: &mut dyn NodeRpc, cfg: DaemonConfig, rand: fn() -> f64) -> Result<(Self, StartReport), WalletError> {
+        let mut log = read_daemon_log(wallet_path, &key, &chain)?;
+        let info = staking_info(rpc)?;
+        let jp = journal_path(wallet_path);
+        let mut report = StartReport::default();
+        let opened = if jp.exists() {
+            let r = match log.tip() {
+                Some(tip) => StakeHistory::open(&jp, Some(tip)),
+                None => StakeHistory::open_self_anchored(&jp),
+            };
+            match r {
+                Ok(h) => {
+                    report.note = format!("anti-double-sign journal opened ({} records)", h.len());
+                    Some(h)
+                }
+                Err(HistoryError::Busy) => return Err(WalletError::Format("another staking daemon is already running for this wallet (its journal is locked)".into())),
+                Err(e) => {
+                    let aside = jp.with_extension(format!("stakesign.broken-{}", now_unix()));
+                    std::fs::rename(&jp, &aside)?;
+                    report.note = format!("anti-double-sign journal refused ({e}); moved to {} and restarted with a restore barrier", aside.display());
+                    None
+                }
+            }
+        } else {
+            if log.tip().is_some() {
+                report.note = "anti-double-sign journal missing (restore?): restarted with a restore barrier".into();
+            } else {
+                report.note = "new anti-double-sign journal with a restore barrier at the current epoch".into();
+            }
+            None
+        };
+        let history = match opened {
+            Some(h) => h,
+            None => {
+                let mut h = StakeHistory::create_new(&jp).map_err(history_err)?;
+                let mut barrier = Self::barrier_epoch(rpc, &info)?;
+                if log.tip().is_none() {
+                    // The first journal of this installation (no daemon log either): bonds that
+                    // `stake` created here have never signed, so their first epochs stay open.
+                    let ks = read_keystore(wallet_path, &key, &chain).unwrap_or_default();
+                    barrier = first_journal_barrier(&ks, barrier);
+                }
+                h.add_barrier(chain, barrier).map_err(history_err)?;
+                log.barrier = Some(barrier);
+                report.new_journal = true;
+                report.barrier = Some(barrier);
+                h
+            }
+        };
+        if report.barrier.is_none() {
+            report.barrier = history.barrier(&chain);
+            log.barrier = report.barrier;
+        }
+        let tip = history.tip();
+        log.journal_tip = Some((tip.entries, hex::encode(tip.digest)));
+        let fin = rpc.call("getfinality", json!({})).ok();
+        let finality = fin.as_ref().and_then(|f| f.get("enabled").and_then(Value::as_bool)).unwrap_or(false);
+        let bond_forfeit = fin.as_ref().is_some_and(names_bond);
+        let votes = if finality {
+            let journal = VoteJournal::open_or_create(&wallet_path.with_extension("votes"), chain)?;
+            Some(VoteDuty::new(chain, journal).with_queue(RegistrationQueue::open(&wallet_path.with_extension("registrations"))?))
+        } else {
+            None
+        };
+        let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new() };
+        d.save_log()?;
+        Ok((d, report))
+    }
+
+    /// The restore barrier for a new journal: the epoch of the node's next block (its HEIGHT,
+    /// never the wall clock since genesis: a test kit's or a paused chain's clock epoch runs
+    /// ahead of its blocks and would skip epochs the chain has not reached). Raised by up to one
+    /// epoch when the node's own tip block is old ([`barrier_from_tip`]: its age in blocks of
+    /// the profile's target time, ignored below [`SYNCED_TIP_AGE_BLOCKS`]).
+    fn barrier_epoch(rpc: &mut dyn NodeRpc, info: &StakingInfo) -> Result<u64, WalletError> {
+        let eb = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
+        let tip_time = rpc
+            .call("getblocks", json!({"from": info.height, "count": 1}))
+            .ok()
+            .and_then(|v| v.get("blocks").and_then(Value::as_array).and_then(|b| b.first()).and_then(|b| b.get("time")).and_then(Value::as_u64));
+        let secs = crate::ChainTiming::for_epoch_blocks(eb).block_seconds;
+        Ok(match tip_time {
+            Some(t) => barrier_from_tip(info.epoch, info.height, now_unix().saturating_sub(t) / secs, eb),
+            None => info.epoch,
+        })
+    }
+
+    /// The ended set of `epoch` (stake statement v3), fetched once per step: `None` on a chain
+    /// with fixed-term bonds.
+    fn ended_for(&mut self, rpc: &mut dyn NodeRpc, epoch: u64) -> Result<Option<(Digest64, &z0_stake::EndedSet)>, WalletError> {
+        if !self.open_bonds {
+            return Ok(None);
+        }
+        if self.ended.as_ref().is_none_or(|(e, _, _)| *e != epoch) {
+            let v = rpc.call("getendedset", json!({"epoch": epoch}))?;
+            let bad = || WalletError::Format("node response: getendedset".into());
+            let tags = v.get("tags").and_then(Value::as_array).ok_or_else(bad)?.iter().map(|t| t.as_str().ok_or_else(bad).and_then(|s| hex64(s, "ended tag"))).collect::<Result<Vec<_>, _>>()?;
+            let set = z0_stake::EndedSet::from_tags(tags.iter());
+            let root = set.root(&self.chain);
+            if v.get("root").and_then(Value::as_str).is_none_or(|r| r != hex::encode(root)) {
+                return Err(WalletError::Format(format!("the node's ended set of epoch {epoch} does not match its root")));
+            }
+            self.ended = Some((epoch, root, set));
+        }
+        Ok(self.ended.as_ref().map(|(_, r, s)| (*r, s)))
+    }
+
+    /// Whether the node's registry holds `hb`. A node answer of its own (unknown commitment)
+    /// means no; a failed call fails the step.
+    fn registered(&mut self, rpc: &mut dyn NodeRpc, hb: &HotBond, epoch: u64) -> Result<bool, WalletError> {
+        if self.registered.0 != epoch {
+            self.registered = (epoch, BTreeSet::new());
+        }
+        if self.registered.1.contains(&hb.commitment) {
+            return Ok(true);
+        }
+        match rpc.request("getbond", json!({"commitment": hb.commitment})) {
+            Ok(_) => {
+                self.registered.1.insert(hb.commitment.clone());
+                Ok(true)
+            }
+            Err(CallFailure::Answer(_)) => Ok(false),
+            Err(e) => Err(e.into_error()),
+        }
+    }
+
+    /// Whether `hb` was unstaked (its end tag is in the ended set of `epoch`): it attests no more.
+    fn is_ended(&mut self, rpc: &mut dyn NodeRpc, hb: &HotBond, epoch: u64) -> Result<bool, WalletError> {
+        let chain = self.chain;
+        match self.ended_for(rpc, epoch)? {
+            None => Ok(false),
+            Some((_, set)) => Ok(set.contains(&hot_end_tag(hb, &chain)?)),
+        }
+    }
+
+    /// The prover slot for a stake proof of `ctx` (none without a prover). Taken before the
+    /// witness is built; after a wait the attestation context must still be the node's.
+    fn take_slot(&self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext) -> Result<crate::prover_slot::SlotGuard, WalletError> {
+        let slot = self.prover.as_ref().map(|p| p.slot.clone()).unwrap_or_default();
+        let mut waited = false;
+        let guard = slot.acquire(&mut || waited = true)?;
+        if waited {
+            let now = staking_info(rpc)?;
+            if now.context.as_ref().map(|c| (c.epoch, c.checkpoint_id)) != Some((ctx.epoch, ctx.checkpoint_id)) {
+                return Err(WalletError::Format("the attestation context changed while waiting for the prover slot; retried at the next step".into()));
+            }
+        }
+        Ok(guard)
+    }
+
+    /// The bonds the wallet holds ([`HeldBonds::of`]); keystore entries outside them are passed
+    /// over. `None` checks the registry only.
+    pub fn set_held_bonds(&mut self, held: Option<HeldBonds>) {
+        self.held = held;
+    }
+
+    /// Prove attestations with the external OpenVM prover (needed when the node verifies
+    /// OpenVM stake proofs; ignored for a dev-native node).
+    pub fn set_prover(&mut self, prover: Option<crate::stake_prover::StakeProver>) {
+        self.prover = prover;
+    }
+
+    /// Prove session-key registrations with `prove` (on the worker thread, under the prover
+    /// slot) instead of the stake prover. Tests use it to stand in for a slow prover.
+    pub fn set_registration_prover(&mut self, prove: Option<RegistrationProve>) {
+        self.registration_prove = prove;
+    }
+
+    /// The (bond, key period) whose registration is being proven on the worker thread.
+    pub fn registration_in_flight(&self) -> Option<(u32, u64)> {
+        self.registration.as_ref().map(|j| (j.bond, j.period))
+    }
+
+    pub fn log(&self) -> &DaemonLog {
+        &self.log
+    }
+
+    /// The wallet file this daemon attests for.
+    pub fn wallet_path(&self) -> &Path {
+        &self.wallet_path
+    }
+
+    pub fn barrier(&self) -> Option<u64> {
+        self.signer.history().barrier(&self.chain)
+    }
+
+    fn save_log(&self) -> Result<(), WalletError> {
+        let plain = Zeroizing::new(serde_json::to_vec(&self.log).expect("log serializes"));
+        crate::store::write_private(&daemon_log_path(&self.wallet_path), &seal_file(&self.key, &self.chain, b"daemon-log", &plain)?)
+    }
+
+    fn event(&mut self, hb: &HotBond, epoch: u64, status: &str, checkpoint: &Digest64, height: u64, detail: impl Into<String>) {
+        self.log.push(AttestEvent {
+            epoch,
+            bond: hb.index,
+            status: status.into(),
+            checkpoint: hex::encode(&checkpoint[..16]),
+            claim_amount: 0,
+            claim_commitment: String::new(),
+            height,
+            detail: detail.into(),
+        });
+    }
+
+    /// One poll: attest for every due bond. Errors of one bond are reported in the step's
+    /// messages and the log; only node or file errors fail the step.
+    pub fn step(&mut self, rpc: &mut dyn NodeRpc) -> Result<StepReport, WalletError> {
+        self.step_until(rpc, &AtomicBool::new(false))
+    }
+
+    /// As [`Self::step`]; setting `cancel` stops a running prover (the attestation is retried
+    /// on the next step).
+    pub fn step_until(&mut self, rpc: &mut dyn NodeRpc, cancel: &AtomicBool) -> Result<StepReport, WalletError> {
+        let info = staking_info(rpc)?;
+        if info.epoch_blocks > 0 {
+            self.epoch_blocks = info.epoch_blocks;
+        }
+        self.open_bonds = info.open_bonds;
+        self.ended = None;
+        let mut rep = StepReport { height: info.height, epoch: info.epoch, window: (info.window_first, info.window_last), window_open: info.context.is_some(), ..Default::default() };
+        if !info.enabled {
+            rep.messages.push("the node does not accept stake transactions (no stake verifier)".into());
+            return Ok(rep);
+        }
+        let mut ks = read_keystore(&self.wallet_path, &self.key, &self.chain)?;
+        let epoch = info.epoch;
+        if let Some(held) = &self.held {
+            ks.bonds.retain(|hb| held.holds(hb));
+        }
+        let mut known = Vec::with_capacity(ks.bonds.len());
+        for hb in std::mem::take(&mut ks.bonds) {
+            if !(hb.activation_epoch <= epoch && epoch < hb.unlock_epoch) || self.registered(rpc, &hb, epoch)? {
+                known.push(hb);
+            }
+        }
+        ks.bonds = known;
+        // Unstaked open-ended bonds (their request took effect) attest and register no more.
+        let mut ended = Vec::new();
+        if info.open_bonds {
+            let mut live = Vec::with_capacity(ks.bonds.len());
+            for hb in std::mem::take(&mut ks.bonds) {
+                if hb.activation_epoch <= epoch && self.is_ended(rpc, &hb, epoch)? {
+                    ended.push(hb);
+                } else {
+                    live.push(hb);
+                }
+            }
+            ks.bonds = live;
+        }
+        let duty = checkpoint_duty_id();
+        let mut changed = false;
+        if cancel.load(Ordering::Relaxed) {
+            self.registration = None;
+        }
+        // Votes first: they are signatures only, and a vote that waits behind a proof leaves a
+        // checkpoint slot without its link (a checkpoint is final only on a link s -> s+1).
+        // The keys a bond registered before it ended keep their weight in the quorum's
+        // denominator until their term ends (a weekly key: its whole week), so they still vote.
+        let voters = if self.votes.is_some() {
+            let active = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch);
+            let over = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch >= b.unlock_epoch);
+            let n = active.clone().count();
+            let mut voters = active.chain(&ended).chain(over).map(voter_bond).collect::<Result<Vec<_>, _>>()?;
+            self.vote(rpc, &voters, &mut rep)?;
+            voters.truncate(n);
+            Some(voters)
+        } else {
+            None
+        };
+        for hb in ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch) {
+            rep.active_bonds += 1;
+            match self.attest_bond(rpc, &info, hb, &duty, &mut rep, cancel) {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    let cp = info.context.as_ref().map_or([0; 64], |c| c.checkpoint_id);
+                    rep.messages.push(format!("bond #{} epoch {epoch}: {e}", hb.index));
+                    if self.log.last(hb.index, epoch).is_none_or(|l| l.status != "failed" || l.detail != e.to_string()) {
+                        self.event(hb, epoch, "failed", &cp, info.height, e.to_string());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(voters) = voters {
+            let active: Vec<&HotBond> = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch).collect();
+            self.registrations(rpc, &info, &active, &voters, &mut rep, cancel)?;
+        }
+        rep.elsewhere = self.elsewhere.iter().filter(|(_, e)| **e + ELSEWHERE_EPOCHS >= epoch).map(|(b, _)| *b).collect();
+        let tip = self.signer.history().tip();
+        let tip = Some((tip.entries, hex::encode(tip.digest)));
+        if tip != self.log.journal_tip {
+            self.log.journal_tip = tip;
+            changed = true;
+        }
+        if changed {
+            self.save_log()?;
+        }
+        Ok(rep)
+    }
+
+    /// Release due registrations and sign the node's vote target with every registered key.
+    fn vote(&mut self, rpc: &mut dyn NodeRpc, voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
+        let duty = self.votes.as_mut().expect("checked");
+        let r = duty.step(rpc, voters)?;
+        for label in &r.period_keys {
+            rep.messages.push(format!("bond #{label}: still votes with per-period keys; weekly keys take over from its next weekly registration"));
+        }
+        for (label, status) in r.bonds {
+            if status != "not registered by this installation" {
+                rep.messages.push(format!("bond #{label} vote: {status}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether registrations are proven on the worker thread: always with a stake prover (or a
+    /// registration prover override). A dev-native node's "proof" is the transport itself, so
+    /// there a step proves the whole open window inline.
+    fn threaded_registrations(&self) -> bool {
+        self.prover.is_some() || self.registration_prove.is_some()
+    }
+
+    /// Register session keys for the open key periods: prove ahead every registration the open
+    /// window allows (up to a day), queued for a random release height each; the voting duty
+    /// releases them. Threaded: one proof at a time on the worker thread, nearest deadline
+    /// first; a step only hands over work and collects results, so it never waits for the
+    /// prover or its slot.
+    fn registrations(&mut self, rpc: &mut dyn NodeRpc, info: &StakingInfo, active: &[&HotBond], voters: &[VoterBond], rep: &mut StepReport, cancel: &AtomicBool) -> Result<(), WalletError> {
+        let threaded = self.threaded_registrations();
+        if threaded {
+            self.poll_registration(rpc, active, voters, rep)?;
+            if self.registration.is_some() {
+                return Ok(());
+            }
+        }
+        let fin = rpc.call("getfinality", json!({}))?;
+        self.bond_forfeit = names_bond(&fin);
+        let next = info.height + 1;
+        if let Some(w) = weekly_window(&fin)?.filter(|w| w.last >= next) {
+            let keys = rpc.call("getvotekeys", json!({"period": w.first_period}))?;
+            let term = KeyTerm::Week(w.week);
+            self.fetch_voter_keys(w.week, active, rep)?;
+            // Without the voter's key, register the wallet's own once the window is nearly over.
+            let last_day = next + self.epoch_blocks >= w.last;
+            for (hb, vb) in active.iter().zip(voters) {
+                let duty = self.votes.as_ref().expect("checked");
+                let theirs = self.pairing.as_ref().and_then(|p| p.key(w.week, hb.index));
+                if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w.week))
+                    || has_key(&keys, &duty.term_public_key(vb, term))
+                    || theirs.as_ref().is_some_and(|pk| has_key(&keys, pk))
+                {
+                    continue;
+                }
+                if self.pairing.is_some() && theirs.is_none() {
+                    if !last_day {
+                        continue;
+                    }
+                    rep.messages.push(format!("bond #{} {term}: no key from the paired voter; registering this wallet's own", hb.index));
+                }
+                let window = (w.first.max(next), w.last);
+                if threaded {
+                    if let Err(e) = self.start_registration(info, hb.index, term, w.first_period, window) {
+                        rep.messages.push(format!("bond #{} {term}: {e}", hb.index));
+                    }
+                    return Ok(());
+                }
+                if let Err(e) = self.register(info, &w.context, hb, vb, (term, w.first_period), window, rpc, cancel) {
+                    rep.messages.push(format!("bond #{} {term}: {e}", hb.index));
+                }
+            }
+        }
+        let Some(ctx) = info.context.clone() else {
+            return Ok(());
+        };
+        let periods: Vec<(u64, u64, u64)> = fin
+            .get("registration")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r.get("period")?.as_u64()?, r.get("first_height")?.as_u64()?, r.get("deadline_height")?.as_u64()?)))
+            .filter(|(_, _, deadline)| *deadline >= next)
+            .collect();
+        let mut noticed = std::collections::BTreeSet::new();
+        for (q, first, deadline) in periods {
+            let keys = rpc.call("getvotekeys", json!({"period": q}))?;
+            let week = keys.get("week").and_then(Value::as_u64);
+            // The weekly and the per-period tallies never add up: while the week's weekly keys
+            // (with this wallet's own still queued) are short of a quorum alone, a bond with a
+            // weekly key registers per period too.
+            let queued: u64 = match (week, self.votes.as_ref().and_then(|d| d.queue())) {
+                (Some(w), Some(qu)) => active.iter().filter(|hb| qu.contains_week(hb.index, w)).map(|hb| hb.denomination).sum(),
+                _ => 0,
+            };
+            let weekly_quorum = weekly_quorum(&fin, &keys, queued);
+            for (hb, vb) in active.iter().zip(voters) {
+                let duty = self.votes.as_ref().expect("checked");
+                if duty.queue().is_some_and(|qu| qu.contains(hb.index, q)) || has_key(&keys, &duty.session_public_key(vb, q)) {
+                    continue;
+                }
+                // A week with weekly keys needs per-period keys only when its weekly key is
+                // missing, was ejected for a double or surround vote, or the weekly keys of the
+                // week fall short of a quorum.
+                if let Some(w) = week {
+                    let weekly = [Some(duty.term_public_key(vb, KeyTerm::Week(w))), self.pairing.as_ref().and_then(|p| p.key(w, hb.index))];
+                    let ejected = weekly.iter().flatten().any(|pk| key_ejected(&keys, pk));
+                    if ejected {
+                        if noticed.insert(hb.index) {
+                            rep.messages.push(format!("bond #{}: its weekly key for week {w} was ejected; it votes with per-period keys until the week ends, and with a new weekly key from week {}", hb.index, w + 1));
+                        }
+                    } else if weekly_quorum && (duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || weekly.iter().flatten().any(|pk| has_key(&keys, pk))) {
+                        continue;
+                    }
+                }
+                let window = (first.max(next), deadline);
+                if threaded {
+                    if let Err(e) = self.start_registration(info, hb.index, KeyTerm::Period(q), q, window) {
+                        rep.messages.push(format!("bond #{} key period {q}: {e}", hb.index));
+                    }
+                    return Ok(());
+                }
+                if let Err(e) = self.register(info, &ctx, hb, vb, (KeyTerm::Period(q), q), window, rpc, cancel) {
+                    rep.messages.push(format!("bond #{} key period {q}: {e}", hb.index));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the worker thread for the registration of bond `bond` for `term` (first key period `q`).
+    fn start_registration(&mut self, info: &StakingInfo, bond: u32, term: KeyTerm, q: u64, window: (u64, u64)) -> Result<(), WalletError> {
+        let prove: RegistrationProve = match &self.registration_prove {
+            Some(p) => p.clone(),
+            None => {
+                crate::stake_prover::require_prover(info, self.prover.as_ref())?;
+                let (info, prover) = (info.clone(), self.prover.clone());
+                Arc::new(move |transport: &[u8], duty: &[u8; 32], cancel: &AtomicBool| {
+                    crate::stake_prover::stake_proof_suite(&info, prover.as_ref(), crate::stake_prover::StakeProgram::Stake, transport, Some(duty), &mut |_| {}, cancel)
+                })
+            }
+        };
+        let slot = self.prover.as_ref().map(|p| p.slot.clone()).unwrap_or_default();
+        let duty = term.duty_id();
+        let (tx, from_worker) = mpsc::channel();
+        let (to_worker, work) = mpsc::channel::<Zeroizing<Vec<u8>>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        std::thread::Builder::new()
+            .name("z0-registration-prover".into())
+            .spawn(move || {
+                let guard = match slot.acquire(&mut || {}) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::Proved(Err(e)));
+                        return;
+                    }
+                };
+                if tx.send(WorkerMsg::SlotHeld).is_err() {
+                    return;
+                }
+                // the daemon dropped the job (cancelled, deadline passed): release the slot
+                let Ok(transport) = work.recv() else { return };
+                let r = prove(&transport, &duty, &stop);
+                drop(transport);
+                drop(guard);
+                let _ = tx.send(WorkerMsg::Proved(r));
+            })
+            .map_err(|e| WalletError::Format(format!("registration prover thread: {e}")))?;
+        self.registration = Some(RegistrationJob { bond, term, period: q, window, to_worker: Some(to_worker), statement: None, from_worker, cancel });
+        Ok(())
+    }
+
+    /// Hand the witness to the worker once it holds the slot, and queue the proven
+    /// registration. Never blocks.
+    fn poll_registration(&mut self, rpc: &mut dyn NodeRpc, active: &[&HotBond], voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
+        loop {
+            let Some(job) = self.registration.as_mut() else { return Ok(()) };
+            let (bond, term, q, window) = (job.bond, job.term, job.period, job.window);
+            let msg = match job.from_worker.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.registration = None;
+                    rep.messages.push(format!("bond #{bond} {term}: the registration prover stopped"));
+                    return Ok(());
+                }
+            };
+            match msg {
+                WorkerMsg::SlotHeld => match self.registration_work(rpc, active, voters, bond, term, window) {
+                    Ok((statement, transport)) => {
+                        let job = self.registration.as_mut().expect("in flight");
+                        job.statement = Some(statement);
+                        let sent = job.to_worker.take().is_some_and(|tx| tx.send(transport).is_ok());
+                        if !sent {
+                            self.registration = None;
+                        }
+                    }
+                    Err(e) => {
+                        // dropping the job releases the slot
+                        self.registration = None;
+                        rep.messages.push(format!("bond #{bond} {term}: {e}"));
+                    }
+                },
+                WorkerMsg::Proved(r) => {
+                    let job = self.registration.take().expect("in flight");
+                    let statement = job.statement.clone();
+                    let release = self.release_in(window);
+                    let queued = r.and_then(|(proof, suite)| {
+                        let statement = statement.ok_or_else(|| WalletError::Format("registration proven without a witness".into()))?;
+                        let queue = self.votes.as_mut().and_then(|d| d.queue_mut()).ok_or_else(|| WalletError::Format("no registration queue".into()))?;
+                        queue.push_term(bond, term, q, &statement, &proof, suite, window, release)
+                    });
+                    if let Err(e) = queued {
+                        rep.messages.push(format!("bond #{bond} {term}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The registration witness, built now that the worker holds the slot, from the node's
+    /// current attestation context.
+    fn registration_work(&mut self, rpc: &mut dyn NodeRpc, active: &[&HotBond], voters: &[VoterBond], bond: u32, term: KeyTerm, window: (u64, u64)) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), WalletError> {
+        let now = staking_info(rpc)?;
+        if now.height + 1 > window.1 {
+            return Err(WalletError::Format(format!("{term}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
+        }
+        let closed = || WalletError::Format("the attestation window closed while waiting for the prover slot; retried at the next step".into());
+        let ctx = match term {
+            KeyTerm::Period(_) => now.context.ok_or_else(closed)?,
+            KeyTerm::Week(w) => weekly_window(&rpc.call("getfinality", json!({}))?)?.filter(|x| x.week == w).map(|x| x.context).ok_or_else(closed)?,
+        };
+        let (hb, vb) = active.iter().zip(voters).find(|(hb, _)| hb.index == bond).ok_or_else(|| WalletError::Format("the bond is no longer active".into()))?;
+        let (statement, transport) = self.registration_witness(rpc, &ctx, hb, vb, term)?;
+        Ok((statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?, transport))
+    }
+
+    /// Build, reserve and sign the registration of `hb` for `term` in `ctx`.
+    fn registration_witness(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, vb: &VoterBond, term: KeyTerm) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
+        let duty = term.duty_id();
+        let stake_bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+        let secret = StakeSecret::from_backup(Zeroizing::new(stake_bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
+        let (n, seed, public_key) = match term {
+            KeyTerm::Period(q) => (q, self.votes.as_ref().expect("checked").term_seed(vb, term), None),
+            KeyTerm::Week(w) => match self.pairing.as_ref().and_then(|p| p.key(w, hb.index)) {
+                // The voter's key: the claim's serial and blinding come from the bond's secret.
+                Some(pk) => (w, derived32(&[SESSION_DOMAIN, b"voter-registration", stake_bytes.as_slice(), &Sha3_256::digest(&pk), &w.to_be_bytes()]), Some(pk)),
+                None => (w, self.votes.as_ref().expect("checked").term_seed(vb, term), None),
+            },
+        };
+        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed, public_key)))
+    }
+
+    /// Ask the paired voter for the week's public keys of the bonds it has none for yet.
+    fn fetch_voter_keys(&mut self, week: u64, active: &[&HotBond], rep: &mut StepReport) -> Result<(), WalletError> {
+        self.pairing = crate::voter::Pairing::load(&self.wallet_path, &self.key)?;
+        let Some(p) = self.pairing.as_mut() else { return Ok(()) };
+        let voter = p.voter()?;
+        let missing: Vec<(u32, [u8; 32])> = active
+            .iter()
+            .filter(|hb| p.key(week, hb.index).is_none())
+            .map(|hb| {
+                let k: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+                Ok((hb.index, crate::voter::bond_ref(&k, &voter)))
+            })
+            .collect::<Result<_, WalletError>>()?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut changed = false;
+        for chunk in missing.chunks(crate::voter::MAX_BONDS_PER_REQUEST) {
+            let refs: Vec<[u8; 32]> = chunk.iter().map(|(_, r)| *r).collect();
+            let req = p.request(&self.chain, week, &refs)?;
+            match crate::voter::fetch(&p.address, &req.request).and_then(|a| req.open(&self.chain, &voter, &a)) {
+                Ok(keys) => {
+                    for ((index, _), (_, pk)) in chunk.iter().zip(keys) {
+                        p.set_key(week, *index, &pk);
+                    }
+                    changed = true;
+                }
+                Err(e) => {
+                    rep.messages.push(format!("voter at {}: {e}", p.address));
+                    break;
+                }
+            }
+        }
+        if changed {
+            p.prune(week.saturating_sub(1));
+            p.save(&self.wallet_path, &self.key)?;
+        }
+        Ok(())
+    }
+
+    /// Build, reserve, sign and prove the registration of `hb` for `term` (first key period `q`)
+    /// inline, and queue it for release at a random height in `window`.
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        info: &StakingInfo,
+        ctx: &TransportAttestationContext,
+        hb: &HotBond,
+        vb: &VoterBond,
+        (term, q): (KeyTerm, u64),
+        window: (u64, u64),
+        rpc: &mut dyn NodeRpc,
+        cancel: &AtomicBool,
+    ) -> Result<(), WalletError> {
+        let duty = term.duty_id();
+        crate::stake_prover::require_prover(info, self.prover.as_ref())?;
+        let slot = self.take_slot(rpc, ctx)?;
+        if slot.is_held() && block_count(rpc)? + 1 > window.1 {
+            return Err(WalletError::Format(format!("{term}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
+        }
+        let (statement, transport) = self.registration_witness(rpc, ctx, hb, vb, term)?;
+        // the registration's duty is not in the transport: an sa2 prover needs it explicitly
+        let (proof, suite) =
+            crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(&duty), &mut |_| {}, cancel)?;
+        drop(slot);
+        drop(transport);
+        let bytes = statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?;
+        let release = self.release_in(window);
+        let queue = self.votes.as_mut().and_then(|d| d.queue_mut()).ok_or_else(|| WalletError::Format("no registration queue".into()))?;
+        queue.push_term(hb.index, term, q, &bytes, &proof, suite, window, release)
+    }
+
+    /// A release height drawn by the daemon number source, uniform over `window`.
+    fn release_in(&self, window: (u64, u64)) -> u64 {
+        let (lo, hi) = window;
+        let span = hi.saturating_sub(lo);
+        lo + (((self.rand)() * (span + 1) as f64) as u64).min(span)
+    }
+
+    /// Attest `hb` for the next block's epoch if due. Returns whether the log changed.
+    fn attest_bond(&mut self, rpc: &mut dyn NodeRpc, info: &StakingInfo, hb: &HotBond, duty: &[u8; 32], rep: &mut StepReport, cancel: &AtomicBool) -> Result<bool, WalletError> {
+        let epoch = info.epoch;
+        let stake_bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+        let secret = StakeSecret::from_backup(Zeroizing::new(stake_bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
+        let vote_nullifier = secret.vote_nullifier(&self.chain, epoch, duty);
+        let commitment = hex64(&hb.commitment, "bond commitment")?;
+        let key = ReservationKey { chain_id: self.chain, duty_id: *duty, epoch, bond_commitment: commitment };
+
+        // Already on the best chain?
+        let vote = rpc.call("getvote", json!({"vote_nullifier": hex::encode(vote_nullifier)}))?;
+        if !vote.is_null() {
+            // Never reserved in this journal, and past its restore barrier: these keys run on
+            // another computer too.
+            if self.signer.history().reservation(&key).is_none() && self.barrier().is_none_or(|b| epoch > b) && self.elsewhere.get(&hb.index) != Some(&epoch) {
+                self.elsewhere.insert(hb.index, epoch);
+                rep.messages.push(format!("bond #{} epoch {epoch}: {ATTESTED_ELSEWHERE}", hb.index));
+            }
+            if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "included") {
+                self.log.push(AttestEvent {
+                    epoch,
+                    bond: hb.index,
+                    status: "included".into(),
+                    checkpoint: vote.get("checkpoint_id").and_then(Value::as_str).map(|s| s[..32.min(s.len())].to_string()).unwrap_or_default(),
+                    claim_amount: vote.get("claim_amount").and_then(Value::as_u64).unwrap_or(0),
+                    claim_commitment: vote.get("claim_commitment").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    height: vote.get("height").and_then(Value::as_u64).unwrap_or(0),
+                    detail: String::new(),
+                });
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let Some(ctx) = info.context.clone() else { return Ok(false) };
+
+        // The journal already holds a DIFFERENT checkpoint for this epoch: never sign again.
+        if let Some(r) = self.signer.history().reservation(&key) {
+            if r.checkpoint_id() != ctx.checkpoint_id {
+                if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "refused") {
+                    self.event(hb, epoch, "refused", &ctx.checkpoint_id, info.height, "another checkpoint was already signed for this epoch (reorg): signing this one would equivocate and forfeit the bond");
+                    rep.messages.push(format!("bond #{} epoch {epoch}: refused to sign a conflicting checkpoint", hb.index));
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        if self.barrier().is_some_and(|b| epoch <= b) && self.signer.history().reservation(&key).is_none() {
+            if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "barrier") {
+                self.event(hb, epoch, "barrier", &ctx.checkpoint_id, info.height, "epoch at or below the restore barrier: skipped (these keys may have signed it elsewhere)");
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Random target inside the window (drawn once per bond and epoch).
+        let (first, last) = (info.window_first, info.window_last);
+        let span = ((last - first) as f64 * self.cfg.window_fraction.clamp(0.0, 1.0)) as u64;
+        let (low, span) = if self.elsewhere.get(&hb.index).is_some_and(|e| e + ELSEWHERE_EPOCHS >= epoch) { (first + span, last - first - span) } else { (first, span) };
+        let r = self.rand;
+        let target = *self.targets.entry((hb.index, epoch)).or_insert_with(|| low + ((r() * (span + 1) as f64) as u64).min(span));
+        self.targets.retain(|(_, e), _| *e >= epoch);
+        let next = info.height + 1;
+        if next < target {
+            rep.waiting.push((hb.index, target));
+            return Ok(false);
+        }
+        if let Some(e) = self.log.last(hb.index, epoch) {
+            if e.status == "submitted" && e.checkpoint == hex::encode(&ctx.checkpoint_id[..16]) && info.height < e.height + self.cfg.resubmit_after_blocks {
+                return Ok(false);
+            }
+        }
+
+        // Build, reserve (fsync), sign, check, submit.
+        crate::stake_prover::require_prover(info, self.prover.as_ref())?;
+        let slot = self.take_slot(rpc, &ctx)?;
+        let (statement, transport) = self.build(rpc, &ctx, hb, &secret, duty)?;
+        // OpenVM node: prove the stake guest over the transport (minutes); dev-native: the transport.
+        let (proof, suite) =
+            crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(duty), &mut |_| {}, cancel)?;
+        drop(slot);
+        drop(transport);
+        let request = json!({"statement_hex": hex::encode(statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?), "proof_hex": hex::encode(&proof)});
+        let r = rpc.call("submitattestation", crate::stake::with_suite(request, suite));
+        let claim = statement.claim.amount.atomic();
+        let claim_commitment = hex::encode(statement.claim_commitment().map_err(|e| WalletError::Format(format!("{e}")))?);
+        match r {
+            Ok(_) => {}
+            // Already pooled (our own earlier submission) or mined meanwhile: fine.
+            Err(WalletError::Node(m)) if m.contains("already pending") || m.contains("conflicts") || m.contains("VoteNullifierUsed") => {}
+            Err(e) => return Err(e),
+        }
+        self.log.push(AttestEvent {
+            epoch,
+            bond: hb.index,
+            status: "submitted".into(),
+            checkpoint: hex::encode(&ctx.checkpoint_id[..16]),
+            claim_amount: claim,
+            claim_commitment,
+            height: info.height,
+            detail: String::new(),
+        });
+        rep.submitted.push((hb.index, epoch, claim));
+        Ok(true)
+    }
+
+    /// The attestation statement and its signed transport for `hb` in `ctx`.
+    fn build(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, secret: &StakeSecret, duty: &[u8; 32]) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
+        self.build_for(rpc, ctx, hb, secret, duty, None)
+    }
+
+    /// As `build`; with `registration = (q, seed, public key)` a session-key registration: the
+    /// seed's session key (or the given public key) and a throwaway claim (capability, serial,
+    /// blinding derived from the seed per period).
+    fn build_for(
+        &mut self,
+        rpc: &mut dyn NodeRpc,
+        ctx: &TransportAttestationContext,
+        hb: &HotBond,
+        secret: &StakeSecret,
+        duty: &[u8; 32],
+        registration: Option<(u64, Zeroizing<[u8; 32]>, Option<Vec<u8>>)>,
+    ) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
+        let chain = self.chain;
+        let epoch = ctx.epoch;
+        let bad = |m: &str| WalletError::Format(m.to_string());
+        // A registration that names its bond: checkpoint id = the end tag, ended root pinned to it.
+        let named = registration.is_some() && self.bond_forfeit;
+        let mut ctx = ctx.clone();
+        if named {
+            ctx.checkpoint_id = hot_end_tag(hb, &chain)?;
+        }
+        let ctx = &ctx;
+        let opening = Zeroizing::new(hex::decode(&hb.opening).map_err(|_| bad("keystore bond opening"))?);
+        let commitment = hex64(&hb.commitment, "bond commitment")?;
+        let seed_bytes: [u8; 32] = hex::decode(&hb.voting_seed).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| bad("keystore voting seed"))?;
+        let voting_seed = Zeroizing::new(seed_bytes);
+        let voting = AuthorizationKey::from_backup_seed(voting_seed.clone()).map_err(|e| WalletError::Keys(format!("{e:?}")))?;
+        let claim_capability = match &registration {
+            None => hex::decode(hb.claim_capabilities.get(usize::try_from(epoch - hb.activation_epoch).unwrap_or(usize::MAX)).ok_or_else(|| {
+                bad("keystore: no claim key for this epoch (an open-ended bond's claim keys run ahead a fixed number of epochs: unlock the wallet to extend them)")
+            })?)
+            .map_err(|_| bad("keystore claim capability"))?,
+            Some((q, seed, _)) => throwaway_capability(&chain, seed, *q)?,
+        };
+        // Stake statement v3: the bond's end tag is not in the epoch's ended set.
+        let ended = match self.ended_for(rpc, epoch)? {
+            None => None,
+            Some((root, set)) => {
+                let tag = hot_end_tag(hb, &chain)?;
+                let witness = set.witness(&chain, &tag).ok_or_else(|| bad("the bond was unstaked (its end tag is in the ended set): it no longer attests"))?;
+                if named {
+                    let pinned = z0_stake::pinned_ended_root(&chain, &tag).zip(z0_stake::pinned_ended_witness(&chain, &tag));
+                    Some(pinned.ok_or_else(|| bad("the bond's end tag cannot be pinned"))?)
+                } else {
+                    Some((root, witness))
+                }
+            }
+        };
+        if named && ended.is_none() {
+            return Err(bad("registrations that name their bond need open-ended bonds"));
+        }
+
+        // Membership under the epoch's snapshot anchor (the note root after block E*L).
+        let np = rpc.call("getnotepath", json!({"commitment": hb.commitment, "anchor_height": snapshot_height(epoch, self.epoch_blocks)}))?;
+        let leaf = np.get("leaf_index").and_then(Value::as_u64).ok_or_else(|| bad("note path"))?;
+        let siblings = rsiblings(&np)?;
+        let _ = rfield(&np, "siblings")?;
+        let path = MerklePath::new(leaf, siblings.clone()).map_err(|e| WalletError::Format(format!("note path: {e:?}")))?;
+        if path.root(&chain, &commitment) != ctx.snapshot_anchor {
+            return Err(bad("the bond's path does not lead to the epoch's snapshot anchor"));
+        }
+
+        // Deterministic per (bond secrets, epoch, checkpoint): one message per checkpoint.
+        let k = secret.export_backup();
+        let e = epoch.to_be_bytes();
+        let (session_seed, serial, blinding) = match &registration {
+            None => (
+                derived32(&[SESSION_DOMAIN, b"session", k.as_slice(), voting_seed.as_slice(), &e, &ctx.checkpoint_id]),
+                *derived32(&[SESSION_DOMAIN, b"claim-serial", k.as_slice(), voting_seed.as_slice(), &e, &ctx.checkpoint_id]),
+                *derived32(&[SESSION_DOMAIN, b"claim-blinding", k.as_slice(), voting_seed.as_slice(), &e, &ctx.checkpoint_id]),
+            ),
+            Some((q, seed, _)) => {
+                let qb = q.to_be_bytes();
+                (
+                    seed.clone(),
+                    *derived32(&[SESSION_DOMAIN, b"registration-serial", seed.as_slice(), &qb, &ctx.checkpoint_id]),
+                    *derived32(&[SESSION_DOMAIN, b"registration-blinding", seed.as_slice(), &qb, &ctx.checkpoint_id]),
+                )
+            }
+        };
+        let session_public_key = match registration.as_ref().and_then(|r| r.2.clone()) {
+            Some(pk) => pk,
+            None => AuthorizationKey::from_backup_seed(session_seed).map_err(|e| WalletError::Keys(format!("{e:?}")))?.public_key(),
+        };
+        let amount = claim_amount(Amount::from_atomic(hb.denomination), ctx.reward_budget, ctx.eligible_weight).map_err(|e| WalletError::Format(format!("claim: {e}")))?;
+        let statement = AttestationStatement {
+            ended_root: ended.as_ref().map(|(root, _)| *root),
+            chain_id: chain,
+            protocol_version: ctx.protocol_version,
+            validation_tag: ctx.validation_tag,
+            snapshot_anchor: ctx.snapshot_anchor,
+            epoch,
+            duty_id: *duty,
+            checkpoint_id: ctx.checkpoint_id,
+            denomination: Amount::from_atomic(hb.denomination),
+            reward_budget: ctx.reward_budget,
+            eligible_weight: ctx.eligible_weight,
+            vote_nullifier: secret.vote_nullifier(&chain, epoch, duty),
+            equivocation_tag: secret.equivocation_tag(&chain, epoch, duty, &ctx.checkpoint_id),
+            session_public_key,
+            claim: ClaimOpening { capability: claim_capability, amount, serial, blinding },
+        };
+        let note = || BondNote::from_private_bytes(&opening).map_err(|e| WalletError::Format(format!("keystore bond opening: {e}")));
+        let bond = note()?;
+        if bond.commitment() != commitment {
+            return Err(bad("keystore bond opening does not match its commitment"));
+        }
+        let witness = AttestationWitness {
+            ended: ended.as_ref().map(|(_, w)| w.duplicate()),
+            bond,
+            stake_secret: StakeSecret::from_backup(secret.export_backup()).map_err(|e| WalletError::Format(format!("{e}")))?,
+            membership: path,
+            voting_public_key: voting.public_key(),
+            authorization: Vec::new(),
+        };
+        let used = std::collections::BTreeSet::new();
+        let context = AttestationContext {
+            chain_id: ctx.chain_id,
+            protocol_version: ctx.protocol_version,
+            validation_tag: ctx.validation_tag,
+            snapshot_anchor: ctx.snapshot_anchor,
+            epoch,
+            checkpoint_id: ctx.checkpoint_id,
+            reward_budget: ctx.reward_budget,
+            eligible_weight: ctx.eligible_weight,
+            duty_id: *duty,
+            used_vote_nullifiers: &used,
+        };
+        // Reserve (fsynced) -> sign -> full native check, all inside the coordinator.
+        let authorized = self
+            .signer
+            .reserve_with_key(&voting, statement, witness, &context)
+            .and_then(|r| r.persist_anchor())
+            .and_then(|p| p.sign())
+            .map_err(signing_err)?;
+        let witness = AttestationWitness {
+            ended: ended.map(|(_, w)| w),
+            bond: note()?,
+            stake_secret: StakeSecret::from_backup(secret.export_backup()).map_err(|e| WalletError::Format(format!("{e}")))?,
+            membership: MerklePath::new(leaf, siblings).map_err(|e| WalletError::Format(format!("note path: {e:?}")))?,
+            voting_public_key: voting.public_key(),
+            authorization: authorized.authorization,
+        };
+        let transport = encode_private_transport_attestation(&authorized.statement, ctx, &witness).map_err(|e| WalletError::Format(format!("attestation transport: {e:?}")))?;
+        let input = decode_transport_attestation_input(&transport).map_err(|e| WalletError::Format(format!("{e:?}")))?;
+        check_transport_attestation_for_duty(&input, ctx, duty).map_err(|e| WalletError::Format(format!("the attestation does not pass the relation locally: {e:?}")))?;
+        Ok((authorized.statement, transport))
+    }
+
+    /// Step until `stop` is set, calling `on_step` after each step (errors included).
+    pub fn run(&mut self, rpc: &mut dyn NodeRpc, stop: &AtomicBool, mut on_step: impl FnMut(&Result<StepReport, WalletError>)) {
+        while !stop.load(Ordering::Relaxed) {
+            let r = self.step_until(rpc, stop);
+            on_step(&r);
+            let mut slept = Duration::ZERO;
+            while slept < self.cfg.poll && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                slept += Duration::from_millis(200);
+            }
+        }
+    }
+}
+
+/// The voting duty's view of a keystore bond (voting seed and stake secret only).
+/// A node whose tip is younger than this many blocks counts as synced: its epoch is the restore
+/// barrier.
+pub const SYNCED_TIP_AGE_BLOCKS: u64 = 30;
+
+/// Restore barrier from the node's view: `node_epoch` (the next block's), raised by one when a
+/// tip `tip_age_blocks` old suggests the network is already in a later epoch (never more: the
+/// node may be on a slow chain, and a too-high barrier only costs this daemon epochs).
+pub fn barrier_from_tip(node_epoch: u64, height: u64, tip_age_blocks: u64, epoch_blocks: u64) -> u64 {
+    let behind = if tip_age_blocks < SYNCED_TIP_AGE_BLOCKS { 0 } else { tip_age_blocks };
+    let estimated = (height + 1 + behind) / epoch_blocks.max(1);
+    node_epoch.max(estimated.min(node_epoch + 1))
+}
+
+/// The barrier of the FIRST journal of an installation: `barrier`, lowered to just below the
+/// earliest activation when every bond of the keystore was created by `stake` here (fresh keys:
+/// nothing else can have signed with them). A keystore with any recovered or rebuilt bond keeps
+/// `barrier` (the restore rule).
+pub fn first_journal_barrier(ks: &crate::stake::Keystore, barrier: u64) -> u64 {
+    if ks.bonds.is_empty() || !ks.bonds.iter().all(|b| b.created_here) {
+        return barrier;
+    }
+    let first = ks.bonds.iter().map(|b| b.activation_epoch).min().unwrap_or(0);
+    barrier.min(first.saturating_sub(1))
+}
+
+/// The next week's weekly key registration (`getfinality.weekly.registration`).
+struct WeeklyWindow {
+    week: u64,
+    first_period: u64,
+    first: u64,
+    last: u64,
+    context: TransportAttestationContext,
+}
+
+fn weekly_window(fin: &Value) -> Result<Option<WeeklyWindow>, WalletError> {
+    let Some(r) = fin.get("weekly").and_then(|w| w.get("registration")).filter(|r| r.is_object()) else { return Ok(None) };
+    let Some(c) = r.get("context").filter(|c| c.is_object()) else { return Ok(None) };
+    let num = |k: &str| r.get(k).and_then(Value::as_u64).ok_or_else(|| WalletError::Format(format!("node response: weekly {k}")));
+    Ok(Some(WeeklyWindow {
+        week: num("week")?,
+        first_period: num("first_period")?,
+        first: num("first_height")?,
+        last: num("last_height")?,
+        context: crate::stake::attestation_context(c)?,
+    }))
+}
+
+/// Whether `public_key` is among the keys of a `getvotekeys` answer.
+fn has_key(keys: &Value, public_key: &[u8]) -> bool {
+    let kid = hex::encode(z0_ledger::finality::key_id(public_key));
+    keys.get("keys").and_then(Value::as_array).is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str())))
+}
+
+/// Whether `public_key` is among the keys of a `getvotekeys` answer and was ejected.
+fn key_ejected(keys: &Value, public_key: &[u8]) -> bool {
+    let kid = hex::encode(z0_ledger::finality::key_id(public_key));
+    keys.get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str()) && k.get("ejected").and_then(Value::as_bool) == Some(true)))
+}
+
+/// Whether the weekly keys of a `getvotekeys` answer, not ejected, and `queued` more weight
+/// reach the quorum of the `getfinality` parameters against their week's denominator. A node
+/// that does not say counts as a quorum, as before.
+fn weekly_quorum(fin: &Value, keys: &Value, queued: u64) -> bool {
+    let param = |k: &str| fin.get("params").and_then(|p| p.get(k)).and_then(Value::as_u64);
+    let (Some(num), Some(den), Some(total)) = (param("quorum_numerator"), param("quorum_denominator"), keys.get("weekly_denominator").and_then(Value::as_u64)) else {
+        return true;
+    };
+    let weight: u64 = keys
+        .get("keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|k| k.get("weekly").and_then(Value::as_bool) == Some(true) && k.get("ejected").and_then(Value::as_bool) != Some(true))
+        .filter_map(|k| k.get("denomination").and_then(Value::as_u64))
+        .fold(queued, u64::saturating_add);
+    total > 0 && u128::from(den) * u128::from(weight) >= u128::from(num) * u128::from(total)
+}
+
+/// Whether `getfinality` says registrations name their bond.
+fn names_bond(fin: &Value) -> bool {
+    fin.get("params").and_then(|p| p.get("bond_forfeit")).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The end tag (exit tag) of a keystore bond.
+fn hot_end_tag(hb: &HotBond, chain: &ChainId) -> Result<Digest64, WalletError> {
+    let bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+    let secret = StakeSecret::from_backup(Zeroizing::new(bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
+    Ok(secret.exit_tag(chain))
+}
+
+/// The height of epoch `epoch`'s snapshot anchor (the note root after block `epoch * L`).
+pub fn snapshot_height(epoch: u64, epoch_blocks: u64) -> u64 {
+    epoch * if epoch_blocks == 0 { EPOCH_BLOCKS } else { epoch_blocks }
+}
+
+fn block_count(rpc: &mut dyn NodeRpc) -> Result<u64, WalletError> {
+    rpc.call("getblockcount", json!({}))?.as_u64().ok_or_else(|| WalletError::Format("node response: getblockcount".into()))
+}
+
+fn voter_bond(hb: &HotBond) -> Result<VoterBond, WalletError> {
+    let k: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+    let v: [u8; 32] = hex::decode(&hb.voting_seed).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore voting seed".into()))?;
+    Ok(VoterBond { label: hb.index, voting_seed: Zeroizing::new(v), stake_secret: Zeroizing::new(k) })
+}
+
+/// A claim capability nobody can spend from and nobody can link: keys derived from the
+/// registration's session seed and period (a registration's claim is never paid).
+fn throwaway_capability(chain: &ChainId, seed: &Zeroizing<[u8; 32]>, q: u64) -> Result<Vec<u8>, WalletError> {
+    let qb = q.to_be_bytes();
+    let owner = AuthorizationKey::from_backup_seed(derived32(&[SESSION_DOMAIN, b"throwaway-owner", seed.as_slice(), &qb])).map_err(|e| WalletError::Keys(format!("{e:?}")))?;
+    let a = derived32(&[SESSION_DOMAIN, b"throwaway-kem-a", seed.as_slice(), &qb]);
+    let b = derived32(&[SESSION_DOMAIN, b"throwaway-kem-b", seed.as_slice(), &qb]);
+    let mut kem_seed = Zeroizing::new([0u8; 64]);
+    kem_seed[..32].copy_from_slice(a.as_slice());
+    kem_seed[32..].copy_from_slice(b.as_slice());
+    let kem = z0_crypto::RecipientKey::from_backup_seed(kem_seed).map_err(|e| WalletError::Keys(format!("{e:?}")))?;
+    let nf = z0_relation::NullifierSecret::from_bytes(*derived32(&[SESSION_DOMAIN, b"throwaway-nf", seed.as_slice(), &qb]));
+    let cap = z0_relation::RecipientCapability::new(*chain, &owner.public_key(), &kem.public_key(), &nf).map_err(|e| WalletError::Keys(format!("{e:?}")))?;
+    Ok(cap.to_bytes())
+}
+
+fn signing_err(e: SigningError) -> WalletError {
+    match e {
+        SigningError::History(HistoryError::Conflict) => {
+            WalletError::Format("refused: the anti-double-sign journal holds a different checkpoint or message for this bond and epoch".into())
+        }
+        SigningError::History(HistoryError::BelowBarrier) => WalletError::Format("refused: epoch at or below the restore barrier".into()),
+        other => WalletError::Format(format!("signing: {other}")),
+    }
+}

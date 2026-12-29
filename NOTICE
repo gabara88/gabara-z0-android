@@ -1,0 +1,64 @@
+Gabara Z0 Node
+Copyright (c) 2026 Gabara Z0 Node contributors
+Licensed under the MIT License (see LICENSE).
+
+This project packages, patches and builds third-party open-source software. The original
+copyright notices and license texts of that software are kept in its source directories under
+native/, app/libs/ and apply to the corresponding files and binaries:
+
+  z0 (node, voter, wallet, wallet-rpc, provers — bundled in the APK)   native/z0/
+      MIT License — Copyright (c) 2026 th0rigin
+      See native/z0/LICENSE. Third-party components bundled inside the z0 source tree are
+      listed in native/z0/THIRD_PARTY_NOTICES.md with their own licenses.
+      Bundled binaries: z0d (patched with patches/android-prune-punch.patch), z0-voter (with
+      patches/android-lock-fallbacks.patch), z0-wallet, z0-wallet-rpc, pa2-prover, sa2-prover.
+
+  z0-Wallet reference clone                  native/z0-Wallet/
+      MIT License — Copyright (c) 2026 th0rigin (see native/z0-Wallet/LICENSE)
+
+  z0-Voter reference clone                   native/z0-Voter/
+      MIT License — Copyright (c) 2026 th0rigin (see native/z0-Voter/LICENSE)
+
+  z0-Miner (CPU miner, bundled as an OPTIONAL binary, disabled by default)   native/z0-Miner/
+      Apache License, Version 2.0 (see native/z0-Miner/LICENSE and native/z0-Miner/NOTICE).
+      The binary in the APK (assets/bin/z0-miner) is built unmodified from this source tree;
+      its Apache-2.0 NOTICE is preserved at native/z0-Miner/NOTICE and applies to it.
+
+  ZXing core 3.5.3 (optional QR-code scanning, dexed into the APK)   app/libs/
+      Apache License, Version 2.0 — Copyright (c) 2007 ZXing authors
+      Unmodified jar from Maven Central (com.google.zxing:core:3.5.3), checksums in
+      app/libs/SHA256SUMS, license text app/libs/zxing-core-3.5.3.LICENSE.txt, notice
+      app/libs/ZXING-NOTICE.txt.
+
+  QR Code generator library (qrcodegen crate 1.8.0, dashboard QR SVG)   dashboard/Cargo.toml
+      MIT License — Copyright (c) Project Nayuki (https://www.nayuki.io/page/qr-code-generator-library)
+      Fetched by Cargo from crates.io; the crate's license travels with the crate.
+
+  Android app runtime                        app/
+      Uses the Android framework (android.jar) and ZXing core (above). No other third-party
+      Java libraries.
+
+  Official Z0 mainnet network bundle         app/assets/network/
+      genesis.json, payment-suites/, stake-suites/, epoch-roots/ — public network
+      configuration/verifier-key data taken unmodified from the official Z0 One release
+      (bin/network/) and shipped so that a fresh install can start a mainnet node. Not our
+      original work; it is the network's canonical public bootstrap data.
+
+  Dashboard, updater, punchtest              dashboard/, tests/punchtest/
+      Pure Rust; the dashboard depends only on qrcodegen (MIT) and the Rust standard library.
+      punchtest links the system C library (libc crate, MIT OR Apache-2.0).
+
+Dependency notices for Rust crates fetched by Cargo are available with each crate and in the
+upstream repositories named above. Upstream project pages:
+
+  https://github.com/z0-Network/z0
+  https://github.com/z0-Network/z0-Wallet
+  https://github.com/z0-Network/z0-Voter
+  https://github.com/z0-Network/z0-Miner
+
+The MIT-licensed parts are compatible with this project's MIT license. The Apache-2.0 licensed
+components (z0-Miner binary, ZXing core) are distributed under their own licenses and their
+license/notice texts are preserved in the repository as described above.
+
+"Z0" and the names of the upstream projects belong to their respective authors. This project
+is an independent community packaging effort and is not an official Z0 release.

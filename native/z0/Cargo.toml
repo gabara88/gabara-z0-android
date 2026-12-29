@@ -1,0 +1,83 @@
+[workspace]
+members = [
+    "crates/z0-core",
+    "crates/z0-crypto",
+    "crates/z0-relation",
+    "crates/z0-stake",
+    "crates/z0-ledger",
+    "crates/z0-mining",
+    "crates/z0-qpow",
+    "crates/z0-node",
+    "crates/z0-address",
+    "crates/z0-wallet",
+    "crates/z0-wallet-gui",
+    "crates/z0-explorer",
+]
+exclude = ["circuits", "stark-backend"]
+resolver = "2"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(z0_root_pair_tests)'] }
+
+# Style lints the code does not follow; consensus loops stay as written.
+[workspace.lints.clippy]
+assertions_on_constants = "allow"
+clone_on_copy = "allow"
+cloned_ref_to_slice_refs = "allow"
+duplicated_attributes = "allow"
+err_expect = "allow"
+explicit_counter_loop = "allow"
+field_reassign_with_default = "allow"
+int_plus_one = "allow"
+items_after_test_module = "allow"
+large_enum_variant = "allow"
+len_zero = "allow"
+manual_contains = "allow"
+manual_div_ceil = "allow"
+manual_is_multiple_of = "allow"
+manual_map = "allow"
+manual_range_contains = "allow"
+manual_saturating_arithmetic = "allow"
+match_like_matches_macro = "allow"
+match_ref_pats = "allow"
+needless_borrow = "allow"
+needless_range_loop = "allow"
+nonminimal_bool = "allow"
+precedence = "allow"
+ptr_arg = "allow"
+redundant_closure_call = "allow"
+single_element_loop = "allow"
+single_match = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+unnecessary_map_or = "allow"
+unnecessary_sort_by = "allow"
+unnecessary_to_owned = "allow"
+useless_conversion = "allow"
+wrong_self_convention = "allow"
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.94.1"
+publish = false
+license = "MIT"
+repository = "https://github.com/z0-Network/z0"
+
+# The z0 fork's vendored Plonky3 field crates: upstream p3-baby-bear / p3-monty-31 0.4.3 plus the
+# BabyBear^6 / BabyBear^10 extensions behind their `z0-pq-ext` feature (off for every upstream
+# user, so the upstream payment-air / stake-air builds are unchanged). Needed by z0-node's `pqzk`
+# feature (the zero-knowledge suites); cargo resolves patches for every build, so the fork
+# copy in stark-backend/vendor must be present.
+[patch.crates-io]
+p3-baby-bear = { path = "stark-backend/vendor/p3-baby-bear" }
+p3-monty-31 = { path = "stark-backend/vendor/p3-monty-31" }
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

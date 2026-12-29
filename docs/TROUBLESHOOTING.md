@@ -1,0 +1,92 @@
+# Troubleshooting
+
+First stop: read `files/z0/logs/service.log` (the app watchdog's decisions) and
+`files/z0/logs/z0d.log` (node and voter output).
+
+```bash
+adb shell run-as com.gabara.z0node tail -n 60 files/z0/logs/service.log
+adb shell run-as com.gabara.z0node tail -n 60 files/z0/logs/z0d.log
+adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
+```
+
+## The app / service
+
+| Symptom | Cause / fix |
+|---|---|
+| Service stops after a while, notification gone, node down | Battery optimisation killed the background service. Tap **Allow running in background** or `adb shell cmd deviceidle whitelist +com.gabara.z0node`. Check One UI *Sleeping apps* does not list Gabara Z0 Node. |
+| App says `service state not written yet` | The service has not finished its first tick; wait a few seconds or tap **Start node service**. |
+| `LOW STORAGE < 5 GB` in the notification / node stays down | Storage guard tripped: `run/low_storage.flag` exists and free space < 8 GB. Free space (e.g. remove old logs/backups or a stale microSD data dir) — the node restarts automatically above 8 GB. See [PRUNING.md](PRUNING.md) for the long-term fix. |
+| Node stopped and will not start | `run/stopped` exists because the node was stopped on purpose (dashboard *Stop node* or `run/ctl stop`). Dashboard **Start node** or `adb shell run-as com.gabara.z0node rm -f files/z0/run/stopped`. Also check `data` directory exists (missing data dir guard: `data dir missing … waiting for the volume`). |
+| `z0d restart rate limit reached — waiting` | `z0d` is dying repeatedly (limit 5 restarts / 10 min). The line before in `service.log` tells why (`start z0d failed: …` = binary cannot run, e.g. wrong/partial install; store error in `z0d.log`). |
+| `STALL: height N unchanged for 15 min -> restarting z0d` | Height frozen while the network is up; the watchdog restarts `z0d`. If repeated, check peers and connectivity. |
+| `RPC unreachable for 3 min -> restarting z0d` | `z0d` hung; watchdog restarts it. |
+
+## Dashboard
+
+| Symptom | Cause / fix |
+|---|---|
+| Browser shows login page again / `/api/status` 401 | Token rotated, session expired (idle 12 h / absolute 24 h, or logged out), or cookie cleared. Enter the token from the app screen (`run/dashboard-token`). |
+| Login is slow after several wrong tokens | Login throttle: each wrong token costs 350 ms, and after 8 failures in 10 minutes each attempt waits 1.5 s. Wait and retry with the right token. |
+| Any action returns 403 `csrf` / "Session check" | The page is stale (dashboard restarted → new CSRF token). Reload the page. Local scripts calling the API must send the `X-Z0-CSRF` token from `<meta name="csrf">` and a loopback Origin. |
+| Action asks to re-enter the passphrase ("Confirm it's you") | Fresh authentication (120 s) is required for transfers, stake/unstake/withdraw, claims, backup, phrase/view-key export, pairing changes and starting the staking daemon. Enter the passphrase (or use device lock). |
+| `connection lost` in the dashboard | `z0-dashboard` restarted (watchdog brings it back in ~2 s); the page reconnects on the next tick. |
+| From the PC `http://127.0.0.1:18080/` does not open | Recreate the forward: `adb forward tcp:18080 tcp:8080` and keep the tablet connected. |
+| Card shows `—` for Load average / IP | On Android 16 the app sandbox cannot read `/proc/loadavg` or run `ip`; this is expected. CPU %, battery, thermal and RAM are filled from the app's own telemetry. In dashboard v7 such metrics are labelled "Not available on this Android device". |
+| Growth shows `— (warming up)` or an odd number right after a restart | The growth rate is measured over up to 6 h of samples (seeded from `soak.jsonl` when available). It settles after a few samples; the app's `manager.state` forecast uses 10-minute samples. |
+| Charts say "Collecting data" | Normal after the first start of v2.2.0-rc1: `/api/history` is seeded from `soak.jsonl` and then grows one sample per minute (`logs/history.jsonl`). Hashrate samples exist only while the miner runs; some metrics (network interruptions, restarts) only get a data point when they occur. |
+| Log viewer shows "no matching lines" | Clear the search text or set level to "All"; the viewer reads only the last 1.5 MB of the selected whitelisted log. |
+
+## Wallet, staking, miner and QR scanner (v2.1.0-rc1)
+
+| Symptom | Cause / fix |
+|---|---|
+| Wallet tab says "voting-only mode" and has no unlock/create controls | The default mode. Switch in **Settings → Wallet mode** (full local wallet or external). Nothing is created until you do. |
+| `z0-wallet-rpc exited (exit status: 1): … wrong passphrase` | Wrong wallet passphrase (or the wallet file was altered). Try again; the phrase is not recoverable from the app — use the recovery phrase or backup (§RECOVERY.md 5a). |
+| `wallet is locked` after some idle time | Idle auto-lock fired (default 15 min; Settings → Automatic wallet lock, 0 = never). Unlock again. |
+| `z0-wallet-rpc did not start listening within 25 s` | Another process holds port 9940 or the binary failed early — see `logs/wallet-rpc.log`. Restarting the dashboard stops orphaned wallet processes. |
+| `payment prover NOT available` / `transfers disabled: no prover configured` | `pa2-prover`/`sa2-prover` or the `data/payment-suites` / `data/stake-suites` keys are missing, or the node does not offer a PA2 suite (e.g. a dev node). On mainnet the network bundle is extracted from the APK; check `files/z0/bin/pa2-prover` and `files/z0/data/payment-suites/`. |
+| Unlock with device lock is missing | It appears after a successful passphrase unlock offers "Remember passphrase" (in-app panel only) and the device has a screen lock (PIN/pattern/password/biometric). Check Settings → Device lock & saved passphrase. |
+| "Could not start the camera: …" / Scan QR does nothing | CAMERA permission denied or no camera available. Grant it in Android Settings → Apps → Gabara Z0 Node → Permissions, or type/paste the address. Scanning a long address QR needs a close, sharp, steady view. |
+| `miner paused: …` in `service.log` | A guard paused the miner (thermal status ≥ 3, battery ≥ limit, or not charging with charging-only on). Normal safety behaviour; the miner resumes when the condition clears. |
+| Miner does not start | `run/miner.json` needs a reward address (Mining tab → Save config), `z0-miner` must exist in `bin/`, guards must allow it, and restarts are rate-limited (5 / 10 min). Solo mining is not supported on Android. |
+| Staking daemon stops when the wallet locks (v2.1.0-rc1) | By design in v2.1.0-rc1: attestations need the stake key, the daemon ran only while the wallet was unlocked and auto-lock was suspended. In **v2.2.0-rc1** the daemon uses restricted signing: after start the spending session locks itself (`staking_locked:true`) while the daemon attests; auto-lock applies (spending only); Stop daemon / full Lock / mode change / service stop stop it. |
+| Wallet shows "Staking active · spending locked" | Expected in v2.2.0-rc1 while the staking daemon runs: the daemon holds only K_s and `z0-wallet-rpc` is stopped. Unlock again to spend; stop the daemon for a full lock. |
+| `starting automatic attestations needs explicit consent (consent:true): …` | The API call lacked `consent:true`. Use the consent dialog in Staking & Voting → Start automatic attestations (and complete the fresh-auth prompt). |
+| `height NNNNN: bond #0 week 3: node: note is not in the tree at that anchor height (created later)` repeated in `wallet-daemon.log` | Expected for a bond created after the week-3 weekly-key snapshot: the official `z0-wallet staking-daemon` tries to register the week-3 weekly voting key, whose registration context is anchored at epoch 14 (first period height 40,380) — earlier than bond #0's stake note (epoch 15) — so the node correctly answers that the note did not exist yet at that anchor. Per-epoch attestations and rewards are unaffected; the bond is eligible at the next weekly window (week 4 opens at block 60,540). The daemon repeats the line each poll; nothing to fix. |
+| `staking daemon did not become ready within 75 s (see the daemon log)` or `staking daemon exited (…)` | The official daemon did not reach its ready markers (`journal opened` / `new anti-double-sign journal` / `restore barrier`) in time or exited. The message includes the log tail; see `logs/wallet-daemon.log` in System → Diagnostics. Usual causes: wrong passphrase, another process using the wallet file, or a stale journal lock. |
+| Voter pairing fails | Check the voter endpoint is loopback (`127.0.0.1:39771`) and `z0-voter` is running; the journal lock refuses a second voter. See `logs/z0d.log` / the job error. |
+| `get_reward_account` shows `supported: false` | The local node does not support the reward-account RPC (seen on the dev node). Claiming is unavailable there; on mainnet check the job error. |
+
+## Node and chain
+
+| Symptom | Cause / fix |
+|---|---|
+| Height stays behind the tip, peers 0 | Wi-Fi down or no internet: `service.log` shows `network lost`/`available`. Check the Wi-Fi network; the node reconnects by itself when the network returns (no restart needed). |
+| `peer … is full; trying the peers it named` in `z0d.log` | Normal peer discovery chatter when many peers are full. |
+| `z0d: voter stopped (signal: 9 …)` then a pause | `z0-voter` was killed or crashed; `z0d` re-spawns it after 2 s (ran ≥ 60 s) or 30 s. The journal lock owner changes to the new pid. |
+| Voter not running although `z0d` is up | Wait a few seconds after a `z0d` start — `z0d` spawns the voter after the node is ready; on a slow store open this can take 10–20 s. Check `z0d.log` for `voter in …` and `z0-voter` errors. |
+| `vote journal: locked: another voting duty uses this journal` | A second voter was started on the same directory. Only one is allowed; the watchdog also kills duplicates. |
+| `z0d: proof pruning skipped: hole punching releases no space on this file system` | Expected on filesystems without hole punching (e.g. exFAT/FAT). The node does not rewrite records there. See [PRUNING.md](PRUNING.md). |
+| `z0d: dropped the proofs of N stored blocks but the file system released no space` | Punching was refused at runtime (unexpected on F2FS/ext4). Records are now digest-form; space was not freed. Check `df` and the filesystem. |
+| Store errors (`corrupt`, `bad data`, `panic`) in `z0d.log` | Stop restarting loops first; follow [RECOVERY.md](RECOVERY.md). Keep `blocks.z0` and `blocks.z0.prune` for diagnosis. |
+
+## Updates
+
+| Symptom | Cause / fix |
+|---|---|
+| `Signature verification failed` / `INSTALL_FAILED_UPDATE_INCOMPATIBLE` on install | The APK is signed with a different key than the installed app. Use the same keystore, or back up data and uninstall first (this deletes app data — see [RECOVERY.md](RECOVERY.md)). |
+| `update_android.sh --deploy` returns 3 | Candidate was installed, failed the health checks, and the previous APK was restored automatically (`ROLLBACK OK` in the output, entry in `dist/apk/update-history.log`). The tablet runs the old version again. |
+| Returns 4 | Rollback itself failed — the node did not come up after reinstalling the backup. Inspect `service.log`/`z0d.log`; the APK backup is in `dist/apk/backups/`, install it with `adb install -r -d`. |
+| Returns 2 | `pm install` rejected the APK; the old version is still installed and running. |
+| `GRACEFUL STOP FAILED` | `z0d`/`z0-voter` did not exit within 120 s of `run/ctl stop`; nothing was installed. Check for a stuck node and retry. |
+
+## Logs and diagnostics to collect
+
+```bash
+adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
+adb shell run-as com.gabara.z0node tail -n 200 files/z0/logs/service.log
+adb shell run-as com.gabara.z0node tail -n 200 files/z0/logs/z0d.log
+adb shell run-as com.gabara.z0node tail -n 10 files/z0/logs/soak.jsonl
+```
+
+Redact tokens (dashboard token, RPC token, pairing code) before sharing logs publicly.

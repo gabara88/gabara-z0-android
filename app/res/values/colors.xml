@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Gabara launcher icon palette: black background, turquoise circular accent, white G. -->
+    <color name="ic_launcher_background">#000000</color>
+    <color name="brand_turquoise">#46EBD5</color>
+    <color name="brand_white">#FFFFFF</color>
+</resources>

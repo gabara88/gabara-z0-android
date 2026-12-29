@@ -1,0 +1,10 @@
+# Optional file: files/z0/run/voter.addr (app-private run directory on the tablet).
+# One line, host:port, no scheme, no spaces.
+#
+# Default (file absent): 127.0.0.1:39771 — z0-voter answers on loopback only and nothing of the
+# node except the P2P port (9931) listens on the Wi-Fi interface.
+#
+# To pair a wallet with the voter over your LAN (only if you really need that), set the
+# tablet's LAN address here; z0-voter then listens on 0.0.0.0:39771:
+#   203.0.113.50:39771   (documentation range placeholder — use the tablet's real LAN address)
+127.0.0.1:39771

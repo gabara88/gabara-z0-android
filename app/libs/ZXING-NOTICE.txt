@@ -1,0 +1,10 @@
+ZXing ("Zebra Crossing") core 3.5.3 — https://github.com/zxing/zxing
+Copyright (c) 2007 ZXing authors
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+in compliance with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+The full license text is in zxing-core-3.5.3.LICENSE.txt next to this file.
+Used unmodified from Maven Central (com.google.zxing:core:3.5.3) for optional QR-code scanning.

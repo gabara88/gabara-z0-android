@@ -1,0 +1,19 @@
+[package]
+name = "z0-dashboard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "z0-dashboard"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+qrcodegen = "=1.8.0"

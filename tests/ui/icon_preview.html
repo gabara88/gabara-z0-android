@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gabara Z0 launcher icon — geometry preview</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #070b14; color: #e9effc; font: 14px system-ui, -apple-system, "Segoe UI", sans-serif; padding: 22px 26px 26px; }
+  h1 { font-size: 17px; font-weight: 700; margin: 0 0 4px; letter-spacing: -.01em; }
+  p.sub { margin: 0 0 18px; color: #8a9bb8; font-size: 12.5px; line-height: 1.45; }
+  .row { display: flex; gap: 26px; align-items: flex-end; flex-wrap: wrap; }
+  .item { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .item span { font-size: 12px; color: #b9c6dd; }
+  .item small { font-size: 11px; color: #6f82a0; }
+  .icon { position: relative; width: 148px; height: 148px; background: #000; overflow: hidden; }
+  .icon svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  /* launcher masks applied to the 108dp canvas */
+  .m-circle { border-radius: 50%; }
+  .m-squircle { border-radius: 34%; }
+  .m-rounded { border-radius: 20%; }
+  .guide { outline: 1px dashed rgba(70,235,213,.55); outline-offset: -1px; }
+  .safe { position: absolute; left: 50%; top: 50%; width: 61.1%; height: 61.1%; transform: translate(-50%,-50%); border: 1px dashed rgba(255,255,255,.35); border-radius: 50%; }
+  .mono-panel { background: #10233a; }
+  .small .icon { width: 72px; height: 72px; }
+  .tiny .icon { width: 48px; height: 48px; }
+  .legend { margin-top: 20px; color: #6f82a0; font-size: 11.5px; line-height: 1.55; max-width: 760px; }
+</style>
+</head>
+<body>
+<h1>Gabara Z0 launcher icon — geometry preview</h1>
+<p class="sub">Rendered from the same vector paths as app/res/drawable/ic_launcher_foreground.xml and ic_launcher_monochrome.xml (108 × 108 dp canvas, 66 dp safe zone). Preview only — not a device screenshot.</p>
+<div class="row">
+  <div class="item"><div class="icon m-circle">
+    <svg viewBox="0 0 108 108" aria-label="Adaptive icon, circle mask">
+      <rect width="108" height="108" fill="#000000"/>
+      <path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#46EBD5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg></div><span>Adaptive · circle mask</span></div>
+  <div class="item"><div class="icon m-squircle">
+    <svg viewBox="0 0 108 108" aria-label="Adaptive icon, squircle mask">
+      <rect width="108" height="108" fill="#000000"/>
+      <path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#46EBD5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg></div><span>Adaptive · squircle mask</span></div>
+  <div class="item"><div class="icon m-rounded">
+    <svg viewBox="0 0 108 108" aria-label="Adaptive icon, rounded-square mask">
+      <rect width="108" height="108" fill="#000000"/>
+      <path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#46EBD5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg></div><span>Adaptive · rounded square</span></div>
+  <div class="item"><div class="icon guide">
+    <svg viewBox="0 0 108 108" aria-label="Full 108dp canvas with the 66dp safe zone">
+      <rect width="108" height="108" fill="#000000"/>
+      <path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#46EBD5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg><div class="safe"></div></div><span>108 dp canvas + 66 dp safe zone</span></div>
+  <div class="item"><div class="icon mono-panel m-circle">
+    <svg viewBox="0 0 108 108" aria-label="Monochrome themed-icon layer">
+      <rect width="108" height="108" fill="#10233a"/>
+      <path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg></div><span>Monochrome layer (themed icon)</span></div>
+  <div class="item small"><div class="icon m-squircle">
+    <svg viewBox="0 0 108 108"><rect width="108" height="108" fill="#000000"/><path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#46EBD5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/></svg></div><span>48 dp (×1.5)</span></div>
+  <div class="item tiny"><div class="icon m-squircle">
+    <svg viewBox="0 0 108 108"><rect width="108" height="108" fill="#000000"/><path d="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z" fill="none" stroke="#46EBD5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54" fill="none" stroke="#FFFFFF" stroke-width="3.822" stroke-linecap="butt" stroke-linejoin="miter"/></svg></div><span>32 dp (×1)</span></div>
+</div>
+<div class="legend">Palette: background #000000 · circular accent #46EBD5 (turquoise) · monogram #FFFFFF. Launcher label: “Gabara Z0”. The adaptive icon is declared in app/res/mipmap-anydpi-v26/ic_launcher.xml with a monochrome layer for Android 13+ themed icons. The mark uses only the Gabara G monogram and ring so it stays recognisable at small sizes.</div>
+</body>
+</html>

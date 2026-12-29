@@ -1,0 +1,20 @@
+[package]
+name = "z0-updater"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "z0-updater"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "=2.12.1", default-features = false, features = ["json", "tls"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

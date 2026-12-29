@@ -1,0 +1,7 @@
+note: main and test proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds; dev networks with upstream-suites use the 100-bit, non-zero-knowledge set
+height 47546 epoch 16; window 46140..48959 (open); eligible weight 161600.00000000 Z0
+#0   100.00000000 Z0 open  from epoch 16  active                                       claims 1 (1.42000000 Z0)  missed 0  ~0.69200000 Z0/epoch
+#1   100.00000000 Z0 open  from epoch 16  active                                       claims 1 (1.42000000 Z0)  missed 0  ~0.69200000 Z0/epoch
+#2   100.00000000 Z0 open  from epoch 16  active                                       claims 1 (1.42000000 Z0)  missed 0  ~0.69200000 Z0/epoch
+#3   100.00000000 Z0 open  from epoch 17  pending activation                           claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch
+#4   100.00000000 Z0 open  from epoch 17  pending activation                           claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch

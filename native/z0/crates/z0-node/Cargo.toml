@@ -1,0 +1,153 @@
+[package]
+name = "z0-node"
+description = "z0 node (z0d): persistent block store with full-validation replay and a local RPC for pools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+z0-ledger = { path = "../z0-ledger" }
+z0-mining = { path = "../z0-mining" }
+z0-qpow = { path = "../z0-qpow" }
+z0-relation = { path = "../z0-relation" }
+z0-crypto = { path = "../z0-crypto" }
+z0-address = { path = "../z0-address" }
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+# P2P transport (src/transport.rs): the same pinned ML-KEM / ML-DSA / AES-GCM versions as
+# z0-crypto, plus X25519 for the hybrid handshake (x25519-dalek 2.0.1, Feb 2024).
+ml-kem = { version = "=0.3.3", default-features = false, features = ["alloc", "zeroize"] }
+ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+x25519-dalek = { version = "=2.0.1", default-features = false }
+getrandom = { version = "=0.4.3", features = ["sys_rng"] }
+sha3 = { version = "=0.12.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+hex = "0.4"
+# payment-air suite verifier (feature `payment-air`, off by default): relation v2 AIRs on
+# openvm-stark-backend v2.1.0, CPU verification only (no GPU stack). Sibling layout
+# <root>/{project,payment-air}; it uses this workspace z0-relation by the same path.
+payment-air = { path = "../../circuits/payment-air", optional = true }
+# stake-air suite verifier (feature `stake-air`, off by default): stake suite SA2-V1, dedicated
+# stake AIRs on the same backend as payment-air, CPU verification only. Sibling layout
+# <root>/{project,payment-air,stake-air,openvm}; it uses this workspace's z0-stake,
+# z0-relation, z0-crypto and z0-core by the same paths.
+stake-air = { path = "../../circuits/stake-air", optional = true }
+# Zero-knowledge suite verifiers (feature `pqzk`): payment-air and stake-air built against the
+# z0 fork in stark-backend/ (zk + shared-preprocessed + compact-proof), as separate
+# packages so they link next to the upstream builds above.
+payment-air-zk = { path = "../../circuits/payment-air/zk", optional = true }
+stake-air-zk = { path = "../../circuits/stake-air/zk", optional = true }
+# Epoch root verifier (feature `pqzk`): the recursion circuits of the same engine build, whose
+# root proofs attest the payment proofs of a range of blocks.
+z0-recursion = { path = "../../stark-backend/crates/z0-recursion", optional = true, features = ["keccak-gkr", "shared-preprocessed", "compact-proof"] }
+openvm-stark-backend = { path = "../../stark-backend/crates/stark-backend", optional = true, default-features = false, features = ["pq128", "parallel"] }
+openvm-stark-sdk = { path = "../../stark-backend/crates/stark-sdk", optional = true, default-features = false, features = ["pq128", "cpu-backend"] }
+# Thread pool of the epoch root prover.
+rayon = { version = "1.10", optional = true }
+# Stake relation context types (stake suite verifiers).
+z0-stake = { path = "../z0-stake" }
+
+[features]
+# Main with the one-day timing (z0-core `one-day`).
+one-day = ["z0-ledger/one-day"]
+default = []
+# Verify payment suites of kind pa2-d2 / pa2-v1 (network.json `payment_suites`) with pinned
+# payment-air keys. Without it, z0d refuses to start if such a suite is configured.
+payment-air = ["dep:payment-air"]
+# Verify stake suites of kind sa2-v1 (network.json `stake_suites`) with pinned stake-air keys.
+# Without it, z0d refuses to start if such a suite is configured.
+stake-air = ["dep:stake-air"]
+# Verify the zero-knowledge suites: payment kinds pa2-d2-pqzk / pa2-v1-pqzk and stake kind
+# sa2-pqzk (PQ128, params_id `params::PQZK_PARAMS_ID`). Main and test accept only these; a
+# mainnet z0d is built with this feature (and without `payment-air` / `stake-air`).
+pqzk = ["dep:payment-air-zk", "dep:stake-air-zk", "dep:z0-recursion", "dep:openvm-stark-backend", "dep:openvm-stark-sdk", "dep:rayon"]
+# Test-only constructors (fixture chain params/reward policy, template rewards, finality). Never
+# enable for a z0d you run.
+test-hooks = []
+# DEV ONLY, NOT PRIVATE: verify stake transactions by running the P1 native relation on
+# revealed witnesses (z0_ledger::NativeStakeVerifier). Used only if network.json also sets
+# dev_stake_native on a dev network. Never enable it for a real network.
+dev-stake-native = ["z0-ledger/dev-stake-native"]
+
+# z0d sets the glibc mmap threshold (src/bin/z0d.rs) and waits for SIGINT and SIGTERM
+# (src/signals.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+z0-core = { path = "../z0-core" }
+# Wallet send flow tests (tests/wallet_send.rs, tests/wallet_send_pa2.rs). A dev-only cycle with
+# z0-wallet, which uses z0-node in its own tests.
+z0-wallet = { path = "../z0-wallet" }
+# Staking tests (tests/staking.rs) build real P1 transports and run z0d with the dev-native
+# stake verifier; the self dev-dependency turns those features on for this crate's tests only.
+z0-stake = { path = "../z0-stake", features = ["prover-input"] }
+z0-node = { path = ".", features = ["dev-stake-native", "test-hooks"] }
+
+[[bin]]
+name = "z0d"
+path = "src/bin/z0d.rs"
+
+[[test]]
+name = "staking_sa2_e2e"
+required-features = ["stake-air", "test-hooks"]
+
+# Needs Z0_MAINNET_SNAPSHOT (a copy of a main block store); skipped without it.
+[[test]]
+name = "mainnet_auxlock"
+required-features = ["pqzk", "test-hooks"]
+
+# State digests of a mainnet store copy (Z0_MAINNET_SNAPSHOT), compared between two releases by
+# scripts/mainnet-replay.sh.
+[[test]]
+name = "mainnet_replay"
+required-features = ["pqzk"]
+
+[[test]]
+name = "main_suites"
+required-features = ["pqzk"]
+
+# Needs Z0_MAINNET_SNAPSHOT (a copy of a main block store); skipped without it.
+[[test]]
+name = "epoch_root_mainnet"
+required-features = ["pqzk"]
+
+[[example]]
+name = "epoch_root_keys"
+required-features = ["pqzk"]
+
+# Needs Z0_NETWORK (the main key packages) and Z0_PROOF_FIXTURES; ignored by default.
+[[test]]
+name = "full_proofs"
+required-features = ["pqzk"]
+
+[[test]]
+name = "mainnet_keys_e2e"
+required-features = ["pqzk"]
+
+# The same end-to-end files with the zero-knowledge suites (kinds from Z0_SA2_KIND / Z0_PA2_KIND).
+[[test]]
+name = "staking_sa2_pqzk_e2e"
+path = "tests/staking_sa2_e2e.rs"
+required-features = ["pqzk", "test-hooks"]
+
+[[test]]
+name = "wallet_send_pa2_pqzk"
+path = "tests/wallet_send_pa2.rs"
+required-features = ["pqzk"]
+
+[[test]]
+name = "suite_fork_pqzk"
+required-features = ["pqzk"]
+
+[[test]]
+name = "fork_carry_over_pqzk"
+required-features = ["pqzk"]

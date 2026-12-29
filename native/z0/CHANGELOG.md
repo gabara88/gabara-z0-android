@@ -1,0 +1,176 @@
+# Changelog
+
+All notable changes are recorded here. Versions follow semantic versioning; consensus changes
+are listed with the height or genesis at which they take effect.
+
+## [Unreleased]
+
+## [2.0.0] - 2026-12-23
+
+The Featherweight release: a network upgrade at block 40,320 (26 December 2026). Nodes,
+wallets and pools older than 2.0.0 stop following main at that height. Rewards are unchanged.
+
+The first start after the upgrade replays the stored blocks once (restart checkpoints are
+bound to the release) and rebuilds the statements index.
+
+### Changed
+
+- Payments: suite 4 (package `PA2-MAIN-D2G8`, suite 3 circuit) from block 40,320 with batch
+  shapes: one payment pays up to 7 recipients, about 210 KB per recipient at 1x8 instead of
+  1.4 MB. Suite 3 payments are refused from block 40,800.
+- Finality: weekly session keys. Registrations open at block 40,320 and weekly keys vote from
+  block 60,480. A bond registers one voting key a week instead of one every 3 hours;
+  per-period keys stay valid and take over for the rest of a week whose weekly key was ejected.
+- Ledger: from block 40,320 every header commits to the chain state and block history.
+  `getstateproof` returns the state after a recent block, `gethistoryproof` the path of any
+  block to a later history root. A light wallet takes anchor and final heights from its nodes
+  below 40,320 and from the committed state from there on.
+- Staking daemon: an unstaked bond keeps voting with the keys it registered until they expire.
+- Voter: `z0-voter` holds voting keys only and votes for a paired wallet; `z0d --voter` runs it
+  beside the node. Pairing from the desktop wallet Stake page or `z0-wallet voter-pair`.
+  Requests are authenticated with the pairing secret. A voter at a public address answers on
+  every interface, a local one on 127.0.0.1; `--voter-listen` picks another address.
+- Node: the ids of main chain blocks 1 to 28,700 ship as checkpoints.
+- Node: old proofs are dropped from the block store below the compiled checkpoint by default;
+  `--prune-depth` prunes deeper, `--archive` keeps everything. Seeds run `--archive`.
+  `z0d snapshot export --digest-form` writes the checkpointed chain without its proofs.
+- Node: block statements are indexed without their proofs for `getblocks` and `getstatements`.
+- Node: restart checkpoints are written after the node lock is released and are bound to the
+  state commitment and weekly key heights. A node that synced blocks in digest form keeps
+  writing them.
+- Node: z0d stops cleanly on SIGINT and SIGTERM.
+- Node: a panicked thread no longer takes shared state down; a node that cannot go on exits
+  so its service manager restarts it.
+- Node: the open file limit is raised at start and inbound peers are capped to it. Descriptors
+  kept for the RPC are never given to peers, and listeners survive running out of them.
+- P2P: blocks below the checkpoint sync in digest form, without their proofs, served from the
+  statements index. Digest answers are bounded by what they cost to read. 1.1 peers still get
+  whole blocks.
+- P2P: seeds are a fallback. A node leaves them once it has other peers and returns when its
+  peers drop or its tip stalls; seeds rotate long-held inbound peers and answer address
+  requests with reachable nodes first.
+- P2P: the router mapping of a node that accepts inbound peers is removed on stop and never
+  made behind a VPN or a proxy.
+- Relay: pooled proofs are capped near their real size; stake proofs get a wider margin.
+- Ledger: a failed archive write no longer changes the committed nullifier count; a trial
+  connection that cannot return to the previous tip stops the node instead of continuing.
+- Prover: less work per payment proof, and the wallet's memory budget falls from 2.0 to
+  0.8 GB for one input and from 6.05 to 2.4 GB for eight.
+- Wallet: received payments are merged in the background while the wallet is idle, so the
+  whole balance stays payable in one payment; merges of one round are proved side by side and
+  the Balance page says how long they take. One payment spends up to 8 notes.
+- Wallet: one payment to several recipients.
+- Wallet: queued payments show in the Balance activity list; the idle lock waits for them, and
+  a sign-out keeps the queued payment being proved.
+- Wallet: bonds made from another wallet file of the same phrase are found, and a new bond
+  never takes an index already used on chain.
+- Wallet: a failed search for incoming payments is shown instead of dropped. A new or restored
+  wallet keeps its keys as a sign-in does and finds its payments at once.
+- Wallet: the full address under Advanced is shown in one line and has its own copy button.
+- Wallet: a light wallet does not call a node false after an ordinary reorg.
+- Wallet: `stake` from the CLI binds the owner key with the payment prover.
+- Wallet: the prover is never taken from the working directory or a relative PATH entry.
+- Wallet RPC: `safe` means final while finality runs, 40 confirmations while it does not;
+  background sync, reads from memory, a withdrawal journal with `list_jobs`, enough notes kept
+  for steady withdrawals, withdrawals wait for incoming notes instead of failing,
+  `transfer_many`.
+- Packaging: 65536 open files for z0d and the wallet RPC; the seeds are listed as seeds.
+- Docs: exchange guide for crediting, the withdrawal journal and notes.
+
+## [1.1.3] - 2026-12-19
+
+Node, explorer and desktop wallet update. No consensus change; 1.1.0 nodes keep following main.
+
+### Changed
+
+- Node: the ids of main chain blocks 1 to 21,800 ship as checkpoints. A block that matches its
+  checkpoint skips the proof checks on catch-up; every other rule still applies.
+- Node: `z0d snapshot export` writes the checkpointed main chain as one store file, and
+  `z0d snapshot verify` accepts a file only when every block matches its checkpoint.
+- P2P: catch-up from one peer with one request open, another peer after 15 s of silence; a
+  request for the next blocks waits for the answer in flight; an unanswered request is asked
+  again after 8 s while behind.
+- P2P: smaller block batches; a slow peer is skipped instead of dropped.
+- P2P: old blocks are no longer announced. A catch-up passes on only its last batch, and an
+  announced block 32 or more below the tip is dropped unchecked.
+- P2P: a peer that keeps announcing blocks the node already has is ignored for a while, and
+  dropped if it goes on.
+- P2P: an old side block relayed by a peer no longer stops syncing from that peer.
+- RPC: requests are answered by several threads. Answers slower than 2 s are logged with their
+  method.
+- Explorer: node call timeout; pool names are resolved without holding the cache lock.
+- Desktop wallet: a new built-in node starts from the chain snapshot, checked against the
+  checkpoints, and syncs only the blocks after it.
+- Desktop wallet: bonds of a restored or copied wallet are found again; bonds whose creation can
+  no longer be mined are dropped, and stale bond keys leave the keystore.
+- Desktop wallet: a vote the node already holds counts as voted.
+- Desktop wallet: own-node check by port owner, partial sync steps, short-address contacts,
+  seed3.z0.network as a third main seed.
+
+## [1.1.0] - 2026-12-17
+
+Network upgrade at block 18,750. Nodes, wallets and pools older than 1.1.0 stop following
+main at that height.
+
+### Changed
+
+- Payments: suite 3 (`pa2-d2g-pqzk`, Keccak GKR circuit) from block 18,750, proofs of 1.4 to
+  1.6 MB. Suite 2 payments are refused from block 19,230.
+- Mining: aux lock from block 18,750. Every anchor chain a seal mines, Dogecoin as a co-child
+  included, pays its treasury.
+- P2P: peer discovery (`GetAddr`, `Addr`) with an address book in `peers.txt`, keyed tried and
+  new tables, about eight outbound peers in distinct network groups. A full node answers a
+  newcomer with other peers. Peers on other rules are dropped, not banned.
+- Seeds: the compiled seeds are pinned to their identities.
+- Node: a stored block from the fork height that this release refuses is dropped at start,
+  with the blocks after it.
+- Mining: `getblocktemplate` returns no template while the family's earliest block time is
+  more than the future limit ahead of the clock, and says when it can mine again.
+- Desktop wallet: "Help the network" setting, on by default: the built-in node accepts
+  inbound peers and asks the router for its port.
+- Desktop wallet: idle auto-lock setting, node diagnostics in `wallet.log`, larger QR code.
+- Desktop wallet: a payment proves on the CPU when the CUDA prover fails.
+- Desktop wallet: queued payments keep the confirmed address; queues confirmed more than two
+  days before sign-in wait for the passphrase.
+- Docs: known limitations for 1.1.0.
+
+## [1.0.0] - 2026-12-12
+
+Mainnet release.
+
+### Changed
+
+- Relay: a payment leaves the stem after 15 s plus an exponential delay with a mean of 3 s
+  (capped at 12 s), instead of 30 s plus a mean of 15 s.
+- RPC: `getmempool` lists in `ready` the payments that are off the stem and may enter a block
+  template.
+- Wallet RPC: `get_balance` reports `confirming` and `confirming_at` for received payments and
+  change that are not final yet.
+- Desktop wallet: faster send, receive and sync; the Send page shows the steps beside the
+  description.
+- Payment prover: proofs on an NVIDIA GPU in 4 to 5 s, an AVX2 build for CPUs, lower memory.
+- Explorer: new layout.
+- Docs: emission curve, measured prover time and memory, finality from the stake floor.
+
+## [0.1.0-premainnet.3] - 2026-12-08
+
+### Changed
+
+- Difficulty: an algorithm mining alone keeps a gap of half its spacing, so its target
+  rises with its hashrate.
+- Difficulty: a silence eases an algorithm to the easiest target and no further.
+- Both rules apply from `WorkParams::rules_v2_height`: block 1,200 on the one-day
+  pre-mainnet chain, the genesis on the public mainnet.
+
+## [0.1.0-premainnet.2] - 2026-12-08
+
+### Fixed
+
+- Wallet: a wallet file scanned on an earlier chain is scanned again from the genesis of the
+  running network. The wallet records the genesis time it was scanned under and compares it
+  with the node at every sync.
+
+## [0.1.0] - initial release
+
+First public release of the z0 node, wallet and explorer. Node `z0d`, consensus and ledger crates, wallet CLI and RPC server, desktop wallet and block explorer
+for the main, test and dev network profiles.

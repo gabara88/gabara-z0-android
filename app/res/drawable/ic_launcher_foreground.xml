@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gabara launcher icon, foreground layer (108 x 108 dp adaptive-icon canvas, 66 dp safe zone).
+     Minimal mark: turquoise circular accent around the white Gabara G monogram on black. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Turquoise circular accent: ring centre (54,54), radius 29, stroke 3.4. -->
+    <path
+        android:pathData="M54,25 A29,29 0 0 1 54,83 A29,29 0 0 1 54,25 Z"
+        android:fillColor="#00000000"
+        android:strokeColor="#46EBD5"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- White G monogram (the same rounded G stroke as the wallet status eye, centred). -->
+    <path
+        android:pathData="M60.279,48.735 A8.19,8.19 0 1 0 62.151,54.819 H54"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.822"
+        android:strokeLineCap="butt"
+        android:strokeLineJoin="miter" />
+</vector>

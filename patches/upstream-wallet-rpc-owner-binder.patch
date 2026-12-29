@@ -1,0 +1,365 @@
+diff --git a/crates/z0-wallet/src/bin/z0-wallet-rpc.rs b/crates/z0-wallet/src/bin/z0-wallet-rpc.rs
+index 5d4644c..400a07c 100644
+--- a/crates/z0-wallet/src/bin/z0-wallet-rpc.rs
++++ b/crates/z0-wallet/src/bin/z0-wallet-rpc.rs
+@@ -216,6 +216,26 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
+     Ok(Some((seats, suite, check, what, cap, shapes)))
+ }
+ 
++/// Attach the payment suite's d2 owner binder to the wallet this server is about to serve.
++///
++/// A note version 3 wallet on a `pa2-d2...` chain derives the capabilities of its staking
++/// claims with each claim key's d2 owner binding (`stake::ClaimForm::D2`). Wallet RPC's
++/// background sync and `get_balance`/`get_transfers` call `receive()`, which derives the
++/// nullifiers of notes that have none yet; for a staking claim note that needs the binder.
++/// Without it, the whole receive pass fails (and the synced copy is discarded), so ordinary
++/// incoming payments are never recorded and `get_height` reports `sync_error` for as long as a
++/// claim note without a learned nullifier is in the wallet. `attach_owner_binder` uses the
++/// `--pa2-prover` / `Z0_PA2_PROVER` executable the server already uses for proving (the
++/// binding is computed from public keys only). Watch-only wallets have no spending keys and
++/// derive no claim nullifiers, so they need no binder.
++fn attach_serving_owner_binder(wallet: &mut Wallet, have_keys: bool, node: &NodeFactory, pa2_prover: Option<&std::path::Path>) -> Result<bool, WalletError> {
++    if !have_keys {
++        return Ok(false);
++    }
++    let mut rpc = (node.clone())();
++    z0_wallet::node::attach_owner_binder(wallet, rpc.as_mut(), pa2_prover)
++}
++
+ fn run(cli: &Cli) -> Result<(), WalletError> {
+     if !cli.listen.starts_with("127.0.0.1:") && !cli.listen.starts_with("localhost:") && !cli.listen.starts_with("[::1]:") {
+         eprintln!("z0-wallet-rpc: warning: listening on {} (not localhost); put TLS and a firewall in front of it", cli.listen);
+@@ -225,7 +245,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+         None => Zeroizing::new(std::env::var(&cli.passphrase_env).map_err(|_| WalletError::Keys(format!("no passphrase: set {} or pass --passphrase-file", cli.passphrase_env)))?),
+     };
+     let pass = Zeroizing::new(pass.lines().next().unwrap_or("").to_string());
+-    let wallet = Wallet::open(&cli.wallet, pass.as_bytes())?;
++    let mut wallet = Wallet::open(&cli.wallet, pass.as_bytes())?;
+     let keys = if wallet.is_watch_only() { None } else { Some(wallet.unlock(pass.as_bytes())?) };
+     drop(pass);
+ 
+@@ -248,6 +268,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+     let node: NodeFactory = Arc::new(move || Box::new(HttpNode::new(&url, &nt)) as Box<dyn NodeRpc>);
+ 
+     let watch = keys.is_none();
++    // Before any sync: without the d2 owner binder receive() fails on staking claim notes and
++    // drops ordinary incoming payments with the synced copy (see attach_serving_owner_binder).
++    attach_serving_owner_binder(&mut wallet, !watch, &node, cli.pa2_prover.as_deref())?;
+     // A watch-only wallet never proves: its prover options are not even read.
+     let slot = ProverSlot { path: cli.prover_slot.clone() };
+     let prover = if watch { None } else { prover(cli, &node, &slot)? };
+@@ -304,3 +327,52 @@ fn main() -> ExitCode {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use z0_wallet::{CapabilityForm, KdfParams};
++
++    struct NoNode;
++
++    impl NodeRpc for NoNode {
++        fn call(&mut self, method: &str, _: serde_json::Value) -> Result<serde_json::Value, WalletError> {
++            Err(WalletError::Node(format!("unexpected node call {method}")))
++        }
++    }
++
++    fn no_node() -> NodeFactory {
++        Arc::new(|| Box::new(NoNode) as Box<dyn NodeRpc>)
++    }
++
++    /// The server's open path must give a hot wallet on a `pa2-d2...` chain its owner binder
++    /// (without it `receive` fails on staking claim notes and drops incoming payments). A
++    /// watch-only wallet or a wallet without a d2 binding needs none.
++    #[test]
++    fn serving_a_hot_wallet_attaches_the_d2_owner_binder() {
++        let dir = std::env::temp_dir().join(format!("z0wallet-rpc-binder-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let pass = b"rpc binder passphrase";
++        let binding = |_: &[u8]| -> Result<[u8; 64], WalletError> { Ok([0x5a; 64]) };
++        let (wallet, _) = Wallet::create_with_phrase_as("z0-dev", pass, KdfParams::insecure_for_tests(), CapabilityForm::V3(Some(("pa2-d2-pqzk", &binding)))).unwrap();
++        let path = dir.join("hot.json");
++        wallet.save_new(&path).unwrap();
++
++        let mut opened = Wallet::open(&path, pass).unwrap();
++        assert!(opened.owner_binder().is_none());
++        let exe = std::path::Path::new("pa2-prover");
++        assert!(!attach_serving_owner_binder(&mut opened, false, &no_node(), Some(exe)).unwrap());
++        assert!(opened.owner_binder().is_none(), "watch-only wallets are not given a binder");
++        assert!(attach_serving_owner_binder(&mut opened, true, &no_node(), Some(exe)).unwrap());
++        assert!(opened.owner_binder().is_some(), "a hot d2 wallet gets the owner binder before serving");
++
++        let (plain, _) = Wallet::create_with_phrase_as("z0-dev", pass, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
++        let ppath = dir.join("plain.json");
++        plain.save_new(&ppath).unwrap();
++        let mut p2 = Wallet::open(&ppath, pass).unwrap();
++        assert!(!attach_serving_owner_binder(&mut p2, true, &no_node(), Some(exe)).unwrap());
++        assert!(p2.owner_binder().is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/z0-wallet/tests/exchange_rpc.rs b/crates/z0-wallet/tests/exchange_rpc.rs
+index 5fd981a..401be8f 100644
+--- a/crates/z0-wallet/tests/exchange_rpc.rs
++++ b/crates/z0-wallet/tests/exchange_rpc.rs
+@@ -156,3 +156,257 @@ fn without_a_background_sync_every_read_is_current() {
+     assert_eq!(t["transfers"][0]["safe"], t["transfers"][0]["final"], "two blocks are not the default depth");
+     std::fs::remove_dir_all(&d).ok();
+ }
++
++// ---------------------------------------------------------------------------------------------
++// A note version 3 wallet on a pa2-d2... chain derives its staking claim capabilities with the
++// d2 owner binder. A claim note without a learned nullifier therefore makes `receive()` fail
++// unless the wallet has its binder: the whole receive pass is dropped, and ordinary incoming
++// payments in the same batch are never credited. Regression for z0-wallet-rpc, which opened the
++// wallet without `attach_owner_binder`.
++// ---------------------------------------------------------------------------------------------
++
++use std::sync::atomic::AtomicUsize;
++use z0_wallet::stake::{claim_note_key, ClaimForm, StakeRoot};
++use z0_wallet::{CapabilityForm, Note, NoteRole, OwnerBinder, ScanBlock};
++
++const CLAIM_ATOMS: u64 = 669_223_111;
++const PAYMENT_ATOMS: u64 = 53_035_011_850;
++
++fn test_binding(_: &[u8]) -> Result<[u8; 64], WalletError> {
++    Ok([0x5a; 64])
++}
++
++/// The node's best chain shared by every connection the factory makes (more blocks can be added
++/// while the service runs).
++#[derive(Clone)]
++struct ChainNode {
++    chain_id: [u8; 32],
++    blocks: Arc<Mutex<Vec<ScanBlock>>>,
++    calls: Arc<AtomicUsize>,
++}
++
++impl NodeRpc for ChainNode {
++    fn call(&mut self, method: &str, p: Value) -> Result<Value, WalletError> {
++        self.calls.fetch_add(1, Ordering::SeqCst);
++        let blocks = self.blocks.lock().unwrap();
++        match method {
++            "getinfo" => Ok(json!({
++                "network": "z0-dev",
++                "chain_id": hex::encode(self.chain_id),
++                "protocol_version": 1,
++                "height": blocks.len().saturating_sub(1),
++            })),
++            "getblocks" => {
++                let from = p["from"].as_u64().unwrap_or(0);
++                let count = p["count"].as_u64().unwrap_or(64) as usize;
++                let hx = |l: &[Vec<u8>]| l.iter().map(hex::encode).collect::<Vec<_>>();
++                let list: Vec<Value> = blocks
++                    .iter()
++                    .filter(|b| b.height >= from)
++                    .take(count)
++                    .map(|b| {
++                        json!({
++                            "height": b.height, "id": hex::encode(b.id), "parent": hex::encode(b.parent),
++                            "reward_outputs": b.reward_outputs.iter().map(hex::encode).collect::<Vec<_>>(),
++                            "reward_openings": hx(&b.reward_openings),
++                            "payment_statements": hx(&b.payment_statements),
++                        })
++                    })
++                    .collect();
++                Ok(json!({"tip_height": blocks.len().saturating_sub(1), "blocks": list}))
++            }
++            "isspent" => {
++                let n = p["nullifiers"].as_array().map_or(0, |a| a.len());
++                Ok(json!({"spent": vec![false; n], "pending": vec![false; n]}))
++            }
++            "getstakinginfo" => Ok(json!({"epoch_blocks": 60, "reward_maturity": 60})),
++            _ => Err(WalletError::Node(format!("unknown method {method}"))),
++        }
++    }
++}
++
++fn dev_chain(chain_id: [u8; 32], miner: &[u8], dev: &[u8], blocks: usize) -> Vec<ScanBlock> {
++    let rule = z0_ledger::issuance::SplitIssuance { chain_id, protocol_version: 1, development_capability: dev.to_vec() };
++    let mut chain: Vec<ScanBlock> = Vec::new();
++    for h in 0..blocks as u64 {
++        let mut id = [7u8; 64];
++        id[..8].copy_from_slice(&h.to_be_bytes());
++        let parent = chain.last().map_or([0u8; 64], |b: &ScanBlock| b.id);
++        let (o, op) = rule.rewards_for(h, 0, miner, &id).unwrap();
++        chain.push(ScanBlock { height: h, id, parent, reward_outputs: o, reward_openings: op, payment_statements: vec![], stake_statements: vec![] });
++    }
++    chain
++}
++
++/// A payment of `amount` to the wallet's own capability, as a canonical payment statement.
++fn payment_statement_to(wallet: &Wallet, amount: u64, serial: [u8; 32], blinding: [u8; 32]) -> Vec<u8> {
++    use z0_core::Amount;
++    use z0_relation::{output_encryption_context, NoteOpening, NoteParameters, NotePolicy, PaymentOutput, PaymentStatement, RecipientCapability, NATIVE_ASSET_ID};
++    let chain = wallet.chain_id();
++    let pv = wallet.protocol_version();
++    let cap = RecipientCapability::from_bytes(wallet.capability(), chain).unwrap();
++    let parameters = NoteParameters { chain_id: chain, creation_version: pv, asset_id: NATIVE_ASSET_ID, amount: Amount::from_atomic(amount), serial, policy: NotePolicy::Payment };
++    let opening = NoteOpening::new_recipient(parameters, &cap, blinding).unwrap();
++    let c = opening.commitment();
++    let ctx = output_encryption_context(chain, pv, [0; 32], 0, &c).unwrap();
++    let (envelope, _) = z0_crypto::seal_for_relation(cap.recipient_public_key(), &ctx, &opening.private_opening_bytes()).unwrap();
++    PaymentStatement {
++        chain_id: chain,
++        protocol_version: pv,
++        validation_tag: [0; 32],
++        anchor: [0; 64],
++        input_nullifiers: vec![[0u8; 64]],
++        outputs: vec![PaymentOutput { commitment: c, envelope }],
++        native_fee: Amount::from_atomic(0),
++        attachment: wallet.is_tagged().then(Vec::new),
++    }
++    .canonical_bytes()
++    .unwrap()
++}
++
++/// A staking claim note as `sync` adds it for a watched claim capability: no opening, no
++/// nullifier yet, `key = claim:<bond>:<epoch>`.
++fn claim_note(wallet: &Wallet, keys: &z0_wallet::WalletKeys, block: &ScanBlock, amount: u64) -> Note {
++    use z0_core::Amount;
++    use z0_relation::{NoteOpening, NoteParameters, NotePolicy, RecipientCapability, NATIVE_ASSET_ID};
++    let chain = wallet.chain_id();
++    let root = StakeRoot::from_keys(keys);
++    let claim_keys = root.claim_keys(&chain, 0, 0).unwrap();
++    let cap_bytes = ClaimForm::D2(OwnerBinder::new(test_binding)).capability(&claim_keys, &chain).unwrap().to_bytes();
++    let cap = RecipientCapability::from_bytes(&cap_bytes, chain).unwrap();
++    let (serial, blinding) = ([7u8; 32], [8u8; 32]);
++    let params = NoteParameters { chain_id: chain, creation_version: wallet.protocol_version(), asset_id: NATIVE_ASSET_ID, amount: Amount::from_atomic(amount), serial, policy: NotePolicy::Payment };
++    let opening = NoteOpening::new_recipient(params, &cap, blinding).unwrap();
++    Note {
++        height: block.height,
++        block_id: hex::encode(block.id),
++        index: 0,
++        role: NoteRole::Staking,
++        amount,
++        commitment: hex::encode(opening.commitment()),
++        serial: hex::encode(serial),
++        blinding: hex::encode(blinding),
++        opening: None,
++        spent_height: None,
++        key: Some(claim_note_key(0, 0)),
++    }
++}
++
++fn d2_wallet_setup(tag: &str) -> (std::path::PathBuf, Wallet, z0_wallet::WalletKeys, ChainNode, NodeFactory) {
++    let d = dir(tag);
++    std::fs::create_dir_all(&d).unwrap();
++    let pass = b"d2 owner binder passphrase";
++    let (mut wallet, _) = Wallet::create_with_phrase_as("z0-dev", pass, KdfParams::insecure_for_tests(), CapabilityForm::V3(Some(("pa2-d2", &test_binding)))).unwrap();
++    let keys = wallet.unlock(pass).unwrap();
++    let chain_id = wallet.chain_id();
++    // Rewards of the fixture blocks go to another wallet, so only the notes we place count.
++    let other = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
++    let other_cap = other.capability().to_vec();
++    let mut chain = dev_chain(chain_id, &other_cap, &other_cap, 2);
++    let pay = payment_statement_to(&wallet, PAYMENT_ATOMS, [1; 32], [2; 32]);
++    chain[1].payment_statements.push(pay);
++    // The wallet scanned block 1's staking claim, which left a claim note without a nullifier.
++    let claim = claim_note(&wallet, &keys, &chain[1], CLAIM_ATOMS);
++    wallet.scan_mut().notes.push(claim);
++    let path = d.join("hot.json");
++    wallet.save_new(&path).unwrap();
++    let blocks = Arc::new(Mutex::new(chain));
++    let calls = Arc::new(AtomicUsize::new(0));
++    let node = ChainNode { chain_id, blocks: blocks.clone(), calls };
++    let factory: NodeFactory = {
++        let node = node.clone();
++        Arc::new(move || Box::new(node.clone()) as Box<dyn NodeRpc>)
++    };
++    (d, wallet, keys, node, factory)
++}
++
++/// Without the binder the claim note makes the whole receive pass fail with the d2 error, and
++/// the incoming payment in the same block is not credited (the reported missing withdrawal).
++#[test]
++fn a_staking_claim_without_a_binder_blocks_the_incoming_payment() {
++    let (d, wallet, keys, _node, factory) = d2_wallet_setup("d2-nobinder");
++    let path = d.join("hot.json");
++    let s = Arc::new(WalletService::new(wallet, path, Some(keys), factory, None));
++    let r = s.handle(&json!({"method": "refresh", "params": {}}));
++    let e = r["error"].as_str().unwrap_or("");
++    assert!(e.contains("d2 owner binding"), "the receive pass must fail on the claim note: {r}");
++    // The wallet RPC serves reads from memory while its background sync keeps failing; the
++    // error is reported in get_height's sync_error.
++    s.background_sync(Duration::from_millis(30));
++    let start = Instant::now();
++    let h = loop {
++        let v = call(&s, "get_height", json!({}));
++        if v["sync_error"].as_str().is_some_and(|e| e.contains("d2 owner binding")) {
++            break v;
++        }
++        assert!(start.elapsed() < Duration::from_secs(10), "the sync error was not reported: {v}");
++        std::thread::sleep(Duration::from_millis(20));
++    };
++    assert_eq!(h["synced_unix"], 0, "{h}");
++    let b = call(&s, "get_balance", json!({}));
++    assert_eq!(b["balance"].as_u64(), Some(CLAIM_ATOMS), "only the staking claim is known; the payment is missing: {b}");
++    assert_eq!(b["by_role"]["received"].as_u64(), Some(0), "{b}");
++    let t = call(&s, "get_transfers", json!({}));
++    assert!(!t["transfers"].as_array().unwrap().iter().any(|x| x["amount"] == PAYMENT_ATOMS), "{t}");
++    s.cancel_jobs();
++    std::fs::remove_dir_all(&d).ok();
++}
++
++/// With the binder (as the fixed wallet RPC attaches after opening a hot wallet), the claim
++/// note learns its nullifier, the incoming payment in the same block is credited, and after a
++/// restart the reopened wallet keeps receiving new payments automatically.
++#[test]
++fn a_staking_claim_and_an_incoming_payment_are_received_with_the_binder() {
++    let (d, mut wallet, keys, node, factory) = d2_wallet_setup("d2-binder");
++    wallet.set_owner_binder(OwnerBinder::new(test_binding));
++    let path = d.join("hot.json");
++    let claim_commitment = wallet.scan().notes[0].commitment.clone();
++    let s = WalletService::new(wallet, path.clone(), Some(keys), factory.clone(), None);
++    let r = s.handle(&json!({"method": "refresh", "params": {}}));
++    assert!(r.get("error").is_none(), "refresh with the binder: {r}");
++    let h = call(&s, "get_height", json!({}));
++    assert!(h["sync_error"].is_null() && h["synced_unix"].as_u64().unwrap() > 0, "{h}");
++    let b = call(&s, "get_balance", json!({}));
++    assert_eq!(b["balance"].as_u64(), Some(CLAIM_ATOMS + PAYMENT_ATOMS), "{b}");
++    assert_eq!(b["by_role"]["staking"].as_u64(), Some(CLAIM_ATOMS), "{b}");
++    assert_eq!(b["by_role"]["received"].as_u64(), Some(PAYMENT_ATOMS), "{b}");
++    let t = call(&s, "get_transfers", json!({}));
++    let rows = t["transfers"].as_array().unwrap();
++    assert!(rows.iter().any(|x| x["height"] == 1 && x["amount"] == PAYMENT_ATOMS && x["type"] == "in"), "{t}");
++    assert!(rows.iter().any(|x| x["height"] == 1 && x["amount"] == CLAIM_ATOMS && x["kind"] == "staking"), "{t}");
++
++    // Simulate locking / restarting the app: the served wallet process stops and a new one opens
++    // the saved file and attaches the binder again (what z0-wallet-rpc does on start). A new
++    // incoming payment is picked up by the background sync without any receive call.
++    s.cancel_jobs();
++    drop(s);
++    let saved = Wallet::open(&path, b"d2 owner binder passphrase").unwrap();
++    assert!(saved.scan().nullifiers.contains_key(&claim_commitment), "the claim nullifier was saved");
++    let keys2 = saved.unlock(b"d2 owner binder passphrase").unwrap();
++    let mut reopened = saved;
++    reopened.set_owner_binder(OwnerBinder::new(test_binding));
++    // A third block arrives while the wallet was restarted: a second incoming payment.
++    let receipt_commitment;
++    {
++        let mut blocks = node.blocks.lock().unwrap();
++        let mut id = [7u8; 64];
++        id[..8].copy_from_slice(&2u64.to_be_bytes());
++        let parent = blocks.last().unwrap().id;
++        let pay = payment_statement_to(&reopened, 123_456_789, [3; 32], [4; 32]);
++        receipt_commitment = {
++            let stmt = z0_relation::PaymentStatement::from_bytes(&pay).unwrap();
++            hex::encode(stmt.outputs[0].commitment)
++        };
++        blocks.push(ScanBlock { height: 2, id, parent, reward_outputs: vec![], reward_openings: vec![], payment_statements: vec![pay], stake_statements: vec![] });
++    }
++    let s2 = Arc::new(WalletService::new(reopened, path.clone(), Some(keys2), factory, None));
++    s2.background_sync(Duration::from_millis(30));
++    let h2 = wait_height(&s2, 2);
++    assert!(h2["sync_error"].is_null(), "{h2}");
++    let b2 = call(&s2, "get_balance", json!({}));
++    assert_eq!(b2["balance"].as_u64(), Some(CLAIM_ATOMS + PAYMENT_ATOMS + 123_456_789), "{b2}");
++    let t2 = call(&s2, "get_transfers", json!({}));
++    assert!(t2["transfers"].as_array().unwrap().iter().any(|x| x["height"] == 2 && x["amount"] == 123_456_789 && x["commitment"] == receipt_commitment.as_str()), "{t2}");
++    s2.cancel_jobs();
++    std::fs::remove_dir_all(&d).ok();
++}

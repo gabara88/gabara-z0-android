@@ -1,0 +1,430 @@
+# User Guide
+
+Applies to **`v2.2.0-rc11`** (versionCode 28): automatic Gabara Storage Saver for fresh installs, permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
+
+## Dashboard v7 (v2.2.0-rc1)
+
+Loopback-only (`127.0.0.1:8080`; from a PC `adb forward tcp:18080 tcp:8080`). The page loads no
+external fonts, scripts or images. On a phone/tablet the left sidebar becomes a slide-over menu
+and a fixed bottom bar shows all sections; on desktop the sidebar can be collapsed to an icon
+rail (Settings → Appearance also switches dark/light theme).
+
+**Primary sections (8):**
+
+| Section | What you do there |
+|---|---|
+| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the turquoise ring beside the balance holds the **wallet status eye** (open only while the spending session is confirmed unlocked; closed with the white G when locked, disconnected or attestation-only); quick actions (Send, Receive, Stake, Manage Voting, More); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
+| **Wallet** | Unlock / Lock; balance; Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New address |
+| **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring. **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
+| **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
+| **Mining** | Off by default. Hashrate chart, pool status, config, accepted/rejected, thermal protection, Start/Stop/Restart |
+| **Node & Storage** | **Node**: sync progress, height, peers, uptime. **Storage**: permanent **Gabara Storage Saver ON/OFF switch** (rc11; also in Settings → Storage and Node → Pruning) with five statuses — 🟢 Active, 🔵 Waiting for initial sync, 🟡 Activation pending, ⚪ Disabled, 🔴 Error — and the irreversible-removal warning; the Storage Saver card shows Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" during the initial sync), Storage Saver status, Statements cache, Prune passes reported, Logical growth (blocks.z0) and Optimised growth (labelled projection, not measured), with **Network finality** reported separately, expandable **How pruning affects recovery**, capacity bar, historical charts, forecast, filesystem and external storage status. **Pruning**: the switch and the same Storage Saver card with technical details and recovery notes. **Updates** |
+| **System** | **Resources**: CPU, RAM, available memory, battery temperature/charge, storage usage, service uptime, network interruptions, restarts — charts + values; Android-unavailable metrics are labelled. **Services**: centralised controls. **Diagnostics**: searchable log viewer (file, level, text, limit) |
+| **Settings** | Wallet & security, Staking automation, Node, Storage, Mining, Appearance, Alerts, Updates, Backup & recovery, Advanced (onboarding wizard, about) |
+
+**Wallet status eye (rc10.2):** the large ring on the Verified Holdings card shows a decorative
+animated eye instead of the old "Z0" letters. It rests closed with a white "G" above the eyelid
+when spending is locked, unknown or disconnected (including while automatic attestations run
+with only the restricted staking key — restricted staking continues while the eye stays closed).
+It opens only after the dashboard confirms `wallet.unlocked` is true for a full spending session,
+closes on manual or automatic lock, and respects reduced-motion and the Performance → Reduce
+animations setting. It is not clickable, has no access to keys/balances/passphrases/tokens and
+uses no external images or network resources; a separate screen-reader label states the wallet
+status. Initial page loads and returning from the background show the confirmed state without
+replaying an old animation. The standalone preview/demo page and captured frames are local
+developer artefacts only and are not shipped in the APK.
+
+**Gabara Storage Saver:** the product name for this app's storage optimisation (proof pruning
+plus the bounded statements cache). It is Gabara's own feature layered on the official z0 node's
+pruning — not an official Z0 feature; it changes no consensus rule or proof verification and
+long-term reliability is not guaranteed. Dashboard status comes from the running node's latest
+startup log compared with the saved `data/z0d.json` profile: a mismatch says **Restart required**
+rather than claiming the profile is active, and Network finality is shown separately so an active
+profile without finality is not marked "Not ready". Space released by pruning, bytes reported in
+prune logs and the one-time statements-cache startup compaction are kept as distinct figures and
+never added together; model estimates are labelled projections. Removing older proofs is
+irreversible — read **How pruning affects recovery**; turning it off or rolling back the app does
+not restore them, and independent verification requires a backup containing them or a peer that
+still has them. See [PRUNING.md](PRUNING.md).
+
+**What's new in v2.2.0-rc11 (dashboard, native screen, launcher):**
+
+- **Automatic Storage Saver on fresh installations.** A fresh install starts with the switch
+  ON and the status 🔵 **Waiting for initial sync**. Once the node is genuinely caught up
+  (running, RPC answering, outbound peers, fresh tip, not stalled) and stays so with new blocks
+  arriving, the app saves the profile
+  `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}` to
+  `data/z0d.json` and performs **one controlled graceful restart** when safe. The restart is
+  deferred while a wallet job is busy or a voting duty is active, and is never repeated in a
+  loop (two attempts at most, then 🔴 Error). Existing installations are **not** switched on
+  automatically and custom `z0d.json` storage settings are never overwritten. Choosing OFF is
+  permanent — automatic mode never turns it back on.
+- **Permanent ON/OFF switch.** Settings → Storage, Node & Storage → Storage and Node & Storage
+  → Pruning. Flipping it asks for confirmation: **older proofs may be permanently removed**, and
+  **disabling later cannot restore proofs that were already removed**. A change is applied with
+  one graceful restart when safe (🟡 Activation pending until the node reports the new policy).
+- **Honest storage figures.** The old hardcoded 6,500 MB/day estimate is gone. While the node is
+  syncing, measured daily growth and estimated lifespan show **"Calculating after
+  synchronisation"** (offline: "Waiting for node"). After the sync the app shows measured
+  physical (allocated) growth with its measurement window; prune-log bytes, logical file growth
+  and model projections are labelled separately and never presented as measured savings.
+- **Launcher icon and name.** The app icon is the Gabara mark — white G in a turquoise ring on
+  black (adaptive icon with a monochrome layer for themed icons); the name under the launcher
+  icon is **Gabara Z0** (the app-info name stays Gabara Z0 Node).
+- **Mobile Settings.** On phone-width screens (and portrait tablets) the Settings sections are
+  a full-width vertical list with consistent icons and 46 px rows; tablet landscape and desktop
+  keep the existing pill row.
+- **First-install wizard.** No longer flickers or resets while the dashboard refreshes: the
+  same dialog stays on screen, the step you reached is remembered across reloads, and a
+  completed or skipped setup is remembered on the device.
+
+**Signing in:** `POST /login` with the dashboard token creates a session (cookie `z0dash`,
+idle 12 h / absolute 24 h). **Log out** in the sidebar/topbar ends it. Repeated wrong tokens are
+throttled.
+
+**Fresh authentication:** before a transfer, stake/unstake/withdraw, reward claim, address
+registration, backup, phrase/view-key export, voter pairing change or daemon start, the panel
+asks you to re-enter the wallet passphrase (or use the device-lock unseal) — the confirmation
+lasts 2 minutes. This is in addition to the normal unlock.
+
+**Starting the staking daemon (restricted signing):** Staking & Voting → **Start automatic
+attestations** → read the consent dialog and confirm → re-authenticate. The official daemon
+starts and keeps only the staking key K_s; the panel then locks spending (`z0-wallet-rpc`
+stopped, passphrase wiped — the Wallet page shows "Staking active · spending locked"). Spending
+again requires unlocking. **Automatic attestations keep running while the wallet is locked:**
+the Lock-wallet button and the idle auto-lock (15 min) lock only spending and never stop the
+daemon; and if the dashboard itself restarts (crash, watchdog), the new dashboard **adopts** the
+still-running daemon (from v2.2.0-rc2) so it continues attesting with the wallet shown "locked
+for spending". Only **Stop automatic attestations**, switching wallet mode, stopping the app
+service or an APK install end the daemon (after an install, unlock and start it again).
+
+**Units:** storage is shown in GB (1 GB = 1000³ bytes) with the same convention as the node and
+the app; per-process memory in MB; epoch/time estimates derived from block height are prefixed
+with `≈`.
+
+**The old v5 page** is still available at `/classic` (it now also requires the CSRF token).
+
+**v2.2.0-rc4 additions.** The dashboard header/title now reads **"Gabara z0 Node"**.
+**Settings → About** has an **About the Developer** section (the developer's G emblem, bio and
+an optional Z0 donation address with click-to-copy, a "Address copied!" confirmation and an
+optional QR code — donations never unlock anything, all features work without them). **Settings
+→ Performance** offers six profiles (Automatic, Low resource, Balanced, High performance,
+Dedicated 24/7 server, Custom) that change only non-essential behaviour (dashboard refresh
+interval, animations, optional miner thread cap) — consensus, syncing, staking and voting are
+never reduced. **System → Device** shows the detected phone/tablet hardware, per-feature
+compatibility verdicts, storage sizing from real chain growth, and a manufacturer-specific
+background-reliability guide. Devices without an ARM64 (arm64-v8a) CPU are rejected with a
+clear message instead of failing half-way. Section sub-tabs now wrap onto multiple lines so
+every tab is visible on narrow screens.
+
+## What's new in v2.2.0-rc7
+
+- **Available balance in the Stake Z0 and Send Z0 dialogs.** Both dialogs open with an
+  **Available balance** strip at the top, e.g. `Available balance · 12.96787040 Z0 · spendable
+  now` (on narrow screens it wraps onto two lines). The amount is the wallet's spendable
+  balance — the official wallet balance's `unlocked` amount (`payable_now` as fallback), the same
+  figure shown as **Spendable Balance** in the Wallet hero and **Available Balance** on Overview —
+  at full 8-decimal precision. It is not the total balance (immature rewards are not spendable
+  yet) and not bonded funds. When the balance is unknown the strip shows `—`. The send amount and
+  fee (or the stake amount/bonds and fee) come out of this balance.
+- Everything from rc6 below is included (My address modal).
+
+## What's new in v2.2.0-rc6
+
+Only the **Wallet → My address** modal changed (everything else is identical to rc5; included in
+rc7):
+
+- The full-address copy button is now labelled **Copy full address** (was "Copy address").
+- The **Short address** row has its own **Copy short address** button (copies the short address).
+- **Show full QR code** opens a **Full QR code** view (the modal title changes to "Full QR code").
+  Click the QR code itself, or **Hide QR · back to My address**, to close the QR code and return
+  to the My address view. The **Close** button still closes the whole modal.
+- The native screen's version line then reads `App: Gabara Z0 Node 2.2.0-rc6 (20)` (rc7:
+  `App: Gabara Z0 Node 2.2.0-rc7 (21)`).
+
+## What's new in v2.2.0-rc5
+
+- **Launcher = dashboard inside the app.** Opening the app shows the dashboard directly
+  (in-app WebView, loopback only); **`‹ Node screen`** opens the native screen described below.
+  The app signs in automatically and remembers the session — you do not type the dashboard token
+  on the tablet.
+- **Settings → Access & security** (new): token strength (256-bit for fresh installs; existing
+  installations keep their token and can regenerate to upgrade), **Show token / Hide token**,
+  **Copy token**, **Regenerate token** (old token and every browser session stop working
+  immediately; this device stays signed in; wallet keys/bonds/voter are untouched), **Forgot
+  access token? Recover with device lock**, the **device-lock protection** switch ("Lock the
+  dashboard when the device locks", on by default), the security facts + Log out (moved here from
+  Advanced), and **Stop all services**. In the app, "Forgot access token?" on the sign-in page
+  also recovers access with your device PIN/password/biometric (offline).
+- **Device lock.** When the screen turns off or the device locks, a native "Dashboard locked"
+  screen covers the dashboard and its rendering/polling pause; **Unlock with device lock** asks
+  for the system PIN/pattern/password/biometric. Node, staking, voting and mining keep running.
+- **First-time setup (5 steps).** On a fresh installation: Welcome & device compatibility →
+  Permissions & background settings (notifications, battery exemption, screen lock, what the app
+  handles automatically, your manufacturer's guide) → Wallet (create / import / skip to
+  voting-only) → Dashboard security → Services (node & voter on, staking always set up later,
+  miner off by default). Existing installations are not asked again; run it from Settings →
+  Advanced → Run setup wizard.
+- **Mining page:** the Hashrate card, shares, z0 blocks, miner uptime and the hashrate history
+  chart now come from the real `z0-miner` log (previously the hashrate showed "—" because of a
+  parser mismatch). Nothing is shown unless the miner reports it; guards and defaults unchanged.
+- **Settings → Updates / Node → Updates:** **Gabara App Updates** (separate from official z0
+  upstream releases) — installed version, **Update source not configured.** until your GitHub
+  Releases repository is entered, Check for Updates, latest version, release notes, automatic
+  checks toggle, and inside the app **Download & verify update → Install update** (SHA-256,
+  package name and signing identity verified before Android asks you to confirm).
+- **Settings → Backup & recovery → Full App Backup:** encrypted export/restore of wallet, voter
+  key/journal, token and settings for moving devices or migrating to the release-signed build
+  (restore only on a fresh installation).
+
+## The app screen
+
+Opening the app goes straight to the in-app dashboard (`DashboardActivity`, WebView, loopback
+only). The native startup screen (`MainActivity`) is opened with **`‹ Node screen`** in the
+toolbar. Since rc11 it is a dark card screen matching the dashboard (data from
+`files/z0/run/manager.state` and the dashboard's `run/storage-saver.json`, refreshed every 2 s;
+the dashboard keeps running in the background):
+
+| Card / action | Meaning |
+|---|---|
+| Header | G mark, "Gabara Z0", status chip (Online / Starting / Stopped) |
+| **Node status** | running / starting / stopped, RPC, peer count (outbound), watchdog restarts, stale-state note |
+| **Synchronisation** | Synchronised / Synchronising… / Stalled / Node offline / Starting…, height, peers and tip age (same caught-up rule as Storage Saver) |
+| **Storage** | Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" while syncing), Storage Saver status (Active / Waiting for initial sync / Activation pending / Disabled / Error) |
+| **Battery temperature** | battery %, charge state, USB/AC, temperature with colour thresholds (amber ≥ 38 °C, red ≥ 42 °C) and Android thermal status |
+| **Background operation** | battery-optimisation exemption state (must be ON for reliable 24/7 operation) with **Allow running in the background** when not exempt; foreground-service check |
+| **Open control panel** | brings the in-app dashboard to the front |
+| **Start node service** | starts the foreground service (also started automatically on open/boot; clears a Stop All Services) |
+| **Stop all services** | confirmation dialog, then stops the service and kills node, voter, wallet/staking, dashboard and miner; stays stopped after a reboot until started again |
+| **Advanced** (collapsed) | app version, device / Android / ABIs (with an UNSUPPORTED CPU notice on non-ARM64 devices), PIDs, RPC / height / peers / tip age, thermal status, restarts, state age, loopback URL `http://127.0.0.1:8080/`, the note that the dashboard token is hidden here (use Settings → Access & security → Show token), `adb forward tcp:18080 tcp:8080`, and log paths |
+
+## Dashboard v6 (v2.1.0-rc1 — superseded by v7; kept for reference)
+
+Loopback-only web UI (`127.0.0.1:8080`, token login). From a PC use `adb forward tcp:18080
+tcp:8080` and open `http://127.0.0.1:18080/`. It refreshes every 3 s. The old v5 page is still
+available at `/classic`.
+
+Twelve tabs:
+
+| Tab | What it does |
+|---|---|
+| **Overview** | node/voter height, peers, finality, storage runway, wallet state, quick controls |
+| **Wallet** | wallet mode flows, unlock/lock, balance, receive + QR, send, backup/keys, addresses, history |
+| **Staking** | staking info, bonds, stake/unstake/withdraw/recover, staking daemon start/stop |
+| **Voting** | voter status, finality, vote keys, registration schedule, voter pairing |
+| **Rewards** | staking reward notes, reward account, claim, claimed history, rewards CLI |
+| **Mining** | optional pool miner status, config, start/stop/restart, counters |
+| **Node** | node info, start / restart / stop controls, RPC details |
+| **Storage** | chain size, reclaimed bytes, grow rate, runway, filesystem / hole-punch capability |
+| **System** | CPU/RAM/battery/thermal, keeper, processes, logs summary |
+| **Updates** | release check per upstream repo |
+| **Logs** | recent errors, log tail, wallet logs (`wallet-rpc.log`, `wallet-daemon.log`) |
+| **Settings** | wallet mode, auto-lock minutes, Keystore vault, QR scanner info, setup wizard, about |
+
+Controls that stop or change the node: **Start node**, **Restart**, **Stop node** (stops `z0d`;
+`z0-voter` exits with it and the dashboard stays up; the node stays down until Start). Every
+signing/financial action opens a confirmation dialog first.
+
+### Onboarding wizard
+
+Opens automatically on first run (and from **Settings → Run setup wizard**) when
+`run/onboarding.json` has no `done: true`. Steps: choose a profile (node only / node + voting /
+node + wallet & staking / node + mining / complete) → device & storage checks → enabled modules
+and, if the profile includes a wallet, the wallet mode (default **voting-only**; choose full or
+external only if you mean to use a wallet on this device) → finish. Finishing writes
+`run/onboarding.json`; it does not create a wallet by itself.
+
+### Wallet modes and flows
+
+Settings → **Wallet mode** (switching locks the wallet and stops the staking daemon first):
+
+1. **Voting-only** (default) — Wallet tab explains that no wallet exists; all wallet APIs are
+   refused. Node and voter run as before.
+2. **Full local wallet** — Wallet tab shows:
+   - no wallet file yet: **Create a new wallet** (passphrase ≥ 8 characters, 24-word recovery
+     phrase shown once) or **Import an existing wallet** (24-word phrase + birthday, or backup
+     JSON + recovery key) — the official `z0-wallet` does the work;
+   - wallet file exists and locked: passphrase field + **Unlock wallet**; after unlock you can
+     choose **Remember passphrase** (device test pending — seals it with the Android Keystore and
+     unlocks later with the device screen lock). **Unlock with device lock** / **Forget saved
+     passphrase** appear when a sealed passphrase exists;
+   - unlocked: balance breakdown, receive address (**My address** modal: **Copy full address**,
+     **Copy short address**, **Show full QR code** → **Full QR code** view that closes back to
+     My address when the QR code or the Hide button is clicked — rc6), **Show QR code**, **QR with amount / label**
+     (`z0:` payment request), send (**Preview (dry run)** → **Confirm & send…** → proof +
+     broadcast job with progress; since rc7 the Send Z0 dialog opens with an **Available
+     balance** strip showing the spendable amount (e.g. 12.96787040 Z0); the amount and fee come
+     out of it), **Backup & keys** (export backup + recovery key, show recovery
+     phrase, export view key incoming-only/full), subaddresses, transfer history, **Lock wallet**.
+   - **Scan QR code** (device test pending) appears under the recipient field in the in-app
+     panel; it opens the camera scanner and fills the address (and amount from a `z0:` link).
+3. **External wallet signing** — watch-only: paste a view key exported from the signing wallet
+   (`z0-wallet export-view-key --out viewkey.txt`, or `--full`) and a passphrase for the local
+   watch-only file. Balances/history work; send/stake/claim are refused. Signing stays on the
+   signing wallet.
+
+Auto-lock: the unlocked wallet locks after N minutes without wallet activity (Settings →
+**Automatic wallet lock**, default 15, 0 = never, max 240). Locking wipes the passphrase from the
+dashboard and stops `z0-wallet-rpc`; the node and voter keep running. The passphrase is never
+written in plaintext. Sensitive outputs (recovery phrase, backup + recovery key, view key) are
+shown once in the job dialog and cleared.
+
+### Staking
+
+- **Staking info** card: from the node's `getstakinginfo`/`getfinality` (activation epochs, bond
+  count, eligible weight, attestation window, registration schedule).
+- **Bonds** card: `z0-wallet bonds` output (per-bond amount, claims, missed), parsed totals.
+- **Stake**: the Stake Z0 dialog opens with an **Available balance** strip (since rc7) showing
+  the spendable amount — the amount staked plus the fee comes out of it. Choose amount (Z0) or
+  denomination (100 / 1k / 10k / 100k Z0), optional max bonds and
+  resume; **Preview (dry run)** then **Confirm & stake** — proving runs `sa2-prover` and can take
+  minutes. 1-epoch activation, max 16 open bonds, unbond exits after 8 epochs on mainnet (no
+  cancel, no top-up).
+- **Unstake** all / bond N / amount; **Withdraw** exited bonds; **Recover bonds**.
+- **Staking daemon (auto-attestations)**: the official `z0-wallet staking-daemon` holds only the
+  staking key in its own process memory and attests each epoch. **v2.1.0-rc1:** it could only be
+  started while the wallet was unlocked, and while it ran idle auto-lock was suspended (the whole
+  wallet stayed unlocked). **v2.2.0-rc1 (restricted signing):** starting it needs an explicit
+  consent + fresh passphrase confirmation; once it is ready the panel stops `z0-wallet-rpc` and
+  wipes the passphrase, so spending is locked while attestations continue, and auto-lock now
+  applies (spending session only). Lock (full), Stop daemon, switching mode and stopping the
+  service stop it. While the wallet is locked the daemon is stopped, so no attestations happen
+  that epoch (no reward; being offline is not slashed).
+
+### Voting
+
+- **Voter & finality** card: voter process/uptime, key and journal presence, votes reported, last
+  vote line, finality mode, finalized height, period keys, weekly key registration, offences.
+- **Pairing**: **Pair with local voter pairing file** (this device's `z0-voter` creates the
+  pairing file; the wallet consumes it), **Show voter pairing code** (from `z0-voter code`), paste
+  a pairing code, **Offline request / import answer**, **Unpair**. These call official
+  `z0-voter`/`z0-wallet` commands; the app never edits `voter.key`/`votes` itself and the voter's
+  journal conflict rules still apply.
+- Registration tasks come from `getfinality`/`getvotekeys` schedules and the `registration` RPC.
+
+### Rewards
+
+- **Staking reward notes** from the wallet transfer history (kind `staking`), separated from
+  miner and received funds.
+- **Reward account**: `get_reward_account` (claimable, credits, maturity, registered). If the node
+  reports `supported: false`, claiming is unavailable on this node.
+- **Claim rewards** asks for confirmation, then runs the official claim CLI (proof + submit).
+- **Claimed history** from the transfer history; **Rewards CLI view** runs `z0-wallet rewards`.
+  No automatic claiming.
+
+### Mining (optional, off by default)
+
+- **Start mining / Stop / Restart** are real controls in v2.1: Start writes `run/miner.want`,
+  Stop deletes it and kills `z0-miner`, and the service starts `z0-miner --address <addr>
+  --network main --engine cpu --cpu-workers N --rig <rig> --pool-site <url>` only when allowed.
+- **Configuration** (Mining tab): reward address, pool site (default `https://pool.z0.network`),
+  rig name, CPU workers 1–64, battery temperature limit (30–70 °C, hard ceiling 45 °C in the
+  service), charging-only (default on).
+- **Guards** (checked every 2 s by `NodeService`): miner is paused when Android thermal status
+  ≥ 3, when battery temperature ≥ limit, or (if charging-only) when not on USB/AC power; restarts
+  are rate-limited; pause/resume reasons are logged in `service.log`.
+- **Counters**: hashrate/shares/blocks from `logs/miner.log`.
+- **Solo mining is not supported on Android** (needs `z0-poold`); pool mining depends on the
+  pool. Enabling the miner is a manual choice; mining uses CPU and battery.
+
+### Device integrations (in-app control panel only; device test pending)
+
+- **Keystore vault**: after a successful manual unlock the panel offers to remember the
+  passphrase. It is encrypted with a non-exportable AES-256-GCM key in the Android Keystore and
+  stored in `run/wallet.sealed`. **Unlock with device lock** requires the system screen-lock
+  prompt (PIN/pattern/password, or biometric where enrolled) before the passphrase is unsealed.
+  **Forget** deletes the file and the Keystore key; creating/restoring a wallet clears it too.
+  Settings shows whether the device has a screen lock and whether a passphrase is saved.
+- **QR scanner**: uses the camera preview + ZXing core 3.5.3. CAMERA permission is requested the
+  first time you tap **Scan QR code**; denying it leaves everything else working (type the
+  address instead). No image is stored or sent; scanning stops when the screen closes.
+
+## Configuration files (app-private `files/z0/`)
+
+Reach them with `adb shell run-as com.gabara.z0node …` (the rc APK is debuggable).
+
+| File | Purpose |
+|---|---|
+| `run/voter.addr` | optional voter endpoint `host:port` (default `127.0.0.1:39771`, loopback only). Set the tablet's LAN address only if you really need to pair a wallet over Wi-Fi; see `config/voter.addr.example`. |
+| `data/z0d.json` | optional `z0d` configuration. **Not created by NodeService; since rc11 the dashboard writes the three Gabara Storage Saver keys here when the user turns the switch ON or automatic mode verifies a fresh installation (other keys preserved, `archive` removed, atomic write).** Keys accepted by upstream `z0d`: `archive`, `prune_depth`, `peers`, `seeds`, `proxy`, `dandelion`, `discovery`, `outbound`, `advertise`, `upnp`. Gabara's Android patches add the Gabara Storage Saver keys `prune_without_finality` and `statements_cache_mb`; the Storage Saver profile is `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}`. Examples: `config/z0d.prune.json.example` (`{"prune_depth": 20160}`), `config/z0d.rc9-storage.json.example` and `config/z0d.archive.json.example` (`{"archive": true}`). Unknown keys are rejected by `z0d`. See [PRUNING.md](PRUNING.md). |
+| `run/install.json` | rc11: written once by NodeService — `{"fresh":bool,"at":…,"version":"…"}`; `fresh` is true only when `files/z0` did not exist at the first service start. Existing installations stay `fresh:false` (automatic Storage Saver never arms itself there). |
+| `run/saver.auto.json` | rc11 Storage Saver decision state: `auto`, `user_on` (`null`/`true`/`false`), verification timestamps, `verified_at`, `attempts`/`attempt_last_at`, `activated_at`, `error`/`error_at`. Kept across reboots and updates; a user `false` is never overridden. |
+| `run/storage-saver.json` | rc11 compact Storage Saver state (`state`, `label`, `sub`, `detail`, `switch_on`, `auto`, `user`, `updated`, `chain_height`) written by the dashboard for the native startup screen. |
+| `run/ctl` | control file written by the dashboard (`start`, `stop`, `restart`, `miner-start`, `miner-stop`, `miner-restart`); the service consumes it within 2 s. |
+| `run/stopped` | present while the node was stopped on purpose; removed by `start`/`restart`. |
+| `run/storage.sim-mb` | **acceptance-test only**: simulated free space in MB (see below). |
+| `data/installed-releases.json` | pinned upstream versions the app was built against (shown in dashboard Updates and as "upstream z0"). |
+| `run/wallet.mode` | `full`, `external` or absent/anything else = `voting-only` (default). Written by Settings → Wallet mode. |
+| `run/wallet.lock_minutes` | auto-lock idle minutes (0 = never, max 240; default 15). |
+| `data/wallet/` | wallet files (official format): `z0-wallet.json`, optional `.voter` pairing file, `export/` (backup, recovery key, view key — created on export; delete after copying). **Never exists unless you create/import a wallet.** |
+| `run/wallet-rpc-token` | random token for the loopback hot-wallet RPC (0600, regenerated by the dashboard). |
+| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600). |
+| `run/miner.json` / `run/miner.want` | optional miner config (address, pool_site, rig, cpu_workers, temp_limit_c, charging_only) and enable flag. `miner.want` absent = miner off. |
+| `run/onboarding.json` | `{"done":true,"profile":"…","at":…}` after the setup wizard. |
+| `run/voter-pairing.txt`, `run/new-voter-setup.txt` | temporary pairing files created by the pairing buttons (cleaned up by the dashboard). |
+
+### Storage simulation (test hook)
+
+The storage thresholds are 30 / 20 / 10 / 5 GB free and the stop/resume thresholds are 5 GB /
+8 GB. To test them without filling the tablet (see `config/storage.sim-mb.example`):
+
+```bash
+adb shell run-as com.gabara.z0node sh -c 'echo 25000 > files/z0/run/storage.sim-mb'  # 30 GB warning
+adb shell run-as com.gabara.z0node sh -c 'echo 4000 > files/z0/run/storage.sim-mb'   # below 5 GB: graceful stop
+adb shell run-as com.gabara.z0node sh -c 'echo 9000 > files/z0/run/storage.sim-mb'   # ≥ 8 GB: resumes
+adb shell run-as com.gabara.z0node rm -f files/z0/run/storage.sim-mb                 # back to real space
+```
+
+While the file exists the app uses its value instead of `StatFs` everywhere (manager.state,
+forecast, tiers) and logs `storage simulation active`/`cleared` in `service.log`. **Never leave
+it on a node you rely on.**
+
+## Logs
+
+| File | Content |
+|---|---|
+| `logs/z0d.log` | node + voter output: peers, blocks, voter start/pairing note, graceful stop (`SIGTERM, stopping` / `stopped`), prune messages |
+| `logs/service.log` | app watchdog: service created, started processes, `ctl: …`, miner start/pause/resume, network available/lost, thermal status changes, storage warnings/recoveries, low-storage stop/hold cleared, simulation notices |
+| `logs/dashboard.log` | dashboard start line, orphaned wallet-process cleanup notice |
+| `logs/updater.log` | release check output |
+| `logs/soak.jsonl` | one full status JSON per minute (rotates at 5 MB to `.1`) — the stability-test record |
+| `logs/wallet-rpc.log` | official `z0-wallet-rpc` output (wallet path, errors; never the passphrase) |
+| `logs/wallet-daemon.log` | official staking-daemon output |
+| `logs/miner.log` | official `z0-miner` output (shares, blocks) |
+
+```bash
+adb shell run-as com.gabara.z0node tail -n 40 files/z0/logs/service.log
+adb exec-out run-as com.gabara.z0node cat files/z0/logs/soak.jsonl > soak.jsonl
+```
+
+## Reading the stability record
+
+Each line of `soak.jsonl` is the full `/api/status` JSON. Useful fields for a soak summary
+(`jq` makes this easy):
+
+- node: `.node.running .node.rpc_ok .node.height .node.peers.count .node.uptime_secs .node.pid`
+- voter: `.voter.running .voter.pid .voter.uptime_secs .voter.votes_reported`
+- system: `.system.cpu_percent .system.mem_available_kb .system.battery_level
+  .system.battery_temp_c .system.thermal_status .system.storage_avail_kb .system.uptime_secs`
+- storage: `.storage.chain_logical_bytes .storage.chain_allocated_bytes
+  .storage.reclaimed_bytes .storage.growth_mb_per_day .storage.days_left .storage.fs_type
+  .storage.punch_supported .storage.eligible_height .storage.finalized_height
+  .storage.whole_blocks .storage.digest_blocks`
+- wallet (v2.1+): `.wallet.mode .wallet.unlocked .wallet.wallet_exists .wallet.rpc_running
+  .wallet.daemon_running .wallet.last_error`
+- errors: `.error_lines`, `.node.stalled`, `.keeper_alive`
+
+Unexpected restarts show as a change of `.node.pid` / `.voter.pid` between consecutive lines;
+network interruptions show as peer count 0 and `service.log` `network lost`/`available` entries;
+node restart loops show up in `service.log`.
+
+## The desktop scripts
+
+- `bash scripts/storage_measure.sh <label>` — brief read-only ADB session that records apparent
+  size, allocated blocks, `df`, `manager.state`, `z0d` I/O counters and soak.jsonl counters into
+  `logs/storage-series.csv` (kills the ADB server afterwards unless `--keep-adb`).
+- `bash scripts/update_android.sh` — check releases; `--deploy [apk] [--graceful]` — verified
+  install; `--build` — rebuild everything from `native/` and deploy.
+- `bash scripts/move_data_to_sdcard.sh` — **draft, never run**; outlines moving the data dir to a
+  microSD card via the app's external files directory. Read the script and [PRUNING.md](PRUNING.md)
+  before considering it.

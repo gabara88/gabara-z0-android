@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Phase 18: host smoke test of the real z0-dashboard backend (Windows/Linux/macOS host build).
+# Exercises the new security controls and endpoints without a tablet, wallet or node:
+# session login, CSRF header, Origin check, logout invalidation, legacy bridge cookie,
+# history/logs/addressbook endpoints, reauth/consent refusals, /classic CSRF injection.
+# Usage: bash tests/ui/api_smoke.sh     (needs cargo on PATH)
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT/dashboard"
+echo "== cargo build (host)"
+cargo build --quiet 2>&1 | tail -5
+BIN="$ROOT/dashboard/target/debug/z0-dashboard.exe"
+[ -x "$BIN" ] || BIN="$ROOT/dashboard/target/debug/z0-dashboard"
+[ -x "$BIN" ] || { echo "FAIL: dashboard binary not built"; exit 1; }
+(cd "$ROOT/dashboard/updater" && cargo build --quiet --release 2>&1 | tail -3)
+UPD="$ROOT/dashboard/updater/target/release/z0-updater.exe"
+[ -f "$UPD" ] || UPD="$ROOT/dashboard/updater/target/release/z0-updater"
+BASE="$ROOT/logs/api-smoke-$$"
+mkdir -p "$BASE/bin"
+# The dashboard spawns bin/z0-updater(.exe) for "Check for Updates" — put the real host-built
+# updater in the temporary base so the spawn/report path is exercised end to end.
+if [ -f "$UPD" ]; then cp "$UPD" "$BASE/bin/z0-updater.exe"; cp "$UPD" "$BASE/bin/z0-updater"; chmod +x "$BASE/bin/z0-updater" "$BASE/bin/z0-updater.exe" 2>/dev/null; fi
+WBASE="$(cygpath -m "$BASE" 2>/dev/null || echo "$BASE")"
+PORT=18123
+URL="http://127.0.0.1:$PORT"
+"$BIN" --base "$WBASE" --listen "127.0.0.1:$PORT" >"$BASE/server.log" 2>&1 &
+PID=$!
+trap 'kill $PID 2>/dev/null; command -v taskkill >/dev/null 2>&1 && taskkill //F //PID $PID >/dev/null 2>&1; rm -rf "$BASE"' EXIT
+for i in $(seq 1 40); do curl -s -o /dev/null -m 2 "$URL/api/status" && break; sleep 0.2; done
+TOKEN="$(tr -d '\r\n' < "$BASE/run/dashboard-token")"
+PASS=0; FAIL=0
+# fresh installation token: 256-bit (64 hex chars), never the legacy 32-char value
+if [ ${#TOKEN} -eq 64 ] && printf '%s' "$TOKEN" | grep -qE '^[0-9a-f]{64}$'; then ok "fresh installation token is 256-bit (64 hex chars)"; else bad "fresh token length" "${#TOKEN} chars"; fi
+ok() { PASS=$((PASS+1)); echo "ok   - $1"; }
+bad() { FAIL=$((FAIL+1)); echo "FAIL - $1 :: $2"; }
+check() { if [ "$2" = "$1" ]; then ok "$3"; else bad "$3" "expected [$1] got [$2]"; fi; }
+contains() { if [[ "$1" == *"$2"* ]]; then ok "$3"; else bad "$3" "missing [$2]"; fi; }
+H="$BASE/h"; H2="$BASE/h2"; H3="$BASE/h3"; C="$BASE/cookies"
+
+# 1. unauthenticated API refused, page shows login
+code=$(curl -s -o "$BASE/out" -w '%{http_code}' "$URL/api/status"); check 401 "$code" "unauthenticated /api/status is 401"
+contains "$(cat "$BASE/out")" '"error":"auth"' "unauthenticated error body"
+code=$(curl -s -o "$BASE/loginpage" -w '%{http_code}' "$URL/"); check 200 "$code" "login page 200"
+contains "$(cat "$BASE/loginpage")" "Sign in" "login page has the form"
+if grep -q 'name="csrf"' "$BASE/loginpage"; then bad "login page CSRF meta" "login page should not carry the app CSRF token"; else ok "login page does not expose the app CSRF token"; fi
+
+# 2. wrong token refused
+code=$(curl -s -o /dev/null -w '%{http_code}' --data-urlencode "token=deadbeef" "$URL/login"); check 401 "$code" "wrong token login 401"
+
+# 3. login → session cookie (not the raw token)
+code=$(curl -s -D "$H" -o /dev/null -w '%{http_code}' --data-urlencode "token=$TOKEN" "$URL/login"); check 303 "$code" "login redirects 303"
+SID=$(grep -i '^set-cookie: z0dash=' "$H" | sed 's/.*z0dash=\([^;]*\).*/\1/' | tr -d '\r')
+if [ -n "$SID" ] && [ "$SID" != "$TOKEN" ]; then ok "login issues a session id (not the device token)"; else bad "login session cookie" "sid empty or equals token"; fi
+contains "$(cat "$H")" "HttpOnly" "session cookie HttpOnly"
+contains "$(cat "$H")" "SameSite=Strict" "session cookie SameSite=Strict"
+COOKIE="z0dash=$SID"
+
+# 4. app page: CSRF meta injected, placeholders composed, local assets only
+curl -s -H "Cookie: $COOKIE" "$URL/" -o "$BASE/app.html"
+contains "$(cat "$BASE/app.html")" 'name="csrf"' "app page has csrf meta"
+CSRF=$(grep -o 'name="csrf" content="[^"]*"' "$BASE/app.html" | sed 's/.*content="\([^"]*\)".*/\1/')
+if [ ${#CSRF} -ge 16 ]; then ok "csrf token extracted (${#CSRF} chars)"; else bad "csrf token" "$CSRF"; fi
+if grep -q '__Z0_' "$BASE/app.html"; then bad "composed app page" "unreplaced placeholder"; else ok "all UI placeholders composed"; fi
+contains "$(cat "$BASE/app.html")" "dashboard v7" "serves the v7 interface"
+contains "$(cat "$BASE/app.html")" "GabaraWalletEye" "page bundles the local Gabara wallet eye component"
+if grep -qE 'Simulate a wallet state|Offline design preview|preview.html' "$BASE/app.html"; then bad "wallet eye demo controls not shipped" "demo markup found in the dashboard page"; else ok "wallet eye demo page and simulated controls are not shipped"; fi
+if grep -qE 'https?://(cdn|fonts|unpkg|googleapis)' "$BASE/app.html"; then bad "local assets" "external URL in page"; else ok "no external fonts/CDNs in the page"; fi
+
+# 5. status shape (new fields for v7)
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status.json"
+ST="$(cat "$BASE/status.json")"
+for f in '"staking_locked":false' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":20160'; do
+  contains "$ST" "$f" "status includes $f"
+done
+
+# 6. CSRF: POST without header → 403; wrong header → 403; bad Origin → 403; correct → 200
+code=$(curl -s -H "Cookie: $COOKIE" -H 'Content-Type: application/json' -d '{"action":"restart"}' -o "$BASE/out" -w '%{http_code}' "$URL/api/control"); check 403 "$code" "POST without X-Z0-CSRF is 403"
+code=$(curl -s -H "Cookie: $COOKIE" -H 'X-Z0-CSRF: nope' -d '{"action":"restart"}' -o /dev/null -w '%{http_code}' "$URL/api/control"); check 403 "$code" "POST with wrong X-Z0-CSRF is 403"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Origin: http://evil.example' -d '{"action":"restart"}' -o /dev/null -w '%{http_code}' "$URL/api/control"); check 403 "$code" "POST with foreign Origin is 403"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Origin: http://127.0.0.1:8080' -d '{"action":"restart"}' -o "$BASE/out" -w '%{http_code}' "$URL/api/control"); check 200 "$code" "POST with CSRF + loopback Origin is 200"
+contains "$(cat "$BASE/out")" '"ok":true' "control accepted"
+check "restart" "$(tr -d '\r\n' < "$BASE/run/ctl" 2>/dev/null)" "control action written to run/ctl"
+# 6b. rc11 Storage Saver: status object + permanent ON/OFF switch (z0d.json profile writes/removes)
+contains "$ST" '"state":"disabled"' "storage_saver starts disabled on an existing installation without saved config"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{}' -o "$BASE/saverbad.json" -w '%{http_code}' "$URL/api/storage/saver"); check 400 "$code" "storage saver switch rejects a body without enabled"
+mkdir -p "$BASE/data"
+printf '{"p2p_port":9931}' > "$BASE/data/z0d.json"
+# Simulate an installation that has already been caught up once (auto state with verified_at set)
+NOWS=$(date +%s)
+printf '{"v":1,"auto":false,"user":"auto","verified_at":%s,"initialized_at":%s}' "$NOWS" "$NOWS" > "$BASE/run/saver.auto.json"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"enabled":true}' -o "$BASE/saveron.json" -w '%{http_code}' "$URL/api/storage/saver"); check 200 "$code" "storage saver switch ON returns 200"
+contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":20160' "switch ON writes prune_depth 20160 to data/z0d.json"
+contains "$(cat "$BASE/data/z0d.json")" '"prune_without_finality":true' "switch ON writes prune_without_finality true"
+contains "$(cat "$BASE/data/z0d.json")" '"statements_cache_mb":256' "switch ON writes statements_cache_mb 256"
+contains "$(cat "$BASE/data/z0d.json")" '"p2p_port":9931' "switch ON preserves other z0d.json keys"
+contains "$(cat "$BASE/run/saver.auto.json")" '"user":"on"' "switch ON persists the user decision"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status2.json"
+contains "$(cat "$BASE/status2.json")" '"state":"pending"' "switch ON leaves the saved profile Activation pending until the node applies it"
+contains "$(cat "$BASE/status2.json")" '"switch_on":true' "status reports the switch ON"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"enabled":false}' -o "$BASE/saveroff.json" -w '%{http_code}' "$URL/api/storage/saver"); check 200 "$code" "storage saver switch OFF returns 200"
+if grep -q '"prune_depth"' "$BASE/data/z0d.json"; then bad "switch OFF removes the Storage Saver keys" "$(cat "$BASE/data/z0d.json")"; else ok "switch OFF removes the Storage Saver keys from data/z0d.json"; fi
+contains "$(cat "$BASE/data/z0d.json")" '"p2p_port":9931' "switch OFF preserves other z0d.json keys"
+contains "$(cat "$BASE/run/saver.auto.json")" '"user":"off"' "switch OFF persists the user decision"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status3.json"
+contains "$(cat "$BASE/status3.json")" '"state":"disabled"' "after switch OFF the status is Disabled"
+# A fresh install marker with no user override arms Storage Saver by default: Waiting for initial sync
+rm -f "$BASE/run/saver.auto.json"
+printf '{"fresh":true,"at":%s,"version":"2.2.0-rc11"}' "$NOWS" > "$BASE/run/install.json"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status4.json"
+contains "$(cat "$BASE/status4.json")" '"state":"waiting"' "fresh installation reports Waiting for initial sync"
+contains "$(cat "$BASE/status4.json")" '"switch_on":true' "fresh installation reports the switch ON by default"
+contains "$(cat "$BASE/status4.json")" '"auto":true' "fresh installation records auto activation armed"
+
+# 7. new endpoints
+curl -s -H "Cookie: $COOKIE" "$URL/api/history?hours=24" -o "$BASE/hist.json"
+contains "$(cat "$BASE/hist.json")" '"points":[' "history endpoint returns a series"
+contains "$(cat "$BASE/hist.json")" '"interval_secs":60' "history reports the interval"
+curl -s -H "Cookie: $COOKIE" "$URL/api/logs?file=z0d&level=all&limit=50" -o "$BASE/logs.json"
+contains "$(cat "$BASE/logs.json")" '"files":[' "logs endpoint lists files"
+contains "$(cat "$BASE/logs.json")" '"missing":true' "missing log file reported clearly"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"contacts":[{"label":"Alice","address":"z0123abc"},{"label":"Bob","address":"z01def456"}]}' -o "$BASE/ab.json" -w '%{http_code}' "$URL/api/addressbook"); check 200 "$code" "address book save 200"
+contains "$(cat "$BASE/ab.json")" '"label":"Alice"' "address book echoes contacts"
+curl -s -H "Cookie: $COOKIE" "$URL/api/addressbook" -o "$BASE/ab2.json"; contains "$(cat "$BASE/ab2.json")" '"label":"Bob"' "address book persists"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"contacts":[{"label":"X","address":"not valid!"}]}' "$URL/api/addressbook" -o "$BASE/ab3.json"; contains "$(cat "$BASE/ab3.json")" '"error"' "address book rejects invalid addresses"
+curl -s -H "Cookie: $COOKIE" "$URL/api/wallet/bonds" -o "$BASE/bonds.json"; check "null" "$(cat "$BASE/bonds.json")" "bonds cache empty before any bonds job"
+
+# 8. fresh-auth / consent / wallet-mode refusals (no wallet in this host base)
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"passphrase":"whatever123"}' "$URL/api/auth/fresh" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "fresh auth refused when locked"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet mode full' "daemon start refused in voting-only mode"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"cmd":"bonds","args":{}}' "$URL/api/wallet/cmd" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'voting-only' "wallet CLI refused in voting-only mode"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"mode":"full"}' "$URL/api/wallet/mode" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"ok":true' "switch to full mode"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start"}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'explicit consent' "daemon start without consent refused"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "daemon start with consent requires unlock"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"passphrase":"whatever123"}' "$URL/api/auth/fresh" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "fresh auth still refused while locked"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"method":"transfer","params":{}}' "$URL/api/wallet/rpc" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "wallet RPC refused while locked"
+
+# 9. node proxy whitelist still enforced (no getblockinfo)
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"method":"getblockinfo","params":{"height":1}}' "$URL/api/node/rpc" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'not available through this proxy' "node proxy refuses getblockinfo"
+contains "$(cat "$BASE/r.json")" 'not available' "node proxy whitelist message"
+
+# 10. legacy Android WebView cookie (raw device token) still accepted, CSRF still required
+code=$(curl -s -o "$BASE/out" -w '%{http_code}' -H "Cookie: z0dash=$TOKEN" "$URL/api/status"); check 200 "$code" "legacy device-token cookie accepted (WebView bridge)"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: z0dash=$TOKEN" -d '{"action":"restart"}' "$URL/api/control"); check 403 "$code" "legacy cookie POST still needs X-Z0-CSRF"
+
+# 11. classic page has the CSRF token injected
+curl -s -H "Cookie: $COOKIE" "$URL/classic" -o "$BASE/classic.html"
+contains "$(cat "$BASE/classic.html")" "const CSRF=\"$CSRF\"" "classic page gets the CSRF token"
+
+# 11b. Phase 21: branding logo + performance profiles API
+code=$(curl -s -o "$BASE/logo.jpg" -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/brand/logo.jpg"); check 200 "$code" "brand logo served"
+ct=$(curl -s -o /dev/null -w '%{content_type}' -H "Cookie: $COOKIE" "$URL/brand/logo.jpg"); contains "$ct" 'image/jpeg' "brand logo content-type"
+sz=$(wc -c < "$BASE/logo.jpg"); [ "$sz" -gt 10000 ] && ok "brand logo body non-empty ($sz bytes)" || bad "brand logo body non-empty" "only $sz bytes"
+ct0=$(curl -s -o "$BASE/logo0.txt" -w '%{content_type}' "$URL/brand/logo.jpg"); contains "$ct0" 'text/html' "brand logo without auth returns the login page (not the image)"
+contains "$(cat "$BASE/logo0.txt")" "Sign in" "login page served instead of the logo"
+curl -s -H "Cookie: $COOKIE" "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"profile":"auto"' "GET /api/perf default auto"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" -d '{"profile":"low"}' "$URL/api/perf"); check 403 "$code" "POST /api/perf without CSRF is 403"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"profile":"low"}' "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"profile":"low"' "POST /api/perf saves low profile"
+curl -s -H "Cookie: $COOKIE" "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"profile":"low"' "GET /api/perf returns saved profile"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"profile":"custom","poll_secs":12,"reduce_anim":true,"miner_max_workers":2}' "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"poll_secs":12' "POST /api/perf custom fields saved"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"profile":"turbo"}' "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'profile must be' "POST /api/perf rejects unknown profile"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"profile":"custom","poll_secs":1}' "$URL/api/perf" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'poll_secs must be' "POST /api/perf rejects out-of-range poll_secs"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"perf":{"profile":"custom","poll_secs":12,"reduce_anim":true,"miner_max_workers":2}' "status exposes current perf profile"
+
+# 11c. Phase 22: token API, device-lock setting, app-update state, stop-all control
+code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/auth/token"); check 401 "$code" "GET /api/auth/token requires auth"
+curl -s -H "Cookie: $COOKIE" "$URL/api/auth/token" -o "$BASE/tok.json"
+contains "$(cat "$BASE/tok.json")" "\"token\":\"$TOKEN\"" "GET /api/auth/token returns the device token to an authenticated session"
+contains "$(cat "$BASE/tok.json")" '"bits":256' "token strength reported as 256-bit"
+contains "$(cat "$BASE/tok.json")" '"chars":64' "token length reported as 64 hex chars"
+curl -s -H "Cookie: $COOKIE" "$URL/api/app-lock" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"lock_on_screen_off":true' "GET /api/app-lock defaults to locking on screen off"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" -d '{"lock_on_screen_off":false}' "$URL/api/app-lock"); check 403 "$code" "POST /api/app-lock without CSRF is 403"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"lock_on_screen_off":false}' "$URL/api/app-lock" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"lock_on_screen_off":false' "POST /api/app-lock saves off"
+curl -s -H "Cookie: $COOKIE" "$URL/api/app-lock" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"lock_on_screen_off":false' "GET /api/app-lock returns the saved value"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"lock_on_screen_off":"nope"}' "$URL/api/app-lock" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"error"' "POST /api/app-lock rejects a non-boolean"
+curl -s -H "Cookie: $COOKIE" "$URL/api/app-update" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"configured":false' "GET /api/app-update reports 'update source not configured' on a fresh base"
+contains "$(cat "$BASE/r.json")" '"auto":true' "automatic update checks are on by default"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" -d '{"source":"owner/repo"}' "$URL/api/app-update/source"); check 403 "$code" "POST /api/app-update/source without CSRF is 403"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"source":"https://evil.example/owner/repo"}' "$URL/api/app-update/source" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'GitHub repository URL' "update source rejects non-GitHub hosts"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"source":"https://github.com/gabara/z0-node-android"}' "$URL/api/app-update/source" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"configured":true' "update source accepts a GitHub repository URL"
+contains "$(cat "$BASE/r.json")" '"source":"gabara/z0-node-android"' "update source is normalised to OWNER/REPO"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"auto":false}' "$URL/api/app-update/auto" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"auto":false' "automatic update checks can be turned off"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"auto":true}' "$URL/api/app-update/auto" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"auto":true' "automatic update checks can be turned back on"
+if [ -f "$UPD" ]; then
+  code=$(curl -s -m 45 -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{}' -o "$BASE/updcheck.json" -w '%{http_code}' "$URL/api/app-update/check"); check 200 "$code" "Check for Updates runs the bundled updater and returns 200"
+  contains "$(cat "$BASE/updcheck.json")" '"configured":true' "app-update check reports the configured state"
+  contains "$(cat "$BASE/updcheck.json")" '"source":"gabara/z0-node-android"' "app-update report carries the configured source"
+  contains "$(cat "$BASE/updcheck.json")" '"report":{' "app-update check wrote a report"
+  contains "$(cat "$BASE/run/app-updates.json" 2>/dev/null)" '"current"' "updater report includes the installed version field"
+  contains "$(cat "$BASE/run/app-updates.json" 2>/dev/null)" '"ok":' "updater report states whether the check succeeded"
+  rm -f "$BASE/run/app-updates.json"
+else
+  bad "host z0-updater built" "not found at $UPD"
+fi
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"source":""}' "$URL/api/app-update/source" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"configured":false' "clearing the source returns to 'Update source not configured'"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"stop-all"}' -o "$BASE/r.json" -w '%{http_code}' "$URL/api/control"); check 200 "$code" "stop-all control action accepted"
+check "stop-all" "$(tr -d '\r\n' < "$BASE/run/ctl" 2>/dev/null)" "stop-all action written to run/ctl"
+rm -f "$BASE/run/ctl"
+
+# 12. logout invalidates the session (the device token cookie keeps working — WebView bridge)
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/logout"); check 303 "$code" "logout redirects"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/api/status"); check 401 "$code" "session invalid after logout"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: z0dash=$TOKEN" "$URL/api/status"); check 200 "$code" "device token cookie still valid after browser logout"
+
+# 13. remembered sessions survive a dashboard restart; token regenerates and invalidates the old one
+code=$(curl -s -D "$H2" -o /dev/null -w '%{http_code}' --data-urlencode "token=$TOKEN" "$URL/login"); check 303 "$code" "second login redirects (remembered-session setup)"
+SID2=$(grep -i '^set-cookie: z0dash=' "$H2" | sed 's/.*z0dash=\([^;]*\).*/\1/' | tr -d '\r')
+if [ -n "$SID2" ] && [ ${#SID2} -eq 64 ]; then ok "session id is 256-bit (64 hex chars)"; else bad "session id strength" "${#SID2} chars"; fi
+COOKIE2="z0dash=$SID2"
+kill $PID 2>/dev/null; command -v taskkill >/dev/null 2>&1 && taskkill //F //PID $PID >/dev/null 2>&1
+wait $PID 2>/dev/null
+"$BIN" --base "$WBASE" --listen "127.0.0.1:$PORT" >>"$BASE/server.log" 2>&1 &
+PID=$!
+for i in $(seq 1 50); do curl -s -o /dev/null -m 2 "$URL/api/status" && break; sleep 0.2; done
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE2" "$URL/api/status"); check 200 "$code" "remembered session survives a dashboard restart"
+contains "$(cat "$BASE/server.log")" "restored 1 remembered browser session" "dashboard reports the restored session on start"
+contains "$(cat "$BASE/run/dashboard-sessions.json")" "\"h\":" "persisted sessions store hashes, not raw cookies"
+if grep -q "$SID2" "$BASE/run/dashboard-sessions.json"; then bad "session file privacy" "raw session id found in dashboard-sessions.json"; else ok "raw session id is not written to disk"; fi
+check "$TOKEN" "$(tr -d '\r\n' < "$BASE/run/dashboard-token")" "device token is preserved across the restart"
+curl -s -H "Cookie: $COOKIE2" "$URL/" -o "$BASE/app2.html"
+CSRF2=$(grep -o 'name="csrf" content="[^"]*"' "$BASE/app2.html" | sed 's/.*content="\([^"]*\)".*/\1/')
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE2" -d '{}' "$URL/api/auth/regenerate"); check 403 "$code" "regenerate without CSRF is 403"
+code=$(curl -s -D "$H3" -o "$BASE/regen.json" -w '%{http_code}' -H "Cookie: $COOKIE2" -H "X-Z0-CSRF: $CSRF2" -d '{}' "$URL/api/auth/regenerate"); check 200 "$code" "regenerate with CSRF returns 200"
+contains "$(cat "$BASE/regen.json")" '"ok":true' "regenerate reports ok"
+contains "$(cat "$BASE/regen.json")" '"token_bits":256' "regenerate reports a 256-bit token"
+contains "$(cat "$BASE/regen.json")" '"sessions_invalidated":true' "regenerate reports sessions invalidated"
+grep -qi '^set-cookie: z0dash=' "$H3" && ok "regenerate sets a fresh session cookie for the caller" || bad "regenerate cookie" "no Set-Cookie in response"
+SID3=$(grep -i '^set-cookie: z0dash=' "$H3" | sed 's/.*z0dash=\([^;]*\).*/\1/' | tr -d '\r')
+NEWTOKEN="$(tr -d '\r\n' < "$BASE/run/dashboard-token")"
+if [ ${#NEWTOKEN} -eq 64 ] && [ "$NEWTOKEN" != "$TOKEN" ]; then ok "regenerate wrote a new 256-bit token to the token file"; else bad "new token" "len ${#NEWTOKEN}"; fi
+if grep -q "$NEWTOKEN" "$BASE/regen.json"; then bad "regenerate response privacy" "new token returned in JSON body"; else ok "regenerate response does not echo the new token"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE2" "$URL/api/status"); check 401 "$code" "old session is invalid after regenerate"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/api/status"); check 401 "$code" "logged-out session stays invalid after regenerate"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: z0dash=$TOKEN" "$URL/api/status"); check 401 "$code" "old device token is invalid after regenerate"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: z0dash=$NEWTOKEN" "$URL/api/status"); check 200 "$code" "new device token works after regenerate"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: z0dash=$SID3" "$URL/api/status"); check 200 "$code" "fresh session from regenerate works"
+curl -s -H "Cookie: z0dash=$NEWTOKEN" "$URL/api/auth/token" -o "$BASE/tok2.json"; contains "$(cat "$BASE/tok2.json")" "\"token\":\"$NEWTOKEN\"" "token endpoint returns the regenerated token"
+
+echo
+echo "API smoke: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
