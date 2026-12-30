@@ -3,7 +3,7 @@
 # dist/android-arm64/ as assets. Run scripts/build_android.sh first.
 #
 # Output: dist/apk/z0node.apk (+ dist/apk/z0node.apk.sha256). Version/label come from
-# app/AndroidManifest.xml (versionName 3.0.1, versionCode 31, application label
+# app/AndroidManifest.xml (versionName 3.0.2, versionCode 32, application label
 # "Gabara Z0 Node", launcher label "Gabara Z0"). app/res/ holds the adaptive launcher icon
 # (black background, turquoise ring, white Gabara G; monochrome layer) and the dark AppTheme.
 #

@@ -14,7 +14,7 @@
 Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wallet, staking, voting and optional pool mining in one dashboard.
 
 > [!NOTE]
-> **v3.0.1 — restore fix and navigation cleanup.** App 3.0.1 (versionCode 31) keeps the embedded official **Z0 v3.0.0** core from the corrected upstream build commit `0647314`, ready before mainnet block 60,480 (expected 2 January 2027). It fixes **Restore app backup** on a fresh install (the node's auto-created, never-used voter identity no longer blocks the restore) and moves the native Node screen into the sidebar below **System** (Reload is now inside the Node screen). Updating over 3.0.0 keeps everything; installing over 2.2.0 keeps your wallet, voter key and vote journal, chain data and storage settings, then the core **replays the stored chain once** (shown as *Replaying saved blocks N%*). Back up before updating. See [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md), [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
+> **v3.0.2 — in-app update fix.** App 3.0.2 (versionCode 32) keeps the embedded official **Z0 v3.0.0** core from the corrected upstream build commit `0647314`, ready before mainnet block 60,480 (expected 2 January 2027). It fixes the Android 12+ installer confirmation for in-app updates (the system dialog now appears after "Android is asking you to confirm the update…"); devices still on 3.0.0 or 3.0.1 install this one release from the APK file or `adb install -r` once, then in-app updates work. 3.0.1 fixed **Restore app backup** on a fresh install (the node's auto-created, never-used voter identity no longer blocks the restore) and moved the native Node screen into the sidebar below **System** (Reload is now inside the Node screen). Updating keeps everything; installing over 2.2.0 keeps your wallet, voter key and vote journal, chain data and storage settings, then the core **replays the stored chain once** (shown as *Replaying saved blocks N%*). Back up before updating. See [docs/RELEASE_NOTES-v3.0.2.md](docs/RELEASE_NOTES-v3.0.2.md), [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md), [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
 
 ![The white G sits above a closed eye when spending is locked. The eye opens when spending is unlocked.](docs/images/gabara/wallet-eye.gif)
 
@@ -101,7 +101,7 @@ In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara A
 
 ## Install and build from source
 
-**Current release: `v3.0.1` (versionCode 31), embedded core Z0 v3.0.0 (commit `0647314`).** Built and tested on the host with fictitious fixtures; the v2.2.0 build was also tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. The v3.0.0 in-place update from the signed v2.2.0 APK has not yet been observed on a physical device (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
+**Current release: `v3.0.2` (versionCode 32), embedded core Z0 v3.0.0 (commit `0647314`).** Built and tested on the host with fictitious fixtures; the v2.2.0 build was also tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. The v3.0.0 in-place update from the signed v2.2.0 APK has not yet been observed on a physical device (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
 
 Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -130,6 +130,7 @@ For a non-debuggable, release-signed build for distribution (`Z0_RELEASE=1` with
 | [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) | v3.0.0 upgrade: upstream pins, safe asset/config migration, first replay, legacy storage settings, tablet steps, limitations |
 | [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) | v3.0.0 release notes (also the GitHub release text) |
 | [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md) | v3.0.1 release notes (restore fix, navigation cleanup; also the GitHub release text) |
+| [docs/RELEASE_NOTES-v3.0.2.md](docs/RELEASE_NOTES-v3.0.2.md) | v3.0.2 release notes (in-app update fix on Android 12+; also the GitHub release text) |
 | [docs/SECURITY.md](docs/SECURITY.md) | threat model, key handling, dashboard/API security, permissions, secrets layout, privacy and release hygiene |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, supervision, data layout, wallet bridge, Storage Saver backend, telemetry |
 | [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety |

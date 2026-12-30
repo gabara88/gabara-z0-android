@@ -13,6 +13,25 @@ history; dates are the year-month of the local build.
   and Node & Storage → Storage (phone). All are fixture captures with fictitious demo data and
   none shows wallet balances or addresses; the full capture set stays local and git-ignored.
 
+## [3.0.2] — 2026-12
+
+Patch release (versionName `3.0.2`, versionCode 32; embedded core unchanged: Z0 v3.0.0,
+`3.0.0 (g0647314)`).
+
+- **In-app update fix on Android 12+:** `UpdateInstallReceiver` now starts the installer's
+  confirmation screen when the PackageInstaller session answers `STATUS_PENDING_USER_ACTION`
+  (the Intent in `Intent.EXTRA_INTENT`, with `FLAG_ACTIVITY_NEW_TASK`). Previously the receiver
+  only logged the status, so after *"Android is asking you to confirm the update…"* the system
+  dialog never appeared and the update stayed pending (first seen on the test tablet, Android 16,
+  updating 3.0.0 → 3.0.1). The receiver that handles an install belongs to the installed app, so
+  devices on 3.0.0/3.0.1 install this one release from the APK file or `adb install -r` once;
+  from 3.0.2 onward in-app update works. No other change to the update checks.
+- **Docs/tests:** `docs/RELEASE_NOTES-v3.0.2.md`, README current release; no source/test changes
+  beyond the receiver (Java helpers 86, StoragePolicy 57, AssetSync 71, UI self-test 314/314,
+  API smoke 189, update simulation 45, update health 18, dashboard 48, updater 4, v2.2.0
+  updater compatibility 44 unchanged); privacy scan on the committed tree, binaries and release
+  APK.
+
 ## [3.0.1] — 2026-12
 
 Patch release (versionName `3.0.1`, versionCode 31; embedded core unchanged: Z0 v3.0.0,
