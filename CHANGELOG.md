@@ -13,6 +13,36 @@ history; dates are the year-month of the local build.
   and Node & Storage → Storage (phone). All are fixture captures with fictitious demo data and
   none shows wallet balances or addresses; the full capture set stays local and git-ignored.
 
+## [3.0.3] — 2026-12
+
+Core update (versionName `3.0.3`, versionCode 33): the embedded Z0 core moves from v3.0.0 to
+**Z0 v3.0.1**, upstream commit `db20455d3322b3f36a1eb6140b8a008297058d2a` (release archive
+`z0-3.0.1-gdb20455-x86_64-linux-gnu.tar.gz`, SHA-256 `1110c197…f549`); `z0d version` /
+`getinfo` report `3.0.1 (gdb20455)`. No app behaviour, storage or update-flow change.
+
+- **Upstream z0 v3.0.1 — faster sync, no consensus change** (3.0.0 and 3.0.1 follow the same
+  chain): a node that is behind downloads different blocks from several peers at once and
+  connects them in order; the block the chain waits for is asked of a second peer after 15 s
+  and a peer that sends nothing for 120 s is left out; the payment proofs of downloaded blocks
+  are checked on several threads before the blocks are connected; the ids of main-chain blocks
+  **1 to 53,000** ship as checkpoints (46,500 in v3.0.0); updated header check for the parent
+  chain relay; wallet changes in the z0-wallet crate (`receive`, `scan`, `send`,
+  `free_register`, light headers) and the desktop wallet GUI (not built for Android).
+- **Android build:** all nine ARM64 binaries rebuilt from the pristine `native/z0` v3.0.1
+  snapshot; the six reviewed patches apply unchanged (checked by the build and by CI);
+  `Z0D_GIT_DESCRIBE=gdb20455`; `Z0_BUILD_VERSION=3.0.3`; `AssetSync.CORE_VERSION "3.0.1"`,
+  `CORE_BUILD "db20455"`; `config/installed-releases.json` pins `z0-Network/z0` v3.0.1 and
+  `z0-Network/z0-Wallet` v3.0.1 (`z0-Miner` v1.0.0 unchanged); `native/z0-Wallet` reference
+  snapshot updated to v3.0.1. `native/z0-Miner` (v1.0.0), `z0-dashboard`, `z0-updater` sources
+  unchanged.
+- **Network bundle unchanged:** the 114 files under `app/assets/network/` are byte-identical to
+  the `network/` folder of the official v3.0.1 release archive (the same bundle as v3.0.0);
+  no migration of data files is needed — the v3 migration for versionCode 33 stages the nine
+  binaries, `installed-releases.json` and `core-version.txt` (hash-verified) and restarts the
+  node; wallet, voter key/journal, chain data and settings are untouched.
+- **Docs/tests:** `docs/RELEASE_NOTES-v3.0.3.md`, README/NOTICE/ROADMAP/BUILD_GUIDE updated,
+  UI fixture and sidebar version step now `3.0.3 (33)` / `3.0.1 (gdb20455)`.
+
 ## [3.0.2] — 2026-12
 
 Patch release (versionName `3.0.2`, versionCode 32; embedded core unchanged: Z0 v3.0.0,

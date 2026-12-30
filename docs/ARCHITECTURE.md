@@ -1,6 +1,6 @@
 # Architecture
 
-> **v3.0.0 note:** `native/z0` is now Z0 v3.0.0 (commit `0647314`); Android storage changes live in `patches/android-v3-storage.patch` and `android-statements-cache.patch`. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
+> **v3.0.3 note:** `native/z0` is Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in app 3.0.0–3.0.2); Android storage changes live in `patches/android-v3-storage.patch` and `android-statements-cache.patch`. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
 
 Gabara Z0 Node is an Android app that supervises the official Z0 node software (built from the
 pristine upstream snapshots with the patches listed below) plus this project's dashboard and

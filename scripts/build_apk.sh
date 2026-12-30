@@ -3,7 +3,7 @@
 # dist/android-arm64/ as assets. Run scripts/build_android.sh first.
 #
 # Output: dist/apk/z0node.apk (+ dist/apk/z0node.apk.sha256). Version/label come from
-# app/AndroidManifest.xml (versionName 3.0.2, versionCode 32, application label
+# app/AndroidManifest.xml (versionName 3.0.3, versionCode 33, application label
 # "Gabara Z0 Node", launcher label "Gabara Z0"). app/res/ holds the adaptive launcher icon
 # (black background, turquoise ring, white Gabara G; monochrome layer) and the dark AppTheme.
 #
@@ -118,7 +118,7 @@ rm -rf "$APP/build"/* "$APP/gen"/*
 # into place; a stale file in app/assets/bin would otherwise be packaged).
 for b in $BUNDLE_BINS; do cp "$BINS/$b" "$APP/assets/bin/$b"; done
 cp "$ROOT/config/installed-releases.json" "$APP/assets/bin/installed-releases.json"
-printf '%s\n' "${Z0_CORE_VERSION:-3.0.0 (g0647314)}" > "$APP/assets/bin/core-version.txt"
+printf '%s\n' "${Z0_CORE_VERSION:-3.0.1 (gdb20455)}" > "$APP/assets/bin/core-version.txt"
 (cd "$APP/assets/bin" && sha256sum $BUNDLE_BINS installed-releases.json core-version.txt > SHA256SUMS)
 # v3.0.0 network manifests: the shipped bundle's checksums (network-manifest.txt) and the 2.2.0
 # bundle's checksums (network-legacy.txt, to recognise unmodified legacy app-managed files).

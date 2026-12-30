@@ -2257,6 +2257,22 @@ impl Node {
         ProofWork { payments, stake, root: self.block_root(block) }
     }
 
+    /// The payment proofs of a block some way above the tip, to verify before its turn comes;
+    /// None while one of them refers to a block the chain does not have yet.
+    pub fn proofs_ahead(&self, block: &Incoming) -> Option<ProofWork> {
+        let ledger = self.chain.ledger();
+        let mut payments = Vec::new();
+        for (index, (tx, d)) in block.body.payments.iter().zip(&block.digest.payments).enumerate() {
+            let statement = z0_relation::PaymentStatement::from_bytes(&tx.statement).ok()?;
+            let context = ledger.context_at(statement.anchor, tx.reference_height)?;
+            let verifier = self.remembering_next(tx.proof_suite)?;
+            if !verifier.accepted(&TxDigests { statement: d.statement, proof: d.proof }, &context) {
+                payments.push((index, verifier, context));
+            }
+        }
+        Some(ProofWork { payments, stake: vec![], root: None })
+    }
+
     /// The root of `block` if it has one not yet known to verify, with the statement digest
     /// the ledger will compute for it.
     fn block_root(&self, block: &Incoming) -> Option<(Arc<crate::aggregation::RememberingRoot>, Digest64)> {
@@ -2525,6 +2541,14 @@ impl Node {
     pub fn refs_after(&self, locator: &[BlockId], max: usize, max_bytes: usize) -> (Vec<(BlockId, BlockRef)>, bool) {
         let start = locator.iter().find_map(|id| self.best_height(id)).unwrap_or(0);
         self.best_refs(start + 1, max, max_bytes)
+    }
+
+    /// Up to `max` best-chain ids after the first `locator` entry on it (genesis if none), and
+    /// that entry.
+    pub fn ids_after(&self, locator: &[BlockId], max: usize) -> (BlockId, Vec<BlockId>) {
+        let ledger = self.chain.ledger();
+        let (from, start) = locator.iter().find_map(|id| Some((*id, self.best_height(id)?))).unwrap_or((ledger.genesis_id(), 0));
+        (from, (start + 1..=self.height()).take(max).map_while(|h| ledger.block_at(h)).collect())
     }
 
     /// Where the best-chain blocks `from..` (at most `max`, clipped at the tip; genesis has no
@@ -3045,7 +3069,7 @@ mod checkpoint_tests {
     #[test]
     fn checkpoints_match_their_heights_only() {
         assert_eq!(CHECKPOINTS_MAIN.len() % 32, 0);
-        assert!(checkpoint_height() >= 46_500);
+        assert!(checkpoint_height() >= 53_000);
         let mut first = [0u8; 64];
         first[..32].copy_from_slice(&hex::decode("4604fd4c0189375ba5b9bedea6a5ab2f552d6d34ba3d39e1cad7ba0774721f40").unwrap());
         assert!(assumed_valid(1, &first));

@@ -1,5 +1,7 @@
 # Upgrading Gabara Z0 Android to v3.0.0 (Z0 core v3.0.0)
 
+> **Later core update — app 3.0.3 (versionCode 33):** the embedded core is now Z0 v3.0.1 (upstream commit `db20455d3322b3f36a1eb6140b8a008297058d2a`, a sync-speed release with no consensus change); see [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md). The safe migration below is unchanged and runs again for the new versionCode: it restages the nine binaries, `installed-releases.json` and `core-version.txt` (hash-verified) — the network bundle is byte-identical, so nothing else changes in `data/`.
+
 This release updates the app to **3.0.0 (versionCode 30)** and replaces the embedded Z0 core:
 the node (`z0d`), wallet (`z0-wallet`), wallet RPC (`z0-wallet-rpc`), finality voter
 (`z0-voter`) and both provers (`pa2-prover`, `sa2-prover`) are rebuilt from official **Z0

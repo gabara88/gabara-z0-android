@@ -8,22 +8,23 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 
 | Output | Source | Notes |
 |---|---|---|
-| `z0d` | `native/z0` (official z0 v3.0.0, commit `0647314`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys) and bounded statements cache; `z0d version` reports `3.0.0 (g0647314)` |
-| `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.0) + `patches/android-lock-fallbacks.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch` | finality voter, wallet CLI, hot-wallet JSON-RPC |
+| `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys) and bounded statements cache; `z0d version` reports `3.0.1 (gdb20455)` |
+| `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch` | finality voter, wallet CLI, hot-wallet JSON-RPC |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
-| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.0.0` |
+| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.0.3` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
 | APK | `app/` + the nine binaries in `app/assets/bin/` + `bin/SHA256SUMS` + `bin/core-version.txt` + `config/installed-releases.json` + `app/assets/network/` + `app/assets/network-manifest.txt` + `app/assets/network-legacy.txt` + `app/libs/zxing-core-3.5.3.jar` + `app/res/` | `dist/apk/z0node.apk` (debug) or `dist/apk/z0node-release.apk` (`Z0_RELEASE=1`) |
 
-`native/` holds pristine upstream snapshots (z0 v3.0.0 at commit
-`06473144918d9bb972201fb76bb689c952ef7697`, z0-Miner v1.0.0, z0-Wallet v3.0.0 desktop
+`native/` holds pristine upstream snapshots (z0 v3.0.1 at commit
+`db20455d3322b3f36a1eb6140b8a008297058d2a`, z0-Miner v1.0.0, z0-Wallet v3.0.1 desktop
 reference, z0-Voter docs-only snapshot). Do not edit them; put local changes in `patches/`.
 `scripts/build_android.sh` applies the patches to `native/z0` automatically (idempotent) before
-building. `patches/` for v3.0.0: `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
+building. `patches/` (unchanged since v3.0.0; they apply to the v3.0.1 tree without
+modification): `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
 `upstream-wallet-dry-run-safety`, `android-v3-storage`, `android-statements-cache`,
 `android-v3-storage-tests` (the 2.2.0 patches `android-prune-punch` and
-`android-prune-hardening` were retired: upstream v3.0.0 carries journal recovery and
+`android-prune-hardening` were retired: upstream v3 carries journal recovery and
 digest-form replay).
 
 ## Toolchain
@@ -53,9 +54,9 @@ bash scripts/build_android.sh
 
 Environment overrides: `ANDROID_NDK_HOME`, `ANDROID_API` (default 26 — the NDK API level the
 native binaries link against; the APK itself is minSdk 28 / Android 9), `RUSTUP_TOOLCHAIN`
-(default 1.96.0), `Z0_BUILD_VERSION` (default `3.0.0`), `Z0D_GIT_DESCRIBE` (default
-`g0647314`, the corrected upstream commit the `z0d` build reports in `z0d version` and
-`getinfo`), `Z0_CORE_VERSION` (default `3.0.0 (g0647314)`, written to
+(default 1.96.0), `Z0_BUILD_VERSION` (default `3.0.3`), `Z0D_GIT_DESCRIBE` (default
+`gdb20455`, the upstream commit the `z0d` build reports in `z0d version` and
+`getinfo`), `Z0_CORE_VERSION` (default `3.0.1 (gdb20455)`, written to
 `app/assets/bin/core-version.txt`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
 Cargo fetches crates from crates.io into the normal cargo cache; the `Cargo.lock` files pin
 versions.
@@ -144,19 +145,19 @@ What the script does:
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 45 tests
+(cd dashboard && cargo test --release --locked)           # 48 tests
 (cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
-# pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 checks
+# pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy, AssetSync/ReplayLog)
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
 bash tests/host/test_update_health.sh                              # 18 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
-bash tests/ui/api_smoke.sh               # 174 checks against the real host dashboard binary
+bash tests/ui/api_smoke.sh               # 189 checks against the real host dashboard binary
 bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
-# self-test (301 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+# self-test (314 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
 # a git-ignored local folder — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -201,7 +202,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
   official Z0 release; it is not generated by this build.
 - A clean build from a fresh checkout produces the same binaries up to the embedded toolchain
   metadata; the dashboard embeds `Z0_BUILD_VERSION`, and `z0d` embeds `Z0D_GIT_DESCRIBE`
-  (pinned to the corrected upstream commit `g0647314`; without the override `z0-node/build.rs`
+  (pinned to the upstream commit — `gdb20455` for v3.0.1; without the override `z0-node/build.rs`
   would record this repository's own git describe, which is unrelated).
 - `scripts/build_apk.sh` regenerates `app/assets/bin/SHA256SUMS` (nine binaries +
   `installed-releases.json` + `core-version.txt`), verifies `app/assets/network/` against
@@ -209,7 +210,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
   refuses to package an incomplete bundle. `network-legacy.txt` holds the 2.2.0 bundle's
   checksums (the migration's "known legacy file" list).
 
-### Tests (host, v3.0.0)
+### Tests (host, v3.0.3)
 
 ```bash
 (cd dashboard && cargo test --locked)                           # 48 tests

@@ -1,6 +1,6 @@
 # Installation Guide
 
-> **v3.0.0 note:** install over 2.2.0 in place (same production signing key, versionCode 30). Back up first. The first start migrates the bundled files and **replays the stored chain once** (shown as *Replaying saved blocks N%*); a 2.2.0 checkpoint cannot be reused. Existing wallets, voter key/journal, chain data and storage settings are preserved. See [MIGRATION_V3.md](MIGRATION_V3.md).
+> **v3.0.3 note:** the current release is app 3.0.3 (versionCode 33; Z0 core v3.0.1 — no consensus change, faster sync). Install over 3.0.2 in place from **Settings → Updates** (Android's confirmation dialog), or over 2.2.0/3.0.x with the APK (same production signing key). Back up first. The first start after a core update migrates the bundled files and **replays the stored chain once** (shown as *Replaying saved blocks N%*); a restart checkpoint is bound to the build that wrote it. Existing wallets, voter key/journal, chain data and storage settings are preserved. See [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
 
 This guide installs **Gabara Z0 Node** on an ARM64 Android tablet or phone (Android 9+, tested
 on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and security model see

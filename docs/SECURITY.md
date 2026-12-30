@@ -1,6 +1,6 @@
 # Security model
 
-> **v3.0.0 note:** the embedded core is official Z0 v3.0.0 (corrected commit `0647314`), rebuilt from the pinned `native/z0` snapshot with the reviewed patches in `patches/`; the network bundle is the official v3.0.0 `network/` (manifest `app/assets/network-manifest.txt`). The app's asset migration stages and SHA-256-verifies every bundled file before an atomic rename, and the release was checked with `scripts/secret_scan.sh`; the updater still verifies SHA-256, package name, versionCode and signing identity and refuses to install during a wallet operation.
+> **v3.0.3 note:** the embedded core is official Z0 v3.0.1 (commit `db20455`; `0647314` in app 3.0.0–3.0.2), rebuilt from the pinned `native/z0` snapshot with the reviewed patches in `patches/`; the network bundle is the official `network/` (identical in the v3.0.0 and v3.0.1 release archives; manifest `app/assets/network-manifest.txt`). The app's asset migration stages and SHA-256-verifies every bundled file before an atomic rename, and the release was checked with `scripts/secret_scan.sh`; the updater still verifies SHA-256, package name, versionCode and signing identity and refuses to install during a wallet operation.
 
 Gabara Z0 Node runs an official Z0 full node, voter, wallet, staking daemon and optional miner on
 an Android device under a foreground service, with a loopback-only control panel. This document
