@@ -1,6 +1,6 @@
 # User Guide
 
-Applies to **`v2.2.0-rc11`** (versionCode 28): automatic Gabara Storage Saver for fresh installs, permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
+Applies to **`v2.2.0`** (versionCode 29) — the first official release (experimental; see the README disclaimer): automatic Gabara Storage Saver for fresh installs, permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
 
 ## Dashboard v7 (v2.2.0-rc1)
 
@@ -18,7 +18,7 @@ rail (Settings → Appearance also switches dark/light theme).
 | **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring. **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
 | **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
 | **Mining** | Off by default. Hashrate chart, pool status, config, accepted/rejected, thermal protection, Start/Stop/Restart |
-| **Node & Storage** | **Node**: sync progress, height, peers, uptime. **Storage**: permanent **Gabara Storage Saver ON/OFF switch** (rc11; also in Settings → Storage and Node & Storage → Pruning) with five statuses — 🟢 Active, 🔵 Waiting for initial sync, 🟡 Activation pending, ⚪ Disabled, 🔴 Error — and the irreversible-removal warning; the Storage Saver card shows Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" during the initial sync), Storage Saver status, Statements cache, Prune passes reported, Logical growth (blocks.z0) and Optimised growth (labelled projection, not measured), with **Network finality** reported separately, expandable **How pruning affects recovery**, capacity bar, historical charts, forecast, filesystem and external storage status. **Pruning**: the switch and the same Storage Saver card with technical details and recovery notes. **Updates** |
+| **Node & Storage** | **Node**: sync progress, height, peers, uptime. **Storage**: permanent **Gabara Storage Saver ON/OFF switch** (v2.2.0; also in Settings → Storage and Node & Storage → Pruning) with five statuses — 🟢 Active, 🔵 Waiting for initial sync, 🟡 Activation pending, ⚪ Disabled, 🔴 Error — and the irreversible-removal warning; the Storage Saver card shows Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" during the initial sync), Storage Saver status, Statements cache, Prune passes reported, Logical growth (blocks.z0) and Optimised growth (labelled projection, not measured), with **Network finality** reported separately, expandable **How pruning affects recovery**, capacity bar, historical charts, forecast, filesystem and external storage status. **Pruning**: the switch and the same Storage Saver card with technical details and recovery notes. **Updates** |
 | **System** | **Resources**: CPU, RAM, available memory, battery temperature/charge, storage usage, service uptime, network interruptions, restarts — charts + values; Android-unavailable metrics are labelled. **Services**: centralised controls. **Diagnostics & Logs**: searchable log viewer (file, level, text, limit). **Device**: detected hardware, per-feature compatibility verdicts, storage sizing and the manufacturer background-reliability guide |
 | **Settings** | Wallet security (wallet mode, auto-lock, Device Lock & Saved Passphrase), Access & security (token, device-lock dashboard protection, Stop all services), Staking automation, Node, Storage, Mining, Appearance, Alerts, Updates, Backup & recovery, Advanced (setup wizard), Performance, About |
 
@@ -48,8 +48,9 @@ irreversible — read **How pruning affects recovery**; turning it off or rollin
 not restore them, and independent verification requires a backup containing them or a peer that
 still has them. See [PRUNING.md](PRUNING.md).
 
-**What's new in v2.2.0-rc11 (dashboard, native screen, launcher):**
+**What's new in v2.2.0 (dashboard, native screen, launcher):**
 
+- **Official release:** versionName `2.2.0`, versionCode 29, production release signing key. Gabara App Updates now show the available version, release notes and download size, require confirmation, refuse downgrades and incompatible builds, and stay blocked while a wallet operation is running.
 - **Automatic Storage Saver on fresh installations.** A fresh install starts with the switch
   ON and the status 🔵 **Waiting for initial sync**. Once the node is genuinely caught up
   (running, RPC answering, outbound peers, fresh tip, not stalled) and stays so with new blocks
@@ -174,19 +175,24 @@ rc7):
 - **Settings → Updates / Node → Updates:** **Gabara App Updates** (separate from official z0
   upstream releases) — installed version, the update source (defaults to the project repository
   `gabara88/gabara-z0-android`; enter another `owner/repo` or GitHub URL to override it, or
-  **Clear** to disable checks — the card then shows **Update source not configured.**), Check
-  for Updates, latest version, release notes, automatic checks toggle (every 12 h while the node
-  service runs), and inside the app **Download & verify update → Install update** (SHA-256,
-  package name and signing identity verified before Android asks you to confirm).
+  **Clear** to disable checks — the card then shows **Update source not configured.**), **Check
+  for Updates**, latest version and release notes, **download size** and update package,
+  automatic checks toggle (every 12 h while the node service runs), and inside the app
+  **Download & verify update → Install update**: SHA-256 checksum, package name, a strictly
+  newer versionCode and the signing identity are verified; an in-app confirmation and Android's
+  installer confirmation are required; equal/older versions and differently signed builds are
+  refused; installation is blocked while a wallet operation is running; wallet, voter key and
+  journal, chain data, settings and Storage Saver settings are preserved by the in-place update.
 - **Settings → Backup & recovery → Full App Backup:** encrypted export/restore of wallet, voter
-  key/journal, token and settings for moving devices or migrating to the release-signed build
+  key/journal, token and settings (including update source, app-lock and Storage Saver state)
+  for moving devices or migrating to the release-signed build
   (restore only on a fresh installation).
 
 ## The app screen
 
 Opening the app goes straight to the in-app dashboard (`DashboardActivity`, WebView, loopback
 only). The native startup screen (`MainActivity`) is opened with **`‹ Node screen`** in the
-toolbar. Since rc11 it is a dark card screen matching the dashboard (data from
+toolbar. Since v2.2.0 it is a dark card screen matching the dashboard (data from
 `files/z0/run/manager.state` and the dashboard's `run/storage-saver.json`, refreshed every 2 s;
 the dashboard keeps running in the background):
 
@@ -347,16 +353,16 @@ shown once in the job dialog and cleared.
 
 ## Configuration files (app-private `files/z0/`)
 
-Reach them with `adb shell run-as com.gabara.z0node …` on the debuggable RC/sideload build (the
+Reach them with `adb shell run-as com.gabara.z0node …` on the debuggable test-signed/sideload build (the
 non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & recovery there).
 
 | File | Purpose |
 |---|---|
 | `run/voter.addr` | optional voter endpoint `host:port` (default `127.0.0.1:39771`, loopback only). Set the tablet's LAN address only if you really need to pair a wallet over Wi-Fi; see `config/voter.addr.example`. |
-| `data/z0d.json` | optional `z0d` configuration. **Not created by NodeService; since rc11 the dashboard writes the three Gabara Storage Saver keys here when the user turns the switch ON or automatic mode verifies a fresh installation (other keys preserved, `archive` removed, atomic write).** Keys accepted by upstream `z0d`: `archive`, `prune_depth`, `peers`, `seeds`, `proxy`, `dandelion`, `discovery`, `outbound`, `advertise`, `upnp`. Gabara's Android patches add the Gabara Storage Saver keys `prune_without_finality` and `statements_cache_mb`; the Storage Saver profile is `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}`. Examples: `config/z0d.prune.json.example` (`{"prune_depth": 20160}`), `config/z0d.rc9-storage.json.example` and `config/z0d.archive.json.example` (`{"archive": true}`). Unknown keys are rejected by `z0d`. See [PRUNING.md](PRUNING.md). |
-| `run/install.json` | rc11: written once by NodeService — `{"fresh":bool,"at":…,"version":"…"}`; `fresh` is true only when `files/z0` did not exist at the first service start. Existing installations stay `fresh:false` (automatic Storage Saver never arms itself there). |
-| `run/saver.auto.json` | rc11 Storage Saver decision state: `v`, `auto`, `user` (`on`/`off`/`auto`), `verify_since`/`verify_height`/`verify_last_at`, `verified_at`, `attempts`/`attempt_last_at`, `activated_at`, `error`/`error_at`, `initialized_at`. Kept across reboots and updates; a user `off` is never overridden. |
-| `run/storage-saver.json` | rc11 compact Storage Saver state (`state`, `label`, `sub`, `detail`, `switch_on`, `auto`, `user`, `updated`, `chain_height`) written by the dashboard for the native startup screen. |
+| `data/z0d.json` | optional `z0d` configuration. **Not created by NodeService; since v2.2.0 the dashboard writes the three Gabara Storage Saver keys here when the user turns the switch ON or automatic mode verifies a fresh installation (other keys preserved, `archive` removed, atomic write).** Keys accepted by upstream `z0d`: `archive`, `prune_depth`, `peers`, `seeds`, `proxy`, `dandelion`, `discovery`, `outbound`, `advertise`, `upnp`. Gabara's Android patches add the Gabara Storage Saver keys `prune_without_finality` and `statements_cache_mb`; the Storage Saver profile is `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}`. Examples: `config/z0d.prune.json.example` (`{"prune_depth": 20160}`), `config/z0d.rc9-storage.json.example` and `config/z0d.archive.json.example` (`{"archive": true}`). Unknown keys are rejected by `z0d`. See [PRUNING.md](PRUNING.md). |
+| `run/install.json` | v2.2.0: written once by NodeService — `{"fresh":bool,"at":…,"version":"…"}`; `fresh` is true only when `files/z0` did not exist at the first service start. Existing installations stay `fresh:false` (automatic Storage Saver never arms itself there). |
+| `run/saver.auto.json` | v2.2.0 Storage Saver decision state: `v`, `auto`, `user` (`on`/`off`/`auto`), `verify_since`/`verify_height`/`verify_last_at`, `verified_at`, `attempts`/`attempt_last_at`, `activated_at`, `error`/`error_at`, `initialized_at`. Kept across reboots and updates; a user `off` is never overridden. |
+| `run/storage-saver.json` | v2.2.0 compact Storage Saver state (`state`, `label`, `sub`, `detail`, `switch_on`, `auto`, `user`, `updated`, `chain_height`) written by the dashboard for the native startup screen. |
 | `run/ctl` | control file written by the dashboard (`start`, `stop`, `restart`, `miner-start`, `miner-stop`, `miner-restart`); the service consumes it within 2 s. |
 | `run/stopped` | present while the node was stopped on purpose; removed by `start`/`restart`. |
 | `run/storage.sim-mb` | **acceptance-test only**: simulated free space in MB (see below). |

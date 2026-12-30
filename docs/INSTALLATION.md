@@ -22,7 +22,10 @@ on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and secur
 
 ### From an APK
 
-Install `dist/apk/z0node.apk` (after building it, see below) on the device:
+The official release is the signed APK on the
+[GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases)
+(`GabaraZ0Node-v2.2.0-release.apk`) or an in-app update (Settings → Updates). A build from
+source produces the debuggable `dist/apk/z0node.apk`; install it on the device with:
 
 ```bash
 adb install -r dist/apk/z0node.apk
@@ -36,11 +39,11 @@ its SHA-256 sidecar (`GabaraZ0Node-v<version>-release.apk.sha256`) from the rele
 (`https://github.com/gabara88/gabara-z0-android/releases`). Verify the checksum
 (`sha256sum -c GabaraZ0Node-v<version>-release.apk.sha256` on Linux; on Windows PowerShell
 `Get-FileHash -Algorithm SHA256 .\GabaraZ0Node-v<version>-release.apk` and compare), then install
-with `adb install -r GabaraZ0Node-v<version>-release.apk`. The release APK is signed with the
-project's release key, which differs from the test-signed RC builds: to migrate from a
-test-signed build, export an app backup, uninstall the test build, install the release APK and
-restore the backup. The in-app updater only installs APKs signed with the same key as the
-installed app.
+with `adb install -r GabaraZ0Node-v<version>-release.apk`. Every official release is signed with
+the same project release key (preserved across releases); the earlier RC builds were signed
+with a test key that differs, so to migrate from a test-signed build, export an app backup,
+uninstall the test build, install the release APK and restore the backup. The in-app updater
+only installs APKs signed with the same key as the installed app and refuses downgrades.
 
 - Upgrades keep app data when the APK is signed with the same key and has a higher
   `versionCode`. A build signed with a different key cannot install over an existing one
@@ -84,7 +87,7 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
    create or import with the
    24-word recovery phrase — the phrase and passphrase are never written to disk in plaintext,
    never logged and never returned by the API) or to external watch-only signing.
-6. **Storage Saver (automatic on fresh installs since v2.2.0-rc11).** After setup the Storage
+6. **Storage Saver (automatic on fresh installs since v2.2.0).** After setup the Storage
    Saver is ON and shows **Waiting for initial sync**. Once the node has been genuinely caught up
    for a sustained period, the app saves `{"prune_depth":20160,"prune_without_finality":true,
    "statements_cache_mb":256}` to `data/z0d.json` and performs one controlled graceful restart
@@ -121,11 +124,13 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
 ## Updates
 
 - **Gabara App Updates** (Settings → Updates / Node → Updates) checks a GitHub Releases
-  repository for a newer APK, verifies its SHA-256, package name and signer, and hands it to
-  Android's installer after your confirmation. It defaults to the project repository
-  `gabara88/gabara-z0-android` and checks automatically every 12 hours while the node service
-  runs; enter another `owner/repo` or GitHub URL to override it, or **Clear** to disable checks
-  until a source is entered again.
+  repository for a newer APK (automatic check every 12 hours while the node service runs, or
+  **Check for Updates**), shows the available version, release notes and download size, and
+  verifies the SHA-256, package name, a strictly newer versionCode and the signing identity
+  before handing it to Android's installer after your confirmation. It refuses downgrades and
+  differently signed builds and stays blocked while a wallet operation is running. It defaults
+  to the project repository `gabara88/gabara-z0-android`; enter another `owner/repo` or GitHub
+  URL to override it, or **Clear** to disable checks until a source is entered again.
 - **Upstream releases** (z0, z0-Miner, z0-Wallet) are shown separately; the dashboard does not
   replace upstream binaries automatically.
 - `scripts/update_android.sh --deploy [apk] [--graceful]` is a PC-side verified deployment flow

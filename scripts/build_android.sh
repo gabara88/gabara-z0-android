@@ -21,7 +21,7 @@
 #
 # Inputs:  native/z0, native/z0-Miner (pristine upstream sources), dashboard/, patches/
 # Output:  dist/android-arm64/<binary> + SHA256SUMS
-# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 2.2.0-rc11), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
+# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 2.2.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
 # Privacy: scripts/android_env.sh remaps the builder's home/profile paths out of every binary
 #          (--remap-path-prefix + clang -ffile-prefix-map); this script also strips symbols,
 #          debug sections and .comment, then refuses to finish if any personal path string
@@ -32,7 +32,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=android_env.sh
 . "$ROOT/scripts/android_env.sh"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10 CARGO_HTTP_MULTIPLEXING=false
-Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-2.2.0-rc11}"
+Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-2.2.0}"
 # Privacy hardening: no personal build paths in binaries; strip symbols, debug info and compiler
 # comments from every output binary. CARGO_PROFILE_RELEASE_DEBUG=0 also overrides the upstream
 # circuits' [profile.release] debug = 1 so no DWARF is generated for the provers.

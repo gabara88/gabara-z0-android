@@ -6,7 +6,8 @@ name: android-build
 # STATUS: authored 2026-12-28 - not yet executed on a CI runner.
 # Expect to adjust SDK package names on the first run.
 #
-# Trigger: manual, or push a tag like android-v*.
+# Trigger: manual, or push a tag like android-v*. Official release tags (v2.2.0, v2.2.1, ...) are
+# built and verified locally from the release checklist; this workflow is not required for them.
 # Signing: repository secrets KEYSTORE_B64 (base64 of a keystore), KEYSTORE_PASS, KEY_PASS,
 # KEY_ALIAS. With them the workflow builds the non-debuggable release APK (Z0_RELEASE=1 ->
 # dist/apk/z0node-release.apk) signed with that keystore. Without KEYSTORE_B64 it builds a
@@ -17,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       build_version:
-        description: "App build version embedded in the dashboard (default 2.2.0-rc11)"
+        description: "App build version embedded in the dashboard (default 2.2.0)"
         required: false
-        default: "2.2.0-rc11"
+        default: "2.2.0"
   push:
     tags: ['android-v*']
 
@@ -35,7 +36,7 @@ jobs:
       ANDROID_NDK_VERSION: "r28c"
       ANDROID_API_LEVEL: "36"
       ANDROID_BUILD_TOOLS: "37.0.0"
-      Z0_BUILD_VERSION: ${{ inputs.build_version || '2.2.0-rc11' }}
+      Z0_BUILD_VERSION: ${{ inputs.build_version || '2.2.0' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

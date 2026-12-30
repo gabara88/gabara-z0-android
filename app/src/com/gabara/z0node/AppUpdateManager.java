@@ -34,8 +34,9 @@ import java.util.List;
  * confirmation dialog (and the user must allow "Install unknown apps" for the app). Before the
  * APK is handed over it must match the release's SHA-256 checksum, carry the package name
  * com.gabara.z0node, a strictly higher versionCode and the SAME signing certificate as the
- * installed app — otherwise it is refused. Wallet, voter key/journal, chain data, settings and
- * the access token live in the app's data directory and are preserved by an in-place update.
+ * installed app — otherwise it is refused. Installation is also refused while a wallet
+ * operation is active. Wallet, voter key/journal, chain data, settings, Storage Saver settings
+ * and the access token live in the app's data directory and are preserved by an in-place update.
  */
 final class AppUpdateManager {
     interface Progress {
@@ -88,9 +89,7 @@ final class AppUpdateManager {
     }
 
     private static boolean sameSigners(PackageInfo a, PackageInfo b) throws Exception {
-        List<String> sa = certHashes(a);
-        List<String> sb = certHashes(b);
-        return !sa.isEmpty() && sa.equals(sb);
+        return AppUpdate.sameCertSet(certHashes(a), certHashes(b));
     }
 
     /** Download the APK + its SHA-256 sidecar, verify everything and keep the file if it passes. */
@@ -160,7 +159,7 @@ final class AppUpdateManager {
             if (arc == null) throw new IllegalArgumentException("The downloaded file is not a valid Android package — refused.");
             if (!ctx.getPackageName().equals(arc.packageName)) throw new IllegalArgumentException("The update is for a different app (" + arc.packageName + ") — refused.");
             PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-            if (arc.getLongVersionCode() <= installed.getLongVersionCode()) {
+            if (!AppUpdate.isNewerVersionCode(arc.getLongVersionCode(), installed.getLongVersionCode())) {
                 throw new IllegalArgumentException("The update (version code " + arc.getLongVersionCode() + ") is not newer than the installed build (" + installed.getLongVersionCode() + ") — refused.");
             }
             if (!sameSigners(installed, arc)) throw new IllegalArgumentException("The update is signed with a different signing identity than the installed app — refused.");
@@ -194,6 +193,47 @@ final class AppUpdateManager {
         return sb.toString();
     }
 
+    private static final int WALLET_FREE = 0;
+    private static final int WALLET_BUSY = 1;
+    private static final int WALLET_UNKNOWN = 2;
+
+    /**
+     * Ask the local dashboard whether a wallet operation is active (wallet.busy_job in
+     * /api/status). Queried over loopback with the app's own device token. Fails closed: only a
+     * dashboard that is not listening (connection refused — no wallet operation can be running)
+     * or a valid status answer with busy_job null counts as free; timeouts, HTTP errors and
+     * unreadable answers are reported as unknown so the install is refused, never raced.
+     */
+    private static int walletOperationState(Context ctx) {
+        HttpURLConnection c = null;
+        try {
+            File tokf = new File(new File(new File(ctx.getFilesDir(), "z0"), "run"), "dashboard-token");
+            if (!tokf.isFile()) return WALLET_UNKNOWN;
+            String tok = new String(java.nio.file.Files.readAllBytes(tokf.toPath()), StandardCharsets.UTF_8).trim();
+            if (tok.isEmpty()) return WALLET_UNKNOWN;
+            c = (HttpURLConnection) new URL("http://127.0.0.1:8080/api/status").openConnection();
+            c.setConnectTimeout(2000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("Cookie", "z0dash=" + tok);
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", "gabara-z0-node");
+            int code;
+            try {
+                code = c.getResponseCode();
+            } catch (java.net.ConnectException e) {
+                return WALLET_FREE; // dashboard not running: no wallet operation can be active
+            }
+            if (code / 100 != 2) return WALLET_UNKNOWN;
+            String body = readLimited(c.getInputStream(), 4L * 1024L * 1024L);
+            if (body == null || !body.contains("\"wallet\"")) return WALLET_UNKNOWN;
+            return AppUpdate.statusHasBusyJob(body) ? WALLET_BUSY : WALLET_FREE;
+        } catch (Throwable t) {
+            return WALLET_UNKNOWN;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     /** Hand the verified APK to Android's PackageInstaller (the system asks the user to confirm). */
     static JSONObject install(Context ctx) {
         JSONObject r = new JSONObject();
@@ -212,8 +252,17 @@ final class AppUpdateManager {
             PackageInfo arc = pm.getPackageArchiveInfo(fin.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
             if (arc == null || !ctx.getPackageName().equals(arc.packageName)) throw new IllegalArgumentException("The update package is not Gabara Z0 Node — refused.");
             PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-            if (arc.getLongVersionCode() <= installed.getLongVersionCode()) throw new IllegalArgumentException("The update is not newer than the installed version — refused.");
+            if (!AppUpdate.isNewerVersionCode(arc.getLongVersionCode(), installed.getLongVersionCode())) throw new IllegalArgumentException("The update is not newer than the installed version — refused.");
             if (!sameSigners(installed, arc)) throw new IllegalArgumentException("The update is signed with a different signing identity — refused.");
+            int wstate = walletOperationState(ctx);
+            if (wstate != WALLET_FREE) {
+                r.put("ok", false);
+                r.put("busy", wstate == WALLET_BUSY);
+                r.put("msg", wstate == WALLET_BUSY
+                        ? "A wallet operation is in progress — wait for it to finish before installing the update. The app restarts during an update."
+                        : "Could not confirm that the wallet is idle (the dashboard did not answer in time) — wait a moment and try again. Nothing was installed.");
+                return r;
+            }
             if (!pm.canRequestPackageInstalls()) {
                 r.put("ok", false);
                 r.put("needs_permission", true);

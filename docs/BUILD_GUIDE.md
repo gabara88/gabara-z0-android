@@ -11,7 +11,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 | `z0d` | `native/z0` (official z0 v2.0.0) + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | node with the Android hole-punch pruning backend and bounded statements cache |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + lock patch; `z0-wallet` / `z0-wallet-rpc` also get `patches/upstream-wallet-rpc-owner-binder.patch` and `patches/upstream-wallet-dry-run-safety.patch` | finality voter, wallet CLI, hot-wallet JSON-RPC |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
-| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `2.2.0-rc11` |
+| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `2.2.0` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
 | APK | `app/` + the nine binaries in `app/assets/bin/` + `config/installed-releases.json` + `app/assets/network/` + `app/libs/zxing-core-3.5.3.jar` + `app/res/` | `dist/apk/z0node.apk` |
@@ -47,7 +47,7 @@ bash scripts/build_android.sh
 
 Environment overrides: `ANDROID_NDK_HOME`, `ANDROID_API` (default 26 — the NDK API level the
 native binaries link against; the APK itself is minSdk 28 / Android 9), `RUSTUP_TOOLCHAIN`
-(default 1.96.0), `Z0_BUILD_VERSION` (default `2.2.0-rc11`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
+(default 1.96.0), `Z0_BUILD_VERSION` (default `2.2.0`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
 Cargo fetches crates from crates.io into the normal cargo cache; the `Cargo.lock` files pin
 versions.
 
@@ -94,7 +94,7 @@ What the script does:
 
 ### Signing
 
-- **Default (RC / sideload build).** `app/debug.keystore`, generated on first use with alias
+- **Default (test-signed / sideload build).** `app/debug.keystore`, generated on first use with alias
   `z0`, password `android`, DN `CN=Gabara Z0 Node, O=Gabara, C=AU`. It is **not** committed
   (`.gitignore`); every fresh checkout that builds gets its own key, so an APK built from a new
   checkout cannot install over an APK from another keystore unless you keep and pass the same
@@ -116,10 +116,11 @@ What the script does:
   keystore and key passwords: use the same values you export as `Z0_KS_PASS` and `Z0_KEY_PASS`
   (not empty and not `android`). Passwords are passed to `apksigner` through environment
   variables and are never printed.
-  A release-signed APK has a different signing identity from the debug/RC line: it installs on
-  fresh devices and upgrades only future builds signed with the same release key. Moving an
-  existing installation requires the app's encrypted backup (Export app backup → uninstall →
-  install → Restore app backup).
+  A release-signed APK has a different signing identity from the debug/test-signed line: it
+  installs on fresh devices and upgrades only future builds signed with the same release key
+  (the production release key is preserved across official releases; v2.2.0 is the first
+  official release signed with it). Moving an existing test-signed installation requires the
+  app's encrypted backup (Export app backup → uninstall → install → Restore app backup).
   For a GitHub release, upload the APK as `GabaraZ0Node-v<version>-release.apk` together with a
   sidecar named `GabaraZ0Node-v<version>-release.apk.sha256` that lists that exact file name
   (`sha256sum -b GabaraZ0Node-v<version>-release.apk > GabaraZ0Node-v<version>-release.apk.sha256`):
@@ -138,15 +139,17 @@ What the script does:
 (cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 56 + 57 checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 71 + 57 checks
 bash tests/host/test_update_health.sh                              # 18 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
 bash tests/ui/api_smoke.sh               # 174 checks against the real host dashboard binary
-# self-test (300 steps) and screenshot/layout captures: tests/ui/run_selftest.ps1,
-# capture_rc11.ps1 and capture_screens.ps1 (headless Chrome)
+bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
+# self-test (301 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+# capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
+# a git-ignored local folder — screenshots are not published in this repository)
 ```
 
 The z0 patch tests (`prune`, `prune_finality`, `prune_reorg`, `statements_cache`, `stripped_sync`,

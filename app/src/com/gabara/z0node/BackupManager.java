@@ -6,9 +6,11 @@ import android.net.Uri;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Android glue for the encrypted "full app backup" (export to / restore from a file chosen with
@@ -63,6 +65,27 @@ final class BackupManager {
         }
         byte[] zip = BackupCrypto.open(bo.toByteArray(), passphrase);
         int n = BackupZip.restore(b, new ByteArrayInputStream(zip));
+        // Backups made before the official release did not carry install/Storage Saver state.
+        // Restoring one onto a new installation must never let automatic Storage Saver arm
+        // itself: mark the restored installation as non-fresh and Storage Saver as not
+        // auto-armed (user choice neutral) so the owner keeps the OFF default until they switch it on.
+        try {
+            File runDir = new File(b, "run");
+            if (!runDir.isDirectory()) runDir.mkdirs();
+            File inst = new File(runDir, "install.json");
+            if (!inst.isFile()) {
+                try (FileOutputStream fo = new FileOutputStream(inst)) {
+                    fo.write("{\"fresh\":false}\n".getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            File saver = new File(runDir, "saver.auto.json");
+            if (!saver.isFile()) {
+                try (FileOutputStream fo = new FileOutputStream(saver)) {
+                    fo.write("{\"v\":1,\"auto\":false,\"user\":\"auto\",\"restored\":true}\n".getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             // A passphrase sealed by the Android Keystore on the old installation cannot be
             // unsealed after a reinstall/migration — drop any stale vault file.

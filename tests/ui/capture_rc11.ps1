@@ -1,5 +1,5 @@
 param(
-  [string]$OutDir = "screenshots\v2.2.0-rc11",
+  [string]$OutDir = "screenshots\v2.2.0",
   [int]$Port = 9336,
   [string]$Base = "http://127.0.0.1:18120",
   [string]$Chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"

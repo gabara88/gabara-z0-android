@@ -23,7 +23,8 @@ import java.util.zip.ZipOutputStream;
  *
  * Included (allowlist only): the wallet directory files (encrypted wallet, restricted staking
  * keystore, pairing/vote sidecars), the voter key + vote journal, p2p identity, RPC token,
- * optional z0d.json and the small settings files under run/. Excluded: the blockchain database
+ * optional z0d.json, install/Storage Saver state and the small settings files under run/.
+ * Excluded: the blockchain database
  * (tens of GB — the node re-syncs), logs, binaries, the dashboard session file, lock/owner pid
  * files and the Android-Keystore-sealed passphrase (its key cannot leave the device).
  *
@@ -40,7 +41,7 @@ final class BackupZip {
     private static final Set<String> RUN_FILES = new HashSet<>(Arrays.asList(
             "run/dashboard-token", "run/wallet.mode", "run/wallet.lock_minutes", "run/miner.json", "run/addressbook.json",
             "run/onboarding.json", "run/perf.json", "run/app-lock.json", "run/voter.addr", "run/app-update-auto",
-            "run/app-update-source.txt"));
+            "run/app-update-source.txt", "run/install.json", "run/saver.auto.json"));
 
     /**
      * True when this installation has no wallet and no voter data yet: the only state in which
@@ -89,7 +90,7 @@ final class BackupZip {
                 if (f.isFile() && f.length() <= MAX_TOTAL_BYTES && validWalletName(n)) out.add("data/wallet/" + n);
             }
         }
-        String[] runList = {"dashboard-token", "wallet.mode", "wallet.lock_minutes", "miner.json", "addressbook.json", "onboarding.json", "perf.json", "app-lock.json", "voter.addr", "app-update-auto", "app-update-source.txt"};
+        String[] runList = {"dashboard-token", "wallet.mode", "wallet.lock_minutes", "miner.json", "addressbook.json", "onboarding.json", "perf.json", "app-lock.json", "voter.addr", "app-update-auto", "app-update-source.txt", "install.json", "saver.auto.json"};
         for (String r : runList) {
             if (new File(z0Base, "run/" + r).isFile()) out.add("run/" + r);
         }

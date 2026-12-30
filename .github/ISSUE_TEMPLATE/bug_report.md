@@ -13,7 +13,7 @@ labels: bug
 
 ## Environment
 
-- Gabara Z0 Node version (`run/app-version`, e.g. `2.2.0-rc11 (28)`):
+- Gabara Z0 Node version (`run/app-version`, e.g. `2.2.0 (29)`):
 - Upstream versions shown in the dashboard (`z0 v…`):
 - Device model / Android version / RAM:
 - Free storage (dashboard "Available storage" under Node & Storage → Storage):

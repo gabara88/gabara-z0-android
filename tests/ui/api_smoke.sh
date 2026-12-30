@@ -105,7 +105,7 @@ curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status3.json"
 contains "$(cat "$BASE/status3.json")" '"state":"disabled"' "after switch OFF the status is Disabled"
 # A fresh install marker with no user override arms Storage Saver by default: Waiting for initial sync
 rm -f "$BASE/run/saver.auto.json"
-printf '{"fresh":true,"at":%s,"version":"2.2.0-rc11"}' "$NOWS" > "$BASE/run/install.json"
+printf '{"fresh":true,"at":%s,"version":"2.2.0"}' "$NOWS" > "$BASE/run/install.json"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status4.json"
 contains "$(cat "$BASE/status4.json")" '"state":"waiting"' "fresh installation reports Waiting for initial sync"
 contains "$(cat "$BASE/status4.json")" '"switch_on":true' "fresh installation reports the switch ON by default"

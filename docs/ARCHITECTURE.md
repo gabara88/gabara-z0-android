@@ -135,7 +135,7 @@ The dashboard's status builder combines its own reads with `manager.state` (beca
 appends one full status JSON object per minute to `logs/soak.jsonl` (rotated at 5 MB):
 
 ```json
-{"now":…, "app_version":"2.2.0-rc11 (28)", "upstream_z0_version":"v2.0.0", "keeper_alive":true,
+{"now":…, "app_version":"2.2.0 (29)", "upstream_z0_version":"v2.0.0", "keeper_alive":true,
  "node":{…,"height":…,"peers":{…},"uptime_secs":…,"rpc_ok":true,…},
  "voter":{…,"uptime_secs":…,"votes_reported":…},
  "finality":{…}, "system":{"cpu_percent":…,"mem_available_kb":…,"battery_level":…,
@@ -160,7 +160,7 @@ up to 6 h) does it report `forecast_state:"estimate"` with `physical_mb_per_day`
 `days_to_stop_physical` (otherwise `insufficient`, `stale`, `temporary write`, `variable`,
 `flat or shrinking` or `unavailable`). The logical estimator uses `run/storage.history` over up
 to 6 h. The dashboard's `growth_mb_per_day` uses per-minute `blocks.z0` size samples (up to
-6 h, seeded from `soak.jsonl`, so it warms up after a restart). Since v2.2.0-rc11 there is no
+6 h, seeded from `soak.jsonl`, so it warms up after a restart). Since v2.2.0 there is no
 6,500 MB/day default: until enough samples exist `mb_per_day` is null and `rate_src:"pending"`,
 and the UI shows “Calculating after synchronisation” / “Collecting samples”.
 

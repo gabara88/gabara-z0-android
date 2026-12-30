@@ -91,7 +91,7 @@ public class JavaHelpersTest {
         eq("safe apk name strips directories", "update.apk", AppUpdate.safeApkName("../../evil/update.apk"));
         eq("safe apk name rejects non-apk", "update.apk", AppUpdate.safeApkName("evil.sh"));
         eq("safe apk name with trailing junk falls back to update.apk", "update.apk", AppUpdate.safeApkName("GabaraZ0Node-v2.2.0-rc6.apk;rm"));
-        check("url: github release url accepted", AppUpdate.isAllowedUpdateUrl("https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.0-rc11/GabaraZ0Node-v2.2.0-rc11-release.apk"));
+        check("url: github release url accepted", AppUpdate.isAllowedUpdateUrl("https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.0/GabaraZ0Node-v2.2.0-release.apk"));
         check("url: api.github.com accepted", AppUpdate.isAllowedUpdateUrl("https://api.github.com/repos/o/r/releases/latest"));
         check("url: objects.githubusercontent.com accepted", AppUpdate.isAllowedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/abc"));
         check("url: foo.githubusercontent.com accepted", AppUpdate.isAllowedUpdateUrl("https://release-assets.githubusercontent.com/abc"));
@@ -102,6 +102,23 @@ public class JavaHelpersTest {
         check("url: lookalike suffix rejected", !AppUpdate.isAllowedUpdateUrl("https://notgithub.com/x.apk"));
         check("url: bare suffix rejected", !AppUpdate.isAllowedUpdateUrl("https://githubusercontent.com/x.apk"));
         check("url: null rejected", !AppUpdate.isAllowedUpdateUrl(null));
+        // Version-code gate: strictly newer versionCode required (downgrades and equal codes refused).
+        check("version: newer versionCode accepted", AppUpdate.isNewerVersionCode(29, 28));
+        check("version: equal versionCode refused", !AppUpdate.isNewerVersionCode(29, 29));
+        check("version: older versionCode refused", !AppUpdate.isNewerVersionCode(28, 29));
+        check("version: next release versionCode accepted", AppUpdate.isNewerVersionCode(30, 29));
+        // Signing identity gate: identical non-empty certificate sets only, order-independent.
+        java.util.List<String> certs = java.util.Arrays.asList("aa", "bb");
+        check("signer: identical certificate set accepted", AppUpdate.sameCertSet(certs, java.util.Arrays.asList("bb", "aa")));
+        check("signer: different certificate refused", !AppUpdate.sameCertSet(certs, java.util.Arrays.asList("aa", "cc")));
+        check("signer: missing certificate set refused", !AppUpdate.sameCertSet(certs, java.util.Collections.<String>emptyList()));
+        check("signer: null certificate set refused", !AppUpdate.sameCertSet(null, certs));
+        // Wallet-operation guard parsed from the dashboard status JSON (wallet.busy_job).
+        check("busy job: active numeric job blocked", AppUpdate.statusHasBusyJob("{\"wallet\":{\"busy_job\":42,\"mode\":\"full\"}}"));
+        check("busy job: null job allowed", !AppUpdate.statusHasBusyJob("{\"wallet\":{\"busy_job\":null,\"mode\":\"full\"}}"));
+        check("busy job: missing field allowed", !AppUpdate.statusHasBusyJob("{\"wallet\":{\"mode\":\"full\"}}"));
+        check("busy job: malformed or empty status allowed", !AppUpdate.statusHasBusyJob("not json") && !AppUpdate.statusHasBusyJob(null));
+        check("busy job: whitespace and string job blocked", AppUpdate.statusHasBusyJob("{\"wallet\":{\"busy_job\" : \"job\"}}"));
     }
 
     static void testBackupCrypto() throws Exception {
@@ -164,6 +181,8 @@ public class JavaHelpersTest {
         write(new File(base, "run/dashboard-token"), "TOKEN");
         write(new File(base, "run/wallet.mode"), "full");
         write(new File(base, "run/miner.json"), "{\"address\":\"z01\"}");
+        write(new File(base, "run/install.json"), "{\"fresh\":false}");
+        write(new File(base, "run/saver.auto.json"), "{\"auto\":false,\"user\":\"off\"}");
         write(new File(base, "run/unknown-setting.txt"), "not allowed");
         write(new File(base, "run/wallet.sealed"), "sealed-by-android-keystore");
         write(new File(base, "logs/z0d.log"), "log");
@@ -179,10 +198,10 @@ public class JavaHelpersTest {
             ZipEntry e;
             while ((e = zis.getNextEntry()) != null) names.add(e.getName());
         }
-        eq("create: 13 allowed files written", 13, n);
-        check("create: contains wallet, staking key, voter key/journal, token and settings", names.contains("data/wallet/z0-wallet.json") && names.contains("data/wallet/z0-wallet.json.stakesign") && names.contains("data/wallet/z0-wallet.json.staking") && names.contains("data/wallet/z0-wallet.voter") && names.contains("data/voter/voter.key") && names.contains("data/voter/votes") && names.contains("run/dashboard-token") && names.contains("run/wallet.mode") && names.contains("run/miner.json") && names.contains("data/rpc-token") && names.contains("data/p2p-identity") && names.contains("data/z0d.json"));
+        eq("create: 15 allowed files written", 15, n);
+        check("create: contains wallet, staking key, voter key/journal, token and settings", names.contains("data/wallet/z0-wallet.json") && names.contains("data/wallet/z0-wallet.json.stakesign") && names.contains("data/wallet/z0-wallet.json.staking") && names.contains("data/wallet/z0-wallet.voter") && names.contains("data/voter/voter.key") && names.contains("data/voter/votes") && names.contains("run/dashboard-token") && names.contains("run/wallet.mode") && names.contains("run/miner.json") && names.contains("data/rpc-token") && names.contains("data/p2p-identity") && names.contains("data/z0d.json") && names.contains("run/install.json") && names.contains("run/saver.auto.json"));
         check("create: excludes chain DB, logs, owner/lock files, sealed passphrase and unknowns", !names.contains("data/blocks.z0") && !names.contains("logs/z0d.log") && !names.contains("run/wallet.sealed") && !names.contains("run/unknown-setting.txt") && !names.contains("data/wallet/z0-wallet.json.stakesign.owner") && !names.contains("data/wallet/z0-wallet.votes.lock") && !names.contains("data/voter/votes.lock.owner") && !names.contains("data/peers.txt"));
-        eq("create: deterministic count", 13, names.size());
+        eq("create: deterministic count", 15, names.size());
 
         // Encrypt → decrypt → restore into a fresh base.
         byte[] sealed = BackupCrypto.seal(zip, "migration-pass-123");
@@ -190,13 +209,15 @@ public class JavaHelpersTest {
         File fresh = tmp("fresh");
         check("isFreshInstall: true on an empty installation", BackupZip.isFreshInstall(fresh));
         int restored = BackupZip.restore(fresh, new ByteArrayInputStream(back));
-        eq("restore: all files restored", 13, restored);
+        eq("restore: all files restored", 15, restored);
         eq("restore: wallet file content matches", "WALLET-CIPHERTEXT", read(new File(fresh, "data/wallet/z0-wallet.json")));
         eq("restore: staking keystore restored", "STAKESIGN", read(new File(fresh, "data/wallet/z0-wallet.json.stakesign")));
         eq("restore: voter key restored", "VOTER-SECRET", read(new File(fresh, "data/voter/voter.key")));
         eq("restore: vote journal restored", "JOURNAL", read(new File(fresh, "data/voter/votes")));
         eq("restore: dashboard token restored (kept across migration)", "TOKEN", read(new File(fresh, "run/dashboard-token")));
         eq("restore: wallet mode restored", "full", read(new File(fresh, "run/wallet.mode")));
+        eq("restore: install state restored (migrated install stays non-fresh)", "{\"fresh\":false}", read(new File(fresh, "run/install.json")));
+        eq("restore: Storage Saver decision state restored", "{\"auto\":false,\"user\":\"off\"}", read(new File(fresh, "run/saver.auto.json")));
         check("restore: fresh install is no longer fresh after restore", !BackupZip.isFreshInstall(fresh));
         check("restore: chain DB and logs are not created by a restore", !new File(fresh, "data/blocks.z0").exists() && !new File(fresh, "logs/z0d.log").exists());
         check("restore: no temp files left behind", new File(fresh, "data/wallet/z0-wallet.json.restoretmp") == null || !new File(fresh, "data/wallet/z0-wallet.json.restoretmp").exists());

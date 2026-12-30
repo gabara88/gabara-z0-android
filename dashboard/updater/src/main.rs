@@ -17,20 +17,23 @@
 //!                          https://github.com/OWNER/REPO URL; when the file does not exist
 //!                          the default project repository (DEFAULT_APP_REPO,
 //!                          gabara88/gabara-z0-android) is used. Reads the repository's releases
-//!                          (the newest published, non-draft release — prereleases included, so a
-//!                          future v2.2.0-rcN can be published as a prerelease), compares its
-//!                          tag with the installed version (run/app-version) and writes
+//!                          (the newest published, non-draft release — standard releases such as
+//!                          v2.2.1, v2.2.2 and v2.3.0, with pre-releases included if published),
+//!                          compares its tag with the installed version (run/app-version) and writes
 //!                          run/app-updates.json including the release notes and the APK +
 //!                          SHA-256 sidecar asset URLs. The dashboard downloads and verifies
 //!                          the APK (SHA-256, package name, signing identity) and Android asks
 //!                          the user to approve the install. Nothing is installed by this tool.
 //!                          With the source cleared (an existing but empty source file) it
 //!                          writes {"configured":false,...} and never touches the network.
+//!                          Tests may set Z0_UPDATER_API_BASE to a loopback mock server
+//!                          (http://127.0.0.1:... or http://localhost:... only; any other
+//!                          value falls back to https://api.github.com).
 //!
 //! Usage:
 //!   z0-updater [--out run/updates.json] [--installed data/installed-releases.json]
 //!   z0-updater --app [--out run/app-updates.json] [--source-file run/app-update-source.txt]
-//!             [--version-file run/app-version] [--source OWNER/REPO] [--current 2.2.0-rc11]
+//!             [--version-file run/app-version] [--source OWNER/REPO] [--current 2.2.0]
 
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -195,7 +198,7 @@ fn version_cmp(latest: &str, current: &str) -> Option<Ordering> {
     Some(cmp_ver(&parse_ver(latest)?, &parse_ver(current)?))
 }
 
-/// Installed app version from run/app-version ("2.2.0-rc4 (18)" -> "2.2.0-rc4").
+/// Installed app version from run/app-version ("2.2.0 (29)" -> "2.2.0").
 fn strip_app_version(raw: &str) -> String {
     let s = raw.trim();
     let s = s.split(" (").next().unwrap_or(s);
@@ -340,6 +343,26 @@ fn app_source_raw(source_arg: &str, source_file: &str) -> String {
     }
 }
 
+/// API base for --app: the official GitHub API, unless the test-only loopback override
+/// Z0_UPDATER_API_BASE is set (http://127.0.0.1:... or http://localhost:...). Non-loopback
+/// values are ignored so release metadata can never be redirected off the device by the
+/// environment.
+fn app_api_base() -> String {
+    const DEFAULT: &str = "https://api.github.com";
+    let Ok(v) = std::env::var("Z0_UPDATER_API_BASE") else { return DEFAULT.to_string() };
+    let t = v.trim().trim_end_matches('/');
+    let Some(rest) = t.strip_prefix("http://") else { return DEFAULT.to_string() };
+    let Some((host, port)) = rest.split_once(':') else { return DEFAULT.to_string() };
+    // Strict host:port only: no userinfo, path, query or fragment can slip through.
+    let loopback = host == "127.0.0.1" || host == "localhost";
+    let port_ok = !port.is_empty() && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit());
+    if loopback && port_ok && !t.contains('@') && !t.contains('?') && !t.contains('#') && !t.contains(char::is_whitespace) {
+        t.to_string()
+    } else {
+        DEFAULT.to_string()
+    }
+}
+
 fn app_mode(args: &AppArgs) -> i32 {
     let source_raw = app_source_raw(&args.source, &args.source_file);
     let current = if !args.current.is_empty() {
@@ -364,7 +387,7 @@ fn app_mode(args: &AppArgs) -> i32 {
                     .timeout_read(Duration::from_secs(15))
                     .user_agent("gabara-z0-node-updater")
                     .build();
-                let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
+                let url = format!("{}/repos/{repo}/releases?per_page=30", app_api_base());
                 let resp = agent
                     .get(&url)
                     .set("Accept", "application/vnd.github+json")
@@ -582,9 +605,18 @@ mod tests {
         assert_eq!(c("2.2.1", "2.2.0-rc9"), Some(Greater));
         assert_eq!(c("2.2.0-rc4", "2.2.0-rc3"), Some(Greater));
         assert_eq!(c("v2.2.0-rc11", "2.2.0-rc11"), Some(Equal));
+        // Official release line: 2.2.0 -> 2.2.1 -> 2.2.2 -> 2.3.0 (never backwards)
+        assert_eq!(c("v2.2.0", "2.2.0"), Some(Equal));
+        assert_eq!(c("v2.2.0", "2.2.0-rc11"), Some(Greater));
+        assert_eq!(c("2.2.1", "2.2.0"), Some(Greater));
+        assert_eq!(c("2.2.0", "2.2.1"), Some(Less));
+        assert_eq!(c("2.2.2", "2.2.1"), Some(Greater));
+        assert_eq!(c("2.3.0", "2.2.2"), Some(Greater));
+        assert_eq!(c("v2.2.1", "v2.2.0"), Some(Greater));
         assert_eq!(c("2.2.0-rc2", "2.2.0-rc4"), Some(Less));
         assert_eq!(c("not-a-version", "2.2.0"), None);
         assert_eq!(strip_app_version("2.2.0-rc4 (18)"), "2.2.0-rc4");
+        assert_eq!(strip_app_version("2.2.0 (29)\n"), "2.2.0");
         assert_eq!(strip_app_version("v2.2.0 (19)\n"), "2.2.0");
     }
 
@@ -635,5 +667,33 @@ mod tests {
             {"name":"SHA256SUMS","browser_download_url":"https://example/SHA256SUMS","size":1}]}]"#;
         let r8 = app_report_from_releases(sums, "o/r", "2.2.0");
         assert_eq!(r8.get("checksum").and_then(|v| v.get("name")).and_then(|v| v.as_str()), Some("SHA256SUMS"));
+        // Simulated standard (non-prerelease) release, as the official channel publishes it.
+        let official = |tag: &str, name: &str, prerelease: bool, size: u64| {
+            format!(
+                "[{{\"tag_name\":\"{tag}\",\"name\":\"{name}\",\"draft\":false,\"prerelease\":{prerelease},\"published_at\":\"2026-12-30T03:00:00Z\",\"html_url\":\"https://github.com/gabara88/gabara-z0-android/releases/tag/{tag}\",\"body\":\"Notes for {name}\",\"assets\":[{{\"name\":\"GabaraZ0Node-{tag}-release.apk\",\"browser_download_url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/{tag}/GabaraZ0Node-{tag}-release.apk\",\"size\":{size}}},{{\"name\":\"GabaraZ0Node-{tag}-release.apk.sha256\",\"browser_download_url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/{tag}/GabaraZ0Node-{tag}-release.apk.sha256\",\"size\":103}}]}}]"
+            )
+        };
+        let o0 = app_report_from_releases(&official("v2.2.0", "Gabara Z0 Android v2.2.0", false, 57732018), "gabara88/gabara-z0-android", "2.2.0");
+        assert_eq!(o0.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(o0.get("latest").and_then(|v| v.as_str()), Some("2.2.0"));
+        assert_eq!(o0.get("tag").and_then(|v| v.as_str()), Some("v2.2.0"));
+        assert_eq!(o0.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(o0.pointer("/release/prerelease").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(o0.pointer("/release/name").and_then(|v| v.as_str()), Some("Gabara Z0 Android v2.2.0"));
+        assert_eq!(o0.pointer("/apk/name").and_then(|v| v.as_str()), Some("GabaraZ0Node-v2.2.0-release.apk"));
+        assert_eq!(o0.pointer("/apk/size").and_then(|v| v.as_f64()), Some(57732018.0));
+        assert_eq!(o0.pointer("/checksum/name").and_then(|v| v.as_str()), Some("GabaraZ0Node-v2.2.0-release.apk.sha256"));
+        // Simulated future standard releases: offered forward, never as a downgrade.
+        let o1 = app_report_from_releases(&official("v2.2.1", "Gabara Z0 Android v2.2.1", false, 57733000), "gabara88/gabara-z0-android", "2.2.0");
+        assert_eq!(o1.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(o1.pointer("/apk/name").and_then(|v| v.as_str()), Some("GabaraZ0Node-v2.2.1-release.apk"));
+        assert_eq!(o1.pointer("/apk/size").and_then(|v| v.as_f64()), Some(57733000.0));
+        let o0_after = app_report_from_releases(&official("v2.2.0", "Gabara Z0 Android v2.2.0", false, 57732018), "gabara88/gabara-z0-android", "2.2.1");
+        assert_eq!(o0_after.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        let o2 = app_report_from_releases(&official("v2.2.2", "Gabara Z0 Android v2.2.2", false, 57734000), "gabara88/gabara-z0-android", "2.2.1");
+        assert_eq!(o2.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        let o3 = app_report_from_releases(&official("v2.3.0", "Gabara Z0 Android v2.3.0", false, 58000000), "gabara88/gabara-z0-android", "2.2.2");
+        assert_eq!(o3.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(o3.pointer("/apk/size").and_then(|v| v.as_f64()), Some(58000000.0));
     }
 }

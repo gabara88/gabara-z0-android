@@ -15,7 +15,7 @@
 #     hostnames, device serials or personal addresses. Terms are never printed — only their
 #     index (T1, T2, ...) and the matching file names.
 # Secrets are never printed: with --adb the live device values are read (read-only, debug-signed
-# RC builds only) into a private temp dir and only match/no-match results are reported.
+# test-signed/sideload builds only) into a private temp dir and only match/no-match results are reported.
 #
 # Usage:
 #   bash scripts/secret_scan.sh                  # tree + Git history + dist/android-arm64 + current APKs
@@ -100,7 +100,7 @@ PAT_SRC_ENV='AppData[\\/](Roaming|Local)'
 # Shipped sources are pristine upstream code, so the source check keeps the narrow literal set.
 PAT_CRED='-----BEGIN [A-Z ]*PRIVATE KEY-----|storePassword|keyPassword|release-keystore\.password|\.z0node-signing|z0dash=[0-9a-fA-F]{32,}'
 # Binaries/APKs additionally match JSON token literals, GitHub-style tokens and snake/kebab-case
-# password/secret assignments (tested to give 0 hits on the clean v2.2.0-rc11 binaries).
+# password/secret assignments (tested to give 0 hits on the clean v2.2.0 binaries).
 PAT_CRED_BIN="$PAT_CRED"'|"(token|password|passwd|secret|api_key|apiKey)"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{32,}"|gh[pousr]_[A-Za-z0-9]{36,}|[A-Za-z0-9_-]*(secret|password|passwd|api_key|api-key|apikey)[[:space:]]*=[[:space:]]*[A-Za-z0-9+/=_-]{6,}[^A-Za-z0-9+/=_.:(-]'
 # File names that must never appear inside an APK, a binaries directory or a nested archive.
 secret_name_find() { # <dir> [extra find options such as -maxdepth 1]

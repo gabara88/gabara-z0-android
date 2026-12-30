@@ -35,7 +35,7 @@ guarantee whole proofs for that early range — keep an archive node if you need
 Everything else can be recreated (the chain by syncing), but the **voter key** is the identity of
 this voter and should be backed up.
 
-> These `adb run-as` commands need the debuggable RC/sideload build (`dist/apk/z0node.apk`). The
+> These `adb run-as` commands need the debuggable test-signed/sideload build (`dist/apk/z0node.apk`). The
 > non-debuggable release-signed APK refuses `run-as`; on it, use **Settings → Backup & recovery →
 > Export app backup** (it includes the voter key and vote journal).
 

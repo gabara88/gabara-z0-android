@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupZip, StoragePolicy):
-# JavaHelpersTest (56 checks) and StoragePolicyTest (57 checks).
+# JavaHelpersTest (71 checks) and StoragePolicyTest (57 checks).
 # These classes have no Android imports, so they compile and run on a normal JDK 17.
 # Usage: bash tests/host/run_java_tests.sh   (needs Z0_JDK_BIN or tools/android/ext/jdk-*/bin)
 set -euo pipefail

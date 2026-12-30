@@ -1,7 +1,49 @@
 # Changelog
 
-All notable changes to Gabara Z0 Node. Versions are release candidates (`v2.x.0-rcN`); dates are
-given as year-month and are the local build dates of each candidate.
+All notable changes to Gabara Z0 Android. Official releases follow the version progression
+`2.2.0` → `2.2.1` → `2.2.2` → `2.3.0` (patch releases for fixes, a minor release for new
+features; each release increments `versionCode`). Earlier `v2.x.0-rcN` entries are pre-release
+history; dates are the year-month of the local build.
+
+## [2.2.0] — 2026-12
+
+First official public release (versionName `2.2.0`, versionCode 29, tag `v2.2.0`, repository
+`gabara88/gabara-z0-android`; signed with the project's production release key, certificate
+`12b961d3…0f02`, package `com.gabara.z0node` unchanged). Replaces the v2.2.0-rc11 release
+candidate; every rc11 feature below is included.
+
+- **Public disclaimer** at the top of the README and the release notes: experimental software,
+  independently developed and unaffiliated with the official Z0 development team, tested on the
+  author's devices only, test with an empty wallet, keep secure backups, use at your own risk.
+- **Official release configuration:** versionName `2.2.0`, versionCode `29`, tag `v2.2.0`,
+  standard latest GitHub release (no RC / pre-release designation); production signing key and
+  package identity preserved; build defaults (`Z0_BUILD_VERSION` 2.2.0), issue template, About
+  and App Build wording updated; docs and the `SECURITY.md` version table moved to 2.2.0.
+- **In-app updates for future releases** (progression `2.2.1`, `2.2.2`, `2.3.0`): automatic
+  check every 12 h plus manual **Check for Updates**; the Gabara App Updates card now shows the
+  available version, release notes, **download size** and update package; APK integrity
+  (SHA-256), package name, signing identity and a strictly newer versionCode are verified before
+  installation (`AppUpdate.isNewerVersionCode` / `sameCertSet`); an in-app confirmation dialog
+  and Android's installer confirmation are required; wallet, voter key/journal, chain data,
+  settings and Storage Saver settings are preserved; downgrades and incompatible builds are
+  refused; installation is blocked while a wallet operation is active (UI guard
+  `updateInstallBlockReason` plus a native loopback `/api/status` `wallet.busy_job` check in
+  `AppUpdateManager`); default source `gabara88/gabara-z0-android` unchanged.
+- **Update test coverage:** updater unit tests for simulated standard releases v2.2.0 / v2.2.1 /
+  v2.2.2 / v2.3.0 (offered forward, never as a downgrade, size/notes/assets); 15 new host Java
+  checks — versionCode, signer-set and busy-job update gates plus install/Storage Saver backup
+  state (71 checks total); self-test updated for
+  2.2.0 (29) and a simulated v2.2.1 release with download size, no pre-release chip and a
+  wallet-busy install-guard step (301 steps); new `tests/ui/update_sim_test.sh` (45 checks:
+  isolated host installation + real updater + loopback mock release API, data files unchanged).
+- **Docs and preservation:** README (disclaimer at top, Updates section, release link and
+  asset name), ROADMAP, USER_GUIDE, INSTALLATION, PRUNING, ARCHITECTURE, TROUBLESHOOTING,
+  FEATURE_INVENTORY, BUILD_GUIDE, SECURITY.md, docs/SECURITY.md and tests/ui/README updated;
+  README animated wallet-eye GIF and donation address unchanged. App screenshots and dashboard
+  captures are **not** published in this repository: the fixture capture tooling stays in
+  `tests/ui/` and writes to a local, git-ignored `screenshots/` folder.
+- Tests: dashboard Rust 45, updater 4, API smoke 174, UI self-test 301, host Java helpers 71 +
+  StoragePolicy 57, update-health 18, update simulation 45; privacy scan 140 checks, 0 hits.
 
 ## [2.2.0-rc11] — 2026-12
 

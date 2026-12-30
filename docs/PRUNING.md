@@ -10,7 +10,7 @@
 > flag name `--prune-without-finality`.
 >
 > **Defaults.** Proof pruning is off on existing installations (stock defaults). Since
-> v2.2.0-rc11 a *fresh* installation arms automatic mode: the app shows **Waiting for initial
+> v2.2.0 a *fresh* installation arms automatic mode: the app shows **Waiting for initial
 > sync**, verifies a sustained caught-up sync, writes the profile
 > `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}` to
 > `data/z0d.json` and performs one controlled graceful restart when safe. Existing installations
@@ -137,7 +137,7 @@ the dashboard. They are not multi-day measurements and can change with network a
 
 ## How to enable
 
-### Fresh installation (v2.2.0-rc11 automatic mode)
+### Fresh installation (v2.2.0 automatic mode)
 
 1. After the wizard, Storage Saver is ON and shows **Waiting for initial sync**.
 2. Once the node is genuinely caught up (running, RPC answering, at least one outbound peer, a
@@ -184,7 +184,7 @@ restarts), plus paused/stopped handling.
   (allocated) samples are used. Too few samples show “Collecting samples”; a trend that is too
   variable shows “Growth varies”, a flat or shrinking allocation “Not growing” and an
   unavailable reading “Unavailable”. The former hardcoded 6,500 MB/day estimate was removed in
-  v2.2.0-rc11.
+  v2.2.0.
 - The expandable **How pruning affects recovery** section restates the irreversibility, the exact
   flags/keys, eligible height, filesystem/punch support, prune events/errors, the upstream
   distinction and the backup/peer requirement.

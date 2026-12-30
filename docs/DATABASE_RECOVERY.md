@@ -33,7 +33,7 @@ described in [RECOVERY.md](RECOVERY.md) and never mix them into a database resto
 
 ## Copying the store safely (read-only, no device root required)
 
-The default RC/sideload APK is debuggable, so on a development device an owner copy can be read
+The default test-signed/sideload APK is debuggable, so on a development device an owner copy can be read
 with `adb exec-out run-as com.gabara.z0node …`. The non-debuggable release-signed APK refuses
 `run-as`; there, use the in-app Settings → Backup & recovery and the read-only storage figures
 on the dashboard. For a consistent copy either stop the service

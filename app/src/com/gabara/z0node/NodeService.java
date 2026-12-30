@@ -285,7 +285,7 @@ public class NodeService extends Service {
         }
     }
 
-    /** "versionName (versionCode)" of the installed app, e.g. "2.2.0-rc11 (28)". */
+    /** "versionName (versionCode)" of the installed app, e.g. "2.2.0 (29)". */
     private String readAppVersion() {
         try {
             android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);

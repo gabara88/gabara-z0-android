@@ -5,7 +5,7 @@
 Please **do not open a public issue for security problems**. Use the repository's
 **Security → Advisories → Report a vulnerability** (private security advisory) with:
 
-- the affected version (e.g. `v2.2.0-rc11`), Android version and device model;
+- the affected version (e.g. `v2.2.0`), Android version and device model;
 - steps to reproduce, impact and, if possible, a proof of concept;
 - whether the issue involves key material, the staking keystore key, the dashboard token/session,
   the CSRF/fresh-auth checks, the RPC/pairing secrets or the update pipeline.
@@ -18,11 +18,11 @@ logs.
 
 | Version | Status |
 |---|---|
-| `v2.2.0-rc11` (code 28) | Current release candidate: automatic Storage Saver, permanent switch, honest storage figures, launcher icon, native startup screen, mobile Settings, wizard fix |
-| earlier release candidates (`v2.2.0-rc1` … `v2.2.0-rc10.x`, `v2.1.0-rc1`, `v2.0.0-rc1`) | Superseded — upgrade to the latest candidate |
+| `v2.2.0` (code 29) | Current official release (experimental — see the README disclaimer): automatic Storage Saver, permanent switch, honest storage figures, launcher icon, native startup screen, mobile Settings, wizard fix, in-app updates |
+| earlier pre-release candidates (`v2.2.0-rc1` … `v2.2.0-rc11`, `v2.1.0-rc1`, `v2.0.0-rc1`) | Superseded — test-signed builds; migrate with the app's encrypted backup or install the release APK on a fresh device |
 
-This is a release-candidate line; treat it accordingly and review the source before relying on it
-for significant funds.
+This is experimental software: test with an empty wallet, keep secure backups and review the
+source before relying on it for significant funds.
 
 ## Security design in one page
 
@@ -55,7 +55,7 @@ for significant funds.
   is exposed only to that page. Device-lock protection covers the dashboard with a native lock
   screen when the screen turns off/device locks and pauses WebView rendering/timers; unlock uses
   the system credential prompt. Token comparison and passphrase checks are constant-time.
-- **Storage Saver (v2.2.0-rc11).** The only automatic configuration change writes the three
+- **Storage Saver (v2.2.0).** The only automatic configuration change writes the three
   Storage Saver keys to `data/z0d.json` and requests a graceful restart through the existing
   control file — only after a sustained caught-up sync on a fresh installation, never while a
   wallet job is busy or a voting duty is recent, and never over a user's OFF decision or a custom
@@ -79,11 +79,16 @@ for significant funds.
   refuses upgrades signed with a different key. Gabara app updates (Settings → Updates) use a
   GitHub Releases repository only — by default the project repository
   `gabara88/gabara-z0-android`; another `owner/repo` can be entered, and **Clear** disables the
-  check ("Update source not configured."). The updater only reads release metadata; the app
-  downloads the APK only over https from GitHub hosts after the release's SHA-256 matches, the
-  package name is `com.gabara.z0node`, the versionCode is strictly newer and the signing
-  certificate is identical to the installed app, then hands it to Android's PackageInstaller,
-  which asks the user to confirm.
+  check ("Update source not configured."). Releases are checked automatically every 12 h and on
+  demand (**Check for Updates**); the card shows the available version, release notes, download
+  size and package. The updater only reads release metadata; the app downloads the APK only over
+  https from GitHub hosts after the release's SHA-256 matches, the package name is
+  `com.gabara.z0node`, the versionCode is strictly newer than the installed one and the signing
+  certificate set is identical to the installed app, then asks for an in-app confirmation and
+  hands it to Android's PackageInstaller, which asks the user to confirm as well. Equal or lower
+  versionCodes and differently signed builds are refused, installation is refused while a wallet
+  operation is active, and an in-place update preserves wallet, voter, chain, settings and
+  Storage Saver data.
 - **Encrypted app backup.** Settings → Backup & recovery exports the essential app data (wallet
   file + staking keystore, voter key/journal, token, settings) as a PBKDF2-HMAC-SHA256 +
   AES-256-GCM archive with an allowlist and 64 MB cap (chain DB/logs excluded); restore is only

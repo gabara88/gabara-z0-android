@@ -9,7 +9,7 @@ adb shell run-as com.gabara.z0node tail -n 60 files/z0/logs/z0d.log
 adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
 ```
 
-> These `adb run-as` commands need the debuggable RC/sideload build (`dist/apk/z0node.apk`). The
+> These `adb run-as` commands need the debuggable test-signed/sideload build (`dist/apk/z0node.apk`). The
 > non-debuggable release-signed APK refuses `run-as`; on it use the in-app screens and
 > Settings → Backup & recovery instead.
 
@@ -40,7 +40,7 @@ adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
 | Charts say "Collecting data" | Normal after the first start: `/api/history` is seeded from `soak.jsonl` and then grows one sample per minute (`logs/history.jsonl`). Hashrate samples exist only while the miner runs; some metrics (network interruptions, restarts) only get a data point when they occur. |
 | Log viewer shows "no matching lines" | Clear the search text or set level to "All"; the viewer reads only the last 1.5 MB of the selected whitelisted log. |
 
-## Wallet, staking, miner and QR scanner (v2.2.0-rc11)
+## Wallet, staking, miner and QR scanner (v2.2.0)
 
 | Symptom | Cause / fix |
 |---|---|
@@ -53,8 +53,8 @@ adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
 | "Could not start the camera: …" / Scan QR does nothing | CAMERA permission denied or no camera available. Grant it in Android Settings → Apps → Gabara Z0 Node → Permissions, or type/paste the address. Scanning a long address QR needs a close, sharp, steady view. |
 | `miner paused: …` in `service.log` | A guard paused the miner (thermal status ≥ 3, battery ≥ limit, or not charging with charging-only on). Normal safety behaviour; the miner resumes when the condition clears. |
 | Miner does not start | `run/miner.json` needs a reward address (Mining tab → Save configuration), `z0-miner` must exist in `bin/`, guards must allow it, and restarts are rate-limited (5 / 10 min). Solo mining is not supported on Android. |
-| Staking daemon stops when the wallet locks (v2.1.0-rc1 only) | By design in v2.1.0-rc1: attestations need the stake key, the daemon ran only while the wallet was unlocked and auto-lock was suspended. **Since v2.2.0-rc1 (current in v2.2.0-rc11)** the daemon uses restricted signing: after start the spending session locks itself (`staking_locked:true`) while the daemon attests; auto-lock and the Lock wallet button apply to spending only and leave the daemon running; only Stop daemon (Stop automatic attestations), switching wallet mode, stopping the app service or an APK install stop it. |
-| Wallet shows "Staking active · spending locked" | Expected while the staking daemon runs (since v2.2.0-rc1, current in v2.2.0-rc11): the daemon holds only K_s and `z0-wallet-rpc` is stopped. Unlock again to spend; stop the daemon for a full lock. |
+| Staking daemon stops when the wallet locks (v2.1.0-rc1 only) | By design in v2.1.0-rc1: attestations need the stake key, the daemon ran only while the wallet was unlocked and auto-lock was suspended. **Since v2.2.0-rc1 (current in v2.2.0)** the daemon uses restricted signing: after start the spending session locks itself (`staking_locked:true`) while the daemon attests; auto-lock and the Lock wallet button apply to spending only and leave the daemon running; only Stop daemon (Stop automatic attestations), switching wallet mode, stopping the app service or an APK install stop it. |
+| Wallet shows "Staking active · spending locked" | Expected while the staking daemon runs (since v2.2.0-rc1, current in v2.2.0): the daemon holds only K_s and `z0-wallet-rpc` is stopped. Unlock again to spend; stop the daemon for a full lock. |
 | `starting automatic attestations needs explicit consent (consent:true): …` | The API call lacked `consent:true`. Use the consent dialog in Staking & Voting → Start automatic attestations (and complete the fresh-auth prompt). |
 | `height NNNNN: bond #0 week 3: node: note is not in the tree at that anchor height (created later)` repeated in `wallet-daemon.log` | Expected for a bond created after the week-3 weekly-key snapshot: the official `z0-wallet staking-daemon` tries to register the week-3 weekly voting key, whose registration context is anchored at epoch 14 (first period height 40,380) — earlier than bond #0's stake note (epoch 15) — so the node correctly answers that the note did not exist yet at that anchor. Per-epoch attestations and rewards are unaffected; the bond is eligible at the next weekly window (week 4 opens at block 60,540). The daemon repeats the line each poll; nothing to fix. |
 | `staking daemon did not become ready within 75 s (see the daemon log)` or `staking daemon exited (…)` | The official daemon did not reach its ready markers (`journal opened` / `new anti-double-sign journal` / `restore barrier`) in time or exited. The message includes the log tail; see `logs/wallet-daemon.log` in System → Diagnostics & Logs. Usual causes: wrong passphrase, another process using the wallet file, or a stale journal lock. |

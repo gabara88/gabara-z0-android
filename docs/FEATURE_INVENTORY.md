@@ -3,7 +3,7 @@
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
 in the v2.2.0-rc1 dashboard (v7, 8 sections) and lists what is new. Each row was checked against
 the UI source (`dashboard/src/ui.js`), the API smoke test (`tests/ui/api_smoke.sh`) and the UI
-self-test (`tests/ui/selftest.js`, 300 steps).
+self-test (`tests/ui/selftest.js`, 301 steps).
 
 **Nothing was removed.** Endpoints, wallet modes, confirmations and safety rules are unchanged;
 new requirements (CSRF header, fresh re-authentication for value-moving actions, explicit consent
@@ -165,7 +165,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Light theme, collapsible sidebar, mobile bottom nav, responsive layouts, reduced-motion support | Appearance / all sections |
 | `Z0_RELEASE=1` non-debuggable APK build path | `scripts/build_apk.sh`, `docs/BUILD_GUIDE.md` |
 
-## 3b. rc11 additions (v2.2.0-rc11)
+## 3b. v2.2.0 additions (automatic Storage Saver, switch, honest figures, launcher, native screen, mobile Settings, wizard)
 
 | Feature | Where |
 |---|---|
@@ -177,8 +177,17 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Mobile Settings navigation list (≤ 1023 px) with tablet/desktop pill row preserved | Settings, `ui.css` |
 | Flicker-free first-install wizard (DOM-preserving render, `z0wiz` progress/done cookie, dialog restore) | `ui.js` wizard, `tests/ui/selftest.js`, `tests/ui/capture_rc11.ps1` |
 
+## 3c. v2.2.0 official release
+
+| Feature | Where |
+|---|---|
+| Official release `2.2.0` (versionCode 29, tag `v2.2.0`, production release key; disclaimer at the top of README and release notes) | `app/AndroidManifest.xml`, README, SECURITY.md, `docs/` |
+| Gabara App Updates: default repository `gabara88/gabara-z0-android` (absent source file), Clear disables, custom override; automatic check every 12 h + manual **Check for Updates**; available version, release notes, download size, update package | Settings → Updates, Node & Storage → Updates; `dashboard/updater/` (`--app`), `dashboard/src/main.rs` (`/api/app-update*`), `ui.js` |
+| Update safety: SHA-256 checksum, package name, strictly newer versionCode and signing identity verified; in-app + Android confirmation; downgrades/incompatible builds refused; blocked while a wallet operation is active; in-place update keeps wallet, voter, chain, settings and Storage Saver data | `AppUpdateManager.java`, `AppUpdate.java`, `ui.js` (`updateInstallBlockReason`, `confirmDlg`) |
+| 60 GB or more free internal storage recommended for an unpruned node — requirements grow as the blockchain grows | README, docs, Device page, first-run wizard, backup/resync notes |
+
 ## 4. Unchanged by design
-- Pruning was disabled with no UI control in rc1; superseded by rc10.2 storage controls and rc11's permanent switch + fresh-install automatic mode (see §3b).
+- Pruning was disabled with no UI control in rc1; superseded by rc10.2 storage controls and v2.2.0's permanent switch + fresh-install automatic mode (see §3b).
 - Mining remains **off by default**; solo mining unsupported on Android.
 - External storage relocation remains **not implemented in the app**.
 - No automatic claiming outside the explicitly opted-in staking daemon (it attests and claims for

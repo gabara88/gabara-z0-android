@@ -137,7 +137,7 @@
     step("shell: 8 primary sections in sidebar", qa("#sideNav .side-link").length === 8, qa("#sideNav .side-link").length);
     step("shell: 8 bottom navigation items", qa("#bottomNav .bn-item").length === 8, qa("#bottomNav .bn-item").length);
     step("shell: topbar shows node online + wallet chip", /Node online/.test(txt("#topbar")) && /Wallet unlocked/.test(txt("#topbar")), txt("#topbar"));
-    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /2\.2\.0-rc11 \(28\)/.test(txt("#sideFoot")), txt("#sideFoot"));
+    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /2\.2\.0 \(29\)/.test(txt("#sideFoot")), txt("#sideFoot"));
     await until(() => S.bonds && S.bonds.count === 5, 7000);
     await until(() => S.history && S.history.points && S.history.points.length > 50, 6000);
     step("bonds: parsed 5 fixture bonds (500 total, 300 active, 200 pending)", S.bonds && S.bonds.count === 5 && S.bonds.total === 500e8 && S.bonds.active === 300e8 && S.bonds.pending === 200e8, S.bonds ? JSON.stringify({ c: S.bonds.count, t: S.bonds.total, a: S.bonds.active, p: S.bonds.pending }) : "no bonds");
@@ -533,9 +533,9 @@
     const _realFetch = window.fetch;
     window.fetch = (u, o) => (String(u).indexOf("/api/status") === 0 ? Promise.reject(new Error("offline")) : _realFetch.call(window, u, o));
     await z.refreshStatus(true);
-    window.fetch = _realFetch;
-    await sleep(80);
+    await sleep(120);
     step("eye: lost connection closes the eye as unknown and shows accurate status text", !S.connected && eyeParts().host.dataset.eyeState === "unknown" && eyeClosed() && /Connection lost — wallet state unknown/.test(txt(q("#view .hero-verified"))) && /Wallet status unknown/.test(txt(q("#topbar"))) && /Wallet status unknown — eye closed/.test(txt(q("#view [data-wallet-eye-label]"))));
+    window.fetch = _realFetch;
     await z.refreshStatus(true);
     await until(eyeOpen, 2500);
     step("eye: reconnect refreshes the authoritative state and reopens quickly", S.connected && eyeParts().host.dataset.eyeState === "unlocked" && eyeOpen() && /Wallet unlocked/.test(txt(q("#topbar"))));
@@ -1223,7 +1223,7 @@
     sub("Updates");
     await sleep(500);
     let upv = txt("#view");
-    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /2\.2\.0-rc11 \(28\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /2\.2\.0 \(29\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
     step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
     await reset();
     setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");
@@ -1234,10 +1234,35 @@
     step("settings/updates: saving a GitHub repository configures the update source", (await hasAction("appupdate:source:gabara88/gabara-z0-android")) && S.appUpdate && S.appUpdate.configured === true && /gabara88\/gabara-z0-android/.test(upv) && !!anyBtn(q("#view"), "Check for Updates") && !/Update source not configured\./.test(upv));
     await reset();
     click(btn(q("#view"), "Check for Updates"));
-    await until(() => hasAction("appupdate:check") && /2\.2\.0-rc12/.test(txt("#view")), 4000);
+    await until(() => hasAction("appupdate:check") && /2\.2\.1/.test(txt("#view")), 4000);
     upv = txt("#view");
-    step("settings/updates: Check for Updates shows latest version, release notes and update status", (await hasAction("appupdate:check")) && /Latest available version/.test(upv) && /2\.2\.0-rc12/.test(upv) && /pre-release/.test(upv) && /Update available/.test(upv) && /Security fixes, mining hashrate reporting fix/.test(upv) && /Release notes/.test(upv));
-    step("settings/updates: verification rules explained and browser cannot self-install", /SHA-256 checksum, package name \(com\.gabara\.z0node\) and signing identity/.test(upv) && /done inside the Gabara Z0 Node app/.test(upv) && !anyBtn(q("#view"), "Install update"));
+    step("settings/updates: Check for Updates shows latest version, release notes, download size and update status", (await hasAction("appupdate:check")) && /Latest available version/.test(upv) && /2\.2\.1/.test(upv) && /v2\.2\.1/.test(upv) && !/pre-release/.test(upv) && /Update available/.test(upv) && /Security fixes, mining hashrate reporting fix/.test(upv) && /Release notes/.test(upv) && /Download size/.test(upv) && /57\.7 MB/.test(upv) && /GabaraZ0Node-v2\.2\.1-release\.apk/.test(upv));
+    step("settings/updates: verification rules explained and browser cannot self-install", /SHA-256 checksum, package name \(com\.gabara\.z0node\), strictly newer versionCode and signing identity/.test(upv) && /done inside the Gabara Z0 Node app/.test(upv) && !anyBtn(q("#view"), "Install update"));
+    {
+      const wlS = S.status.wallet || {};
+      const prevBusy = wlS.busy_job, prevName = wlS.busy_name;
+      const prevNative = window.Z0Native, prevDl = S.appUpdateDl;
+      // Simulate the in-app bridge and a downloaded, verified update so the native Install button renders.
+      window.Z0Native = Object.assign({}, prevNative || {}, { downloadAppUpdate: function () {}, installAppUpdate: function () {} });
+      S.appUpdateDl = { kind: "update", done: true, msg: "Update downloaded and verified" };
+      renderView(true);
+      const idleView = txt("#view");
+      const idleBtn = q('#view button[onclick="installAppUpdate()"]');
+      const idleEnabled = !!(idleBtn && !idleBtn.disabled);
+      const idleReason = typeof updateInstallBlockReason === "function" ? updateInstallBlockReason() : "missing";
+      wlS.busy_job = 4242; wlS.busy_name = "send";
+      renderView(true);
+      const busyView = txt("#view");
+      const busyBtn = q('#view button[onclick="installAppUpdate()"]');
+      const busyDisabled = !!(busyBtn && busyBtn.disabled);
+      const busyReason = typeof updateInstallBlockReason === "function" ? updateInstallBlockReason() : "";
+      wlS.busy_job = prevBusy == null ? null : prevBusy;
+      wlS.busy_name = prevName == null ? null : prevName;
+      S.appUpdateDl = prevDl;
+      window.Z0Native = prevNative;
+      renderView(true);
+      step("settings/updates: installing an update is blocked while a wallet operation is active", idleEnabled && !/wallet operation/i.test(idleView) && /wallet operation/i.test(busyReason) && /wait for it to finish/i.test(busyReason) && /wallet operation/i.test(busyView) && busyDisabled && idleReason === "");
+    }
     await reset();
     click(btn(q("#view"), "Automatic checks: on"));
     await until(() => hasAction("appupdate:auto:off"), 3000);
@@ -1254,7 +1279,7 @@
     sub("Advanced");
     await sleep(250);
     const advv = txt("#view");
-    step("settings/advanced: wizard reset + signing/release card; security facts moved to Access", /Setup Wizard/.test(advv) && !!anyBtn(q("#view"), "Run setup wizard") && /Signing & Release/.test(advv) && /release-signed build|Release-signed build/.test(advv) && !/CSRF protection/.test(advv));
+    step("settings/advanced: wizard reset + signing/release card; security facts moved to Access", /Setup Wizard/.test(advv) && !!anyBtn(q("#view"), "Run setup wizard") && /Signing & Release/.test(advv) && /Official release build/i.test(advv) && /production release keystore/i.test(advv) && /Test-signed \/ sideload builds/i.test(advv) && !/CSRF protection/.test(advv));
     sub("Performance");
     await sleep(300);
     const pfv = txt("#view");

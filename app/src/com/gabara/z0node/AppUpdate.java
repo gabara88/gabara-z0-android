@@ -4,6 +4,9 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -65,6 +68,38 @@ final class AppUpdate {
             if (!ok) return false;
         }
         return true;
+    }
+
+    /** A newer candidate versionCode is required: equal or lower codes are downgrades/rewrites. */
+    static boolean isNewerVersionCode(long candidate, long installed) {
+        return candidate > installed;
+    }
+
+    /** Same non-empty set of signing certificate SHA-256 hashes, independent of order. */
+    static boolean sameCertSet(List<String> a, List<String> b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty() || a.size() != b.size()) return false;
+        List<String> sa = new ArrayList<>(a);
+        List<String> sb = new ArrayList<>(b);
+        Collections.sort(sa);
+        Collections.sort(sb);
+        return sa.equals(sb);
+    }
+
+    /**
+     * True when the dashboard status JSON reports an active wallet operation (wallet.busy_job
+     * not null). Used by the native install path so an update is never installed while a wallet
+     * operation is running, even if the UI state is stale.
+     */
+    static boolean statusHasBusyJob(String statusJson) {
+        if (statusJson == null) return false;
+        int i = statusJson.indexOf("\"busy_job\"");
+        if (i < 0) return false;
+        int c = statusJson.indexOf(':', i + 10);
+        if (c < 0) return false;
+        int p = c + 1;
+        while (p < statusJson.length() && Character.isWhitespace(statusJson.charAt(p))) p++;
+        if (p >= statusJson.length()) return false;
+        return !statusJson.startsWith("null", p);
     }
 
     /**

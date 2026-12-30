@@ -1,9 +1,11 @@
 # Roadmap
 
-Status: **v2.2.0-rc11** (versionCode 28) is the current release candidate. It runs on ARM64
-Android 9+; the reference environment is a Samsung Galaxy Tab A11+ (Android 16).
+Status: **v2.2.0** (versionCode 29) is the current official release (experimental — see the
+README disclaimer). It runs on ARM64 Android 9+; the reference environment is a Samsung Galaxy
+Tab A11+ (Android 16). Future releases follow the version progression `2.2.1` → `2.2.2` →
+`2.3.0`.
 
-## Done in the current candidate
+## Done in v2.2.0
 
 - Full node (`z0d`), finality voter, official wallet/wallet-RPC, optional pool miner and proving
   backends bundled for ARM64 and supervised by a foreground service with watchdog and boot restart.
@@ -28,7 +30,8 @@ Android 9+; the reference environment is a Samsung Galaxy Tab A11+ (Android 16).
    restore) on a clean device.
 3. Reproducible clean-checkout builds on a Linux host and CI (the GitHub workflow in
    `.github/workflows/` is authored and not yet executed).
-4. Dedicated release-signing key management and a staged migration path for installed devices.
+4. Release-key custody: the production release key signs v2.2.0 and future releases; keep an
+   offline backup of the keystore and document a staged migration path for test-signed installs.
 5. When the network's finality parameters become active: monitor finality participation and
    record the effects on storage pruning.
 6. Offer the Android pruning/statements-cache patches upstream where applicable.

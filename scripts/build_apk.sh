@@ -3,7 +3,7 @@
 # dist/android-arm64/ as assets. Run scripts/build_android.sh first.
 #
 # Output: dist/apk/z0node.apk (+ dist/apk/z0node.apk.sha256). Version/label come from
-# app/AndroidManifest.xml (versionName 2.2.0-rc11, versionCode 28, application label
+# app/AndroidManifest.xml (versionName 2.2.0, versionCode 29, application label
 # "Gabara Z0 Node", launcher label "Gabara Z0"). app/res/ holds the adaptive launcher icon
 # (black background, turquoise ring, white Gabara G; monochrome layer) and the dark AppTheme.
 #
@@ -25,9 +25,9 @@
 #            sideloading; every build with a fresh keystore gets a new signing identity)
 #   release: Z0_KEYSTORE=/path/to/your.keystore Z0_KS_PASS=... Z0_KEY_PASS=... [Z0_KS_ALIAS=...]
 #
-# Release-candidate (sideload) vs public release build:
+# Test-signed (sideload) vs production release build:
 #   default        : android:debuggable="true" as in app/AndroidManifest.xml, signed with
-#                    Z0_KEYSTORE (the upgrade-compatible RC key) -> dist/apk/z0node.apk
+#                    Z0_KEYSTORE (the test-signed upgrade key) -> dist/apk/z0node.apk
 #   Z0_RELEASE=1   : a non-debuggable manifest is generated (android:debuggable="false") and the
 #                    APK is signed with a dedicated release keystore that MUST be supplied
 #                    (Z0_KEYSTORE + Z0_KS_PASS + Z0_KEY_PASS; the debug keystore is refused) ->
@@ -163,7 +163,7 @@ if [ "$RELEASE" = "1" ]; then
   [ "${Z0_KS_PASS:-}" != "" ] && [ "${Z0_KS_PASS:-}" != "android" ] || { echo "build_apk.sh: Z0_RELEASE=1 needs a real Z0_KS_PASS (not the debug password)" >&2; exit 1; }
   [ "${Z0_KEY_PASS:-}" != "" ] && [ "${Z0_KEY_PASS:-}" != "android" ] || { echo "build_apk.sh: Z0_RELEASE=1 needs a real Z0_KEY_PASS (not the debug password)" >&2; exit 1; }
   case "$(W "$Z0_KEYSTORE")" in *debug.keystore*) echo "build_apk.sh: Z0_RELEASE=1 refuses app/debug.keystore" >&2; exit 1;; esac
-  echo "== release signing with $Z0_KEYSTORE (non-debuggable build; different signing identity than the RC)"
+  echo "== release signing with $Z0_KEYSTORE (non-debuggable build; different signing identity than the test-signed/sideload build)"
 elif [ -n "${Z0_KEYSTORE:-}" ]; then
   [ -f "$Z0_KEYSTORE" ] || { echo "Z0_KEYSTORE=$Z0_KEYSTORE not found" >&2; exit 1; }
 elif [ ! -f "$KS" ]; then

@@ -1,9 +1,15 @@
-# Gabara Z0 Node for Android
+# Gabara Z0 Android
 
 > [!WARNING]
-> **Experimental · Testers and forks welcome**
+> **⚠️ Experimental software — Use with caution**
 >
-> Tested on a Samsung Galaxy Tab A11+. Try it on a spare device and skip wallet setup for your first test.
+> Gabara Z0 is an independently developed Android application created by a Z0 enthusiast. It is unaffiliated with the official Z0 development team.
+>
+> This application has been tested on my own devices. Compatibility, stability and security cannot be guaranteed across all devices.
+>
+> Please test with an empty wallet before using real funds. Always maintain secure backups of your wallet and recovery phrase.
+>
+> Use at your own risk. Feedback, improvements, contributions and forks are welcome.
 
 Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wallet, staking, voting and optional pool mining in one dashboard.
 
@@ -23,7 +29,7 @@ This build doesn’t support 32-bit ARM or x86 devices. It can’t store the cha
 
 ## Get started
 
-1. **Verify the APK.** Download the release APK from the [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases) (or another trusted source) and check the SHA-256 against the release checksum.
+1. **Verify the APK.** Download the release APK (`GabaraZ0Node-v2.2.0-release.apk`) from the [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases) (or another trusted source) and check the SHA-256 against the release checksum. Later releases can be installed directly in the app under **Settings → Updates**.
 2. **Open the app on Wi-Fi.** Follow setup (it asks for notifications and the battery-optimisation exemption) and check the background-reliability steps for your device under **System → Device**.
 3. **Check sync.** Under **Node & Storage → Node**, look for peers and a block height approaching the [latest block](https://explorer.z0.network/).
 
@@ -31,9 +37,9 @@ This build doesn’t support 32-bit ARM or x86 devices. It can’t store the cha
 
 The first sync downloads the chain, so storage grows quickly at first. Wait for the sync to finish before judging daily growth. In **Node & Storage → Storage**, watch **Available storage** and **Physical blockchain size** (the space actually used on disk; the file's full length is shown underneath).
 
-**Fresh installations turn it on automatically.** Since v2.2.0-rc11, a new installation starts with **Storage Saver** on and the status **Waiting for initial sync**. Once the node is genuinely caught up — running, answering, with peers and new blocks arriving — and stays that way, the app saves its settings and performs **one controlled graceful restart** when no wallet operation or voting duty is active. The status becomes **Active** once the node is running with those settings. Network finality (a separate network-wide state shown next to the status) is not required.
+**Fresh installations turn it on automatically.** Since v2.2.0, a new installation starts with **Storage Saver** on and the status **Waiting for initial sync**. Once the node is genuinely caught up — running, answering, with peers and new blocks arriving — and stays that way, the app saves its settings and performs **one controlled graceful restart** when no wallet operation or voting duty is active. The status becomes **Active** once the node is running with those settings. Network finality (a separate network-wide state shown next to the status) is not required.
 
-**Your ON/OFF choice is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending** (saved and waiting for the node restart), **Disabled** and **Error**. Turning it off is permanent — automatic mode never turns it back on. Installations made before v2.2.0-rc11 are not switched on automatically, and custom `z0d.json` storage settings are never overwritten; use the switch.
+**Your ON/OFF choice is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending** (saved and waiting for the node restart), **Disabled** and **Error**. Turning it off is permanent — automatic mode never turns it back on. Installations upgraded from a pre-release (v2.2.0-rc11 or earlier) are not switched on automatically, and custom `z0d.json` storage settings are never overwritten; use the switch.
 
 When active, **Storage Saver** keeps the latest **20,160 blocks** in full. It can replace eligible older blocks with summaries and free space on supported devices. It limits the statements cache (a rebuildable lookup index of block statements) to **256 MiB** and rebuilds older entries as needed.
 
@@ -57,22 +63,13 @@ The [official Windows wallet v2.1.0](https://github.com/z0-Network/z0-Wallet/rel
 - **Use one active voter per identity.** Never run a duplicate or roll back the voting journal.
 - **Before sharing screenshots or logs**, hide balances, addresses, QR codes, tokens and personal details.
 
-<details>
-<summary><strong>See the storage and staking screens</strong></summary>
+## Updates
 
-**Storage Saver** is ON and **Active**: the card shows the ON/OFF switch, the running profile, available storage, physical and logical size, reclaimed space, measured growth and cache usage. This example uses demo figures.
-
-![Gabara Storage Saver active with its ON/OFF switch, measured physical figures and cache readings](docs/images/gabara/storage-saver.png)
-
-**Automatic attestations** have their own status. Here, spending is unlocked and the staking daemon is stopped.
-
-![The staking daemon is stopped and the wallet is unlocked for spending](docs/images/gabara/attestations.webp)
-
-</details>
+In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara App Updates** card checks the project's GitHub Releases repository (`gabara88/gabara-z0-android`) automatically every 12 hours while the node service runs, or when you tap **Check for Updates**. It shows the newest available version, its release notes, the download size and the update package. Before anything is installed the app verifies the APK's SHA-256 checksum, package name, a strictly newer versionCode and the signing identity, then asks you to confirm (and Android asks again). Your wallet, voter key and vote journal, chain data, settings and Storage Saver settings stay in place across an update. Downgrades and differently signed builds are refused, and installation is blocked while a wallet operation is in progress. Official z0 upstream releases are listed separately and are never installed as app updates.
 
 ## Install and build from source
 
-**Current source: `v2.2.0-rc11` (versionCode 28, release candidate).** Built and tested on the host with fictitious fixtures and on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. This is an independent community project, not an official Z0 release.
+**Current release: `v2.2.0` (versionCode 29).** Built and tested on the host with fictitious fixtures and on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. This is an independent community project, unaffiliated with the official Z0 development team.
 
 Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -106,32 +103,12 @@ For a non-debuggable, release-signed build for distribution (`Z0_RELEASE=1` with
 | [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) | honest device compatibility status |
 | [docs/MANUFACTURER_GUIDES.md](docs/MANUFACTURER_GUIDES.md) | per-manufacturer background-reliability settings |
 | [docs/FEATURE_INVENTORY.md](docs/FEATURE_INVENTORY.md) | feature map of the dashboard |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | current candidate, next steps, known limitations |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | current release, next steps, known limitations |
 | [docs/PHASE17_PROTOCOL_INVESTIGATION.md](docs/PHASE17_PROTOCOL_INVESTIGATION.md) | official wallet/staking/voting/rewards/mining protocol notes |
 | [CHANGELOG.md](CHANGELOG.md) | version history |
 | [SECURITY.md](SECURITY.md) | how to report vulnerabilities |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ground rules and where changes go |
 | [tests/ui/README.md](tests/ui/README.md) | UI/API test harness |
-
-## Screenshots
-
-Sanitized screenshots captured from the fixture server (fictitious demonstration wallets and sample balances) are in [`screenshots/v2.2.0-rc11/`](screenshots/v2.2.0-rc11/):
-
-| Preview | File |
-|---|---|
-| Overview (active Storage Saver) | `01-overview-active-desktop-dark.png` |
-| Storage Saver card — Active, measured physical figures | `05-storage-active-desktop-dark.png` |
-| Storage Saver — Waiting for initial sync | `07-storage-waiting-desktop-dark.png` |
-| Storage Saver — Activation pending | `08-storage-pending-desktop-dark.png` |
-| Storage Saver — Error | `09-storage-error-desktop-dark.png` |
-| Storage Saver — Disabled by the user | `10-storage-disabled-user-desktop-dark.png` |
-| Enable confirmation (irreversible-removal warning) | `16-storage-switch-confirm-phone-dark.png` |
-| Settings → Storage (phone) | `22-settings-storage-phone-portrait-dark.png` |
-| Mobile Settings navigation list | `23-settings-nav-mobile-390-dark.png` |
-| First-install wizard (phone, step 2) | `31-wizard-fresh-step2-phone-dark.png` |
-| Launcher icon geometry preview | `34-icon-adaptive-preview.png` |
-
-The full set of 69 application screens (wallet, staking, voting, rewards, mining, node, system, settings, modals, phone/tablet/desktop viewports, wizard steps) is in [`screenshots/v2.2.0-rc11/app/`](screenshots/v2.2.0-rc11/app/). All screenshots are captured from the fixture server with fictitious demo data; the launcher icon preview is a geometry render of the vector icon paths, not a device screenshot; the example screens in this README use demo figures too.
 
 ## Repository layout
 
@@ -153,15 +130,15 @@ scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
-tests/host/          pure-Java helper tests (56 checks) + StoragePolicy tests (57 checks); update-health tests (18 checks)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 300-step self-test,
-                     API smoke test, screenshot/layout capture scripts (see tests/ui/README.md)
+tests/host/          pure-Java helper tests (71 checks) + StoragePolicy tests (57 checks); update-health tests (18 checks)
+tests/ui/            UI harness: fixture server + fictitious fixtures, 301-step self-test,
+                     API smoke test, local screenshot/layout capture scripts (captures are
+                     git-ignored and not published; see tests/ui/README.md)
 tests/punchtest/     standalone hole-punch filesystem test tool (Rust + libc)
 tests/locktest/      Rust file-lock probe (historical)
 docs/                installation, build, user, architecture, pruning, security, recovery,
                      database recovery, troubleshooting, roadmap, compatibility, manufacturer
                      guides, feature inventory, protocol investigation
-screenshots/         sanitized screenshots captured from the fictitious fixture server
 assets/              project icon
 .github/             CI workflows (Android build, checks) and issue templates — not yet executed
 ```
@@ -171,12 +148,12 @@ assets/              project icon
 ```bash
 (cd dashboard && cargo test --release --locked)          # 45 tests
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 56 + 57 checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 71 + 57 checks
 bash tests/host/test_update_health.sh                              # 18 checks
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (300 steps), API smoke test (174 checks) and screenshot/layout capture run against a fixture server with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md).
+The UI self-test (301 steps), API smoke test (174 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder and no app screenshots are published in this repository.
 
 ## License and credits
 

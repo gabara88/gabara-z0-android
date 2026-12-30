@@ -911,8 +911,35 @@ function downloadAppUpdate(apkUrl, shaUrl, apkName) {
     renderView(true);
   }
 }
-function installAppUpdate() {
+function updateInstallBlockReason() {
+  const wl = (S.status && S.status.wallet) || {};
+  if (wl.busy_job == null && !(S.op && S.op.running)) return "";
+  const nm = wl.busy_name ? " (" + String(wl.busy_name) + ")" : "";
+  return "A wallet operation" + nm + " is in progress. Wait for it to finish before installing the update — installing restarts the app.";
+}
+async function installAppUpdate() {
   if (!nativeHas("installAppUpdate")) return;
+  const block = updateInstallBlockReason();
+  if (block) {
+    toast(block, "bad", 3600);
+    return;
+  }
+  const dl = S.appUpdateDl && S.appUpdateDl.kind === "update" ? S.appUpdateDl : null;
+  const rep = S.appUpdate && S.appUpdate.report;
+  const ver = dl && dl.version_name ? dl.version_name : rep && rep.latest ? String(rep.latest) : "the update";
+  const ok = await confirmDlg({
+    title: "Install update",
+    icon: "download",
+    body: `Install <b>${esc(String(ver))}</b>? Android will ask you to confirm and the app will restart. Your wallet, voter key and journal, chain data, settings and Storage Saver settings stay in place.`,
+    confirmText: "Install update",
+    cancelText: "Cancel",
+  });
+  if (!ok) return;
+  const block2 = updateInstallBlockReason();
+  if (block2) {
+    toast(block2, "bad", 3600);
+    return;
+  }
   try {
     Z0Native.installAppUpdate();
   } catch (e) {
@@ -5692,7 +5719,7 @@ function nodeUpdates() {
     items = `<div class="empty">${icon("download")}<b>No update check yet</b><span>z0-updater runs within 2 minutes of the service starting and every 6 hours.</span></div>`;
   }
   return appUpdateCard() + `<div class="grid g2 mt16"><div class="card"><div class="card-h"><div class="card-ic blue">${icon("layers")}</div><h2>Official z0 Upstream Releases</h2><span class="sp"></span><span class="chip neutral">Separate from app updates</span></div>${items}</div>
-    <div class="card"><div class="card-h"><div class="card-ic">${icon("info")}</div><h2>App Build</h2></div><div class="rows tight">${krow("Installed app", esc(String(s.app_version || "—")))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Dashboard", "loopback 127.0.0.1:8080 · v7 interface")}${krow("Update policy", "verified deploy with checksum, signature, health checks and automatic rollback (<code>scripts/update_android.sh</code>)")}${krow("Release channel", "release candidate — not security-audited; see SECURITY.md")}</div></div>
+    <div class="card"><div class="card-h"><div class="card-ic">${icon("info")}</div><h2>App Build</h2></div><div class="rows tight">${krow("Installed app", esc(String(s.app_version || "—")))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Dashboard", "loopback 127.0.0.1:8080 · v7 interface")}${krow("Update policy", "verified deploy with checksum, signature, health checks and automatic rollback (<code>scripts/update_android.sh</code>)")}${krow("Release channel", "official release — experimental software, use with caution; not security-audited; see SECURITY.md")}</div></div>
   </div>`;
 }
 
@@ -6077,15 +6104,18 @@ function appUpdateCard() {
         if (!apk) body += `<div class="banner warn mt12">${icon("alert")}<div class="bn-body">This release has no <code>.apk</code> asset, so it cannot be installed from here.</div></div>`;
         else if (!sum || !sum.url) body += `<div class="banner warn mt12">${icon("alert")}<div class="bn-body">This release has no SHA-256 checksum asset (<code>${esc(String(apk.name))}.sha256</code> or <code>SHA256SUMS</code>). The app refuses to install an update it cannot verify.</div></div>`;
         else {
-          body += `<div class="rows tight mt12">${krow("Update package", `<span class="mono tiny">${esc(String(apk.name || ""))}</span>`)}${krow("Checksum asset", `<span class="mono tiny">${esc(String(sum.name || ""))}</span>`)}${krow("Verification before install", "SHA-256 checksum, package name (com.gabara.z0node) and signing identity")}</div>`;
+          const sizeTxt = apk.size != null ? esc(fmtBytes(num(apk.size))) : "—";
+          body += `<div class="rows tight mt12">${krow("Update package", `<span class="mono tiny">${esc(String(apk.name || ""))}</span>`)}${krow("Download size", sizeTxt)}${krow("Checksum asset", `<span class="mono tiny">${esc(String(sum.name || ""))}</span>`)}${krow("Verification before install", "SHA-256 checksum, package name (com.gabara.z0node), strictly newer versionCode and signing identity")}</div>`;
           if (nativeHas("downloadAppUpdate")) {
             const dl = S.appUpdateDl && S.appUpdateDl.kind === "update" ? S.appUpdateDl : null;
             if (dl && dl.stage === "error") body += `<div class="banner bad mt8">${icon("alert")}<div class="bn-body">${esc(String(dl.msg || "Download failed"))}</div></div>`;
             else if (dl && dl.done) body += `<div class="banner ok mt8">${icon("check-circle")}<div class="bn-body">${esc(String(dl.msg || "Update downloaded and verified"))}</div></div>`;
             else if (dl && dl.busy) body += `<div class="banner info mt8">${icon("download")}<div class="bn-body">${esc(String(dl.msg || "Downloading…"))}${dl.pct ? " " + esc(String(dl.pct)) + "%" : ""}</div></div>`;
             const jsq = (v) => esc(JSON.stringify(String(v == null ? "" : v)));
-            body += `<div class="rowf mt8"><button class="btn btn-primary" onclick="downloadAppUpdate(${jsq(apk.url)}, ${jsq(sum.url)}, ${jsq(apk.name)})" ${dl && dl.busy ? "disabled" : ""}>${icon("download")}${dl && dl.done ? "Download again" : "Download & verify update"}</button><button class="btn btn-blue" onclick="installAppUpdate()" ${dl && dl.done ? "" : "disabled"}>${icon("check-circle")}Install update</button></div>`;
-            body += `<div class="note mt8">Installing asks Android to confirm the update. Your wallet, voter key and voting journal, chain data, settings and access token are preserved. The app restarts and the wallet locks until you unlock it again.</div>`;
+            const wBlock = updateInstallBlockReason();
+            body += `<div class="rowf mt8"><button class="btn btn-primary" onclick="downloadAppUpdate(${jsq(apk.url)}, ${jsq(sum.url)}, ${jsq(apk.name)})" ${dl && dl.busy ? "disabled" : ""}>${icon("download")}${dl && dl.done ? "Download again" : "Download & verify update"}</button><button class="btn btn-blue" onclick="installAppUpdate()" ${dl && dl.done && !wBlock ? "" : "disabled"}>${icon("check-circle")}Install update</button></div>`;
+            body += `<div class="note mt8">Installing asks you to confirm and then asks Android to confirm the update. Your wallet, voter key and voting journal, chain data, settings, Storage Saver settings and access token are preserved. The app restarts and the wallet locks until you unlock it again. Equal or older versions and differently signed builds are refused.</div>`;
+            if (wBlock) body += `<div class="banner warn mt8">${icon("alert")}<div class="bn-body">${esc(wBlock)}</div></div>`;
           } else {
             body += `<div class="note mt8">Downloading and installing the update is done inside the Gabara Z0 Node app on the device; a browser shows the release information only.</div>`;
           }
@@ -6100,7 +6130,7 @@ function appUpdateCard() {
   return `<div class="card"><div class="card-h"><div class="card-ic blue">${icon("download")}</div><h2>Gabara App Updates</h2><span class="sp"></span>${configured ? `<span class="chip ${rep && rep.update_available === true ? "warn" : "ok"}">${rep && rep.update_available === true ? "Update available" : "Configured"}</span>` : `<span class="chip neutral">Update source not configured</span>`}</div>
     ${body}
     ${srcInput}
-    <div class="note mt8">Gabara app updates come only from the configured GitHub Releases repository (by default <span class="mono tiny">gabara88/gabara-z0-android</span>) and stay separate from official z0 upstream releases. The dashboard never updates itself: Android asks you to approve every install, and the APK is verified (SHA-256, package name, signing identity) first.</div>
+    <div class="note mt8">Gabara app updates come only from the configured GitHub Releases repository (by default <span class="mono tiny">gabara88/gabara-z0-android</span>) and stay separate from official z0 upstream releases. The dashboard never updates itself: Android asks you to approve every install, and the APK is verified (SHA-256, package name, strictly newer versionCode, signing identity) first.</div>
   </div>`;
 }
 
@@ -6184,7 +6214,7 @@ function settingsBackup() {
     <div class="rowf mt12"><button class="btn btn-soft" onclick="openRecoverModal()">${icon("shield")}Recovery options &amp; guidance</button></div>
   </div>
   <div class="card mt16"><div class="card-h"><div class="card-ic blue">${icon("upload")}</div><h2>Full App Backup (device migration)</h2><span class="sp"></span><span class="chip neutral">In the Android app</span></div>
-    <div class="rows tight">${krow("What is included", "Wallet file + staking keystore, voter key and vote journal, dashboard token, wallet mode / auto-lock / miner settings, address book, update source, app-lock and performance settings")}${krow("Not included", "Blockchain database (<code>data/blocks.z0</code>, tens of GB) — the node re-syncs from peers (60 GB or more of free internal storage recommended; requirements grow as the blockchain grows); logs; the passphrase sealed by the Android Keystore (it cannot leave the device)")}${krow("Encryption", "PBKDF2-HMAC-SHA256 + AES-256-GCM with your backup passphrase — the passphrase is never stored")}${krow("Restore availability", fresh === true ? `<span class="ok">fresh installation — restore available</span>` : fresh === false ? `<span class="mut">only on a fresh installation (existing wallet or voter data found)</span>` : `<span class="mut">available on a fresh installation only (checked inside the app)</span>`)}</div>
+    <div class="rows tight">${krow("What is included", "Wallet file + staking keystore, voter key and vote journal, dashboard token, wallet mode / auto-lock / miner settings, address book, update source, Storage Saver state, app-lock and performance settings")}${krow("Not included", "Blockchain database (<code>data/blocks.z0</code>, tens of GB) — the node re-syncs from peers (60 GB or more of free internal storage recommended; requirements grow as the blockchain grows); logs; the passphrase sealed by the Android Keystore (it cannot leave the device)")}${krow("Encryption", "PBKDF2-HMAC-SHA256 + AES-256-GCM with your backup passphrase — the passphrase is never stored")}${krow("Restore availability", fresh === true ? `<span class="ok">fresh installation — restore available</span>` : fresh === false ? `<span class="mut">only on a fresh installation (existing wallet or voter data found)</span>` : `<span class="mut">available on a fresh installation only (checked inside the app)</span>`)}</div>
     <div class="rowf mt12"><button class="btn btn-primary" id="bkExport" onclick="openExportBackupModal()" ${inApp ? "" : "disabled title=\"Available inside the Gabara Z0 Node app\""}>${icon("download")}Export app backup</button><button class="btn btn-ghost" id="bkImport" onclick="openImportBackupModal()" ${inApp && fresh !== false ? "" : "disabled"}>${icon("upload")}Restore app backup</button></div>
     <div class="note mt8">Used for moving to a new device or from the test-signed build to the release-signed build. Same-signing app updates keep all app data automatically.</div>
   </div>`;
@@ -6200,7 +6230,7 @@ function settingsAdvanced() {
       <div class="note mt8">The first-time setup walks through device compatibility, permissions and background settings, wallet creation / import / skip, dashboard security and the services to start. Re-running it never changes the blockchain data, wallet files, voter identity or bonds.</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic amber">${icon("shield")}</div><h2>Signing &amp; Release</h2></div>
-      <div class="rows tight">${krow("Release", `${esc(String(s.app_version || "—"))} — release candidate, not security-audited`)}${krow("Upgrade-compatible build", "signed with the existing app key so it installs over the current tablet build without touching app data (wallet, voter key/journal, chain data, settings, token)")}${krow("Release-signed build", "a non-debuggable APK signed with a private release keystore is produced by <code>scripts/build_apk.sh</code> (<code>Z0_RELEASE=1</code>) for fresh installs and distribution; it has a new signing identity and is installed only after approval and a safe migration (Settings → Backup &amp; recovery)")}${krow("Provers", `${ws.wl.prover_pa2 ? "pa2 ✓" : "pa2 ✗"} · ${ws.wl.prover_sa2 ? "sa2 ✓" : "sa2 ✗"}`)}</div>
+      <div class="rows tight">${krow("Release", `${esc(String(s.app_version || "—"))} — official release (experimental, not security-audited)`)}${krow("Official release build", "the v2.2.0 APK is non-debuggable and signed with the production release keystore (<code>scripts/build_apk.sh</code> <code>Z0_RELEASE=1</code>); every official release uses the same key, and future releases install in place via the in-app updater without touching app data (wallet, voter key/journal, chain data, settings, Storage Saver state, token)")}${krow("Test-signed / sideload builds", "debuggable development builds use a different signing identity and cannot install over an official release (or vice versa); moving between them needs the encrypted backup (Settings → Backup &amp; recovery)")}${krow("Provers", `${ws.wl.prover_pa2 ? "pa2 ✓" : "pa2 ✗"} · ${ws.wl.prover_sa2 ? "sa2 ✓" : "sa2 ✗"}`)}</div>
       <div class="note mt8">The dashboard never sends data off the device. It loads no external fonts, scripts or images.</div>
     </div>
   </div>`;

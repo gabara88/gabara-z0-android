@@ -25,8 +25,8 @@ privacy scan and build hygiene).
 **Out of scope / accepted risks:** a rooted or compromised device or a malicious keyboard/OS can
 read app memory while the wallet is unlocked; a user who shares the 24-word recovery phrase or
 passphrase loses the funds; the node software itself (upstream z0) and the proving circuits are
-trusted as published; this is release-candidate software — review the source before relying on it
-for significant funds.
+trusted as published; this is experimental release software — see the README disclaimer; review
+the source and test with an empty wallet before relying on it for significant funds.
 
 ## Wallet modes
 
@@ -109,17 +109,22 @@ screenshot. Logs redact tokens; the dashboard does not write tokens to logs or U
   height not regressed, voter files unchanged) and rolls back to the backup APK on failure.
 - **In-app updates:** the update source is a GitHub Releases repository — the project repository
   `gabara88/gabara-z0-android` by default, overridable with another `owner/repo`, and disabled
-  when cleared ("Update source not configured."). The updater only reads release metadata; the
-  app downloads an APK only over https from GitHub hosts after the release's SHA-256 matches,
-  the package name is `com.gabara.z0node`, the versionCode is strictly newer and the signing
-  certificate matches the installed app, then asks Android's PackageInstaller to install (the
-  user confirms).
+  when cleared ("Update source not configured."). Releases are checked automatically every 12 h
+  and on demand (**Check for Updates**); the card shows the available version, release notes,
+  download size and package. The updater only reads release metadata; the app downloads an APK
+  only over https from GitHub hosts after the release's SHA-256 matches, the package name is
+  `com.gabara.z0node`, the versionCode is strictly newer than the installed one and the signing
+  certificate set matches the installed app, then asks Android's PackageInstaller to install
+  after an in-app confirmation and the system confirmation. Equal or lower versionCodes and
+  differently signed packages are refused; installation is refused while a wallet operation is
+  active. An in-place update preserves wallet, voter, chain, settings and Storage Saver data.
+  Future releases follow `2.2.1` → `2.2.2` → `2.3.0`.
 - **Encrypted app backup:** PBKDF2-HMAC-SHA256 + AES-256-GCM archive of an allowlist (wallet,
   staking keystore, voter key/journal, token, settings; 64 MB cap; chain DB/logs excluded).
   Restore is offered on a fresh installation only. Wallet recovery phrase and view-key export
   are separate, fresh-authenticated one-time outputs; delete exported files after use.
 
-## Storage Saver safety (v2.2.0-rc11)
+## Storage Saver safety (v2.2.0)
 
 Fresh installations arm automatic Storage Saver; it writes the three profile keys and requests
 one graceful restart only after a sustained caught-up sync, and defers while a wallet job is busy
@@ -134,8 +139,9 @@ and [RECOVERY.md](RECOVERY.md) before enabling it on data you may need to verify
   is committed. Build scripts remap and strip builder paths out of compiled binaries and refuse
   to package a binary that still contains one.
 - Test fixtures contain only fictitious wallet and device data (placeholder addresses containing
-  `fixture`, sample balances, a fictional demo device). Screenshots are captured from the fixture
-  server, not from a real wallet.
+  `fixture`, sample balances, a fictional demo device). Screenshots captured with the test tooling
+  come from the fixture server, not from a real wallet, and are kept local: `screenshots/` is
+  git-ignored and no app screenshots are published in this repository.
 - `scripts/secret_scan.sh` (see [BUILD_GUIDE.md](BUILD_GUIDE.md)) scans the tree and Git history,
   the entire project folder including ignored/untracked files (`--all-files`), the compiled
   binaries and both APKs, including TAR/TAR.GZ/GZ/XZ/BZ2 archives, nested archives, image metadata
