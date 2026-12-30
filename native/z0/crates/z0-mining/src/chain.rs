@@ -23,7 +23,9 @@
 //! to its family's reference work, scaled by the geometric mean of the family references, and
 //! a quarter of that while its family holds more than six of the latest twelve blocks. A side branch
 //! replaces the tip with a higher score, or with an equal score and the smaller block id, so
-//! every node resolves a tie the same way; only through the ledger's full re-validation, and
+//! every node resolves a tie the same way; from the tie rank height two QPoW tips of equal
+//! score go first by the higher Quantus height of their seals (`headers::tie_rank`). Only
+//! through the ledger's full re-validation, and
 //! never across finalized history. With one family the score orders like cumulative work.
 //!
 //! Detached blocks (`set_side_depth`, off by default): a block whose parent's body the ledger
@@ -64,7 +66,7 @@ use z0_qpow::{QuantusSeal, SealError};
 use crate::anchor::{anchor_digest, check_anchors, AnchorCtx, AnchorError, AuxLock, BlockSeal};
 use crate::auxpow::{AuxPow, AuxPowError};
 use crate::big::U320;
-use crate::header::{body_root_anchored, body_root_of_digest, committed_body_root, ChildHeader, HEADER_VERSION};
+use crate::header::{body_root_anchored, body_root_from_digests, body_root_of_digest, committed_body_root, ChildHeader, TxDigests, HEADER_VERSION};
 use crate::headers;
 use crate::governance::{ChainSpecCodec, Registry, RegistryRules};
 use crate::registry::AnchorParams;
@@ -173,6 +175,8 @@ struct HeaderNode {
     last_heights: Vec<u64>,
     /// Sum of `work::block_weight` over the ancestry, this block inclusive.
     score: U320,
+    /// `headers::tie_rank` of this block: orders equal scores.
+    rank: u32,
     /// Parent-relay view after this block (anchoring only).
     relay: Option<Arc<BranchRelay>>,
     /// Registry updates of this branch, this block inclusive.
@@ -205,7 +209,9 @@ pub struct Reorg {
 
 z0_ledger::snap_struct!(Reorg { fork_height, depth });
 
-const CHECKPOINT_MAGIC: [u8; 8] = *b"z0chain2";
+const CHECKPOINT_MAGIC: [u8; 8] = *b"z0chain3";
+/// Checkpoints written before the tie rank; their headers rank 0.
+const CHECKPOINT_MAGIC_V2: [u8; 8] = *b"z0chain2";
 
 /// Most block ids marked wanted at once.
 const MAX_WANTED: usize = 1 << 16;
@@ -270,6 +276,7 @@ impl Chain {
                 recent: Vec::new(),
                 last_heights: vec![0; n],
                 score: U320::ZERO,
+                rank: 0,
                 relay: None,
                 gov: Arc::new(GovernanceState::default()),
             },
@@ -307,6 +314,15 @@ impl Chain {
         let genesis = self.headers.remove(&old).expect("genesis header");
         self.headers.insert(id, genesis);
         Ok(id)
+    }
+
+    /// Another emission profile without a premine (`Ledger::set_emission`), before the first
+    /// block. The genesis id does not change.
+    pub fn set_emission(&mut self, emission: &'static z0_ledger::z0_core::EmissionParams) -> Result<(), LedgerError> {
+        if self.headers.len() != 1 {
+            return Err(LedgerError::Rewards("the emission is set before the first block".into()));
+        }
+        self.ledger.set_emission(emission)
     }
 
     /// The genesis header commitment (the ledger's genesis `header_commitment`), which seeds
@@ -601,6 +617,11 @@ impl Chain {
         self.ledger.set_registry(params)
     }
 
+    /// Free registration rules, before the first block (see `Ledger::set_free_registration`).
+    pub fn set_free_registration(&mut self, params: z0_ledger::freereg::FreeRegParams) -> Result<(), LedgerError> {
+        self.ledger.set_free_registration(params)
+    }
+
     /// Fee floor of payments, before the first block (see `Ledger::set_fee_floor`).
     pub fn set_fee_floor(&mut self, floor: z0_ledger::FeeFloor) -> Result<(), LedgerError> {
         self.ledger.set_fee_floor(floor)
@@ -644,9 +665,10 @@ impl Chain {
         self.headers.get(id).map(|n| n.score)
     }
 
-    /// Fork-choice order: the higher score, then the smaller block id.
+    /// Fork-choice order: the higher score, then the tie rank, then the smaller block id.
     fn beats(&self, id: &BlockId, other: &BlockId) -> bool {
-        headers::beats(&self.headers[id].score, id, &self.headers[other].score, other)
+        let (a, b) = (&self.headers[id], &self.headers[other]);
+        headers::beats(&a.score, a.rank, id, &b.score, b.rank, other)
     }
 
     /// Per-family block counts of the tip.
@@ -746,6 +768,7 @@ impl Chain {
             n.recent.put(&mut headers);
             n.last_heights.put(&mut headers);
             n.score.put(&mut headers);
+            n.rank.put(&mut headers);
             n.relay.as_ref().map(|v| relay.view(v)).put(&mut headers);
             let g = *gov_index.entry(Arc::as_ptr(&n.gov)).or_insert_with(|| {
                 govs.push(&n.gov);
@@ -785,9 +808,11 @@ impl Chain {
             return Err("checkpoint: the chain is not fresh".into());
         }
         let r = &mut Reader::new(bytes);
-        if r.bytes(8) != Some(&CHECKPOINT_MAGIC[..]) {
-            return Err("checkpoint: not a chain snapshot".into());
-        }
+        let ranked = match r.bytes(8) {
+            Some(m) if m == CHECKPOINT_MAGIC => true,
+            Some(m) if m == CHECKPOINT_MAGIC_V2 => false,
+            _ => return Err("checkpoint: not a chain snapshot".into()),
+        };
         let bad = |what: &str| format!("checkpoint: {what}");
         let ledger: Vec<u8> = Snap::take(r).ok_or_else(|| bad("truncated"))?;
         let views = read_views(&Vec::<u8>::take(r).ok_or_else(|| bad("relay views"))?).ok_or_else(|| bad("relay views"))?;
@@ -808,6 +833,7 @@ impl Chain {
                     recent: Snap::take(r)?,
                     last_heights: Snap::take(r)?,
                     score: Snap::take(r)?,
+                    rank: if ranked { Snap::take(r)? } else { 0 },
                     relay: match <Option<u64> as Snap>::take(r)? {
                         Some(i) => Some(views.get(usize::try_from(i).ok()?)?.clone()),
                         None => None,
@@ -832,6 +858,11 @@ impl Chain {
         let pruned_below = Snap::take(r).ok_or_else(|| bad("pruned height"))?;
         if !r.is_done() {
             return Err(bad("trailing bytes"));
+        }
+        // An older snapshot has no tie ranks: usable only for headers below the tie rank height.
+        let from = self.work.tie_rank_height;
+        if !ranked && from > 0 && headers.values().any(|n| n.height >= from) {
+            return Err(bad("written without tie ranks past the tie rank height"));
         }
         let fits = |l: &Ledger| headers.get(&l.tip_id()).is_some_and(|n| n.height == l.tip_height()) && headers.contains_key(&l.genesis_id());
         self.ledger.restore(&ledger, dir, fits).map_err(|e| e.to_string())?;
@@ -1097,6 +1128,25 @@ impl Chain {
         declared: &[(u8, u8)],
         time: u64,
     ) -> Result<ChildHeader, ChainError> {
+        self.template_from_digests(parent, family, body, stake, &[], &[], relay, declared, time)
+    }
+
+    /// As [`Chain::template_anchored`] with the statement and proof digests of the payments and
+    /// stake transactions supplied (one pair each, in order), so that no proof is hashed; with
+    /// the digests of a different count the transactions are hashed here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn template_from_digests(
+        &self,
+        parent: &BlockId,
+        family: usize,
+        body: &BlockBody,
+        stake: &[StakeTx],
+        payment_digests: &[TxDigests],
+        stake_digests: &[TxDigests],
+        relay: &[RelayBatch],
+        declared: &[(u8, u8)],
+        time: u64,
+    ) -> Result<ChildHeader, ChainError> {
         let digest = anchor_digest(relay, declared);
         if digest.is_some() && self.anchoring.is_none() {
             return Err(ChainError::Anchor(AnchorError::NotEnabled));
@@ -1106,9 +1156,8 @@ impl Chain {
             return Err(ChainError::BadFamily);
         }
         let target = expected_target(&self.work, family, &node.families, reference_time(&self.work, node.time, time));
-        let body_root = self
-            .fold_state(parent, node.height + 1, &body_root_anchored(body, stake, digest.as_ref()))
-            .ok_or(ChainError::Ledger(LedgerError::UnknownBlock))?;
+        let base = body_root_from_digests(body, stake, payment_digests, stake_digests, digest.as_ref()).unwrap_or_else(|| body_root_anchored(body, stake, digest.as_ref()));
+        let body_root = self.fold_state(parent, node.height + 1, &base).ok_or(ChainError::Ledger(LedgerError::UnknownBlock))?;
         Ok(ChildHeader {
             version: HEADER_VERSION,
             family: family as u8,
@@ -1265,7 +1314,7 @@ impl Chain {
                 let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
                 let budget = relay_budget(&self.work, parent.time, header.time);
                 let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
-                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), lock };
+                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), miner_ppm: self.work.parent_miner_ppm(header.height), lock };
                 parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
                 Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
             }
@@ -1277,10 +1326,11 @@ impl Chain {
         // not an anchor chain's block and its coinbase is the miner's. Without anchoring:
         // always. Neither from the treasury end height on.
         if !parent_anchored && self.work.treasury_due(header.height) {
+            let miner_ppm = self.work.parent_miner_ppm(header.height);
             match seal {
-                Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a),
-                Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q),
-                Seal::ScryptAuxPow(a) => treasury::check_sha256d(&treasury_params, a),
+                Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a, miner_ppm),
+                Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q, miner_ppm),
+                Seal::ScryptAuxPow(a) => treasury::check_sha256d(&treasury_params, a, miner_ppm),
             }
             .map_err(ChainError::Treasury)?;
         }
@@ -1362,6 +1412,7 @@ impl Chain {
             recent,
             last_heights,
             score,
+            rank: headers::tie_rank(&self.work, header.height, seal),
             relay,
             gov,
         };

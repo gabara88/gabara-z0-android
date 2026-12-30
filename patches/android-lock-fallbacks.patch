@@ -1,5 +1,5 @@
 diff --git a/crates/z0-wallet/src/lib.rs b/crates/z0-wallet/src/lib.rs
-index 7e90af5..a9a8be0 100644
+index d339b78..683b1c4 100644
 --- a/crates/z0-wallet/src/lib.rs
 +++ b/crates/z0-wallet/src/lib.rs
 @@ -37,6 +37,7 @@ pub mod light;
@@ -179,7 +179,7 @@ index 5cf0418..a78d971 100644
      }
  }
 diff --git a/crates/z0-wallet/src/stake_history.rs b/crates/z0-wallet/src/stake_history.rs
-index 5f988dd..a7bbba0 100644
+index 583d7e7..a518041 100644
 --- a/crates/z0-wallet/src/stake_history.rs
 +++ b/crates/z0-wallet/src/stake_history.rs
 @@ -31,7 +31,7 @@
@@ -248,7 +248,7 @@ index 5f988dd..a7bbba0 100644
      }
  
      pub fn tip(&self) -> HistoryTip {
-@@ -389,11 +400,12 @@ fn supported() -> Result<(), HistoryError> {
+@@ -413,11 +424,12 @@ fn supported() -> Result<(), HistoryError> {
      if cfg!(any(unix, windows)) { Ok(()) } else { Err(HistoryError::UnsupportedPlatform) }
  }
  
@@ -267,7 +267,7 @@ index 5f988dd..a7bbba0 100644
  }
  
 diff --git a/crates/z0-wallet/src/stake_signer.rs b/crates/z0-wallet/src/stake_signer.rs
-index c9e6475..b9e5411 100644
+index 45328f1..d0980c7 100644
 --- a/crates/z0-wallet/src/stake_signer.rs
 +++ b/crates/z0-wallet/src/stake_signer.rs
 @@ -27,7 +27,7 @@
@@ -279,7 +279,7 @@ index c9e6475..b9e5411 100644
  use std::io::{Read, Write};
  use std::path::{Path, PathBuf};
  
-@@ -343,7 +343,7 @@ impl DurableAnchor {
+@@ -363,7 +363,7 @@ impl DurableAnchor {
              options.mode(0o600);
          }
          let mut file = options.open(&path).map_err(|_| SigningError::AnchorUnavailable)?;
@@ -288,7 +288,7 @@ index c9e6475..b9e5411 100644
          let directory_file = File::open(&directory.path).map_err(|_| SigningError::AnchorUnavailable)?;
          file.write_all(ANCHOR_HEADER).and_then(|_| file.write_all(&identity))
              .and_then(|_| file.sync_all()).and_then(|_| directory_file.sync_all())
-@@ -363,7 +363,7 @@ impl DurableAnchor {
+@@ -383,7 +383,7 @@ impl DurableAnchor {
          }
          let mut file = OpenOptions::new().read(true).write(true).open(&path)
              .map_err(|_| SigningError::AnchorUnavailable)?;
@@ -297,7 +297,7 @@ index c9e6475..b9e5411 100644
          let length = file.metadata().map_err(|_| SigningError::AnchorUnavailable)?.len();
          if length < PREFIX_BYTES as u64
              || length > PREFIX_BYTES as u64 + ANCHOR_RECORD_BYTES as u64 * MAX_HISTORY_ENTRIES as u64
-@@ -470,11 +470,20 @@ impl DurableAnchor {
+@@ -490,11 +490,20 @@ impl DurableAnchor {
      }
  }
  
@@ -324,10 +324,10 @@ index c9e6475..b9e5411 100644
  }
  
 diff --git a/crates/z0-wallet/src/vote_duty.rs b/crates/z0-wallet/src/vote_duty.rs
-index e1abc14..54ee8db 100644
+index f1760e2..192a70a 100644
 --- a/crates/z0-wallet/src/vote_duty.rs
 +++ b/crates/z0-wallet/src/vote_duty.rs
-@@ -217,6 +217,14 @@ fn lock_path(path: &Path) -> PathBuf {
+@@ -220,6 +220,14 @@ fn lock_path(path: &Path) -> PathBuf {
      path.with_file_name(name)
  }
  
@@ -342,14 +342,13 @@ index e1abc14..54ee8db 100644
  impl VoteJournal {
      /// Open `path`, or create it with a fresh random installation id. A damaged journal, or one
      /// made on another machine, is refused.
-@@ -228,7 +236,9 @@ impl VoteJournal {
-     /// host (older, or made where there is no machine id) is bound to `host` on open.
-     pub fn open_on(path: &Path, chain: ChainId, host: Option<[u8; 32]>) -> Result<Self, WalletError> {
-         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(path))?;
--        if lock.try_lock().is_err() {
+@@ -234,7 +242,8 @@ impl VoteJournal {
+         // A program this process has just started holds a copy of an open lock for a moment,
+         // until it runs its own image.
+         let mut tries = 0;
+-        while lock.try_lock().is_err() {
 +        // GABARA-ANDROID: `os_lock` = std file lock elsewhere, owner file on Android.
-+        let locked = crate::os_lock::try_lock(&lock, &lock_path(path))?;
-+        if !locked {
-             return Err(jerr("locked: another voting duty uses this journal"));
-         }
-         let mut j = Self { path: path.to_path_buf(), _lock: lock, chain, installation: [0; 32], host, floor: None, records: vec![] };
++        while !crate::os_lock::try_lock(&lock, &lock_path(path))? {
+             tries += 1;
+             if tries == LOCK_TRIES {
+                 return Err(jerr("locked: another voting duty uses this journal"));

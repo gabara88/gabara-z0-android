@@ -69,6 +69,7 @@ pub mod history;
 mod journal;
 pub mod issuance;
 pub mod paths;
+pub mod freereg;
 pub mod registry;
 pub mod snap;
 pub mod stake;
@@ -80,7 +81,7 @@ pub use archived::ArchiveCounts;
 pub use commitment::ChainState;
 pub use history::HistoryProof;
 pub use registry::{BurnKind, BurnRecord, RegistryEntry, RegistryParams, RegistryReject};
-pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, DurableLedger, JournalError, RecoveryReport};
+pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, encode_reward_parts, encode_transaction_parts, DurableLedger, JournalError, RecoveryReport};
 pub use stake::{
     decode_stake_context, BondRecord, EvidenceStatement, NoStakeVerifier, SlashRecord, StakeContext, StakeKind, UnbondRecord, StakeParams, StakeProofVerifier, StakeReject,
     StakeSuite, StakeSummary, StakeTx, Tally, VoteRecord, DEFAULT_STAKE_PROOF_SUITE,
@@ -279,8 +280,9 @@ pub struct BlockBody {
 /// pin their own program/key material; the ledger never supplies or accepts a verdict.
 /// Where the ledger reads back a block body it dropped from memory ([`Ledger::set_body_source`]).
 pub trait BodySource: Send + Sync {
-    /// The body and stake section of block `id` exactly as accepted; `None` if unavailable.
-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)>;
+    /// The body and stake section of block `id` as accepted, with their digest; `None` if
+    /// unavailable. A source may leave out proofs only while the verifiers accept any proof.
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)>;
 }
 
 pub trait PaymentProofVerifier: Send + Sync {
@@ -712,6 +714,8 @@ pub struct Ledger {
     note_version: u16,
     /// Address registry rules (`set_registry`); `None`: no registry.
     registry_params: Option<RegistryParams>,
+    /// Free registration rules (`set_free_registration`); `None`: none on this chain.
+    free_registration: Option<freereg::FreeRegParams>,
     fee_floor: Option<FeeFloor>,
     account_params: Option<accounts::RewardAccountParams>,
     accounts: accounts::AccountState,
@@ -815,6 +819,7 @@ impl Ledger {
             fin: finality::FinalityState::default(),
             note_version: RECIPIENT_NOTE_VERSION,
             registry_params: None,
+            free_registration: None,
             fee_floor: None,
             account_params: None,
             accounts: accounts::AccountState::default(),
@@ -905,8 +910,7 @@ impl Ledger {
     fn restore_body(&mut self, id: &BlockId) -> Result<(), LedgerError> {
         let Some(b) = self.blocks.get(id).filter(|b| b.held.is_none()) else { return Ok(()) };
         let (parent, height) = (b.parent, b.height);
-        let (body, stake) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
-        let digest = BodyDigest::of(&body, &stake);
+        let (body, stake, digest) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
         if block_id_of_digest(&parent, height, &digest) != *id {
             return Err(LedgerError::Internal("block body read back does not match its id"));
         }
@@ -1098,6 +1102,102 @@ impl Ledger {
 
     pub fn registry_params(&self) -> Option<&RegistryParams> {
         self.registry_params.as_ref()
+    }
+
+    /// Allow free registrations (`freereg`) from `params.activation_height`. Only before the
+    /// first block, on a chain with the address registry.
+    pub fn set_free_registration(&mut self, params: freereg::FreeRegParams) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 {
+            return Err(LedgerError::RulesLocked);
+        }
+        if self.registry_params.is_none() {
+            return Err(LedgerError::InvalidRules("free registration needs the address registry".into()));
+        }
+        if params.target == 0 || !(8..=(1 << 20)).contains(&params.memory_kib) {
+            return Err(LedgerError::InvalidRules("free registration: target above 0 and memory 8 KiB to 1 GiB".into()));
+        }
+        self.free_registration = Some(params);
+        Ok(())
+    }
+
+    pub fn free_registration(&self) -> Option<&freereg::FreeRegParams> {
+        self.free_registration.as_ref()
+    }
+
+    /// The work of the free registration `tx`, to be checked without the ledger: for one whose
+    /// work the next block would look at and that has not been checked yet.
+    pub fn free_registration_work(&self, tx: &StakeTx) -> Option<freereg::WorkCheck> {
+        let height = self.tip_height() + 1;
+        let params = self.free_registration.filter(|p| p.active_at(height))?;
+        self.registry_params.filter(|p| height >= p.activation_height)?;
+        if tx.kind != StakeKind::FreeRegistration || !freereg::well_formed(tx) {
+            return None;
+        }
+        let statement = &tx.statement[..];
+        let reg = freereg::FreeRegistration::from_bytes(statement)?;
+        let capability = z0_relation::RecipientCapability::from_bytes(&reg.capability, self.params.chain_id).ok()?;
+        if capability.version() != z0_relation::TAGGED_CAPABILITY_VERSION || capability.to_bytes() != reg.capability || self.registry.get(&capability.registry_handle()).is_some() {
+            return None;
+        }
+        if reg.anchor_height >= height || height - reg.anchor_height > freereg::ANCHOR_WINDOW {
+            return None;
+        }
+        let anchor_id = self.block_at(reg.anchor_height)?;
+        let fact = freereg::fact(&anchor_id, statement);
+        if self.stake_facts.lock().map(|mut f| f.contains(&fact)).unwrap_or(false) {
+            return None;
+        }
+        Some(freereg::WorkCheck { memory_kib: params.memory_kib, target: params.target, chain_id: self.params.chain_id, anchor_id, capability: reg.capability, nonce: reg.nonce, fact })
+    }
+
+    /// `check` held: the admission of its registration does not evaluate the work again.
+    pub fn free_registration_work_held(&self, check: &freereg::WorkCheck) {
+        if let Ok(mut f) = self.stake_facts.lock() {
+            f.insert(check.fact);
+        }
+    }
+
+    /// Check one free registration statement for a block at `height` (parent = tip) against
+    /// the branch and the block's earlier free registrations `staged`. Returns its entry.
+    pub(crate) fn stage_free_registration(
+        &self,
+        height: u64,
+        statement: &[u8],
+        staged: &[(z0_relation::RegistryHandle, Vec<u8>)],
+    ) -> Result<(z0_relation::RegistryHandle, Vec<u8>), freereg::FreeRegReject> {
+        use freereg::FreeRegReject as R;
+        let params = self.free_registration.filter(|p| p.active_at(height)).ok_or(R::NotActive)?;
+        self.registry_params.filter(|p| height >= p.activation_height).ok_or(R::NotActive)?;
+        let reg = freereg::FreeRegistration::from_bytes(statement).ok_or(R::Decode)?;
+        let capability = z0_relation::RecipientCapability::from_bytes(&reg.capability, self.params.chain_id).map_err(|_| R::Decode)?;
+        if capability.version() != z0_relation::TAGGED_CAPABILITY_VERSION || capability.to_bytes() != reg.capability {
+            return Err(R::Decode);
+        }
+        let handle = capability.registry_handle();
+        if self.registry.get(&handle).is_some() {
+            return Err(R::AlreadyRegistered);
+        }
+        if staged.iter().any(|(h, _)| *h == handle) {
+            return Err(R::RepeatedInBlock);
+        }
+        if staged.len() >= freereg::MAX_BLOCK_FREE_REGISTRATIONS {
+            return Err(R::TooManyInBlock);
+        }
+        if reg.anchor_height >= height || height - reg.anchor_height > freereg::ANCHOR_WINDOW {
+            return Err(R::AnchorOutOfWindow);
+        }
+        let anchor_id = self.block_at(reg.anchor_height).ok_or(R::AnchorOutOfWindow)?;
+        let fact = freereg::fact(&anchor_id, statement);
+        if !self.stake_facts.lock().map(|mut f| f.contains(&fact)).unwrap_or(false) {
+            let value = freereg::work_value(params.memory_kib, &self.params.chain_id, &anchor_id, &reg.capability, reg.nonce).map_err(|_| R::Work)?;
+            if value >= params.target {
+                return Err(R::Work);
+            }
+            if let Ok(mut f) = self.stake_facts.lock() {
+                f.insert(fact);
+            }
+        }
+        Ok((handle, reg.capability))
     }
 
     /// Set the fee floor of payments. Only before the first block. The floor is burned, and
@@ -1593,6 +1693,26 @@ impl Ledger {
         self.commitments.extend(fresh);
         self.reset_history();
         Ok(id)
+    }
+
+    /// Another emission profile for a fresh ledger with no premine: the dev genesis with that
+    /// profile's epoch length and claim windows (a dev network rehearsing a rule of main). A
+    /// profile with a premine or founders' reward goes through [`Self::set_genesis_emission`].
+    pub fn set_emission(&mut self, emission: &'static EmissionParams) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 || self.chain[0].note_count != 0 {
+            return Err(LedgerError::Rewards("the emission is set once, on a fresh ledger".into()));
+        }
+        if emission.is_v2() {
+            return Err(LedgerError::Rewards("a premine needs the genesis emission".into()));
+        }
+        if let Some(f) = &self.finality_params {
+            f.validate_for(emission.staking_epoch_blocks).map_err(LedgerError::InvalidFinality)?;
+        }
+        let mut supply = EpochSupplyState::genesis_for(emission);
+        supply.issue_block(0, Amount::ZERO).map_err(|e| LedgerError::Rewards(format!("genesis supply: {e:?}")))?;
+        self.chain[0].supply = supply;
+        self.reset_history();
+        Ok(())
     }
 
     pub fn finalized_height(&self) -> u64 {
@@ -2311,14 +2431,15 @@ impl Ledger {
                 self.proof_facts.insert(fact);
             }
         }
-        if let Some(capability) = self.miner_capability_in_full(&note_openings) {
-            self.registry.stage_miner(self.registry_params.as_ref(), self.params.chain_id, height, &capability, &mut registrations);
-        }
-
         // Stake section, in order, against the parent state plus everything staged before it.
         let mut stage = stake::StakeStage::new(supply);
         for (index, tx) in held.stake.iter().enumerate() {
             self.stage_stake_tx(height, tx, Some(&held.digest.stake[index]), &mut stage, &mut seen).map_err(|reason| LedgerError::Stake { index, reason })?;
+        }
+        // Free registrations after the payments' ones, then the miner's.
+        self.registry.stage_free(&stage.free_registrations, &mut registrations);
+        if let Some(capability) = self.miner_capability_in_full(&note_openings) {
+            self.registry.stage_miner(self.registry_params.as_ref(), self.params.chain_id, height, &capability, &mut registrations);
         }
         staged_nullifiers.extend_from_slice(&stage.nullifiers);
         fees = fees.checked_add(stage.fees).ok_or(LedgerError::Capacity)?;

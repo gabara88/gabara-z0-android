@@ -354,6 +354,56 @@ fn a_weekly_key_votes_all_week() {
     assert!(notice, "no notice for per-period keys");
     let f = fin(&mut rpc);
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 3 * 1440, "{f}");
+    // The bond's key for week 3 is on chain, so the second installation registered none.
+    let q: Vec<Value> = std::fs::read(opath.with_extension("registrations")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    assert!(!q.iter().any(|i| i["week"].as_u64() == Some(3)), "{q:?}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A wallet first opened in the middle of week 3 (epoch 22) registers a key for week 3 itself
+/// in the rest of that epoch and votes with it from epoch 23; until then it votes with
+/// per-period keys, and from epoch 23 it registers none. The key for week 4 is registered as
+/// usual. In the week's last epoch only week 4's window is open.
+#[test]
+fn a_wallet_opened_mid_week_votes_from_the_next_epoch() {
+    let (d, node, wpath, key, chain) = weekly_setup("midweek");
+    let mut rpc = Local(&node);
+    mine_to(&node, 22 * 1440 + 70);
+    let w = fin(&mut rpc)["weekly"].clone();
+    let cur = &w["current_registration"];
+    assert_eq!((cur["week"].as_u64(), cur["epoch"].as_u64(), cur["first_period"].as_u64(), cur["last_height"].as_u64()), (Some(3), Some(14), Some(552), Some(23 * 1440 - 1)), "{w}");
+    assert_eq!(w["registration"]["week"].as_u64(), Some(4), "{w}");
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    daemon.step(&mut rpc).unwrap();
+    daemon.step(&mut rpc).unwrap();
+    let queue = wpath.with_extension("registrations");
+    let queued: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
+    let items: Vec<(Option<u64>, Option<u64>, Option<u64>)> = queued.iter().map(|q| (q["week"].as_u64(), q["period"].as_u64(), q["deadline_height"].as_u64())).collect();
+    assert!(items.contains(&(Some(3), Some(552), Some(23 * 1440 - 1))), "{queued:?}");
+    assert!(items.contains(&(Some(4), Some(672), Some(WEEK4 - 1))), "{queued:?}");
+    let mut period_keys_used = false;
+    while node.lock().unwrap().height() < 23 * 1440 + 300 {
+        let h = node.lock().unwrap().height();
+        if h % 25 == 0 || h + 100 >= 23 * 1440 {
+            let r = daemon.step(&mut rpc).unwrap();
+            let per_period = r.messages.iter().any(|m| m.contains("per-period"));
+            assert!(!per_period || h < 23 * 1440, "{r:?}");
+            period_keys_used |= per_period;
+        }
+        mine(&node, &[]);
+    }
+    assert!(period_keys_used, "epoch 22 is voted with per-period keys");
+    let k = rpc.call("getvotekeys", json!({"period": 551})).unwrap();
+    assert!(k["keys"].as_array().unwrap().iter().all(|k| k["weekly"] == json!(false)), "{k}");
+    let k = rpc.call("getvotekeys", json!({"period": 552})).unwrap();
+    let ks = k["keys"].as_array().unwrap();
+    assert_eq!((ks.len(), ks[0]["weekly"].as_bool()), (1, Some(true)), "{k}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= 23 * 1440 + 100, "{f}");
+    mine_to(&node, 27 * 1440 + 10);
+    let w = fin(&mut rpc)["weekly"].clone();
+    assert!(w["current_registration"].is_null(), "{w}");
+    assert_eq!(w["registration"]["week"].as_u64(), Some(4), "{w}");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -768,6 +818,7 @@ impl NodeRpc for NoWeekly<'_> {
         let mut v = Local(self.0).call(method, params)?;
         if method == "getfinality" && v["weekly"].is_object() {
             v["weekly"]["registration"] = Value::Null;
+            v["weekly"]["current_registration"] = Value::Null;
         }
         Ok(v)
     }
@@ -826,5 +877,187 @@ fn a_week_whose_weekly_keys_are_short_of_a_quorum_still_finalizes() {
     assert_eq!(keys.iter().filter(|k| k["weekly"] == json!(false)).count(), 2, "both bonds hold a key of the period: {k}");
     let f = fin(&mut rpc);
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 1440, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+const L: u64 = 1440;
+
+fn open_weighted(d: &std::path::Path, resume: bool) -> (Node, z0_node::node::OpenReport) {
+    let mut p = params();
+    p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
+    p.dev_duty_weighted_claims = true;
+    let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
+    let open = if resume { Node::resume_test_fixture } else { Node::open_test_fixture };
+    open(&d.join("node"), p.clone(), p.chain(), rewards).unwrap()
+}
+
+/// Like `weekly_setup`, with duty-weighted claims from epoch 22 (`dev_duty_weighted_claims`)
+/// and a second wallet of its own: two files, two 1k bonds, at height 10,153.
+fn weighted_setup(tag: &str) -> (PathBuf, Mutex<Node>, Vec<PathBuf>, Vec<zeroize::Zeroizing<[u8; 32]>>, [u8; 32]) {
+    let d = dir(tag);
+    let node = Mutex::new(open_weighted(&d, false).0);
+    let paths: Vec<PathBuf> = (0..2).map(|i| d.join(format!("wallet{i}.json"))).collect();
+    let wallets: Vec<Wallet> = paths
+        .iter()
+        .map(|p| {
+            let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+            w.save_new(p).unwrap();
+            w
+        })
+        .collect();
+    let chain = wallets[0].chain_id();
+    let notes: Vec<RewardOpening> = wallets.iter().enumerate().map(|(i, w)| RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x26 + i as u8; 32], blinding: [0x5E + i as u8; 32] }).collect();
+    mine(&node, &notes);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Local(&node);
+    let mut keys = vec![];
+    for path in &paths {
+        let (mut w, wk) = Wallet::open_with_keys(path, PASS).unwrap();
+        sync(&mut w, &mut rpc).unwrap();
+        stake::create_bond(&mut w, &wk, &mut rpc, path, D1000, 30, 0).unwrap();
+        w.save(path).unwrap();
+        assert_eq!(mine(&node, &[]).stake.len(), 1);
+        sync(&mut w, &mut rpc).unwrap();
+        stake::refresh_bonds(&mut w, &mut rpc, path).unwrap();
+        keys.push(stake::keystore_key(&mut w).unwrap());
+        w.save(path).unwrap();
+    }
+    (d, node, paths, keys, chain)
+}
+
+/// The key periods of staking epoch `epoch` the key with `public_key` voted in.
+fn voted(rpc: &mut Local, epoch: u64, public_key: &[u8]) -> u64 {
+    let id = hex::encode(z0_ledger::finality::key_id(public_key));
+    rpc.call("getparticipation", json!({"epoch": epoch, "key_id": id})).unwrap()["voted"].as_u64().unwrap()
+}
+
+/// floor(D * B * voted / (W * periods)) for a 1k bond from the node's current context.
+fn share(rpc: &mut Local, voted: u64) -> u64 {
+    let i = rpc.call("getstakinginfo", json!({})).unwrap();
+    assert_eq!(i["duty_weighted"], json!(true), "{i}");
+    let c = &i["attestation_context"];
+    assert!(c.is_object(), "inside the attestation window: {i}");
+    let a = |k: &str| z0_core::Amount::from_atomic(c[k].as_u64().unwrap());
+    z0_stake::claim_share(z0_core::Amount::from_atomic(D1000), a("reward_budget"), a("eligible_weight"), voted, i["vote_periods"].as_u64().unwrap()).unwrap().atomic()
+}
+
+/// Steps `daemon` on every block until it submits a claim for `epoch` (at most `limit`
+/// blocks); returns the claim amount and the step's messages.
+fn claim_of(node: &Mutex<Node>, daemon: &mut StakingDaemon, epoch: u64, limit: u64) -> Option<(u64, Vec<String>)> {
+    let mut rpc = Local(node);
+    let until = node.lock().unwrap().height() + limit;
+    while node.lock().unwrap().height() < until {
+        let r = daemon.step(&mut rpc).unwrap();
+        if let Some(s) = r.submitted.iter().find(|s| s.1 == epoch) {
+            return Some((s.2, r.messages));
+        }
+        if r.messages.iter().any(|m| m.contains(&format!("epoch {epoch}:")) && m.contains("no reward to claim")) {
+            return Some((0, r.messages));
+        }
+        mine(node, &[]);
+    }
+    None
+}
+
+/// Duty-weighted claims from epoch 22: wallet A votes with its own weekly key in the first
+/// twelve key periods of epoch 21 and then goes quiet; wallet B is paired with a voter that
+/// votes in the first six. In epoch 22 each claim names its key and is paid for the periods it
+/// voted, B's with the voter signing over the network. In epoch 23 A, whose key voted once
+/// in epoch 22 while it claimed, gets one period's share, and B, whose voter was offline all
+/// of epoch 22, has nothing to claim and the daemon says so once.
+#[test]
+fn claims_after_the_upgrade_follow_the_keys_votes() {
+    let (d, node, paths, keys, chain) = weighted_setup("weighted");
+    let mut rpc = Local(&node);
+    let next_week = Arc::new(AtomicU64::new(0));
+    let (voter, code) = start_voter(&d.join("voter"), chain, &next_week);
+    pair(&paths[1], &code);
+    let (mut a, _) = StakingDaemon::start_with_rng(&paths[0], keys[0].clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    let (mut b, _) = StakingDaemon::start_with_rng(&paths[1], keys[1].clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    let i = rpc.call("getstakinginfo", json!({})).unwrap();
+    assert_eq!((i["duty_weighted_from"].as_u64(), i["duty_weighted"].as_bool(), i["vote_periods"].as_u64()), (Some(22 * L), Some(false), Some(24)), "{i}");
+
+    // Week 3's registration window: A's own weekly key, the voter's key for B.
+    mine_to(&node, 20_160 + 70);
+    next_week.store(3, Ordering::Relaxed);
+    while node.lock().unwrap().height() < WEEK3 {
+        let h = node.lock().unwrap().height();
+        if h + 400 >= WEEK3 || h % 25 == 0 {
+            a.step(&mut rpc).unwrap();
+            b.step(&mut rpc).unwrap();
+        }
+        mine(&node, &[]);
+    }
+    let theirs = pairing(&paths[1]).key(3, 0).expect("the voter's key for week 3");
+    let ks = period_keys(&mut rpc, 504);
+    assert_eq!(ks.len(), 2, "{ks:?}");
+    let ours = hex::decode(&ks.iter().find(|k| k.0 != hex::encode(&theirs)).unwrap().0).unwrap();
+
+    // Epoch 21: A votes for twelve periods, the voter for six, then nobody.
+    while node.lock().unwrap().height() < WEEK3 + L {
+        let h = node.lock().unwrap().height();
+        if h < WEEK3 + 12 * K {
+            a.step(&mut rpc).unwrap();
+        }
+        if h < WEEK3 + 6 * K {
+            voter.lock().unwrap().step(&mut rpc).unwrap();
+        }
+        mine(&node, &[]);
+    }
+    let (va, vb) = (voted(&mut rpc, 21, &ours), voted(&mut rpc, 21, &theirs));
+    assert!((11..=12).contains(&va) && (5..=6).contains(&vb), "voted: {va} {vb}");
+
+    // Epoch 22: each claim is the key's share of the full reward.
+    mine_to(&node, 22 * L + 60);
+    let (claim_a, _) = claim_of(&node, &mut a, 22, 200).expect("A's claim for epoch 22");
+    assert_eq!(claim_a, share(&mut rpc, va));
+    let (claim_b, _) = claim_of(&node, &mut b, 22, 200).expect("B's claim for epoch 22");
+    assert_eq!(claim_b, share(&mut rpc, vb));
+    assert!(claim_b < claim_a && claim_a < share(&mut rpc, 24));
+    mine(&node, &[]);
+    let p = rpc.call("getparticipation", json!({"epoch": 21, "key_id": hex::encode(z0_ledger::finality::key_id(&theirs))})).unwrap();
+    assert_eq!((p["known"].as_bool(), p["claimed"].as_bool()), (Some(true), Some(true)), "{p}");
+    // an epoch whose key periods do not fit a u64 is answered, not a stop of the node
+    let id = hex::encode(z0_ledger::finality::key_id(&theirs));
+    assert!(rpc.call("getparticipation", json!({"epoch": u64::MAX, "key_id": id})).is_err());
+    assert_eq!(rpc.call("getparticipation", json!({"epoch": u64::MAX - 1, "key_id": id})).unwrap()["voted"], 0);
+
+    // Epoch 23: A's key voted in epoch 22 while A claimed; the voter did not vote at all.
+    let va2 = voted(&mut rpc, 22, &ours);
+    assert!((1..=3).contains(&va2), "{va2}");
+    assert_eq!(voted(&mut rpc, 22, &theirs), 0);
+    mine_to(&node, 23 * L + 60);
+    let (claim_a, _) = claim_of(&node, &mut a, 23, 200).expect("A's claim for epoch 23");
+    assert_eq!(claim_a, share(&mut rpc, va2));
+    // Built again before it is mined, as after a restart: the same claim, which the journal
+    // signs again.
+    drop(a);
+    let again = DaemonConfig { resubmit_after_blocks: 0, ..cfg() };
+    let (mut a, _) = StakingDaemon::start_with_rng(&paths[0], keys[0].clone(), chain, &mut rpc, again, instant).unwrap();
+    let r = a.step(&mut rpc).unwrap();
+    assert!(r.submitted.iter().any(|s| s.1 == 23 && s.2 == claim_a), "{r:?}");
+    drop(a);
+    let (claim_b, msgs) = claim_of(&node, &mut b, 23, 200).expect("B's answer for epoch 23");
+    assert_eq!(claim_b, 0, "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("no finality vote in epoch 22")), "{msgs:?}");
+    // said once: the next steps are quiet about it
+    for _ in 0..3 {
+        let r = b.step(&mut rpc).unwrap();
+        assert!(!r.messages.iter().any(|m| m.contains("no reward to claim")), "{r:?}");
+        mine(&node, &[]);
+    }
+    let log = z0_wallet::stake_daemon::read_daemon_log(&paths[1], &keys[1], &chain).unwrap();
+    assert_eq!(log.events.iter().filter(|e| e.status == "unpaid").count(), 1);
+
+    // The budgets of the last seven epochs are open: the checkpoint written at the stop holds
+    // them, and the next start takes it.
+    let mut node = node.into_inner().unwrap();
+    let height = node.height();
+    assert!(node.chain().ledger().epoch_supply().open_epochs().count() > 2);
+    assert_eq!(node.checkpoint_at_stop(), Ok(true));
+    drop(node);
+    let (node, report) = open_weighted(&d, true);
+    assert_eq!((node.height(), report.checkpoint, report.replayed), (height, Some(height), 0));
+    drop(node);
     std::fs::remove_dir_all(&d).ok();
 }

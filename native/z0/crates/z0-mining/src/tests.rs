@@ -70,6 +70,8 @@ fn params() -> WorkParams {
         family_min_spacing: 0,
         rules_v2_height: 0,
         treasury_end_height: 0,
+        parent_split_height: 0,
+        tie_rank_height: 0,
         treasury: crate::treasury::TreasuryParams::dev(),
     }
 }
@@ -400,6 +402,30 @@ fn the_body_root_from_digests_is_the_body_root() {
     assert_ne!(body_root_from_digests(&b, &stake, &other, &sd, None), body_root_from_digests(&b, &stake, &pd, &sd, None));
 }
 
+/// What a template saves with the digests kept from admission: run with --ignored --nocapture.
+#[test]
+#[ignore]
+fn body_root_from_digests_time() {
+    use crate::header::{body_root_anchored, body_root_from_digests, TxDigests};
+    use std::time::Instant;
+    for payments in [1usize, 4, 8] {
+        let mut b = body(1);
+        b.payments = (0..payments).map(|i| PaymentTx::new(vec![i as u8; 1500], vec![(i + 7) as u8; 1_400_000], 4)).collect();
+        let pd: Vec<_> = b.payments.iter().map(|t| TxDigests::of(&t.statement, &t.proof)).collect();
+        let hashed = Instant::now();
+        let full = body_root_anchored(&b, &[], None);
+        let hashed = hashed.elapsed();
+        let kept = Instant::now();
+        let from = body_root_from_digests(&b, &[], &pd, &[], None).unwrap();
+        let kept = kept.elapsed();
+        let encoded = Instant::now();
+        let bytes = z0_ledger::encode_block_body(&b, &[]).len();
+        let encoded = encoded.elapsed();
+        assert_eq!(full, from);
+        println!("{payments} payments, {} MB: root hashing proofs {:.1} ms, root from digests {:.2} ms, one body encoding {:.1} ms", bytes >> 20, hashed.as_secs_f64() * 1e3, kept.as_secs_f64() * 1e3, encoded.as_secs_f64() * 1e3);
+    }
+}
+
 /// The body root commits to the reward openings and to every payment's reference
 /// height, so a sealed header fits exactly one body. Re-encoding the openings (a full opening
 /// against a by-handle one) or moving a payment's reference height under the same header and
@@ -583,9 +609,14 @@ fn a_headers_only_follower_applies_the_chain_rules() {
         let recent: Vec<u64> = times.iter().rev().take(crate::work::MEDIAN_WINDOW).copied().collect();
         let (fam, target) = check_header(&p, &state.ancestry(), &recent, &header, seal.family(), time).unwrap();
         check_seal(&p, &header, &seal, &target).unwrap();
-        state = state.child(&p, id, &header, fam, target).unwrap();
+        state = state.child(&p, id, &header, &seal, fam, target).unwrap();
         assert_eq!(Some(state.score), c.score(&id));
         assert_eq!(HeaderState::from_bytes(&state.to_bytes()), Some(state.clone()));
+        // A state saved before the tie rank (version 3) still loads, unranked.
+        let mut v3 = state.to_bytes();
+        v3[0] = 3;
+        v3.truncate(v3.len() - 4);
+        assert_eq!(HeaderState::from_bytes(&v3), Some(HeaderState { rank: 0, ..state.clone() }));
         times.push(time);
         last = Some((header, seal));
     }

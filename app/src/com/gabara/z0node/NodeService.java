@@ -38,12 +38,16 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Z0 Node foreground service: runs and watches the z0 node (z0d, which starts z0-voter itself),
@@ -123,6 +127,24 @@ public class NodeService extends Service {
     private long lastNotif = 0;
     private long lastStateWrite = 0;
     private long assetStamp = -1;
+    // v3.0.0 asset / core migration (run/migration-v3.json) and first-replay progress.
+    private static final String MIGRATION_FILE = "migration-v3.json";
+    private static final long MIGRATION_SPACE_MARGIN_BYTES = 256L * 1024 * 1024;
+    private static final long REPLAY_PROGRESS_TIMEOUT_MS = 60L * 60 * 1000;
+    private static final long REPLAY_LOG_FRESH_MS = 30L * 60 * 1000;
+    private boolean freshInstall = false;
+    private volatile String coreVersion = "";
+    private volatile String coreRunningVersion = "";
+    private volatile boolean migrationBlocked = false;
+    private String migrationBlockedReason = "";
+    private String migrationNoteLogged = "";
+    private long migrationRetryAt = 0;
+    private volatile boolean replayActive = false;
+    private volatile int replayPercent = -1;
+    private int lastReplayPercent = -1;
+    private long lastReplayProgressAt = 0;
+    private long lastReplayWarnAt = 0;
+    private int lastReplayedBlocks = -1;
     private int bootCounter = 0;
     private long votedAtStart = 0;
     private volatile boolean netAvailable = true;
@@ -186,7 +208,7 @@ public class NodeService extends Service {
         // rc11: a fresh installation is one whose app data directory did not exist before this
         // first start. Recorded once in run/install.json; Storage Saver's default-on automatic
         // activation only ever arms for fresh installations (upgrades stay untouched).
-        boolean freshInstall = !base.exists();
+        freshInstall = !base.exists();
         bin = new File(base, "bin");
         data = new File(base, "data");
         logs = new File(base, "logs");
@@ -223,12 +245,10 @@ public class NodeService extends Service {
         createChannel();
         acquireLocks();
         registerNetwork();
-        try {
-            extractAssets();
-        } catch (Throwable t) {
-            log("asset extract failed: " + t);
-        }
-        log("service created (Gabara Z0 Node " + appVersion + ", Android SDK " + Build.VERSION.SDK_INT + ")");
+        // v3.0.0: the bundled binaries and network bundle are staged, verified and applied by the
+        // migration (runMigrationV3) on the watchdog thread BEFORE the node is started; never on
+        // the main thread and never before the old processes are stopped gracefully.
+        log("service created (Gabara Z0 Node " + appVersion + ", Android SDK " + Build.VERSION.SDK_INT + ", fresh install: " + freshInstall + ")");
     }
 
     /**
@@ -445,84 +465,503 @@ public class NodeService extends Service {
         }
     }
 
-    /** Copy the bundled binaries / installed-releases.json from the APK assets when the APK changed. */
-    private void extractAssets() throws IOException {
-        long stamp;
+    // ---------------------------------------------------------------- v3.0.0 asset migration
+
+    /**
+     * Make sure the app-managed files under files/z0 match this APK (the v3.0.0 migration):
+     * the binaries in bin/ and the mainnet network bundle in data/ (genesis.json,
+     * payment-suites/, stake-suites/, epoch-roots/), plus data/installed-releases.json and
+     * run/core-version, and the one-time legacy data/z0d.json pruning-key migration. Returns
+     * true when everything is verified (run/migration-v3.json complete for this versionCode).
+     * Returns false while it must wait (low storage, a wallet operation in progress, a process
+     * still stopping) or when it is blocked (an unknown modification of a required network file,
+     * an invalid z0d.json, unreadable bundled manifests); in the blocked case nothing has been
+     * changed. Never touches blocks.z0, the voter directory, wallets, backups or settings other
+     * than the three legacy pruning keys of data/z0d.json.
+     */
+    private boolean ensureMigratedV3() {
+        int code = appVersionCode();
+        File marker = new File(run, MIGRATION_FILE);
+        JSONObject m = readJsonFile(marker);
+        if (m != null && m.optBoolean("complete", false) && m.optInt("code", -1) == code) {
+            if (coreVersion.isEmpty()) coreVersion = readText(new File(run, "core-version")).trim();
+            migrationBlocked = false;
+            return true;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now < migrationRetryAt) return false;
         try {
-            stamp = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+            return runMigrationV3(marker, code);
         } catch (Throwable t) {
-            stamp = 0;
+            log("migration error: " + t);
+            return deferMigration(marker, "migration error: " + t);
+        } finally {
+            migrationRetryAt = SystemClock.elapsedRealtime() + (migrationBlocked ? 60_000L : 15_000L);
         }
-        File stampFile = new File(run, "assets.stamp");
-        String old = stampFile.exists() ? readText(stampFile).trim() : "";
-        boolean complete = old.equals(String.valueOf(stamp)) && new File(bin, "z0d").exists() && new File(bin, "z0-dashboard").exists()
-                && new File(bin, "z0-wallet").exists() && new File(data, "genesis.json").exists()
-                && new File(data, "payment-suites").isDirectory() && new File(data, "stake-suites").isDirectory();
-        if (complete) return;
-        String[] names = {"z0d", "z0-voter", "z0-dashboard", "z0-updater", "z0-wallet", "z0-wallet-rpc", "z0-miner", "pa2-prover", "sa2-prover"};
-        for (String n : names) {
-            File out = new File(bin, n);
-            File tmp = new File(bin, n + ".new");
-            try (InputStream in = getAssets().open("bin/" + n); OutputStream os = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[1 << 16];
-                int r;
-                while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
-            }
-            if (out.exists()) out.delete();
-            tmp.renameTo(out);
-            out.setExecutable(true, false);
-            out.setReadable(true, false);
-        }
-        try {
-            File inst = new File(data, "installed-releases.json");
-            if (!inst.exists()) {
-                try (InputStream in = getAssets().open("bin/installed-releases.json"); OutputStream os = new FileOutputStream(inst)) {
-                    byte[] buf = new byte[8192];
-                    int r;
-                    while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
-                }
-            }
-        } catch (Throwable t) {
-            log("installed-releases.json not written: " + t);
-        }
-        // The network bundle (genesis.json, payment-suite keys, stake-suite keys, epoch roots) is
-        // copied into the data dir when a file is missing; existing files are never overwritten
-        // (an upgraded device keeps its own genesis/keys).
-        try {
-            copyAssetDirMissing("network", data);
-        } catch (Throwable t) {
-            log("network bundle extract: " + t);
-        }
-        writeText(stampFile, String.valueOf(stamp));
-        log("assets extracted (stamp " + stamp + ")");
     }
 
-    /** Recursively copy assets under `path` into `dst`, skipping files that already exist. */
-    private void copyAssetDirMissing(String path, File dst) throws IOException {
-        String[] kids = getAssets().list(path);
-        if (kids == null || kids.length == 0) return;
-        dst.mkdirs();
-        for (String k : kids) {
-            String child = path + "/" + k;
-            String[] sub = getAssets().list(child);
-            File out = new File(dst, k);
-            if (sub != null && sub.length > 0) {
-                copyAssetDirMissing(child, out);
-            } else if (!out.exists()) {
+    private boolean runMigrationV3(File marker, int code) {
+        Map<String, String> bundle = AssetSync.parseManifest(readAssetText("network-manifest.txt"));
+        Map<String, String> legacy = AssetSync.parseManifest(readAssetText("network-legacy.txt"));
+        Map<String, String> binMan = AssetSync.parseManifest(readAssetText("bin/SHA256SUMS"));
+        String bundledCore = readAssetText("bin/core-version.txt");
+        if (bundledCore != null) bundledCore = bundledCore.trim();
+        if (bundle == null || legacy == null || binMan == null || bundledCore == null || bundledCore.isEmpty()) {
+            return blockMigration(marker, "the bundled asset manifests are missing or unreadable (incomplete build)");
+        }
+        for (String b : AssetSync.BINARIES) {
+            if (!binMan.containsKey(b)) return blockMigration(marker, "the bundled binary manifest has no entry for " + b);
+        }
+        if (!binMan.containsKey("installed-releases.json") || !binMan.containsKey("core-version.txt")) {
+            return blockMigration(marker, "the bundled binary manifest is incomplete");
+        }
+        // --- space: files are staged one at a time next to their target; keep a margin free.
+        long freeBytes = -1;
+        try {
+            freeBytes = new StatFs(data.getAbsolutePath()).getAvailableBytes();
+        } catch (Throwable ignored) {
+        }
+        if (!AssetSync.hasStagingSpace(freeBytes)) {
+            return deferMigration(marker, "low storage: " + (freeBytes >> 20) + " MB free is below the " + (AssetSync.STAGING_MARGIN_BYTES >> 20) + " MB needed to stage the v3.0.0 update");
+        }
+        // --- plan from file hashes only (read-only)
+        Map<String, String> live = new LinkedHashMap<>();
+        LinkedHashSet<String> paths = new LinkedHashSet<>(bundle.keySet());
+        paths.addAll(legacy.keySet());
+        for (String p : paths) {
+            File f = safeChild(data, p);
+            if (f == null) return blockMigration(marker, "unsafe path in the network manifest: " + p);
+            if (f.isFile()) {
                 try {
-                    File tmp = new File(dst, k + ".new");
-                    try (InputStream in = getAssets().open(child); OutputStream os = new FileOutputStream(tmp)) {
-                        byte[] buf = new byte[1 << 16];
-                        int r;
-                        while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
-                    }
-                    out.delete();
-                    tmp.renameTo(out);
-                } catch (Throwable t) {
-                    log("network asset " + child + ": " + t);
+                    live.put(p, AppUpdate.sha256Hex(f));
+                } catch (IOException e) {
+                    return deferMigration(marker, "cannot read data/" + p + ": " + e);
                 }
             }
         }
+        AssetSync.Plan plan = AssetSync.planNetwork(bundle, legacy, live);
+        if (plan.blocked != null) return blockMigration(marker, plan.blocked);
+        if (!plan.modified.isEmpty()) {
+            return blockMigration(marker, "unknown modification of required network file(s) " + plan.modified + " — left untouched, update stopped");
+        }
+        // --- what already matches the bundle?
+        boolean binsOk = true;
+        for (Map.Entry<String, String> e : binMan.entrySet()) {
+            File f = new File(bin, e.getKey());
+            if (!f.isFile() || !e.getValue().equals(hashOrEmpty(f))) {
+                binsOk = false;
+                break;
+            }
+        }
+        File ir = new File(data, "installed-releases.json");
+        boolean irOk = ir.isFile() && binMan.get("installed-releases.json").equals(hashOrEmpty(ir));
+        boolean netOk = plan.install.isEmpty() && plan.retire.isEmpty();
+        boolean coreOk = bundledCore.equals(readText(new File(run, "core-version")).trim());
+        // --- legacy z0d.json pruning keys: decide first, change only after the files are in
+        File cfg = new File(data, "z0d.json");
+        JSONObject cfgObj = null;
+        if (cfg.exists()) {
+            try {
+                cfgObj = new JSONObject(readText(cfg));
+            } catch (Throwable t) {
+                return blockMigration(marker, "data/z0d.json is not a valid JSON object — left unchanged (" + t.getMessage() + ")");
+            }
+        }
+        boolean archiveTrue = cfgObj != null && cfgObj.opt("archive") instanceof Boolean && cfgObj.optBoolean("archive", false);
+        boolean wfTrue = cfgObj != null && cfgObj.has("prune_without_finality") && cfgObj.opt("prune_without_finality") instanceof Boolean && cfgObj.optBoolean("prune_without_finality", false);
+        boolean wfFalse = cfgObj != null && cfgObj.has("prune_without_finality") && cfgObj.opt("prune_without_finality") instanceof Boolean && !cfgObj.optBoolean("prune_without_finality", true);
+        boolean hasDepth = cfgObj != null && cfgObj.has("prune_depth") && cfgObj.opt("prune_depth") instanceof Number;
+        AssetSync.ConfigAction action = AssetSync.configAction(freshInstall, archiveTrue, wfTrue, wfFalse, hasDepth);
+        boolean cfgOk = action == AssetSync.ConfigAction.KEEP || (cfgObj != null && cfgActionApplied(cfgObj, action));
+        if (binsOk && irOk && netOk && coreOk && cfgOk) {
+            finalizeMigration(marker, code, bundledCore, action, plan);
+            return true;
+        }
+        // --- something must change: stop the node and its helpers gracefully first. A wallet
+        // operation in progress is never interrupted; the migration waits for it.
+        if (!stopForMigration()) return deferMigration(marker, "waiting for the running services / wallet operation to finish before the v3.0.0 update");
+        // --- stage and verify EVERY file before renaming anything into place
+        List<File[]> renames = new ArrayList<>();
+        List<File> staged = new ArrayList<>();
+        try {
+            for (Map.Entry<String, String> e : binMan.entrySet()) {
+                String name = e.getKey();
+                File out = new File(bin, name);
+                if (out.isFile() && e.getValue().equals(hashOrEmpty(out))) continue;
+                File tmp = new File(bin, name + ".v3tmp");
+                if (!stageAsset("bin/" + name, tmp, e.getValue())) return failMigration(marker, "staged bin/" + name + " failed its checksum");
+                renames.add(new File[]{tmp, out});
+                staged.add(tmp);
+            }
+            if (!irOk) {
+                File tmp = new File(data, "installed-releases.json.v3tmp");
+                if (!stageAsset("bin/installed-releases.json", tmp, binMan.get("installed-releases.json"))) return failMigration(marker, "staged installed-releases.json failed its checksum");
+                renames.add(new File[]{tmp, ir});
+                staged.add(tmp);
+            }
+            if (!coreOk) {
+                File tmp = new File(run, "core-version.v3tmp");
+                if (!stageText(tmp, bundledCore + "\n")) return failMigration(marker, "cannot stage run/core-version");
+                renames.add(new File[]{tmp, new File(run, "core-version")});
+                staged.add(tmp);
+            }
+            for (String p : plan.install) {
+                File out = safeChild(data, p);
+                if (out == null) return failMigration(marker, "unsafe path in the network manifest: " + p);
+                File parent = out.getParentFile();
+                if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return failMigration(marker, "cannot create the directory for data/" + p);
+                File tmp = new File(parent, out.getName() + ".v3tmp");
+                if (!stageAsset("network/" + p, tmp, bundle.get(p))) return failMigration(marker, "staged network/" + p + " failed its checksum");
+                renames.add(new File[]{tmp, out});
+                staged.add(tmp);
+            }
+        } catch (Throwable t) {
+            return failMigration(marker, "staging failed: " + t);
+        }
+        // --- every staged file passed its checksum: apply with atomic renames in the same directory
+        for (File[] r : renames) {
+            if (!replaceFile(r[0], r[1])) return failMigration(marker, "cannot replace " + r[1].getName());
+        }
+        if (!plan.retire.isEmpty()) {
+            File sup = new File(data, "network-superseded-v2");
+            if (!sup.isDirectory() && !sup.mkdirs()) return failMigration(marker, "cannot create data/network-superseded-v2");
+            for (String p : plan.retire) {
+                File src = safeChild(data, p);
+                if (src == null || !src.isFile()) continue;
+                File dst = new File(sup, p.replace('/', File.separatorChar));
+                if (dst.getParentFile() != null) dst.getParentFile().mkdirs();
+                if (!replaceFile(src, dst)) return failMigration(marker, "cannot move the superseded data/" + p + " aside");
+            }
+        }
+        for (String b : AssetSync.BINARIES) new File(bin, b).setExecutable(true, false);
+        fsyncDir(bin);
+        fsyncDir(data);
+        // --- legacy z0d.json pruning keys (other settings stay untouched)
+        if (!cfgOk) {
+            try {
+                JSONObject out = cfgObj != null ? cfgObj : new JSONObject();
+                if (action == AssetSync.ConfigAction.CHECKPOINT_ONLY) {
+                    out.put("prune_without_finality", false);
+                } else if (action == AssetSync.ConfigAction.LEGACY_STOCK) {
+                    out.put("prune_depth", AssetSync.LEGACY_STOCK_DEPTH);
+                    out.put("prune_without_finality", false);
+                }
+                File bak = new File(run, "z0d.json.before-v3");
+                if (cfg.exists() && !bak.exists()) writeText(bak, readText(cfg));
+                if (!writeTextAtomic(cfg, out.toString())) return failMigration(marker, "cannot write data/z0d.json");
+                fsyncDir(data);
+            } catch (Throwable t) {
+                return failMigration(marker, "saving data/z0d.json failed: " + t);
+            }
+        }
+        // --- post-verification: every app-managed file now matches the bundled manifests
+        String bad = verifyBundled(binMan, bundle, bundledCore);
+        if (bad != null) return failMigration(marker, "post-update verification failed: " + bad);
+        finalizeMigration(marker, code, bundledCore, action, plan);
+        return true;
+    }
+
+    private boolean cfgActionApplied(JSONObject o, AssetSync.ConfigAction action) {
+        boolean wfFalse = o.has("prune_without_finality") && o.opt("prune_without_finality") instanceof Boolean && !o.optBoolean("prune_without_finality", true);
+        if (action == AssetSync.ConfigAction.CHECKPOINT_ONLY) return wfFalse;
+        if (action == AssetSync.ConfigAction.LEGACY_STOCK) {
+            Object d = o.opt("prune_depth");
+            long dv = d instanceof Number ? ((Number) d).longValue() : -1L;
+            return wfFalse && dv == AssetSync.LEGACY_STOCK_DEPTH;
+        }
+        return true;
+    }
+
+    /** Stop the node, voter, dashboard, miner and updater gracefully; never a wallet operation. */
+    private boolean stopForMigration() {
+        for (String w : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"}) {
+            if (!pidsOf(w).isEmpty()) return false;
+        }
+        List<Integer> z = new ArrayList<>(pidsOf("z0d"));
+        List<Integer> v = new ArrayList<>(pidsOf("z0-voter"));
+        List<Integer> m = new ArrayList<>(pidsOf("z0-miner"));
+        List<Integer> d = new ArrayList<>(pidsOf("z0-dashboard"));
+        List<Integer> u = new ArrayList<>(pidsOf("z0-updater"));
+        if (z.isEmpty() && v.isEmpty() && m.isEmpty() && d.isEmpty() && u.isEmpty()) return true;
+        log("migration: stopping running services before replacing app-managed files (z0d " + z + ", voter " + v + ", dashboard " + d + ", miner " + m + ")");
+        for (int p : u) kill(p);
+        for (int p : d) kill(p);
+        for (int p : m) kill(p);
+        for (int p : z) kill(p); // SIGTERM = z0d's graceful stop; it stops z0-voter itself
+        for (int p : v) if (z.isEmpty()) kill(p);
+        long deadline = SystemClock.elapsedRealtime() + 45_000L;
+        while (SystemClock.elapsedRealtime() < deadline && !stopped) {
+            if (pidsOf("z0d").isEmpty() && pidsOf("z0-voter").isEmpty() && pidsOf("z0-miner").isEmpty()
+                    && pidsOf("z0-dashboard").isEmpty() && pidsOf("z0-updater").isEmpty()) {
+                log("migration: services stopped");
+                return true;
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        log("migration: services still stopping — will retry");
+        return false;
+    }
+
+    private String verifyBundled(Map<String, String> binMan, Map<String, String> bundle, String bundledCore) {
+        for (Map.Entry<String, String> e : binMan.entrySet()) {
+            File f = new File(bin, e.getKey());
+            if (!f.isFile()) return "bin/" + e.getKey() + " is missing";
+            if (!e.getValue().equals(hashOrEmpty(f))) return "bin/" + e.getKey() + " does not match the bundled checksum";
+        }
+        File ir = new File(data, "installed-releases.json");
+        if (!ir.isFile() || !binMan.get("installed-releases.json").equals(hashOrEmpty(ir))) return "data/installed-releases.json does not match the bundled file";
+        for (Map.Entry<String, String> e : bundle.entrySet()) {
+            File f = safeChild(data, e.getKey());
+            if (f == null) return "unsafe path " + e.getKey();
+            if (!f.isFile()) return "data/" + e.getKey() + " is missing";
+            if (!e.getValue().equals(hashOrEmpty(f))) return "data/" + e.getKey() + " does not match the bundled checksum";
+        }
+        if (!bundledCore.equals(readText(new File(run, "core-version")).trim())) return "run/core-version does not match the bundled core (" + bundledCore + ")";
+        return null;
+    }
+
+    private void finalizeMigration(File marker, int code, String bundledCore, AssetSync.ConfigAction action, AssetSync.Plan plan) {
+        coreVersion = bundledCore;
+        writeText(new File(run, "core-version"), bundledCore + "\n");
+        cleanupStaleTmps();
+        try {
+            JSONObject o = new JSONObject();
+            o.put("version", "3.0.0");
+            o.put("code", code);
+            o.put("complete", true);
+            o.put("fresh", freshInstall);
+            o.put("core", bundledCore);
+            o.put("config_action", action.name());
+            o.put("network_installed", plan.install.size());
+            o.put("network_kept", plan.keep.size());
+            o.put("network_modified", new JSONArray(plan.modified));
+            o.put("network_left_alone", new JSONArray(plan.leftAlone));
+            o.put("at", System.currentTimeMillis() / 1000);
+            writeTextAtomic(marker, o.toString());
+        } catch (Throwable t) {
+            log("migration marker write failed: " + t);
+        }
+        migrationBlocked = false;
+        migrationBlockedReason = "";
+        migrationNoteLogged = "";
+        log("migration complete: core " + bundledCore + ", network installed " + plan.install.size() + " / kept " + plan.keep.size()
+                + ", config " + action + (plan.leftAlone.isEmpty() ? "" : ", left alone " + plan.leftAlone));
+    }
+
+    private boolean deferMigration(File marker, String reason) {
+        if (!reason.equals(migrationNoteLogged)) {
+            migrationNoteLogged = reason;
+            log("migration deferred: " + reason);
+            writeMigrationMarker(marker, false, reason);
+        }
+        return false;
+    }
+
+    private boolean blockMigration(File marker, String reason) {
+        migrationBlocked = true;
+        if (!reason.equals(migrationBlockedReason)) {
+            migrationBlockedReason = reason;
+            log("MIGRATION BLOCKED (nothing was changed): " + reason);
+        }
+        writeMigrationMarker(marker, false, reason);
+        return false;
+    }
+
+    private boolean failMigration(File marker, String reason) {
+        cleanupStaleTmps();
+        return deferMigration(marker, reason);
+    }
+
+    private void writeMigrationMarker(File marker, boolean complete, String note) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("version", "3.0.0");
+            o.put("code", appVersionCode());
+            o.put("complete", complete);
+            o.put("fresh", freshInstall);
+            o.put("core", AssetSync.bundledCoreVersion());
+            if (note != null && !note.isEmpty()) o.put("note", note);
+            o.put("at", System.currentTimeMillis() / 1000);
+            writeTextAtomic(marker, o.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void cleanupStaleTmps() {
+        try {
+            if (bin.isDirectory()) {
+                File[] kids = bin.listFiles();
+                if (kids != null) for (File k : kids) {
+                    String n = k.getName();
+                    if (n.endsWith(".new") || n.endsWith(".v3tmp")) k.delete();
+                }
+            }
+            deleteTmps(data, 0);
+            File cv = new File(run, "core-version.v3tmp");
+            cv.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void deleteTmps(File dir, int depth) {
+        if (dir == null || depth > 4) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            String n = k.getName();
+            if (n.endsWith(".v3tmp")) k.delete();
+            else if (n.endsWith(".new") && depth >= 0 && !k.isDirectory()) k.delete();
+            else if (k.isDirectory() && !n.equals("voter") && !n.equals("backups") && !n.equals("archive")) deleteTmps(k, depth + 1);
+        }
+    }
+
+    /** Stage one APK asset into `tmp`, fsync it and verify its SHA-256 before anything is replaced. */
+    private boolean stageAsset(String assetPath, File tmp, String wantSha256) {
+        try {
+            if (tmp.getParentFile() != null) tmp.getParentFile().mkdirs();
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long total = 0;
+            try (InputStream in = getAssets().open(assetPath); FileOutputStream os = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[1 << 16];
+                int r;
+                while ((r = in.read(buf)) > 0) {
+                    os.write(buf, 0, r);
+                    md.update(buf, 0, r);
+                    total += r;
+                }
+                os.flush();
+                os.getFD().sync();
+            }
+            String got = hex(md.digest());
+            if (total == 0 || wantSha256 == null || !got.equalsIgnoreCase(wantSha256)) {
+                tmp.delete();
+                log("migration: " + assetPath + " failed its checksum while staging");
+                return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            tmp.delete();
+            log("migration: staging " + assetPath + " failed: " + t);
+            return false;
+        }
+    }
+
+    private boolean stageText(File tmp, String text) {
+        try {
+            if (tmp.getParentFile() != null) tmp.getParentFile().mkdirs();
+            try (FileOutputStream os = new FileOutputStream(tmp)) {
+                os.write(text.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                os.getFD().sync();
+            }
+            return true;
+        } catch (Throwable t) {
+            tmp.delete();
+            return false;
+        }
+    }
+
+    /** Atomically replace `out` with `tmp` (same directory; POSIX rename over the old file). */
+    private static boolean replaceFile(File tmp, File out) {
+        try {
+            Os.rename(tmp.getAbsolutePath(), out.getAbsolutePath());
+            return true;
+        } catch (Throwable ignored) {
+        }
+        if (out.exists() && !out.delete()) return false;
+        return tmp.renameTo(out);
+    }
+
+    private static void fsyncDir(File dir) {
+        try {
+            java.io.FileDescriptor fd = Os.open(dir.getAbsolutePath(), OsConstants.O_RDONLY, 0);
+            try {
+                Os.fsync(fd);
+            } finally {
+                try {
+                    Os.close(fd);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean writeTextAtomic(File f, String s) {
+        File tmp = new File(f.getParentFile(), f.getName() + ".v3tmp");
+        try (FileOutputStream os = new FileOutputStream(tmp)) {
+            os.write(s.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            os.getFD().sync();
+        } catch (Throwable t) {
+            tmp.delete();
+            return false;
+        }
+        return replaceFile(tmp, f);
+    }
+
+    /** Resolve a manifest path under `root`, refusing anything that would escape it. */
+    private static File safeChild(File root, String relPath) {
+        if (!AssetSync.isSafeRelPath(relPath)) return null;
+        try {
+            File f = new File(root, relPath.replace('/', File.separatorChar));
+            String rr = root.getCanonicalPath();
+            String cc = f.getCanonicalPath();
+            if (!cc.startsWith(rr + File.separator)) return null;
+            return f;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private String readAssetText(String path) {
+        try (InputStream in = getAssets().open(path)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                bo.write(buf, 0, r);
+                if (bo.size() > 2 << 20) return null;
+            }
+            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static JSONObject readJsonFile(File f) {
+        try {
+            if (f.isFile()) return new JSONObject(readText(f));
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String hashOrEmpty(File f) {
+        try {
+            return AppUpdate.sha256Hex(f);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private int appVersionCode() {
+        try {
+            return (int) getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static String hex(byte[] b) {
+        char[] h = "0123456789abcdef".toCharArray();
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) sb.append(h[(x >> 4) & 0xf]).append(h[x & 0xf]);
+        return sb.toString();
     }
 
     // ---------------------------------------------------------------- notification
@@ -688,7 +1127,23 @@ public class NodeService extends Service {
             }
             return;
         }
+        boolean migrated = false;
         while (!stopped) {
+            if (!migrated) {
+                // v3.0.0: stage, verify and apply the bundled binaries/network bundle and the
+                // legacy config migration BEFORE anything is started; never start the node on a
+                // half-updated directory.
+                migrated = ensureMigratedV3();
+                if (!migrated) {
+                    writeMigrationState();
+                    try {
+                        Thread.sleep(2000);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    continue;
+                }
+            }
             try {
                 tick(n);
             } catch (Throwable t) {
@@ -700,6 +1155,24 @@ public class NodeService extends Service {
             } catch (InterruptedException e) {
                 break;
             }
+        }
+    }
+
+    private void writeMigrationState() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("updated", System.currentTimeMillis() / 1000);
+            o.put("rpc_ok", false);
+            o.put("height", -1);
+            o.put("migration_pending", true);
+            o.put("migration_blocked", migrationBlocked);
+            if (!migrationBlockedReason.isEmpty()) o.put("migration_reason", migrationBlockedReason);
+            if (!migrationNoteLogged.isEmpty()) o.put("migration_note", migrationNoteLogged);
+            o.put("core_version", coreVersion);
+            o.put("app_version", appVersion);
+            o.put("device", deviceInfo());
+            writeText(new File(run, "manager.state"), o.toString());
+        } catch (Throwable ignored) {
         }
     }
 
@@ -798,6 +1271,11 @@ public class NodeService extends Service {
             rpcFails = 0;
             stateRpcOk = false;
             stateHeight = -1;
+            replayActive = false;
+            replayPercent = -1;
+            lastReplayPercent = -1;
+            lastReplayProgressAt = 0;
+            lastReplayWarnAt = 0;
             if (new File(run, "stopped").exists()) {
                 // stopped on purpose from the dashboard: leave the node down until "start"
             } else if (!data.isDirectory()) {
@@ -891,12 +1369,18 @@ public class NodeService extends Service {
         boolean rpcOk = false;
         int height = -1;
         if (n % 5 == 0 && z0d != 0) {
+            // z0 3.0.0 replays the stored block store when it opens ("z0d: loading blocks N%"),
+            // once after the upgrade: RPC is not listening yet. A healthy replay must never be
+            // restarted for the missing RPC answer or a still tip.
+            boolean replayHealthy = updateReplay(readReplayState(), now);
             String resp = rpc("getinfo");
             if (resp != null) {
                 height = intField(resp, "\"height\":");
                 if (height >= 0) {
                     rpcOk = true;
                     rpcFails = 0;
+                    String ver = strField(resp, "\"version\":");
+                    if (ver != null && !ver.isEmpty() && !ver.equals(coreRunningVersion)) coreRunningVersion = ver;
                     // rc11 sync telemetry for the native node screen: peers (getinfo) and the tip
                     // freshness / stalled flag (getstallreport). Read-only RPC calls.
                     int pi = resp.indexOf("\"peers\":");
@@ -917,7 +1401,7 @@ public class NodeService extends Service {
                     if (height != lastHeight) {
                         lastHeight = height;
                         lastHeightChange = now;
-                    } else if (netAvailable && now - firstSeenZ0d > 15L * 60 * 1000 && lastHeightChange > 0 && now - lastHeightChange > 15L * 60 * 1000) {
+                    } else if (!replayHealthy && netAvailable && now - firstSeenZ0d > 15L * 60 * 1000 && lastHeightChange > 0 && now - lastHeightChange > 15L * 60 * 1000) {
                         log("STALL: height " + height + " unchanged for 15 min -> restarting z0d");
                         lastHeightChange = now;
                         kill(z0d);
@@ -925,12 +1409,17 @@ public class NodeService extends Service {
                 }
             }
             if (resp == null) {
-                rpcFails++;
-                // no RPC answer for ~3 min while the process exists
-                if (rpcFails >= 18 && now - firstSeenZ0d > 3L * 60 * 1000) {
-                    log("RPC unreachable for 3 min -> restarting z0d");
+                if (replayHealthy) {
+                    // the node is replaying its store with logged progress: not a failure
                     rpcFails = 0;
-                    kill(z0d);
+                } else {
+                    rpcFails++;
+                    // no RPC answer for ~3 min while the process exists
+                    if (rpcFails >= 18 && now - firstSeenZ0d > 3L * 60 * 1000) {
+                        log("RPC unreachable for 3 min -> restarting z0d");
+                        rpcFails = 0;
+                        kill(z0d);
+                    }
                 }
             }
             stateRpcOk = rpcOk;
@@ -1148,6 +1637,90 @@ public class NodeService extends Service {
         return 0;
     }
 
+    /** Parse the last "z0d: loading blocks N%" / "z0d: height ..." lines of z0d.log. */
+    private ReplayLog.State readReplayState() {
+        try {
+            File f = new File(logs, "z0d.log");
+            if (!f.isFile()) return new ReplayLog.State();
+            long len = f.length();
+            int take = (int) Math.min(len, 64L * 1024);
+            byte[] buf = new byte[take];
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                raf.seek(len - take);
+                raf.readFully(buf);
+            }
+            return ReplayLog.parse(new String(buf, StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            return new ReplayLog.State();
+        }
+    }
+
+    /**
+     * Track the first-replay progress from the z0d log. Returns true while the replay is
+     * healthy: z0d is replaying its block store and either the log was written recently or the
+     * logged share advanced within the progress timeout. A healthy replay suppresses the
+     * RPC-unreachable and stall restarts (never restart a node that is making progress).
+     */
+    private boolean updateReplay(ReplayLog.State rp, long now) {
+        if (rp.replaying) {
+            if (rp.percent != lastReplayPercent) {
+                lastReplayPercent = rp.percent;
+                lastReplayProgressAt = now;
+            } else if (lastReplayProgressAt == 0) {
+                lastReplayProgressAt = now;
+            }
+            replayActive = true;
+            replayPercent = rp.percent;
+            long logMtime = 0;
+            try {
+                logMtime = new File(logs, "z0d.log").lastModified();
+            } catch (Throwable ignored) {
+            }
+            boolean freshLog = logMtime > 0 && Math.abs(System.currentTimeMillis() - logMtime) < REPLAY_LOG_FRESH_MS;
+            long sinceProgress = lastReplayProgressAt > 0 ? now - lastReplayProgressAt : -1;
+            boolean healthy = ReplayLog.isHealthy(freshLog, sinceProgress, REPLAY_PROGRESS_TIMEOUT_MS);
+            if (healthy && firstSeenZ0d > 0 && now - firstSeenZ0d > 10L * 60 * 1000 && lastReplayWarnAt == 0) {
+                lastReplayWarnAt = now;
+                log("first replay in progress (" + rp.summary() + ") — restarts are suppressed while it makes progress");
+            } else if (!healthy && now - lastReplayWarnAt > 600_000L) {
+                lastReplayWarnAt = now;
+                log("first replay: no progress logged for a while (" + rp.summary() + ")");
+            }
+            return healthy;
+        }
+        replayActive = false;
+        replayPercent = -1;
+        lastReplayPercent = -1;
+        lastReplayProgressAt = 0;
+        lastReplayWarnAt = 0;
+        if (rp.replayedBlocks >= 0 && rp.replayedBlocks != lastReplayedBlocks) {
+            lastReplayedBlocks = rp.replayedBlocks;
+            log("z0d opened its block store: height " + rp.height + ", replayed " + rp.replayedBlocks + " blocks");
+        }
+        return false;
+    }
+
+    /** The string value right after `key` in a JSON text, or null (small, no full parser). */
+    private static String strField(String s, String key) {
+        int i = s.indexOf(key);
+        if (i < 0) return null;
+        int j = i + key.length();
+        while (j < s.length() && Character.isWhitespace(s.charAt(j))) j++;
+        if (j >= s.length() || s.charAt(j) != '"') return null;
+        StringBuilder sb = new StringBuilder();
+        j++;
+        while (j < s.length() && sb.length() < 128) {
+            char c = s.charAt(j++);
+            if (c == '\\' && j < s.length()) {
+                sb.append(s.charAt(j++));
+                continue;
+            }
+            if (c == '"') return sb.toString();
+            sb.append(c);
+        }
+        return null;
+    }
+
     private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb) {
         try {
             JSONObject o = new JSONObject();
@@ -1173,6 +1746,11 @@ public class NodeService extends Service {
             o.put("free_mb", freeMb);
             o.put("storage", storageEstimate(freeMb));
             o.put("app_version", appVersion);
+            if (!coreVersion.isEmpty()) o.put("core_version", coreVersion);
+            if (!coreRunningVersion.isEmpty()) o.put("core_running_version", coreRunningVersion);
+            o.put("replay_active", replayActive);
+            if (replayActive && replayPercent >= 0) o.put("replay_percent", replayPercent);
+            if (lastReplayedBlocks >= 0) o.put("replayed_blocks", lastReplayedBlocks);
             long sim = simFreeMb();
             if (sim >= 0) o.put("storage_sim_mb", sim);
             if (stateCpuPct >= 0) o.put("cpu_percent", stateCpuPct);

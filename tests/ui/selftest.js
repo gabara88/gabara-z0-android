@@ -137,7 +137,7 @@
     step("shell: 8 primary sections in sidebar", qa("#sideNav .side-link").length === 8, qa("#sideNav .side-link").length);
     step("shell: 8 bottom navigation items", qa("#bottomNav .bn-item").length === 8, qa("#bottomNav .bn-item").length);
     step("shell: topbar shows node online + wallet chip", /Node online/.test(txt("#topbar")) && /Wallet unlocked/.test(txt("#topbar")), txt("#topbar"));
-    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /2\.2\.0 \(29\)/.test(txt("#sideFoot")), txt("#sideFoot"));
+    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.0\.0 \(30\)/.test(txt("#sideFoot")) && /core 3\.0\.0 \(g0647314\)/.test(txt("#sideFoot")), txt("#sideFoot"));
     await until(() => S.bonds && S.bonds.count === 5, 7000);
     await until(() => S.history && S.history.points && S.history.points.length > 50, 6000);
     step("bonds: parsed 5 fixture bonds (500 total, 300 active, 200 pending)", S.bonds && S.bonds.count === 5 && S.bonds.total === 500e8 && S.bonds.active === 300e8 && S.bonds.pending === 200e8, S.bonds ? JSON.stringify({ c: S.bonds.count, t: S.bonds.total, a: S.bonds.active, p: S.bonds.pending }) : "no bonds");
@@ -983,8 +983,8 @@
     const _stOrig = JSON.parse(JSON.stringify(S.status.storage));
     const _estOrig = JSON.parse(JSON.stringify(S.status.system.storage_est || {}));
     let baseSaver = q("#view [data-storage-saver]");
-    step("saver: stock defaults show ⚪ Disabled + Network finality · Inactive; irreversible-removal warning shown", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "disabled" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && /Gabara Storage Saver is off\. The node uses the stock checkpoint-only pruning rules and an unbounded statements index\./.test(txt(q("#view [data-saver-explain]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)));
-    step("saver: accessible region/status labels and expandable How pruning affects recovery", !!baseSaver && baseSaver.getAttribute("role") === "region" && baseSaver.getAttribute("aria-label") === "Gabara Storage Saver" && (q("#view [data-storage-saver] [data-saver-status]").getAttribute("aria-label") || "") === "Gabara Storage Saver status: Disabled" && !!q("#view details.saver-details > summary") && /How pruning affects recovery/.test(txt(q("#view details.saver-details > summary"))) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && /backup containing them or an available peer/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /stock defaults \(no Storage Saver flags\)/.test(txt(baseSaver)) && /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)));
+    step("saver: stock defaults show ⚪ Disabled + Network finality · Inactive; irreversible-removal warning shown", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "stock-legacy" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && /Gabara Storage Saver is off\. Stock retention \(z0 2\.2\.0\): full proofs are kept for the latest 40,320 blocks \(two weeks\) and are only pruned below the assume-valid checkpoint; statements cache unbounded\./.test(txt(q("#view [data-saver-explain]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)));
+    step("saver: accessible region/status labels and expandable How pruning affects recovery", !!baseSaver && baseSaver.getAttribute("role") === "region" && baseSaver.getAttribute("aria-label") === "Gabara Storage Saver" && (q("#view [data-storage-saver] [data-saver-status]").getAttribute("aria-label") || "") === "Gabara Storage Saver status: Disabled" && !!q("#view details.saver-details > summary") && /How pruning affects recovery/.test(txt(q("#view details.saver-details > summary"))) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && /backup containing them or an available peer/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /--prune-depth 40320 --prune-checkpoint-only/.test(txt(baseSaver)) && /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)));
     step("saver: Node & Storage → Storage shows the permanent ON/OFF switch, OFF for stock defaults", !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && q("#view [data-saver-switch]").getAttribute("data-on") === "false" && !!q("#view [data-saver-switch-card]") && /Older proofs may be permanently removed/.test(txt(q("#view [data-saver-switch-card]"))));
     await setState("full", "&saver=waiting");
     z.stopPolling();
@@ -1003,13 +1003,13 @@
     await sleep(200);
     let svA = txt("#view");
     let saverA = q("#view [data-storage-saver]");
-    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && /Full proofs are kept for the latest 20,160 blocks\. Older proofs may be removed before network finality\./.test(txt(q("#view [data-saver-explain]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
+    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && /Full proofs are kept for the latest 20,160 blocks\. Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed\./.test(txt(q("#view [data-saver-explain]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
     step("saver: metrics show available storage, physical size, reclaimed, measured physical growth, lifespan, status and cache distinctly", /Available storage/.test(svA) && /Physical blockchain size/.test(svA) && /Actual space reclaimed/.test(svA) && /488 MB/.test(svA) && /Measured daily growth/.test(svA) && /8\.05 GB\/day/.test(svA) && /measured physical \(allocated\) growth/.test(svA) && /Estimated remaining lifespan/.test(svA) && /~5\.2 days/.test(svA) && /Storage Saver status/.test(svA) && /🟢 Active/.test(svA) && /Statements cache/.test(svA) && /192\.0 \/ 256 MiB/.test(svA) && /75\.0% of limit/.test(svA) && /Prune passes reported/.test(svA) && /600 MB/.test(svA) && /Logical growth \(blocks\.z0\)/.test(svA) && /Optimised growth \(projection\)/.test(svA) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svA), txt(saverA).slice(0, 260));
-    step("saver: active details carry exact CLI flags, z0d.json keys, eligible height, recovery risk and the switch note", /--prune-depth 20160 --prune-without-finality --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 7,291 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
+    step("saver: active details carry exact CLI flags, z0d.json keys, eligible height, recovery risk and the switch note", /--prune-depth 20160 --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 7,291 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
     sub("Pruning");
     await sleep(250);
     let pvA = txt("#view");
-    step("saver: Pruning tab shows the switch and the same card without enabling anything by itself", /Gabara Storage Saver/.test(pvA) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active" && !!q("#view [data-saver-switch]") && /20,160/.test(pvA) && /256 MiB/.test(pvA) && /--prune-without-finality/.test(pvA) && !/Not ready/.test(pvA) && !/Experimental pruning/i.test(pvA) && !/banner bad/.test(q("#view").innerHTML));
+    step("saver: Pruning tab shows the switch and the same card without enabling anything by itself", /Gabara Storage Saver/.test(pvA) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active" && !!q("#view [data-saver-switch]") && /20,160/.test(pvA) && /256 MiB/.test(pvA) && /--statements-cache-mb 256/.test(pvA) && !/Not ready/.test(pvA) && !/Experimental pruning/i.test(pvA) && !/banner bad/.test(q("#view").innerHTML));
     await setState("full", "&saver=error");
     z.stopPolling();
     sub("Storage");
@@ -1058,6 +1058,40 @@
     z.renderView(true);
     await sleep(60);
     step("saver: variable allocation growth shows Growth varies instead of a countdown", /Growth varies/.test(txt("#view [data-saver-growth]")) && /allocation trend too variable for a daily rate/.test(txt("#view")));
+    // v3.0.0: optional storage retention profiles (explicit, consented choices posted to
+    // /api/storage/profile) — seven days (20,160), one day (2,880, upstream default), stock.
+    await setState("full", "&saver=base");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    await reset();
+    step("storage profiles: three retention profile buttons (seven-day 20,160, one-day 2,880 upstream default, stock 40,320 checkpoint-only) are shown", !!q("#view [data-saver-profiles]") && !!q("#view [data-profile='seven-day']") && !!q("#view [data-profile='one-day']") && !!q("#view [data-profile='stock']") && /2,880/.test(txt(q("#view [data-saver-profiles]"))) && /upstream default/.test(txt(q("#view [data-saver-profiles]"))) && /checkpoint only/.test(txt(q("#view [data-saver-profiles]"))));
+    click(q("#view [data-profile='one-day']"));
+    await until(() => q("#cfYes"), 2500);
+    step("storage profiles: choosing one day asks for confirmation and explains the shorter reorganisation window", /Use the one-day storage profile\?/.test(mtext()) && /This prunes more than Storage Saver/.test(mtext()) && /2,880 blocks/.test(mtext()) && /reorganisation deeper than 2,880 blocks is not followed/.test(mtext()) && !(await hasAction("storage_profile:one-day")));
+    click(btn(modal(), "Cancel"));
+    await sleep(200);
+    step("storage profiles: cancelling sends nothing", !(await hasAction("storage_profile:one-day")));
+    click(q("#view [data-profile='one-day']"));
+    await until(() => q("#cfYes"), 2500);
+    click(q("#cfYes"));
+    await until(() => hasAction("storage_profile:one-day"), 3000);
+    await sleep(400);
+    step("storage profiles: confirming posts the one-day profile and shows Activation pending", (await hasAction("storage_profile:one-day")) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))));
+    // v3.0.0: first-replay progress banner (real percent from the z0d log via /api/status) and
+    // storage estimates held at "Calculating after synchronisation" during the replay.
+    await setState("full", "&replay=37");
+    z.stopPolling();
+    sub("Overview");
+    await sleep(250);
+    step("replay: first-replay progress banner shows the reported percentage (37%)", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(txt(q("#view [data-core-replay]"))) && /z0d log/.test(txt(q("#view [data-core-replay]"))));
+    sub("Storage");
+    await sleep(200);
+    step("replay: during the first replay storage estimates show Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))));
+    await setState("full", "&saver=base");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
     // restore the base fixture state before leaving the storage section
     S.status.storage = JSON.parse(JSON.stringify(_stOrig));
     S.status.system.storage_est = JSON.parse(JSON.stringify(_estOrig));
@@ -1223,7 +1257,7 @@
     sub("Updates");
     await sleep(500);
     let upv = txt("#view");
-    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /2\.2\.0 \(29\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.0\.0 \(30\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
     step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
     await reset();
     setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");

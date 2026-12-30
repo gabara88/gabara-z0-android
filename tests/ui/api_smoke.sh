@@ -69,7 +69,7 @@ if grep -qE 'https?://(cdn|fonts|unpkg|googleapis)' "$BASE/app.html"; then bad "
 # 5. status shape (new fields for v7)
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status.json"
 ST="$(cat "$BASE/status.json")"
-for f in '"staking_locked":false' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":20160'; do
+for f in '"staking_locked":false' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880'; do
   contains "$ST" "$f" "status includes $f"
 done
 
@@ -98,18 +98,28 @@ curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status2.json"
 contains "$(cat "$BASE/status2.json")" '"state":"pending"' "switch ON leaves the saved profile Activation pending until the node applies it"
 contains "$(cat "$BASE/status2.json")" '"switch_on":true' "status reports the switch ON"
 code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"enabled":false}' -o "$BASE/saveroff.json" -w '%{http_code}' "$URL/api/storage/saver"); check 200 "$code" "storage saver switch OFF returns 200"
-if grep -q '"prune_depth"' "$BASE/data/z0d.json"; then bad "switch OFF removes the Storage Saver keys" "$(cat "$BASE/data/z0d.json")"; else ok "switch OFF removes the Storage Saver keys from data/z0d.json"; fi
+contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":40320' "switch OFF writes the stock retention profile (prune_depth 40320, z0 2.2.0 stock)"; contains "$(cat "$BASE/data/z0d.json")" '"prune_without_finality":false' "switch OFF writes prune_without_finality false (proofs only below the checkpoint)"; if grep -q '"statements_cache_mb"' "$BASE/data/z0d.json"; then bad "switch OFF removes the statements cache bound" "$(cat "$BASE/data/z0d.json")"; else ok "switch OFF removes the statements cache bound from data/z0d.json"; fi
 contains "$(cat "$BASE/data/z0d.json")" '"p2p_port":9931' "switch OFF preserves other z0d.json keys"
 contains "$(cat "$BASE/run/saver.auto.json")" '"user":"off"' "switch OFF persists the user decision"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status3.json"
 contains "$(cat "$BASE/status3.json")" '"state":"disabled"' "after switch OFF the status is Disabled"
 # A fresh install marker with no user override arms Storage Saver by default: Waiting for initial sync
-rm -f "$BASE/run/saver.auto.json"
+rm -f "$BASE/run/saver.auto.json" "$BASE/data/z0d.json"
 printf '{"fresh":true,"at":%s,"version":"2.2.0"}' "$NOWS" > "$BASE/run/install.json"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status4.json"
 contains "$(cat "$BASE/status4.json")" '"state":"waiting"' "fresh installation reports Waiting for initial sync"
 contains "$(cat "$BASE/status4.json")" '"switch_on":true' "fresh installation reports the switch ON by default"
 contains "$(cat "$BASE/status4.json")" '"auto":true' "fresh installation records auto activation armed"
+# v3.0.0: explicit storage retention profile endpoint (one-day = 2,880 blocks + 256 MiB cache)
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"profile":"bogus"}' -o "$BASE/profbad.json" -w '%{http_code}' "$URL/api/storage/profile"); check 400 "$code" "storage profile endpoint rejects an unknown profile"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"profile":"one-day"}' -o "$BASE/prof.json" -w '%{http_code}' "$URL/api/storage/profile"); check 200 "$code" "storage profile one-day returns 200"
+contains "$(cat "$BASE/prof.json")" '"ok":true' "one-day profile response ok"
+contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":2880' "one-day profile writes prune_depth 2880 (upstream z0 3.0.0 default depth)"
+contains "$(cat "$BASE/data/z0d.json")" '"prune_without_finality":true' "one-day profile writes prune_without_finality true"
+contains "$(cat "$BASE/data/z0d.json")" '"statements_cache_mb":256' "one-day profile keeps the 256 MiB statements cache"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status5.json"
+contains "$(cat "$BASE/status5.json")" '"profile_depth":2880' "status reports the chosen one-day profile depth 2880"
+contains "$(cat "$BASE/status5.json")" '"state":"pending"' "chosen profile shows Activation pending until the node applies it"
 
 # 7. new endpoints
 curl -s -H "Cookie: $COOKIE" "$URL/api/history?hours=24" -o "$BASE/hist.json"

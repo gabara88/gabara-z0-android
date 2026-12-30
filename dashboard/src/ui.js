@@ -2686,7 +2686,7 @@ function renderSideFoot() {
     <div class="sf-row"><span>Height</span><b class="tnum">${fmtN(n.height)}</b></div>
     <div class="sf-row"><span>Peers</span><b class="tnum">${n.peers && n.peers.count != null ? n.peers.count : "—"}</b></div>
     <div class="sf-row"><span>Storage free</span><b class="tnum">${fmtKb((s.system || {}).storage_avail_kb)}</b></div>
-    <div class="sf-ver">${esc(ver)}${s.upstream_z0_version ? " · z0 " + esc(s.upstream_z0_version) : ""}</div>`;
+    <div class="sf-ver">${esc(ver)}${(s.core_version || s.upstream_z0_version) ? " · core " + esc(s.core_version || s.upstream_z0_version) : ""}</div>`;
   const app = $("app");
   if (app) app.classList.toggle("collapsed", !!S.prefs.collapsed);
   const ti = $("sideToggleIc");
@@ -2878,6 +2878,16 @@ function heroRingHtml() {
 /* ------------------------------------------------------------------------------------------------
    11. OVERVIEW
    ------------------------------------------------------------------------------------------------ */
+// z0 3.0.0 first-replay progress: the Android service reads "z0d: loading blocks N%" from the z0d log
+// and reports core_replay_active / core_replay_percent in /api/status while the upgraded core
+// validates the stored blocks once. Restarts are paused while the replay makes progress.
+function replayBannerHtml(s) {
+  s = s || S.status || {};
+  if (s.core_replay_active !== true) return "";
+  const p = num(s.core_replay_percent);
+  const pct = p != null && p >= 0 && p < 100 ? " — " + Math.round(p) + "%" : "";
+  return ` <div class="banner info mb12" data-core-replay>${icon("refresh")}<div class="bn-body"><b>Replaying saved blocks${pct}…</b> The z0 3.0.0 core is opening the stored chain once (first replay after the upgrade): it validates every stored block before RPC and syncing resume. Restarts are paused while the replay makes progress; the percentage is read from the z0d log.</div></div>`;
+}
 function viewOverview() {
   const s = S.status || {};
   const n = s.node || {};
@@ -2890,7 +2900,7 @@ function viewOverview() {
   const fin = S.node.finality || f;
   const h = holdings();
   const rd = rewardsData();
-  let html = "";
+  let html = replayBannerHtml(s);
   // storage warnings (rc11: measured physical growth only; "Calculating after synchronisation" during sync)
   const est = y.storage_est || {};
   const syncPhaseOv = storageSyncPhase(st, y);
@@ -5079,7 +5089,7 @@ function viewNode() {
   else if (sub === "pruning") body = nodePruning();
   else if (sub === "updates") body = nodeUpdates();
   else body = nodePanel();
-  return pageHead("Node & Storage", "Synchronization, network health, Gabara Storage Saver, chain database size and app updates.", "") + subtabsHtml(tabs, sub) + body;
+  return pageHead("Node & Storage", "Synchronization, network health, Gabara Storage Saver, chain database size and app updates.", "") + subtabsHtml(tabs, sub) + replayBannerHtml(s) + body;
 }
 function nodePanel() {
   const s = S.status || {};
@@ -5125,6 +5135,7 @@ function nodePanel() {
       <div class="rowf mt12"><button class="btn btn-primary" onclick="ctl('start')" ${n.running ? "disabled" : ""}>${icon("play")}Start node</button><button class="btn btn-ghost" onclick="ctl('restart','Restart the node and voter?')">${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('stop','Stop the node and voter? Wallet and staking daemon are separate.', true)" ${!n.running ? "disabled" : ""}>${icon("square")}Stop node</button></div>
       <div class="rows tight mt12">
         ${krow("App build", esc(String(s.app_version || "—")))}
+        ${krow("Embedded core (z0d)", esc(String(s.core_version || "—")) + (s.core_running_version ? " · running " + esc(String(s.core_running_version)) : ""))}
         ${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}
         ${krow("Dashboard uptime", fmtDur(y.dashboard_uptime_secs))}
         ${krow("Device uptime", fmtDur(y.uptime_secs))}
@@ -5230,6 +5241,9 @@ function saverMeta(state) {
 // "synced" (caught up with the network), "syncing" (initial sync / catch-up / stalled) or
 // "offline" (node stopped or RPC unavailable). Storage estimates are only calculated once synced.
 function storageSyncPhase(st, y) {
+  // A first replay of the stored blocks (z0 3.0.0, after the upgrade) is a synchronisation
+  // phase even though no RPC answers yet: estimates stay "Calculating after synchronisation".
+  if (S.status && S.status.core_replay_active === true) return "syncing";
   const ph = st && st.sync_phase;
   if (ph === "synced" || ph === "syncing" || ph === "offline") return ph;
   const n = (S.status && S.status.node) || {};
@@ -5295,9 +5309,8 @@ function saverPolicySame(a, b) {
   if (!a || !b) return false;
   return (
     !!a.archive === !!b.archive &&
-    !!a.explicit === !!b.explicit &&
     (a.archive || num(a.depth) != null && num(a.depth) === num(b.depth)) &&
-    !!a.withoutFinality === !!b.withoutFinality &&
+    !!a.checkpointOnly === !!b.checkpointOnly &&
     (a.cacheMb == null ? null : Number(a.cacheMb)) === (b.cacheMb == null ? null : Number(b.cacheMb))
   );
 }
@@ -5305,12 +5318,8 @@ function saverPolicyText(p) {
   if (!p) return "Unavailable";
   if (p.archive) return "Archive mode" + (p.cacheMb ? " · statements cache " + fmtN(p.cacheMb) + " MiB" : "");
   const parts = [];
-  if (p.explicit) {
-    parts.push("depth " + fmtN(p.depth) + " blocks");
-    parts.push(p.withoutFinality ? "without finality" : "finality-gated");
-  } else {
-    parts.push("stock default depth " + fmtN(p.depth) + " blocks (checkpoint-only)");
-  }
+  parts.push("depth " + fmtN(p.depth) + " blocks");
+  parts.push(p.checkpointOnly ? "proofs only below the assume-valid checkpoint (z0 2.2.0 stock rule)" : "proofs past the assume-valid checkpoint (z0 3.0.0 rule)");
   parts.push(p.cacheMb ? "statements cache " + fmtN(p.cacheMb) + " MiB" : "unbounded statements index");
   return parts.join(" · ");
 }
@@ -5318,20 +5327,24 @@ function saverExplanation(p) {
   if (!p) return "Storage Saver status is unavailable.";
   if (p.archive) return "Archive mode is on: every block is kept with its proofs and no space is reclaimed by pruning.";
   const cache = p.cacheMb != null && p.cacheMb > 0;
-  if (!p.explicit) {
-    if (cache) return "Statements cache is limited to " + fmtN(p.cacheMb) + " MiB. Proof pruning is off (stock checkpoint-only rules).";
-    return "Gabara Storage Saver is off. The node uses the stock checkpoint-only pruning rules and an unbounded statements index.";
-  }
   const d = fmtN(p.depth);
-  const tail = p.withoutFinality ? "Older proofs may be removed before network finality." : "Older proofs may be removed once network finality passes.";
-  return "Full proofs are kept for the latest " + d + " blocks. " + tail;
+  if (p.checkpointOnly) {
+    return "Gabara Storage Saver is off. Stock retention (z0 2.2.0): full proofs are kept for the latest " + d + " blocks (two weeks) and are only pruned below the assume-valid checkpoint" + (cache ? "; statements cache " + fmtN(p.cacheMb) + " MiB." : "; statements cache unbounded.");
+  }
+  if (!cache && num(p.depth) === 2880) {
+    return "Gabara Storage Saver is off. Stock default of z0 3.0.0: one day of proofs (2,880 blocks) and an unbounded statements cache.";
+  }
+  return "Full proofs are kept for the latest " + d + " blocks. Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than " + d + " blocks is not followed.";
 }
 function saverFlagsText(p) {
   if (!p) return "—";
   const parts = [];
   if (p.archive) parts.push("--archive");
-  else if (p.explicit) parts.push("--prune-depth " + Number(p.depth));
-  if (p.explicit && !p.archive && p.withoutFinality) parts.push("--prune-without-finality");
+  else {
+    if (!p.checkpointOnly && !p.cacheMb && num(p.depth) === 2880) return "stock defaults (no Storage Saver flags)";
+    parts.push("--prune-depth " + Number(p.depth));
+    if (p.checkpointOnly) parts.push("--prune-checkpoint-only");
+  }
   if (p.cacheMb) parts.push("--statements-cache-mb " + Number(p.cacheMb));
   return parts.length ? parts.join(" ") : "stock defaults (no Storage Saver flags)";
 }
@@ -5374,6 +5387,7 @@ function saverInfo(st, s) {
         explicit: st.prune_running_explicit === true,
         depth: num(st.prune_running_depth),
         withoutFinality: st.prune_running_without_finality === true,
+        checkpointOnly: st.prune_running_checkpoint_only === true,
         cacheMb: num(st.statements_cache_running_mb),
       }
     : {
@@ -5381,6 +5395,7 @@ function saverInfo(st, s) {
         explicit: st.past_checkpoint === true,
         depth: num(st.prune_depth),
         withoutFinality: st.prune_without_finality === true,
+        checkpointOnly: st.prune_checkpoint_only === true,
         cacheMb: st.statements_cache_enabled === true ? num(st.statements_cache_limit_mb) : null,
       };
   const cfg = {
@@ -5388,6 +5403,7 @@ function saverInfo(st, s) {
     explicit: st.prune_configured_explicit != null ? st.prune_configured_explicit === true : run.explicit,
     depth: st.prune_configured_depth !== undefined ? num(st.prune_configured_depth) : num(st.prune_depth),
     withoutFinality: st.prune_configured_without_finality != null ? st.prune_configured_without_finality === true : run.withoutFinality,
+    checkpointOnly: st.prune_configured_checkpoint_only != null ? st.prune_configured_checkpoint_only === true : run.checkpointOnly,
     cacheMb: st.statements_cache_configured_mb !== undefined ? num(st.statements_cache_configured_mb) : st.statements_cache_enabled === true ? num(st.statements_cache_limit_mb) : null,
   };
   const pending = st.prune_pending_restart === true || (nodeRunning && known && !saverPolicySame(run, cfg));
@@ -5562,7 +5578,7 @@ function saverSwitchHtml(st, s) {
         <div class="lr-t">${STORAGE_SAVER_NAME}</div>
         <div class="lr-s"><span class="chip ${chipCls}" data-saver-status><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span></div>
         <div class="lr-s mt8" data-saver-switch-detail>${esc(info.explanation)}</div>
-        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Enabling keeps the latest 20,160 blocks of full proofs and limits the statements cache to 256 MiB (no network finality required). A change is applied with one graceful node restart when safe — never during a wallet operation or voting duty.</div>
+        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Enabling keeps the latest 20,160 blocks of full proofs (seven days) and limits the statements cache to 256 MiB. In z0 3.0.0 proofs are pruned past the assume-valid checkpoint; disabling switches to the stock retention profile (40,320 blocks, pruned only below the checkpoint). A change is applied with one graceful node restart when safe — never during a wallet operation or voting duty.</div>
       </div>
       <div class="lr-right">
         <button class="switch ${on ? "on" : ""}" id="saverSwitch" role="switch" aria-checked="${on}" aria-label="${STORAGE_SAVER_NAME} on or off" data-saver-switch data-on="${on}" onclick="toggleStorageSaver()"></button>
@@ -5593,7 +5609,7 @@ async function toggleStorageSaver() {
           icon: "filter",
           danger: true,
           body:
-            "Future proof pruning stops after a graceful node restart and the statements cache limit is removed (stock defaults).<br><br><b>Proofs that were already removed cannot be restored</b> by disabling Storage Saver or rolling back the app. Your saved decision is remembered and automatic activation will not turn it back on.",
+            "Future proof pruning uses the <b>stock retention profile</b> (z0 2.2.0): full proofs for the latest <b>40,320 blocks</b> (two weeks), pruned only below the assume-valid checkpoint, with an unbounded statements cache. This keeps more proofs than the z0 3.0.0 factory default (one day, 2,880 blocks).<br><br><b>Proofs that were already removed cannot be restored</b> by disabling Storage Saver or rolling back the app. Your saved decision is remembered and automatic activation will not turn it back on.",
           confirmText: "Disable Storage Saver",
         }
   );
@@ -5606,6 +5622,75 @@ async function toggleStorageSaver() {
     toast(e && e.message ? e.message : "Could not change Storage Saver", "bad", 4200);
   } finally {
     saverToggleBusy = false;
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {}
+  renderView(true);
+}
+
+// Optional storage retention profiles (v3.0.0): each is an explicit, consented choice posted to
+// /api/storage/profile. The one-day profile keeps the upstream z0 3.0.0 default depth (2,880
+// blocks) with the 256 MiB statements cache; the seven-day profile is Storage Saver ON; stock
+// is the z0 2.2.0 retention (40,320 blocks, proofs only below the checkpoint, unbounded cache).
+function saverProfilesHtml(st, s) {
+  const info = saverInfo(st, s || S.status || {});
+  const cur = info.pol || {};
+  const is = (depth, ck, cache) => !cur.archive && num(cur.depth) === depth && !!cur.checkpointOnly === ck && (cache ? num(cur.cacheMb) === 256 : !cur.cacheMb);
+  const chip = (ok) => (ok ? `<span class="chip ok">current</span>` : "");
+  return `<div class="card mt16" data-saver-profiles>
+    <div class="card-h"><div class="card-ic">${icon("filter")}</div><h2>Storage retention profiles</h2><span class="sp"></span><span class="chip neutral">optional</span></div>
+    <div class="rows tight">
+      <div class="note">Full proofs are kept for the newest blocks and older proofs are rewritten to digest form. Removing proofs is irreversible, and a reorganisation is followed only as deep as the proofs kept.</div>
+      <div class="rowf wrap" style="gap:8px;flex-wrap:wrap">
+        <button class="btn btn-ghost" data-profile="seven-day" onclick="setStorageProfile('seven-day')" ${is(20160, false, true) ? "disabled" : ""}>Seven days · 20,160 blocks ${chip(is(20160, false, true))}</button>
+        <button class="btn btn-ghost" data-profile="one-day" onclick="setStorageProfile('one-day')" ${is(2880, false, true) ? "disabled" : ""}>One day · 2,880 blocks (upstream default) ${chip(is(2880, false, true))}</button>
+        <button class="btn btn-ghost" data-profile="stock" onclick="setStorageProfile('stock')" ${is(40320, true, false) ? "disabled" : ""}>Stock · 40,320 blocks, checkpoint only ${chip(is(40320, true, false))}</button>
+      </div>
+      <div class="note"><b>Seven days</b> is the Gabara Storage Saver profile (256 MiB statements cache). <b>One day</b> is the upstream z0 3.0.0 default depth with the same 256 MiB cache: only about one day of full proofs is kept and a reorganisation deeper than 2,880 blocks is not followed — choose it only if you accept that. <b>Stock</b> keeps two weeks of proofs (40,320 blocks), pruned only below the assume-valid checkpoint, with an unbounded statements cache (the z0 2.2.0 default, preserved for existing installations).</div>
+    </div>
+  </div>`;
+}
+
+let saverProfileBusy = false;
+async function setStorageProfile(profile) {
+  if (saverProfileBusy) return;
+  const msgs = {
+    "one-day": {
+      title: "Use the one-day storage profile?",
+      icon: "clock",
+      danger: true,
+      body:
+        "<b>This prunes more than Storage Saver.</b> Only the latest <b>2,880 blocks</b> (about one day) of full proofs are kept; older proofs are rewritten to digest form and <b>cannot be restored</b>. A reorganisation deeper than 2,880 blocks is not followed. The statements cache stays bounded to 256 MiB. The profile is applied with one graceful node restart when safe.",
+      confirmText: "Use the one-day profile",
+    },
+    "seven-day": {
+      title: "Use the seven-day Storage Saver profile?",
+      icon: "filter",
+      body:
+        "<b>Older proofs may be permanently removed.</b> Full proofs are kept for the latest <b>20,160 blocks</b> (seven days) and the statements cache is bounded to 256 MiB. Proofs already removed cannot be restored. The profile is applied with one graceful node restart when safe.",
+      confirmText: "Use the seven-day profile",
+    },
+    stock: {
+      title: "Use the stock retention profile?",
+      icon: "shield",
+      body:
+        "Future pruning uses the z0 2.2.0 stock rule: full proofs are kept for the latest <b>40,320 blocks</b> (two weeks), pruned only below the assume-valid checkpoint, with an unbounded statements cache. <b>Proofs that were already removed cannot be restored.</b> The profile is applied with one graceful node restart when safe.",
+      confirmText: "Use the stock profile",
+    },
+  };
+  const m = msgs[profile];
+  if (!m) return;
+  const ok = await confirmDlg(m);
+  if (!ok) return;
+  saverProfileBusy = true;
+  try {
+    await postJ("/api/storage/profile", { profile });
+    toast("Storage profile saved — a graceful restart applies it when safe", "ok", 3400);
+  } catch (e) {
+    toast(e && e.message ? e.message : "Could not save the storage profile", "bad", 4200);
+  } finally {
+    saverProfileBusy = false;
   }
   try {
     await refreshStatus(true);
@@ -5628,6 +5713,7 @@ function nodeStorage() {
   if (z.lowStop) html += `<div class="banner bad mb12">${icon("alert")}<div class="bn-body"><b>Low-storage stop is active.</b> The node stopped gracefully to protect data. Free space and start it again. <button class="link-btn" onclick="openTab('node','node')">Node controls</button></div></div>`;
   else if (z.warnTier || (z.daysLeft != null && z.daysLeft < 3)) html += `<div class="banner warn mb12">${icon("alert")}<div class="bn-body"><b>Storage warning${z.warnTier ? " (" + esc(String(z.warnTier)) + ")" : ""}:</b> ${fmtBytes(z.availB != null ? z.availB : null)} free${z.daysLeft != null ? " · about " + Number(z.daysLeft).toFixed(1) + " days to the 5 GiB stop reserve at the measured physical growth" : ""}.</div></div>`;
   html += saverSwitchHtml(st, s);
+  html += saverProfilesHtml(st, s);
   html += storageSaverHtml(st, { status: s });
   // capacity bar
   const pctUsed = z.usedPct != null ? z.usedPct : 0;
@@ -5699,7 +5785,7 @@ function nodeStorage() {
 function nodePruning() {
   const s = S.status || {};
   const st = s.storage || {};
-  return saverSwitchHtml(st, s) + storageSaverHtml(st, { status: s }) + `<div class="note mt12"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> The switch above (also in Node &amp; Storage → Storage and Settings → Storage) saves the Storage Saver profile (<code>prune_depth 20160</code>, <code>prune_without_finality true</code>, <code>statements_cache_mb 256</code>) to <code>data/z0d.json</code> and requests one graceful node restart when safe. Technical details, upstream distinction and validation history are in <code>docs/PRUNING.md</code>.</div>`;
+  return saverSwitchHtml(st, s) + saverProfilesHtml(st, s) + storageSaverHtml(st, { status: s }) + `<div class="note mt12"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> The switch above (also in Node &amp; Storage → Storage and Settings → Storage) saves the Storage Saver profile (<code>prune_depth 20160</code>, <code>prune_without_finality true</code>, <code>statements_cache_mb 256</code>) to <code>data/z0d.json</code> and requests one graceful node restart when safe. Technical details, upstream distinction and validation history are in <code>docs/PRUNING.md</code>.</div>`;
 }
 function nodeUpdates() {
   const s = S.status || {};
@@ -5719,7 +5805,7 @@ function nodeUpdates() {
     items = `<div class="empty">${icon("download")}<b>No update check yet</b><span>z0-updater runs within 2 minutes of the service starting and every 6 hours.</span></div>`;
   }
   return appUpdateCard() + `<div class="grid g2 mt16"><div class="card"><div class="card-h"><div class="card-ic blue">${icon("layers")}</div><h2>Official z0 Upstream Releases</h2><span class="sp"></span><span class="chip neutral">Separate from app updates</span></div>${items}</div>
-    <div class="card"><div class="card-h"><div class="card-ic">${icon("info")}</div><h2>App Build</h2></div><div class="rows tight">${krow("Installed app", esc(String(s.app_version || "—")))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Dashboard", "loopback 127.0.0.1:8080 · v7 interface")}${krow("Update policy", "verified deploy with checksum, signature, health checks and automatic rollback (<code>scripts/update_android.sh</code>)")}${krow("Release channel", "official release — experimental software, use with caution; not security-audited; see SECURITY.md")}</div></div>
+    <div class="card"><div class="card-h"><div class="card-ic">${icon("info")}</div><h2>App Build</h2></div><div class="rows tight">${krow("Installed app", esc(String(s.app_version || "—")))}${krow("Embedded core (z0d)", esc(String(s.core_version || "—")) + (s.core_running_version ? " · running z0d reports " + esc(String(s.core_running_version)) : ""))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Dashboard", "loopback 127.0.0.1:8080 · v7 interface")}${krow("Update policy", "verified deploy with checksum, signature, health checks and automatic rollback (<code>scripts/update_android.sh</code>)")}${krow("Release channel", "official release — experimental software, use with caution; not security-audited; see SECURITY.md")}</div></div>
   </div>`;
 }
 
@@ -6009,7 +6095,7 @@ function settingsStorage() {
   const pg = saverGrowthPhysical(st, y.storage_est || {}, z.syncPhase);
   const life = saverLifespan(st, y.storage_est || {}, z.syncPhase);
   const ca = saverCacheInfo(st);
-  return `${saverSwitchHtml(st, s)}<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Settings &amp; Estimator</h2></div>
+  return `${saverSwitchHtml(st, s)}${saverProfilesHtml(st, s)}<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Settings &amp; Estimator</h2></div>
     <div class="rows tight">
       ${krow(STORAGE_SAVER_NAME, `<span class="chip ${info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral"}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span> — ${esc(info.explanation)}`)}
       ${krow("Storage Saver profile", `<code>prune_depth 20160</code> · <code>prune_without_finality true</code> · <code>statements_cache_mb 256</code> — applied when the switch is ON`)}
@@ -6063,7 +6149,7 @@ function settingsUpdates() {
     ? `<div class="table-wrap mt8"><table class="tbl"><thead><tr><th>Official repository</th><th>Installed</th><th>Latest</th><th>Status</th></tr></thead><tbody>${u.items.map((it) => `<tr><td>${esc(String(it.repo || "—"))}</td><td>${esc(String(it.installed || "?"))}</td><td>${esc(String(it.latest == null ? "—" : it.latest))}</td><td>${it.update_available === true ? `<span class="chip warn">Update available</span>` : it.update_available === false ? `<span class="chip ok">Up to date</span>` : `<span class="chip neutral">—</span>`}</td></tr>`).join("")}</tbody></table></div>${u.error ? `<div class="banner bad mt8">${icon("alert")}<div class="bn-body">${esc(String(u.error))}</div></div>` : ""}<div class="note mt8">Checked ${esc(fmtDateTime(u.checked_at))} by z0-updater (every 6 hours). Official releases ship x86_64 binaries; a newer tag is rebuilt for Android on a PC.</div>`
     : `<div class="note mt8">z0-updater runs within 2 minutes of the service starting and every 6 hours.</div>`;
   return appUpdateCard() + `<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Official z0 Upstream Releases</h2><span class="sp"></span><span class="chip neutral">Separate from app updates</span></div>
-    <div class="rows tight">${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Repositories with updates", u ? String(available) : "—")}${krow("Last upstream check", u && u.checked_at ? esc(fmtDateTime(u.checked_at)) : "not yet")}</div>
+    <div class="rows tight">${krow("Embedded core (z0d)", esc(String(s.core_version || "—")) + (s.core_running_version ? " · running " + esc(String(s.core_running_version)) : ""))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Repositories with updates", u ? String(available) : "—")}${krow("Last upstream check", u && u.checked_at ? esc(fmtDateTime(u.checked_at)) : "not yet")}</div>
     ${upRows}
     <div class="rowf mt12"><button class="btn btn-ghost" onclick="openTab('node','updates')">${icon("download")}Open upstream releases</button></div>
     <div class="note mt8">These are the official z0 node, wallet and miner releases the bundled ARM64 binaries are built from. They are never installed as app updates.</div>
@@ -6180,7 +6266,7 @@ function settingsAccess() {
         ${krow("CSRF protection", "per-process token in <code>X-Z0-CSRF</code> header + SameSite=Strict cookie + loopback Origin check")}
         ${krow("RPC access", "node proxy: read-only whitelist; wallet: official z0-wallet binaries through the bridge")}
         ${krow("Secrets", "wallet passphrase only in memory while unlocked; tokens never logged; no TLS off-loopback")}
-        ${krow("Build", `${esc(String(s.app_version || "—"))} · dashboard v7 · upstream z0 ${esc(String(s.upstream_z0_version || "—"))}`)}
+        ${krow("Build", `${esc(String(s.app_version || "—"))} · embedded core ${esc(String(s.core_version || "—"))} · dashboard v7 · upstream z0 ${esc(String(s.upstream_z0_version || "—"))}`)}
       </div>
       <div class="rowf mt12"><a class="btn btn-ghost" href="/classic">Open classic dashboard (v5)</a><a class="btn btn-ghost" href="/logout">${icon("lock")}Log out</a></div>
     </div>
@@ -6290,7 +6376,7 @@ function settingsAbout() {
     </div>
   </div>
   <div class="card mt16"><div class="card-h"><div class="card-ic blue">${icon("info")}</div><h2>About this app</h2></div>
-    <div class="rows tight">${krow("App", "Gabara z0 Node " + esc(ver || "—"))}${krow("Network software", esc(String(s.upstream_z0_version || "v2.0.0")))}${krow("Privacy", "Local only — no accounts, no analytics, no external requests")}${krow("Coin / network", "Z0 (z0-main) — independent community app, not affiliated with the official team")}</div>
+    <div class="rows tight">${krow("App", "Gabara z0 Node " + esc(ver || "—"))}${krow("Embedded core (z0d)", esc(String(s.core_version || "—")) + (s.upstream_z0_version ? " · upstream z0 " + esc(String(s.upstream_z0_version)) : ""))}${krow("Privacy", "Local only — no accounts, no analytics, no external requests")}${krow("Coin / network", "Z0 (z0-main) — independent community app, not affiliated with the official team")}</div>
   </div>`;
 }
 

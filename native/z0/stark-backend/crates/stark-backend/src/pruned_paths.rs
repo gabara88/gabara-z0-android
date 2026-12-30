@@ -827,6 +827,7 @@ where
     }
     let head = (version & !WIRE_FLAG_PRUNED_PATHS & !WIRE_REVISION_MASK).to_le_bytes();
     let mut reader = Cursor::new(&head[..]).chain(Cursor::new(&bytes[4..]));
+    let _count = crate::codec::VecCount::start();
     let mut proof = Proof::<SC>::decode_with_links(&mut reader, mvk)?;
     if !proof.public_values.is_empty() {
         return Err(invalid("pruned paths: public values in the bytes"));
@@ -854,6 +855,15 @@ where
         return Err(invalid("pruned paths: paths in the proof body or bad opened groups"));
     }
     let queries = w.initial_round_opened_rows.first().map_or(0, Vec::len);
+    if let Some(prep) = prep {
+        // the rows filled in below: their number is the key's, or counted when there is no key
+        if w.initial_round_opened_rows.get(PREP_COMMIT).is_some_and(|c| c.iter().any(|q| q.len() != prep.rows_per_query)) {
+            return Err(invalid("pruned paths: rows per query of the preprocessed commitment"));
+        }
+        if mvk.is_none() {
+            crate::codec::count_vecs(queries.saturating_mul(prep.rows_per_query).saturating_mul(prep.width.div_ceil(8)))?;
+        }
+    }
     if w.initial_round_opened_rows.iter().any(|c| c.len() != queries) {
         return Err(invalid("pruned paths: query count differs between commitments"));
     }
@@ -876,6 +886,7 @@ where
                 (tree.depth, tree)
             }
         };
+        crate::codec::count_vecs(queries.saturating_mul(depth + 1))?;
         w.initial_round_merkle_proofs[commit] = vec![vec![filler; depth]; queries];
         initial.push(tree);
     }
@@ -883,6 +894,7 @@ where
     for round in 0..w.codeword_opened_values.len() {
         let n = w.codeword_opened_values[round].len();
         let tree = read_tree::<SC, _>(&mut reader, n)?;
+        crate::codec::count_vecs(n.saturating_mul(tree.depth + 1))?;
         w.codeword_merkle_proofs[round] = vec![vec![filler; tree.depth]; n];
         codeword.push(tree);
     }

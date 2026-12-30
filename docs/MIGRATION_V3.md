@@ -1,0 +1,196 @@
+# Upgrading Gabara Z0 Android to v3.0.0 (Z0 core v3.0.0)
+
+This release updates the app to **3.0.0 (versionCode 30)** and replaces the embedded Z0 core:
+the node (`z0d`), wallet (`z0-wallet`), wallet RPC (`z0-wallet-rpc`), finality voter
+(`z0-voter`) and both provers (`pa2-prover`, `sa2-prover`) are rebuilt from official **Z0
+v3.0.0**, corrected upstream commit **`06473144918d9bb972201fb76bb689c952ef7697`**.
+
+## Upstream pins
+
+| Component | Source | Version / pin |
+|---|---|---|
+| z0 node, wallet, wallet RPC, voter, provers | `z0-Network/z0` | tag **`v3.0.0`** = `0647314` (the release files were replaced on 30 Dec 2026: the first `970f6fa` build could stop at "loading blocks" on a node that keeps only recent proofs — use only the `0647314` build) |
+| Network bundle (`app/assets/network/`) | official `z0-3.0.0-g0647314-x86_64-linux-gnu.tar.gz` (`network/`), archive SHA-256 `59fc6ab1…7640` | 114 files; `genesis.json` SHA-256 `95d11590…618c` (identical to 2.2.0's) |
+| Desktop wallet reference (`native/z0-Wallet`) | `z0-Network/z0-Wallet` | tag `v3.0.0` (`51a7af59`) — reference snapshot only, not built for Android |
+| Miner (`native/z0-Miner`) | `z0-Network/z0-Miner` | `v1.0.0`, unchanged (latest release; pool client, the pool sets the parent reward split) |
+| Voter docs (`native/z0-Voter`) | `z0-Network/z0-Voter` | docs-only repository, snapshot unchanged |
+
+Android changes stay in reviewed patches under `patches/` (the upstream snapshot is pristine):
+
+- `android-lock-fallbacks.patch` — owner-file locks on Android (replaces unsupported `File::try_lock`); rebased on v3.0.0, including the new v3 lock retry loop and journal drop.
+- `upstream-wallet-rpc-owner-binder.patch` — attach the d2 owner binder when `z0-wallet-rpc` serves a hot wallet.
+- `upstream-wallet-dry-run-safety.patch` — true previews for `stake --denomination --dry-run`, send/consolidate dry runs, fixed-term unstake dry run; v3's open-bond unstake dry run is upstream.
+- `android-v3-storage.patch` — new on v3.0.0: Android `fallocate` hole punching on whole file-system blocks, the hole-punch probe gate (a store whose file system releases nothing is left whole), freed-byte counting from the bytes actually released, legacy `data/z0d.json` keys (`prune_without_finality`, `statements_cache_mb`) and `--prune-checkpoint-only`.
+- `android-statements-cache.patch` — bounded statements cache (`--statements-cache-mb N`, 256 MiB in the Storage Saver profiles).
+- `android-v3-storage-tests.patch` — punching-gate regression test.
+
+The v2.0.0 patches `android-prune-punch.patch` and `android-prune-hardening.patch` are
+retired: upstream v3.0.0 now carries digest-form pruning, journal recovery and digest-form
+replay, and the Android specifics live in `android-v3-storage.patch`.
+
+## What the upgrade does on the first start (safe migration)
+
+The service runs the migration on its background thread **before** the node is started. It is
+resumable and never replaces the data directory:
+
+1. **Planning (read-only).** Every file under `data/` that the bundle manages (`genesis.json`,
+   `payment-suites/`, `stake-suites/`, `epoch-roots/`) is hashed and compared with the bundled
+   manifest (`network-manifest.txt`, 114 files) and with the 2.2.0 bundle's manifest
+   (`network-legacy.txt`, 90 files).
+   - missing bundle files are installed (24 new files in v3: `payment-suites/pa2-main-d2w/` and
+     `payment-suites/pa2-test-d2w/`, suite 5 `PA2-MAIN-D2W`);
+   - files that already match the bundle are kept (the 90 files of the 2.2.0 bundle are
+     byte-identical in v3.0.0; `genesis.json` is unchanged);
+   - unmodified 2.2.0 files that the bundle no longer contains are moved to
+     `data/network-superseded-v2/` (never deleted);
+   - **unknown modifications are detected and never overwritten**: a modified file that must be
+     installed, or a `genesis.json` that is neither the bundled z0-main genesis nor the 2.2.0
+     one, blocks the migration before anything is changed. The reason is logged and shown in
+     `run/migration-v3.json`.
+2. **Space check.** Less than 256 MB free defers the migration (nothing is changed; the service
+   retries).
+3. **Graceful stop.** A running node, voter, dashboard, updater or miner is stopped with
+   SIGTERM (z0d's graceful stop; the voter exits with it). A running wallet operation
+   (`z0-wallet-rpc`, `z0-wallet`, a prover process) is never interrupted — the migration waits.
+4. **Stage and verify.** Every binary (`bin/SHA256SUMS`: the nine binaries,
+   `installed-releases.json`, `core-version.txt`) and every file to install is written to a
+   `*.v3tmp` file next to its target, fsynced and checked against its SHA-256. Only after
+   **all** staged files pass are they renamed over the old files (atomic rename in the same
+   directory).
+5. **Config migration.** See below; the previous file is saved as `run/z0d.json.before-v3`.
+6. **Post-verification.** Every app-managed file is hashed again against the bundled
+   manifests. Only then is `run/migration-v3.json` written with `complete: true` (for this
+   versionCode). An interrupted migration resumes from the same hash-based planning.
+
+Never touched: `blocks.z0` (and no bootstrap snapshot is ever copied over it), the voter
+directory and its vote journal, wallet files, backups, `rpc-token`, dashboard tokens, app
+settings and storage records. Stale `*.new` files from the 2.2.0 extractor and our own
+`*.v3tmp` leftovers are removed after the migration completes.
+
+`data/installed-releases.json` is refreshed to the new pins (`z0-Network/z0: v3.0.0`,
+`z0-Network/z0-Wallet: v3.0.0`, `z0-Network/z0-Miner: v1.0.0`) and `run/core-version` is written
+(`3.0.0 (g0647314)`). The z0d binaries are built with `Z0D_GIT_DESCRIBE=g0647314`, so `z0d
+version` and `getinfo.version` report `3.0.0 (g0647314)`.
+
+### Legacy `data/z0d.json` pruning keys
+
+z0 3.0.0's config parser refuses unknown fields. Gabara's two legacy keys are accepted
+explicitly and keep their meaning:
+
+| 2.2.0 setting | What v3.0.0 does |
+|---|---|
+| `"prune_depth": 20160, "prune_without_finality": true, "statements_cache_mb": 256` (Storage Saver) | unchanged: latest 20,160 blocks of full proofs (seven days) kept, statements cache 256 MiB. `prune_without_finality: true` is the v3 default behaviour. |
+| custom `"prune_depth": N` without `prune_without_finality` | migration adds `"prune_without_finality": false`: proofs are pruned only below the assume-valid checkpoint, as in 2.2.0 (the depth is kept). |
+| no prune keys (stock, or the explicit Storage Saver opt-out) | migration adds `"prune_depth": 40320, "prune_without_finality": false`: the 2.2.0 stock retention — two weeks of proofs, pruned only below the assume-valid checkpoint, unbounded statements cache. It is **not** silently switched to the more aggressive v3 one-day default. |
+| `"archive": true` | unchanged (no pruning; known dropped proofs are still reported). |
+| `"statements_cache_mb": 0` or absent | unbounded statements index (stock). |
+
+All unrelated keys (`proxy`, `peers`, `dandelion`, `seeds`, `discovery`, `outbound`,
+`advertise`, `upnp`, …) are kept. A `z0d.json` that is not a valid JSON object blocks the
+migration; it is left untouched. Custom depths, archive mode and an explicit opt-out are never
+changed automatically.
+
+## The first replay after the upgrade
+
+z0 3.0.0 opens its block store by replaying it once (`z0d: loading blocks N%` in
+`logs/z0d.log`). It uses `checkpoint.z0` when it is usable; a 2.2.0 checkpoint is not, so the
+first start after this upgrade prints `z0d: checkpoint not used (…); replaying the block store`
+and replays the stored blocks. Digest-form records (proofs already pruned) are replayed without
+their proofs; whole records are fully validated. **This can take a long time on a tablet** — it
+is the first-replay phase described below, not a hang.
+
+- RPC is not listening until the replay finishes; the node screen and dashboard show
+  **"Replaying saved blocks N%"** (the percentage is read from the z0d log).
+- The watchdog **does not restart** a node that is replaying with progress: the RPC-unreachable
+  and chain-stall restarts are suppressed while the replay logs progress.
+- A graceful stop writes a fresh checkpoint; later starts open from it. Do not force-stop the
+  app during the replay; if Android stops it, the replay simply starts again.
+- **Back up before updating** (wallet recovery phrase / wallet file backup, voter key and vote
+  journal, and anything you cannot re-download). Proofs pruned before the upgrade stay pruned.
+
+## Upstream protocol changes active by height
+
+The Android app does not change consensus, proof verification or network rules, and never
+switches the clock. The Z0 v3.0.0 rules activate by block height on mainnet:
+
+- **Block 60,480** (expected 2 January 2027): payment suite 5 `PA2-MAIN-D2W` (kind
+  `pa2-d2w-pqzk`) is accepted and preferred (smaller proofs; suite 4 stays accepted until block
+  80,640); free short-address registration (Argon2id proof of work, `register-free`, RPC
+  `getfreeregistration` / `submitfreeregistration`); the claim window becomes seven epochs;
+  weekly voting keys.
+- **Block 63,360** (epoch 22): reward claims are weighted by the bond's finality votes
+  (`getparticipation`; a weekly key registered in its own week votes from the next epoch).
+- **Block 72,000**: emission reset (8.92 Z0 per block, falling by 1/75 every 87,600 blocks;
+  cap 63,000,000 Z0; the miner parent reward share rises from 5% to 100% at block 3,153,601).
+- **Block 80,640**: suite 4 retired.
+
+New wallet commands/RPCs of v3.0.0 are available through the official wallet binaries the app
+bundles (`z0-wallet header-start`, `register-free`, auto-attest default for wallets with active
+stake, `getblocktemplate split:true`, `gettemplatetxs`, `getstakepool`). The dashboard's
+read-only node proxy also allows `getparticipation`, `getfreeregistration` and `getstakepool`.
+
+## Storage profiles in v3.0.0
+
+| Profile | Proofs kept whole | Checkpoint rule | Statements cache | Default for |
+|---|---|---|---|---|
+| **One day** (`prune_depth 2880`, cache 256 MiB) | latest 2,880 blocks (~1 day); reorganisation deeper than that is not followed | proofs pruned past the assume-valid checkpoint | 256 MiB | fresh installations (auto-armed after the first caught-up sync), and an explicit optional choice for existing installations |
+| **Seven days / Storage Saver ON** (`prune_depth 20160`, cache 256 MiB) | latest 20,160 blocks (7 days) | past the checkpoint | 256 MiB | preserved from 2.2.0; explicit Storage Saver switch ON |
+| **Stock (z0 2.2.0 retention)** (`prune_depth 40320`, `prune_without_finality: false`) | latest 40,320 blocks (two weeks) | proofs only below the assume-valid checkpoint | unbounded | preserved for existing opt-outs; Storage Saver switch OFF |
+| **Archive** (`archive: true`) | every block with its proofs | — | as configured | unchanged |
+| **Custom** | configured depth | past the checkpoint in v3.0.0 | as configured | kept (`prune_without_finality: false` added for checkpoint-only) |
+
+**Disabling Storage Saver in v3.0.0 writes the explicit stock retention profile instead of
+removing the prune keys**: in z0 3.0.0 a node without prune keys runs the *one-day* default,
+which prunes far more than the 2.2.0 stock rule. The switch therefore never selects a more
+aggressive policy. The **Storage retention profiles** card (Node & Storage → Storage, Pruning,
+Settings → Storage) offers the three profiles explicitly; choosing the one-day profile asks for
+confirmation and explains the shorter reorganisation window. Storage Saver, custom and archive
+settings of existing installations are preserved by the migration and never changed silently.
+
+Hole punching on Android uses `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on whole
+file-system blocks (ext4/F2FS); a probe gates pruning so a file system that releases nothing is
+not rewritten at all. `Pruned::freed` and the "MiB reclaimed" log count only the bytes the file
+system actually released; the dashboard shows measured allocated bytes (`st_blocks`) separately
+from logical size, and model projections are labelled as projections.
+
+## Tablet upgrade steps (existing 2.2.0 installation)
+
+1. **Back up first:** in the dashboard, back up the wallet (encrypted backup) and keep the
+   recovery phrase offline; copy `files/z0/data/voter` (voter key + vote journal) with a backup
+   if you vote; note your `data/z0d.json` storage settings.
+2. **Check for updates:** open the app → dashboard → **Settings → Updates → Check for Updates**.
+   The 2.2.0 app finds the public `v3.0.0` release (`GabaraZ0Node-v3.0.0-release.apk`) and shows
+   the version, size and checksum. (Official z0 upstream releases are listed separately.)
+3. **Download and verify:** tap download; the app checks the SHA-256 sidecar, package name,
+   versionCode 30 > 29 and that the signing certificate is the same as the installed 2.2.0 app.
+   Installation is refused while a wallet operation is in progress.
+4. **Confirm install:** Android's installer asks you to confirm; the app restarts and Android
+   keeps all app data in place.
+5. **Wait for the migration and the first replay:** the native screen shows *Replaying saved
+   blocks N%*; the dashboard shows the same banner and "Calculating after synchronisation".
+   This is z0d validating the stored chain once. Do not force-stop it.
+6. **Check sync:** when the replay finishes the node answers RPC, shows height/peers and
+   continues syncing. Check **Node & Storage → Storage** (profile preserved or migrated as
+   described above) and **About / Settings** (app 3.0.0 (30), embedded core 3.0.0 (g0647314),
+   running core version 3.0.0 (g0647314)). Unlock the wallet again; the staking daemon and the
+   voter continue with the preserved keys and journal.
+
+A **test-signed** build installed on the tablet (for example a `dist/apk/z0node.apk` debug
+build) cannot be updated by the production-signed release: Android refuses a different signing
+identity. Keep test builds on disposable devices; a production 2.2.0 install updates in place.
+
+## Known limitations and coverage
+
+- No live consensus change is introduced by Gabara: the upstream heights above are enforced by
+  the official v3.0.0 code.
+- The first replay is unavoidable after this upgrade (a 2.2.0 checkpoint cannot be reused); its
+  duration depends on the device and the whole-block window (up to 20,160 proof-heavy blocks on
+  the tablet).
+- Proving-key caches (`payment-suites/*/cache`, `stake-suites/*/cache`) from 2.2.0 stay in the
+  data directory; the v3.0.0 bundle does not ship them and the provers generate any missing
+  proving key on demand.
+- Automated validation for this release ran on the host (Rust and Java unit/integration tests,
+  patch-stack checks, dashboard/updater tests, UI self-test with fixtures, API smoke and update
+  simulation). The in-place update from the production-signed 2.2.0 APK to 3.0.0 was not
+  observed on a physical Android device in this release run; the substitute tests and their
+  limits are listed in the release report.

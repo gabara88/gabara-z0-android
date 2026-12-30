@@ -3,9 +3,10 @@
 //! A second listener, beside the token-authenticated local RPC ([`crate::rpc`]), for light
 //! wallets that have no node of their own. It needs no token and serves only what such a wallet
 //! needs ([`PUBLIC_METHODS`]): chain info, blocks for local scanning, the witness paths of a
-//! spend, address resolution, the public bond registry, and payment submission. Everything else
-//! (mining, block and header submission, peers, mempool listing, staking duties, votes,
-//! governance and anchoring) answers `{"error": "method not available on the public RPC"}`.
+//! spend, address resolution, the bond registry and voting keys, and the submission of payments,
+//! stake transactions and free registrations. Everything else (mining, block and header
+//! submission, peers, mempool listing, evidence, governance and anchoring) answers
+//! `{"error": "method not available on the public RPC"}`.
 //!
 //! Same request shape as the local RPC (`POST`, `{"method": ..., "params": {...}}`, answer
 //! `{"result": ...}` or `{"error": ...}`), with these protections so one client cannot hurt the
@@ -19,19 +20,20 @@
 //! * rate: a token bucket per client and one for the whole listener;
 //!   every method has a cost ([`method_cost`]), witness lookups and submissions cost more;
 //!   `429` with `Retry-After` when empty. A token is taken before the body is read (the cost of
-//!   a `submitpayment` for a large body), the rest after it; answers also cost by size (one
+//!   a submission for a large body), the rest after it; answers also cost by size (one
 //!   token per [`ANSWER_BYTES_PER_TOKEN`] answered and per [`STORED_BYTES_PER_TOKEN`] of
 //!   blocks read), charged afterwards as debt;
 //! * size: headers at most 16 KiB; a body at most [`PublicRpcConfig::max_request`] (sized for
 //!   one payment of the chain's largest payment proof); a body above
-//!   [`PublicRpcConfig::max_small_request`] must be a `submitpayment` and takes one of
+//!   [`PublicRpcConfig::max_small_request`] must carry a proof ([`carries_proof`]) and takes one of
 //!   [`PublicRpcConfig::large_slots`], at most one per client (`503` when all are busy, `429`
 //!   when the client holds one); `getblocks` answers at most [`PUBLIC_GETBLOCKS`] (fewer blocks
 //!   and `more: true` beyond, the blocks decoded without the node lock), and any answer above
 //!   [`PublicRpcConfig::max_response`] is refused;
 //! * time: headers within [`PublicRpcConfig::header_timeout`], the body at a rate of at least
-//!   [`PublicRpcConfig::min_body_rate`], every read and write stall at most
-//!   [`PublicRpcConfig::io_timeout`]; one request per connection (`Connection: close`).
+//!   [`PublicRpcConfig::min_body_rate`], the answer read as steadily ([`MIN_ANSWER_RATE`]), every
+//!   read and write stall at most [`PublicRpcConfig::io_timeout`]; one request per connection
+//!   (`Connection: close`).
 //!
 //! Plain HTTP only: for public use put it behind a TLS reverse proxy (nginx, caddy) and pass
 //! `--public-rpc-trust-proxy`, so the client address is taken from `X-Forwarded-For` /
@@ -83,8 +85,23 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "gettxstatus",
     "getbond",
     "getbonds",
+    // What a staking wallet reads: its unstake requests, claims and voting keys.
+    "getunbonds",
+    "getendedset",
+    "getvote",
+    "getfinality",
+    "getvotekeys",
+    "getvotetarget",
+    "getparticipation",
+    "getfreeregistration",
     // Submission.
     "submitpayment",
+    "submitbond",
+    "submitunbond",
+    "submitexit",
+    "submitattestation",
+    "submitvote",
+    "submitfreeregistration",
 ];
 
 /// Most statement bytes of one `getstatements` answer on the public listener.
@@ -106,22 +123,44 @@ pub fn is_public(method: &str) -> bool {
     PUBLIC_METHODS.contains(&method)
 }
 
+/// Submissions with a zero-knowledge proof: only they may send a large body.
+pub fn carries_proof(method: &str) -> bool {
+    matches!(method, "submitpayment" | "submitbond" | "submitunbond" | "submitexit" | "submitattestation")
+}
+
+/// Tokens of a submission the node verifies a proof or a memory-hard hash for.
+const PROOF_COST: f64 = 30.0;
+
+/// Votes a public `submitvote` may carry: a wallet sends its own, one a key.
+pub const MAX_PUBLIC_VOTES: usize = 8;
+
+/// The votes in the batch a `submitvote` carries, from its length.
+fn vote_count(params: &Value) -> usize {
+    use z0_ledger::finality::{VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
+    let bytes = params.get("statement_hex").and_then(Value::as_str).map_or(0, |s| s.len() / 2);
+    (bytes.saturating_sub(VOTE_HEADER_BYTES) / VOTE_ENTRY_BYTES).max(1)
+}
+
 /// Rate-limit tokens a request of `method` takes.
 pub fn method_cost(method: &str, params: &Value) -> f64 {
     match method {
-        "submitpayment" => 30.0,
+        m if carries_proof(m) => PROOF_COST,
+        "submitfreeregistration" => PROOF_COST,
+        // A vote costs a signature check; a batch pays for each of its votes.
+        "submitvote" => 5.0 * vote_count(params) as f64,
+        "getvotekeys" => 5.0,
         // One note-tree and one origin-tree path per commitment.
         "getspendwitness" => 4.0 + 4.0 * params.get("commitments").and_then(Value::as_array).map_or(1, Vec::len).min(64) as f64,
         "getnotepath" | "getoriginpath" => 4.0,
         "getblocks" if params.get("statements").and_then(Value::as_bool) == Some(true) => 3.0,
-        "getblocks" | "getstatements" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" => 2.0,
+        "getblocks" | "getstatements" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" | "getfinality" | "getendedset" => 2.0,
         _ => 1.0,
     }
 }
 
 /// Handle one request on the public listener: refuse anything outside [`PUBLIC_METHODS`],
-/// otherwise answer exactly as the local RPC does. Only `submitpayment` sees the P2P network
-/// (to relay the payment); `getinfo` reports no peers.
+/// otherwise answer exactly as the local RPC does. Only submissions see the P2P network
+/// (to relay what they carry); `getinfo` reports no peers.
 pub fn handle_public(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -> Value {
     handle_public_bounded(node, request, net, PUBLIC_GETBLOCKS.max_answer_bytes).0
 }
@@ -149,7 +188,10 @@ pub fn handle_public_bounded(node: &Mutex<Node>, request: &Value, net: Option<&N
             Err(e) => (json!({ "error": e }), 0),
         };
     }
-    let relay = if method == "submitpayment" { net } else { None };
+    if method == "submitvote" && vote_count(request.get("params").unwrap_or(&Value::Null)) > MAX_PUBLIC_VOTES {
+        return (json!({ "error": format!("a submitvote here carries at most {MAX_PUBLIC_VOTES} votes") }), 0);
+    }
+    let relay = if method.starts_with("submit") { net } else { None };
     (rpc::handle_with(node, request, relay), 0)
 }
 
@@ -198,7 +240,7 @@ impl Default for PublicRpcConfig {
             global_burst: 2000.0,
             max_request: 1024 * 1024,
             max_small_request: 1024 * 1024,
-            large_slots: 4,
+            large_slots: 8,
             max_response: 24 * 1024 * 1024,
             header_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(30),
@@ -427,17 +469,28 @@ impl Limiter {
     pub fn take_large(&self, key: ClientKey) -> bool {
         let now = Instant::now();
         let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        match entry(&mut t.clients, key, &self.cfg, 1.0, now) {
-            Some(c) if c.large == 0 => {
-                c.large = 1;
-                true
-            }
-            _ => false,
+        let Tables { clients, nets } = &mut *t;
+        // an IPv6 /48 holds one slot, whatever the number of /64s used inside it
+        let net = key.net();
+        if net.is_some_and(|n| nets.get(&n).is_some_and(|c| c.large > 0)) {
+            return false;
         }
+        match entry(clients, key, &self.cfg, 1.0, now) {
+            Some(c) if c.large == 0 => c.large = 1,
+            _ => return false,
+        }
+        if let Some(c) = net.and_then(|n| entry(nets, n, &self.cfg, NET_CLIENTS as f64, now)) {
+            c.large = 1;
+        }
+        true
     }
 
     pub fn release_large(&self, key: ClientKey) {
-        if let Some(c) = self.tables.lock().unwrap_or_else(|e| e.into_inner()).clients.get_mut(&key) {
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = t.clients.get_mut(&key) {
+            c.large = c.large.saturating_sub(1);
+        }
+        if let Some(c) = key.net().and_then(|n| t.nets.get_mut(&n)) {
             c.large = c.large.saturating_sub(1);
         }
     }
@@ -554,22 +607,36 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             let _ = respond(&stream, 429, &json!({"error": "too many connections from this address"}), &[("Retry-After", "1".into())]);
             continue;
         }
-        let s = shared.clone();
-        let spawned = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(256 * 1024).spawn(move || {
-            connection(&s, stream, client.is_some());
-            s.connections.fetch_sub(1, Ordering::SeqCst);
-            if let Some(key) = client {
-                s.limiter.disconnect(key);
-            }
-        });
-        if spawned.is_err() {
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
-            if let Some(key) = client {
-                shared.limiter.disconnect(key);
-            }
+        // Dropped with the closure when the thread does not start.
+        let place = Place { shared: shared.clone(), client };
+        let _ = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(CONNECTION_STACK).spawn(move || connection(&place.shared, stream, place.client.is_some()));
+    }
+}
+
+/// A connection's place in the listener's and its client's count, given back when dropped.
+struct Place {
+    shared: Arc<Shared>,
+    client: Option<ClientKey>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.shared.connections.fetch_sub(1, Ordering::SeqCst);
+        if let Some(key) = self.client {
+            self.shared.limiter.disconnect(key);
         }
     }
 }
+
+/// Stack of a connection thread: the public methods verify ML-DSA signatures and ML-KEM keys
+/// on it.
+const CONNECTION_STACK: usize = 2 * 1024 * 1024;
+
+/// The slowest an answer may be read, in bytes a second: over every [`ANSWER_WINDOW`], and over
+/// the whole answer once [`ANSWER_GRACE`] is over.
+const MIN_ANSWER_RATE: u64 = 32 * 1024;
+const ANSWER_WINDOW: Duration = Duration::from_secs(30);
+const ANSWER_GRACE: Duration = Duration::from_secs(30);
 
 static ACCEPT_FAILED: crate::fds::Every = crate::fds::Every::new(Duration::from_secs(60));
 
@@ -603,10 +670,58 @@ fn respond_text(mut stream: &TcpStream, code: u16, body: &str, extra: &[(&str, S
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body.as_bytes())?;
+    let deadline = Instant::now() + ANSWER_GRACE + Duration::from_secs(body.len() as u64 / MIN_ANSWER_RATE);
+    write_until(stream, head.as_bytes(), deadline)?;
+    write_until(stream, body.as_bytes(), deadline)?;
     stream.flush()
 }
+
+/// `write_all` with one deadline for all of `bytes`, at [`MIN_ANSWER_RATE`] or faster: a client
+/// that reads a little now and then does not hold an answer and its thread until the deadline.
+fn write_until(stream: &TcpStream, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+    write_paced(stream, bytes, deadline, ANSWER_WINDOW, MIN_ANSWER_RATE * ANSWER_WINDOW.as_secs())
+}
+
+/// [`write_until`] where every `window` has to carry `least` bytes.
+fn write_paced(mut stream: &TcpStream, mut bytes: &[u8], deadline: Instant, window: Duration, least: u64) -> std::io::Result<()> {
+    let late = || std::io::Error::new(std::io::ErrorKind::TimedOut, "answer not read in time");
+    let usual = stream.write_timeout()?;
+    let (mut from, mut sent) = (Instant::now(), 0u64);
+    let mut write = || -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            let now = Instant::now();
+            if now.duration_since(from) >= window {
+                if sent < least {
+                    return Err(late());
+                }
+                (from, sent) = (now, 0);
+            }
+            // One write waits no longer than what is left of the deadline.
+            let left = deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                return Err(late());
+            }
+            stream.set_write_timeout(Some(usual.map_or(left, |u| u.min(left))))?;
+            match stream.write(&bytes[..bytes.len().min(WRITE_CHUNK)]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    sent += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) && Instant::now() >= deadline => return Err(late()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    };
+    let done = write();
+    stream.set_write_timeout(usual)?;
+    done
+}
+
+/// Bytes handed to the socket at a time by [`write_until`].
+const WRITE_CHUNK: usize = 64 << 10;
 
 /// The parsed request head.
 struct Head {
@@ -765,15 +880,15 @@ fn serve_one(shared: &Shared, stream: &mut TcpStream, counted: bool) {
         }
     }
     let _leave = Leave(&shared.limiter, key);
-    // Rate before the body is read: a large body can only be a payment and pays
-    // for one now; any other request pays one token now and the rest of its cost later.
+    // Rate before the body is read: a large body can only carry a proof and pays
+    // for it now; any other request pays one token now and the rest of its cost later.
     let large = length > cfg.max_small_request;
-    let prepaid = if large { method_cost("submitpayment", &Value::Null) } else { 1.0 };
+    let prepaid = if large { PROOF_COST } else { 1.0 };
     if let Err(Refusal::RateLimited(secs)) = shared.limiter.charge(key, prepaid) {
         let _ = respond(&stream, 429, &json!({"error": "rate limited"}), &[("Retry-After", secs.to_string())]);
         return;
     }
-    // A large body can only be a payment: hold one of the few large slots while it is read
+    // A large body can only carry a proof: hold one of the few large slots while it is read
     // and handled, so memory stays bounded; one per client, so one client cannot hold them all.
     let _slot = if large {
         if !shared.limiter.take_large(key) {
@@ -816,7 +931,7 @@ fn serve_one(shared: &Shared, stream: &mut TcpStream, counted: bool) {
     };
     drop(body);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    if length > cfg.max_small_request && method != "submitpayment" {
+    if length > cfg.max_small_request && !carries_proof(method) {
         let _ = respond(&stream, 413, &json!({"error": "request too large"}), &[]);
         return;
     }
@@ -890,6 +1005,97 @@ mod tests {
         l.debit(k, 30.0);
         assert!(matches!(l.charge(k, 1.0), Err(Refusal::RateLimited(_))));
         assert!(l.charge(other, 1.0).is_ok());
+    }
+
+    #[test]
+    fn one_ipv6_48_holds_one_large_slot() {
+        let l = Limiter::new(PublicRpcConfig::default());
+        let key = |s: &str| ClientKey::of(s.parse().unwrap());
+        let (a, b, c) = (key("2001:db8:1:2::1"), key("2001:db8:1:3::1"), key("2001:db8:2:2::1"));
+        assert!(l.take_large(a));
+        assert!(!l.take_large(b), "another /64 of the same /48");
+        assert!(l.take_large(c), "another /48");
+        l.release_large(a);
+        assert!(l.take_large(b));
+    }
+
+    #[test]
+    fn a_vote_batch_pays_for_each_vote_and_is_bounded() {
+        use z0_ledger::finality::{VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
+        let batch = |votes: usize| json!({"statement_hex": "00".repeat(VOTE_HEADER_BYTES + votes * VOTE_ENTRY_BYTES)});
+        assert_eq!(method_cost("submitvote", &json!({"key_index": 1, "signature_hex": "00"})), 5.0);
+        assert_eq!(method_cost("submitvote", &batch(1)), 5.0);
+        assert_eq!(method_cost("submitvote", &batch(8)), 40.0);
+        assert_eq!((vote_count(&batch(MAX_PUBLIC_VOTES)), vote_count(&batch(MAX_PUBLIC_VOTES + 1))), (MAX_PUBLIC_VOTES, MAX_PUBLIC_VOTES + 1));
+    }
+
+    #[test]
+    fn a_slowly_read_answer_ends_at_its_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while client.read(&mut buf).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let body = vec![b'x'; 64 << 20];
+        let started = Instant::now();
+        let e = write_until(&server, &body, started + Duration::from_millis(500)).unwrap_err();
+        assert!(e.to_string().contains("not read in time"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        drop(server);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_read_too_slowly_ends_long_before_its_deadline() {
+        let run = |pause: Duration| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            server.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 << 10];
+                while client.read(&mut buf).is_ok_and(|n| n > 0) {
+                    std::thread::sleep(pause);
+                }
+            });
+            let started = Instant::now();
+            let done = write_paced(&server, &vec![b'x'; 64 << 20], started + Duration::from_secs(60), Duration::from_millis(500), 8 << 20);
+            let took = started.elapsed();
+            assert_eq!(server.write_timeout().unwrap(), Some(Duration::from_secs(5)));
+            drop(server);
+            reader.join().unwrap();
+            (done, took)
+        };
+        // Never idle for long, but far below the rate.
+        let (done, took) = run(Duration::from_millis(50));
+        assert!(done.unwrap_err().to_string().contains("not read in time"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        run(Duration::ZERO).0.unwrap();
+    }
+
+    #[test]
+    fn a_connection_gives_its_place_back_when_its_thread_panics() {
+        let dir = std::env::temp_dir().join(format!("z0public-unit-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Arc::new(Mutex::new(Node::open_with(&dir, crate::NetworkParams::dev(1_700_000_000)).unwrap().0));
+        let cfg = PublicRpcConfig { max_connections_per_ip: 1, ..PublicRpcConfig::default() };
+        let shared = Arc::new(Shared { node, net: None, limiter: Limiter::new(cfg.clone()), cfg, connections: AtomicUsize::new(1), large: AtomicUsize::new(0) });
+        let key = ClientKey::of("192.0.2.1".parse().unwrap());
+        assert!(shared.limiter.connect(key) && !shared.limiter.connect(key));
+        let place = Place { shared: shared.clone(), client: Some(key) };
+        let ended = std::thread::spawn(move || {
+            let _place = place;
+            panic!("a request handler failed");
+        });
+        assert!(ended.join().is_err());
+        assert_eq!(shared.connections.load(Ordering::SeqCst), 0);
+        assert!(shared.limiter.connect(key));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

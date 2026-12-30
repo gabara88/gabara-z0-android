@@ -30,7 +30,7 @@ use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, Submitted, U320};
 use z0_node::node::TemplateInfo;
-use z0_node::{rpc, NetworkParams, Node};
+use z0_node::{public_rpc, rpc, NetworkParams, Node};
 use z0_wallet::node::unwrap_response;
 use z0_wallet::stake::{self, BondStatus};
 use z0_wallet::stake_daemon::{read_daemon_log, DaemonConfig, StakingDaemon, ATTESTED_ELSEWHERE};
@@ -145,6 +145,23 @@ impl NodeRpc for Tap<'_> {
             }
         }
         Ok(v)
+    }
+}
+
+/// The node as its public listener shows it.
+struct Public<'a> {
+    node: &'a Mutex<Node>,
+    asked: Vec<String>,
+}
+
+impl NodeRpc for Public<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        self.asked.push(method.into());
+        unwrap_response(public_rpc::handle_public(self.node, &json!({"method": method, "params": params}), None))
+    }
+
+    fn third_party(&self) -> bool {
+        true
     }
 }
 
@@ -350,8 +367,34 @@ fn wallet_stakes_daemon_attests_and_claims_then_unstakes() {
     assert!(start.new_journal);
     assert_eq!(start.barrier, Some(13));
     let rep = restored.step(&mut hiding).unwrap();
-    assert!(rep.submitted.is_empty(), "restore barrier: epoch 13 is never signed again");
-    assert_eq!(restored.log().events.last().unwrap().status, "barrier");
+    assert!(rep.submitted.is_empty(), "{rep:?}");
+    let (_, target) = rep.waiting[0];
+    assert!(target >= 13 * L + 60 + (1379 * 3) / 4, "the restore check signs in the last quarter of the window: {target}");
+    mine_to(&node, target - 1);
+    let votes = node.lock().unwrap().chain().ledger().tally(13).count;
+    let rep = restored.step(&mut hiding).unwrap();
+    assert_eq!(rep.submitted.len(), 1, "no vote in sight: signed late, {rep:?}");
+    mine(&node, &[]);
+    assert_eq!(node.lock().unwrap().chain().ledger().tally(13).count, votes, "the chain already held this bond's vote: the repeat is refused, nothing doubles");
+    drop(restored);
+    // A restore whose node shows the vote leaves epoch 13 alone and says so.
+    let third = d.join("restored-again");
+    std::fs::create_dir_all(&third).unwrap();
+    let tpath = third.join("wallet.json");
+    let mut t = Wallet::restore(&backup, recovery.clone(), PASS, KdfParams::insecure_for_tests()).unwrap();
+    let tkeys = t.unlock(PASS).unwrap();
+    assert_eq!(stake::recover_bonds(&mut t, &tkeys, &mut rpc, &tpath).unwrap(), 1);
+    stake::rebuild_keystore(&mut t, &tkeys, &tpath).unwrap();
+    let tkey = stake::keystore_key(&mut t).unwrap();
+    t.save_new(&tpath).unwrap();
+    let (mut seeing, start) = StakingDaemon::start_with_rng(&tpath, tkey, chain, &mut rpc, cfg(), instant).unwrap();
+    assert_eq!(start.barrier, Some(13));
+    let rep = seeing.step(&mut rpc).unwrap();
+    assert!(rep.submitted.is_empty() && rep.waiting.is_empty(), "{rep:?}");
+    assert!(rep.messages.iter().any(|m| m.ends_with(z0_wallet::stake_daemon::ATTESTED_BEFORE_RESTORE)), "{rep:?}");
+    assert_eq!(seeing.log().events.last().unwrap().status, "included");
+    drop(seeing);
+    let (mut restored, _) = StakingDaemon::start_with_rng(&rpath, rkey.clone(), chain, &mut hiding, cfg(), instant).unwrap();
     mine_to(&node, 14 * L + 59);
     assert_eq!(restored.step(&mut hiding).unwrap().submitted.len(), 1, "the restored wallet attests from the next epoch");
     mine(&node, &[]);
@@ -395,6 +438,26 @@ fn wallet_stakes_daemon_attests_and_claims_then_unstakes() {
 fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     let d = dir("v3");
     let node = Mutex::new(open_node_with(&d, params_v3()));
+    stakes_claims_and_unstakes(&d, &node, &mut Tap::new(&node));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same life of a bond for a wallet that has only a public node.
+#[test]
+fn a_light_wallet_stakes_claims_and_unstakes() {
+    let d = dir("light");
+    let node = Mutex::new(open_node_with(&d, params_v3()));
+    let mut public = Public { node: &node, asked: Vec::new() };
+    stakes_claims_and_unstakes(&d, &node, &mut public);
+    for m in ["submitbond", "submitattestation", "submitunbond", "submitexit"] {
+        assert!(public.asked.iter().any(|a| a == m), "{m}");
+    }
+    // These would name the wallet's own bond.
+    assert!(!public.asked.iter().any(|a| a == "getbond" || a == "getunbond"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn stakes_claims_and_unstakes(d: &Path, node: &Mutex<Node>, rpc: &mut dyn NodeRpc) {
     let wpath = d.join("wallet.json");
     let w = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap().0;
     w.save_new(&wpath).unwrap();
@@ -403,20 +466,24 @@ fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     let version = |cap: &[u8]| z0_relation::RecipientCapability::from_bytes(cap, chain).unwrap().version();
     assert_eq!(version(w.capability()), 3);
     let note = |cap: &[u8], amount, s| RewardOpening { role: RewardRole::Miner, capability: cap.to_vec(), amount, serial: [s; 32], blinding: [s ^ 0x5A; 32] };
-    mine(&node, &[note(w.capability(), D1000, 0x22)]);
-    mine_to(&node, 10_080 + 2 + 70);
-    let mut rpc = Tap::new(&node);
+    // The other notes are decoys for a wallet that asks a public node.
+    let other = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap().0;
+    mine(node, &[note(w.capability(), D1000, 0x22)]);
+    for s in 0x30..0x48 {
+        mine(node, &[note(other.capability(), D1000 / 2, s)]);
+    }
+    mine_to(node, 10_080 + 2 + 70);
     let (mut w, keys) = open_wallet(&wpath);
-    sync(&mut w, &mut rpc).unwrap();
+    sync(&mut w, rpc).unwrap();
 
     // Stake: creation in epoch 7, open-ended (the term asked for is ignored), attests from 9.
-    let created = stake::create_bond(&mut w, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    let created = stake::create_bond(&mut w, &keys, rpc, &wpath, D1000, 30, 0).unwrap();
     w.save(&wpath).unwrap();
     assert_eq!((created.activation_epoch, created.unlock_epoch), (9, u64::MAX));
-    assert_eq!(mine(&node, &[]).stake.len(), 1);
-    sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
-    assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::PendingActivation]);
+    assert_eq!(mine(node, &[]).stake.len(), 1);
+    sync(&mut w, rpc).unwrap();
+    stake::refresh_bonds(&mut w, rpc, &wpath).unwrap();
+    assert_eq!(statuses(&w, rpc), vec![BondStatus::PendingActivation]);
     let ks = stake::read_keystore(&wpath, &stake::keystore_key(&mut w).unwrap(), &chain).unwrap();
     assert!(ks.bonds[0].claim_capabilities.iter().all(|c| version(&hex::decode(c).unwrap()) == 3), "version 3 claim capabilities");
     let key = stake::keystore_key(&mut w).unwrap();
@@ -424,17 +491,17 @@ fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     drop((w, keys));
 
     // The daemon attests epochs 9 and 10; the claims are paid as version 3 notes.
-    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, rpc, cfg(), instant).unwrap();
     for epoch in [9, 10] {
-        mine_to(&node, epoch * L + 59);
-        assert_eq!(daemon.step(&mut rpc).unwrap().submitted.len(), 1, "epoch {epoch}");
-        assert_eq!(mine(&node, &[]).stake.len(), 1);
-        daemon.step(&mut rpc).unwrap();
+        mine_to(node, epoch * L + 59);
+        assert_eq!(daemon.step(rpc).unwrap().submitted.len(), 1, "epoch {epoch}");
+        assert_eq!(mine(node, &[]).stake.len(), 1);
+        daemon.step(rpc).unwrap();
         assert_eq!(daemon.log().events.last().unwrap().status, "included");
     }
     drop(daemon);
     let (mut w, keys) = open_wallet(&wpath);
-    sync(&mut w, &mut rpc).unwrap();
+    sync(&mut w, rpc).unwrap();
     assert_eq!(claim_epochs(&w), vec![9, 10]);
     for c in w.scan().notes.iter().filter(|n| n.role == NoteRole::Staking) {
         let (_, cap) = stake::claim_owner(&w, &keys, c).unwrap().expect("claim keys");
@@ -455,43 +522,41 @@ fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     let mut r = Wallet::restore(&backup, recovery.clone(), PASS, KdfParams::insecure_for_tests()).unwrap();
     assert_eq!(version(r.capability()), 3);
     let rkeys = r.unlock(PASS).unwrap();
-    assert_eq!(stake::recover_bonds(&mut r, &rkeys, &mut rpc, &rpath).unwrap(), 1);
-    sync(&mut r, &mut rpc).unwrap();
-    receive(&mut r, &rkeys, &mut rpc).unwrap();
+    assert_eq!(stake::recover_bonds(&mut r, &rkeys, rpc, &rpath).unwrap(), 1);
+    sync(&mut r, rpc).unwrap();
+    receive(&mut r, &rkeys, rpc).unwrap();
     assert_eq!(claim_epochs(&r), vec![9, 10], "a restore finds every claim");
     drop((r, rkeys));
 
     // Unstake in epoch 11: the owner-signed request, mined in 11; the exit opens at epoch 19.
-    mine_to(&node, 11 * L + 100);
+    mine_to(node, 11 * L + 100);
     let (mut w, keys) = open_wallet(&wpath);
-    sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
+    sync(&mut w, rpc).unwrap();
+    stake::refresh_bonds(&mut w, rpc, &wpath).unwrap();
     assert!(w.staking().bonds[0].is_open());
-    let req = stake::request_unstake(&mut w, &keys, &mut rpc, &wpath, stake::UnstakeTarget::Bond(0), None, &stake::StakeTiming::default(), &mut |_| {}, &mut |_| {}).unwrap();
+    let req = stake::request_unstake(&mut w, &keys, rpc, &wpath, stake::UnstakeTarget::Bond(0), None, &stake::StakeTiming::default(), &mut |_| {}, &mut |_| {}).unwrap();
     assert_eq!((req.len(), req[0].request_epoch, req[0].exit_epoch, req[0].exit_height), (1, 11, 19, 19 * L));
-    assert_eq!(mine(&node, &[]).stake.len(), 1);
-    sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
+    assert_eq!(mine(node, &[]).stake.len(), 1);
+    sync(&mut w, rpc).unwrap();
+    stake::refresh_bonds(&mut w, rpc, &wpath).unwrap();
     assert_eq!(w.staking().bonds[0].unlock_epoch, 12, "ends at the request epoch + 1");
     assert!(stake::unstakeable(&w).is_empty(), "requested once");
-    mine_to(&node, 19 * L - 2);
-    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
-    assert_ne!(statuses(&w, &mut rpc), vec![BondStatus::Exitable], "one block before the exit opens");
-    mine_to(&node, 19 * L - 1);
-    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
-    assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exitable]);
-    stake::exit_bond(&mut w, &keys, &mut rpc, 0, 0).unwrap();
-    assert_eq!(mine(&node, &[]).stake.len(), 1);
-    mine_to(&node, 19 * L + 70);
-    sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
-    assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exited]);
+    mine_to(node, 19 * L - 2);
+    stake::refresh_bonds(&mut w, rpc, &wpath).unwrap();
+    assert_ne!(statuses(&w, rpc), vec![BondStatus::Exitable], "one block before the exit opens");
+    mine_to(node, 19 * L - 1);
+    stake::refresh_bonds(&mut w, rpc, &wpath).unwrap();
+    assert_eq!(statuses(&w, rpc), vec![BondStatus::Exitable]);
+    stake::exit_bond(&mut w, &keys, rpc, 0, 0).unwrap();
+    assert_eq!(mine(node, &[]).stake.len(), 1);
+    mine_to(node, 19 * L + 70);
+    sync(&mut w, rpc).unwrap();
+    stake::refresh_bonds(&mut w, rpc, &wpath).unwrap();
+    assert_eq!(statuses(&w, rpc), vec![BondStatus::Exited]);
     let principal = w.scan().notes.iter().find(|n| n.role == NoteRole::Payment && n.amount == D1000 && n.spent_height.is_none()).expect("exit note found").clone();
     assert!(w.scan().is_spendable(&principal));
     let opening = z0_wallet::send::rebuild_opening(&w, &keys, &principal).unwrap();
     assert_eq!((hex::encode(opening.commitment()), opening.encoding_version()), (principal.commitment.clone(), 3));
-    drop((w, keys));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// One phrase on two computers: each wallet file finds the other's bonds when the registry
@@ -722,4 +787,85 @@ fn stale_keystore_bonds_are_skipped_and_pruned() {
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     drop((daemon, w, keys));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// On a dev network with the long claim window from epoch 10: a wallet whose daemon was away
+/// for two epochs collects them when it returns, oldest first, before the current epoch, and
+/// the node pays every claim from the budget of the epoch before each.
+#[test]
+fn a_returning_daemon_claims_the_epochs_it_missed() {
+    let d = dir("late");
+    let mut p = params();
+    p.dev_long_claim_window = true;
+    let node = Mutex::new(open_node_with(&d, p));
+    assert_eq!(node.lock().unwrap().params().emission().long_claim_window_from, Some(10 * L));
+    let wpath = d.join("wallet.json");
+    let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+    w.save_new(&wpath).unwrap();
+    let chain = w.chain_id();
+    let note = RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x33; 32], blinding: [0x69; 32] };
+    mine(&node, &[note]);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Tap::new(&node);
+    let (mut w, keys) = open_wallet(&wpath);
+    sync(&mut w, &mut rpc).unwrap();
+    let created = stake::create_bond(&mut w, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    assert_eq!((created.creation_epoch, created.activation_epoch), (7, 9));
+    w.save(&wpath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    let key = stake::keystore_key(&mut w).unwrap();
+    drop((w, keys));
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+
+    // Epoch 9 as usual.
+    mine_to(&node, 9 * L + 59);
+    assert_eq!(daemon.step(&mut rpc).unwrap().submitted.len(), 1);
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    daemon.step(&mut rpc).unwrap();
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert!(info.late.is_empty());
+
+    // The daemon is away for epochs 10 and 11. Back in epoch 12 before its window opens, the
+    // node still takes attestations for 10 and 11 (budgets 9 and 10 have the long window;
+    // budget 8 closed with epoch 10 as before).
+    mine_to(&node, 12 * L + 4);
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert_eq!(info.late.iter().map(|(e, c)| (*e, c.epoch)).collect::<Vec<_>>(), vec![(10, 10), (11, 11)]);
+    assert!(info.context.is_none());
+    let r = daemon.step(&mut rpc).unwrap();
+    assert_eq!(r.submitted.iter().map(|(_, e, _)| *e).collect::<Vec<_>>(), vec![10, 11], "{r:?}");
+    assert_eq!(mine(&node, &[]).stake.len(), 2);
+    daemon.step(&mut rpc).unwrap();
+    assert!(daemon.log().events.iter().filter(|e| e.status == "included").map(|e| e.epoch).eq([9, 10, 11]));
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert_eq!(info.late.len(), 2, "still open, already voted");
+    assert!(daemon.step(&mut rpc).unwrap().submitted.is_empty(), "once per epoch");
+    // Then the current epoch in its window.
+    mine_to(&node, 12 * L + 59);
+    let r = daemon.step(&mut rpc).unwrap();
+    assert_eq!(r.submitted.iter().map(|(_, e, _)| *e).collect::<Vec<_>>(), vec![12]);
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    drop(daemon);
+
+    // Every claim is in the wallet, each paid from its own budget.
+    let (mut w, keys) = open_wallet(&wpath);
+    sync(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
+    assert_eq!(claim_epochs(&w), vec![9, 10, 11, 12]);
+    let claims: Vec<_> = w.scan().notes.iter().filter(|n| n.role == NoteRole::Staking).cloned().collect();
+    assert_eq!(claims.len(), 4);
+    for c in &claims {
+        let opening = z0_wallet::send::rebuild_opening(&w, &keys, c).unwrap();
+        assert_eq!(hex::encode(opening.commitment()), c.commitment);
+    }
+    let n = node.lock().unwrap();
+    let supply = n.chain().ledger().epoch_supply();
+    for e in [9u64, 10, 11] {
+        let b = supply.epoch_budget(e).unwrap();
+        assert_eq!(b.claimed(), b.budget(), "B_{e} claimed in full by the only bond");
+    }
+    assert_eq!(n.chain().ledger().late_attestation_epochs(), vec![10, 11], "the current epoch is not late");
+    drop(n);
+    let views = stake::bond_views(&w, &stake::staking_info(&mut rpc).unwrap());
+    assert_eq!((views[0].claims, views[0].missed), (4, 0), "nothing missed");
 }

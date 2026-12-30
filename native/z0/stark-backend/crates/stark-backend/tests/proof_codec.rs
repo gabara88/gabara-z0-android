@@ -11,7 +11,7 @@ use std::io::{Cursor, ErrorKind};
 
 use itertools::Itertools;
 use openvm_stark_backend::{
-    codec::{Decode, Encode},
+    codec::{Decode, EncodableConfig, Encode},
     keygen::types::MultiStarkVerifyingKey0,
     proof::{Proof, WhirProof},
     test_utils::{
@@ -374,7 +374,7 @@ fn test_vk_metadata_and_air_indexing() {
         let mut data = data.clone();
         data.cached_commitments
             .resize(i, data.cached_commitments[0]);
-        data.log_height = u32::MAX as usize;
+        data.log_height = vk.params.l_skip + vk.params.n_stack;
         vk.per_air.push(air);
         proof.trace_vdata.push((i % 2 == 0).then_some(data));
         proof.public_values.push(vec![F::default(); i]);
@@ -554,7 +554,79 @@ fn test_whir_arithmetic_edges() {
     for queries in [&[0, 0][..], &[1][..], &[1, 0][..]] {
         WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, queries, 0)).unwrap();
     }
-    let err = WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 1], 0)).unwrap_err();
+    // depth zero in the first round stands for no paths in any round
+    WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 1], 0)).unwrap();
+    let err = WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 0, 1], 1)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidData);
     assert!(err.to_string().contains("depth underflow"));
+}
+
+#[test]
+fn trace_heights_above_the_key_bound_are_refused_at_decode() {
+    let (vk, proof) = fixture();
+    let bound = vk.params.l_skip + vk.params.n_stack;
+    for log_height in [bound + 1, 30, 31, 64, 200] {
+        let mut bad = proof.clone();
+        let v = bad.trace_vdata.iter_mut().flatten().next().unwrap();
+        v.log_height = log_height;
+        let bytes = bad.encode_to_vec().unwrap();
+        let err = Proof::<ConcreteSC>::decode_from_bytes_using_vk(&vk, &bytes).unwrap_err();
+        assert!(err.to_string().contains("log_height"), "{log_height}: {err}");
+        assert!(Proof::<ConcreteSC>::decode_with_links(&mut &bytes[..], Some(&vk)).is_err(), "{log_height}");
+        if log_height > 30 {
+            assert!(Proof::<ConcreteSC>::decode(&mut &bytes[..]).is_err(), "{log_height}");
+        }
+    }
+    assert_eq!(decode(&vk, &proof), proof);
+}
+
+#[test]
+fn the_air_count_is_the_one_of_the_key() {
+    let (vk, proof) = fixture();
+    let bytes = proof.encode_to_vec().unwrap();
+    // version word and commitment, then the count and its bitmap
+    let at = 4 + 32;
+    let with_airs = |n: usize| {
+        let mut b = bytes[..at].to_vec();
+        n.encode(&mut b).unwrap();
+        b.resize(b.len() + n.div_ceil(8), 0);
+        b
+    };
+    for n in [0, vk.per_air.len() + 1, 1 << 21] {
+        let b = with_airs(n);
+        for r in [Proof::<ConcreteSC>::decode_using_vk(&vk, &mut &b[..]), Proof::<ConcreteSC>::decode_with_links(&mut &b[..], Some(&vk))] {
+            let err = r.unwrap_err();
+            assert!(err.to_string().contains("trace_vdata length"), "{n}: {err}");
+        }
+    }
+    let err = Proof::<ConcreteSC>::decode(&mut &with_airs(1 << 21)[..]).unwrap_err();
+    assert!(err.to_string().contains("too many vectors"), "{err}");
+    assert_eq!(Proof::<ConcreteSC>::decode_with_links(&mut &bytes[..], Some(&vk)).unwrap(), proof);
+}
+
+#[test]
+fn a_count_of_empty_vectors_is_bounded_at_decode() {
+    let (vk, proof) = fixture();
+    let whir = &proof.whir_proof;
+    let bytes = proof.encode_to_vec().unwrap();
+    let mut bad = bytes[..bytes.len() - whir.encode_to_vec().unwrap().len()].to_vec();
+    ConcreteSC::encode_base_field(&whir.mu_pow_witness, &mut bad).unwrap();
+    whir.whir_sumcheck_polys.len().encode(&mut bad).unwrap();
+    for poly in &whir.whir_sumcheck_polys {
+        ConcreteSC::encode_extension_field_iter(poly.iter(), &mut bad).unwrap();
+    }
+    ConcreteSC::encode_digest_slice(&whir.codeword_commits, &mut bad).unwrap();
+    ConcreteSC::encode_extension_field_iter(whir.ood_values.iter(), &mut bad).unwrap();
+    ConcreteSC::encode_base_field_iter(whir.folding_pow_witnesses.iter(), &mut bad).unwrap();
+    ConcreteSC::encode_base_field_iter(whir.query_phase_pow_witnesses.iter(), &mut bad).unwrap();
+    // commitments without number, each with no query: nothing more to read for any of them
+    (u32::MAX as usize).encode(&mut bad).unwrap();
+    0usize.encode(&mut bad).unwrap();
+
+    let err = Proof::<ConcreteSC>::decode(&mut &bad[..]).unwrap_err();
+    assert!(err.to_string().contains("too many vectors"), "{err}");
+    let err = Proof::<ConcreteSC>::decode_with_links(&mut &bad[..], Some(&vk)).unwrap_err();
+    assert!(err.to_string().contains("WHIR num_commits"), "{err}");
+    assert_eq!(decode(&vk, &proof), proof);
+    assert_eq!(Proof::<ConcreteSC>::decode(&mut &bytes[..]).unwrap(), proof);
 }

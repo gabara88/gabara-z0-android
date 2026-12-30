@@ -171,6 +171,8 @@ pub enum StakeKind {
     RegistryUpdate = 7,
     /// Unbond request of an open-ended bond (stake statement v3).
     Unbond = 8,
+    /// Address registration paid with proof of work (`crate::freereg`).
+    FreeRegistration = 9,
 }
 
 impl StakeKind {
@@ -184,6 +186,7 @@ impl StakeKind {
             6 => Some(Self::VoteEvidence),
             7 => Some(Self::RegistryUpdate),
             8 => Some(Self::Unbond),
+            9 => Some(Self::FreeRegistration),
             _ => None,
         }
     }
@@ -198,6 +201,7 @@ impl StakeKind {
             Self::VoteEvidence => "vote_evidence",
             Self::RegistryUpdate => "registry_update",
             Self::Unbond => "unbond_request",
+            Self::FreeRegistration => "free_registration",
         }
     }
 }
@@ -590,6 +594,8 @@ pub enum StakeReject {
     Vote(crate::finality::VoteReject),
     /// A registry update was refused (`crate::governance`).
     Governance(crate::governance::GovernanceReject),
+    /// A free registration was refused (`crate::freereg`).
+    FreeRegistration(crate::freereg::FreeRegReject),
     /// An unbond request on a chain without open-ended bonds (note version 2), or a fixed-term
     /// creation on a chain with them.
     NoOpenBonds,
@@ -687,7 +693,7 @@ pub struct SlashRecord {
 }
 
 impl SlashRecord {
-    fn vote_nullifier(&self, chain: &ChainId, epoch: u64, duty: &[u8; 32]) -> Option<Digest64> {
+    pub(crate) fn vote_nullifier(&self, chain: &ChainId, epoch: u64, duty: &[u8; 32]) -> Option<Digest64> {
         let secret = StakeSecret::from_backup(Zeroizing::new(self.stake_secret?)).ok()?;
         Some(secret.vote_nullifier(chain, epoch, duty))
     }
@@ -943,6 +949,8 @@ pub(crate) struct StakeStage {
     pub(crate) unbonds: Vec<UnbondRecord>,
     /// End tags of the open-ended bonds the block's exits release.
     pub(crate) exited: Vec<Digest64>,
+    /// Free registrations of the block, in order: (handle, capability bytes).
+    pub(crate) free_registrations: Vec<(z0_relation::RegistryHandle, Vec<u8>)>,
 }
 
 impl StakeStage {
@@ -959,6 +967,7 @@ impl StakeStage {
             governance: vec![],
             unbonds: vec![],
             exited: vec![],
+            free_registrations: vec![],
         }
     }
 }
@@ -1047,7 +1056,7 @@ fn expected_claim(d: u64, b: u64, w: u64) -> Option<u64> {
 
 /// Per-kind and total stake limits of one block.
 pub fn within_block_limits(stake: &[StakeTx]) -> bool {
-    let mut counts = [0usize; 6];
+    let mut counts = [0usize; 7];
     let mut vote_bytes = 0usize;
     for tx in stake {
         counts[limit_class(tx.kind)] += 1;
@@ -1062,6 +1071,7 @@ pub fn within_block_limits(stake: &[StakeTx]) -> bool {
         && counts[3] <= crate::finality::MAX_BLOCK_VOTE_BATCHES
         && counts[4] <= crate::finality::MAX_BLOCK_VOTE_EVIDENCE
         && counts[5] <= crate::governance::MAX_BLOCK_GOVERNANCE_UPDATES
+        && counts[6] <= crate::freereg::MAX_BLOCK_FREE_REGISTRATIONS
         && vote_bytes <= crate::finality::MAX_BLOCK_VOTE_BYTES
 }
 
@@ -1073,6 +1083,7 @@ fn limit_class(kind: StakeKind) -> usize {
         StakeKind::VoteBatch => 3,
         StakeKind::VoteEvidence => 4,
         StakeKind::RegistryUpdate => 5,
+        StakeKind::FreeRegistration => 6,
     }
 }
 
@@ -1099,7 +1110,7 @@ pub fn stake_leaf(tx: &StakeTx) -> Result<Option<(Digest64, bool, u32)>, String>
             }
             Ok(Some((s.claim_commitment().map_err(|e| format!("{e}"))?, true, s.protocol_version)))
         }
-        StakeKind::Evidence | StakeKind::VoteBatch | StakeKind::VoteEvidence | StakeKind::RegistryUpdate | StakeKind::Unbond => Ok(None),
+        StakeKind::Evidence | StakeKind::VoteBatch | StakeKind::VoteEvidence | StakeKind::RegistryUpdate | StakeKind::Unbond | StakeKind::FreeRegistration => Ok(None),
     }
 }
 
@@ -1164,9 +1175,7 @@ fn carried_attestation_context(s: &AttestationStatement) -> TransportAttestation
 }
 
 impl crate::Ledger {
-    // ------------------------------------------------------------------------------------
     // Read access (RPC, wallets, stakers)
-    // ------------------------------------------------------------------------------------
 
     /// Registry entry of a bond commitment on the active branch.
     pub fn bond(&self, commitment: &Digest64) -> Option<&BondRecord> {
@@ -1317,6 +1326,28 @@ impl crate::Ledger {
         if epoch == 0 || height - epoch * self.stake_epoch_blocks() < ATTESTATION_START_OFFSET {
             return None;
         }
+        self.attestation_context_for(epoch)
+    }
+
+    /// Epochs before the next block's whose attestations the next block still accepts: their
+    /// claim window (the budget of the epoch before each) is open. Ascending.
+    pub fn late_attestation_epochs(&self) -> Vec<u64> {
+        let Some(height) = self.tip_height().checked_add(1) else { return vec![] };
+        let current = self.stake_epoch_of(height);
+        let mut supply = self.epoch_supply();
+        if supply.issue_block(height, Amount::ZERO).is_err() {
+            return vec![];
+        }
+        (1..current).filter(|e| supply.epoch_budget(e - 1).is_some()).collect()
+    }
+
+    /// The context of an attestation for `epoch` included in the next block: the next block's
+    /// own epoch, or an earlier one from [`Self::late_attestation_epochs`].
+    pub fn attestation_context_for(&self, epoch: u64) -> Option<TransportAttestationContext> {
+        let height = self.tip_height().checked_add(1)?;
+        if epoch == 0 || epoch > self.stake_epoch_of(height) {
+            return None;
+        }
         let mut supply = self.epoch_supply();
         supply.issue_block(height, Amount::ZERO).ok()?;
         let budget = supply.epoch_budget(epoch - 1)?.budget();
@@ -1372,9 +1403,7 @@ impl crate::Ledger {
         })
     }
 
-    // ------------------------------------------------------------------------------------
     // Admission and template selection (no state change)
-    // ------------------------------------------------------------------------------------
 
     fn next_stage(&self) -> Result<(u64, StakeStage), StakeReject> {
         let height = self.tip_height() + 1;
@@ -1589,6 +1618,25 @@ impl crate::Ledger {
         stage: &mut StakeStage,
         seen: &mut HashSet<Digest64>,
     ) -> Result<StakeSummary, StakeReject> {
+        if tx.kind == StakeKind::FreeRegistration {
+            // Proof of work only, no stake verifier: allowed on chains without staking.
+            if !crate::freereg::well_formed(tx) {
+                return Err(StakeReject::FreeRegistration(crate::freereg::FreeRegReject::Decode));
+            }
+            let entry = self.stage_free_registration(height, &tx.statement, &stage.free_registrations).map_err(StakeReject::FreeRegistration)?;
+            stage.free_registrations.push(entry);
+            return Ok(StakeSummary {
+                kind: tx.kind,
+                nullifiers: vec![],
+                vote_nullifier: None,
+                exit_tag: None,
+                bond_commitment: None,
+                epoch: None,
+                denomination: 0,
+                claim_amount: 0,
+                fee: 0,
+            });
+        }
         if tx.kind == StakeKind::RegistryUpdate {
             // Signatures only, no stake verifier: allowed on chains without staking.
             let record = self.stage_governance(height, tx, &stage.governance).map_err(StakeReject::Governance)?;
@@ -1634,6 +1682,7 @@ impl crate::Ledger {
         let open = self.stake_params().open_bonds();
         match tx.kind {
             StakeKind::RegistryUpdate => Err(StakeReject::Governance(crate::governance::GovernanceReject::Transport)),
+            StakeKind::FreeRegistration => Err(StakeReject::FreeRegistration(crate::freereg::FreeRegReject::Decode)),
             StakeKind::VoteBatch => self.stage_vote_batch(height, tx, stage, false),
             StakeKind::VoteEvidence => self.stage_vote_evidence(height, tx, stage),
             StakeKind::BondCreate => {
@@ -1765,12 +1814,16 @@ impl crate::Ledger {
                 self.check_chain(&s.chain_id, s.protocol_version, &s.validation_tag)?;
                 // A weekly registration proves against the first epoch of the week before its
                 // week and may be mined anywhere from there to the end of that week.
-                let week = (s.duty_id != z0_stake::checkpoint_duty_id()).then(|| self.weekly_registration_week(&s.duty_id, height)).flatten();
+                let checkpoint = s.duty_id == z0_stake::checkpoint_duty_id();
+                let week = (!checkpoint).then(|| self.weekly_registration_week(&s.duty_id, height)).flatten();
                 let (epoch, budget_epoch) = match week {
                     Some(w) => {
                         let e = self.finality_params().and_then(|p| p.week_registration_epoch(w)).ok_or(StakeReject::WrongDuty)?;
                         (e, Some(e))
                     }
+                    // A checkpoint attestation for an earlier epoch is accepted at any height
+                    // while the claim window of that epoch's budget is open (the long window).
+                    None if checkpoint && (1..epoch).contains(&s.epoch) && stage.supply.epoch_budget(s.epoch - 1).is_some() => (s.epoch, None),
                     None => (epoch, None),
                 };
                 if epoch == 0 || height.saturating_sub(epoch * self.stake_epoch_blocks()) < ATTESTATION_START_OFFSET || s.epoch != epoch {
@@ -1832,10 +1885,46 @@ impl crate::Ledger {
                 if claim == 0 {
                     return Err(StakeReject::BadClaim("claim rounds down to zero".into()));
                 }
-                if s.claim.amount.atomic() != claim {
-                    return Err(StakeReject::BadClaim(format!("claim must be floor(D*B/W_elig) = {claim} atoms")));
-                }
                 let n = s.vote_nullifier;
+                // From `duty_weighted_claims_from` a checkpoint attestation names a finality voting
+                // key and claims at most the share of the key periods that key voted in the epoch
+                // before. A registration, and every attestation before that, claims the full share.
+                let paid = s.claim.amount.atomic();
+                let backed = match (&s.voter, !registers && self.duty_weighted(epoch)) {
+                    (Some(v), true) => {
+                        // a key votes with the weight of the bond it was registered for: only
+                        // its votes for a bond of this denomination count
+                        let per = self.vote_periods().max(1);
+                        let staged: std::collections::BTreeSet<u64> = stage.finality.voted.iter().filter(|(q, k, x)| *k == v.key_id && *x == d && q / per == epoch - 1).map(|(q, _, _)| *q).collect();
+                        let voted = self.voted_periods_for(epoch - 1, &v.key_id, d) + staged.len() as u64;
+                        let Some(key) = self.staged_voter_key(&stage.finality, &v.key_id).filter(|_| voted > 0) else {
+                            return Err(StakeReject::BadClaim(format!("the voting key cast no counted vote for a bond of this denomination in epoch {}: nothing to claim", epoch - 1)));
+                        };
+                        if !crate::finality::verify_binding(key, &z0_stake::voter_binding_message(&self.params.chain_id, epoch, &n, &v.key_id), &v.signature) {
+                            return Err(StakeReject::BadClaim("the voting key's signature does not verify".into()));
+                        }
+                        if self.key_claimed(epoch, &v.key_id) || stage.finality.claimed.contains(&(epoch, v.key_id)) {
+                            return Err(StakeReject::BadClaim(format!("the voting key already backs a claim for epoch {epoch}")));
+                        }
+                        let periods = self.vote_periods();
+                        let cap = z0_stake::claim_share(amount(d), amount(budget), amount(weight), voted, periods).map(Amount::atomic).map_err(|e| StakeReject::BadClaim(format!("{e:?}")))?;
+                        if cap == 0 {
+                            return Err(StakeReject::BadClaim(format!("the claim rounds down to zero for {voted} of {periods} key periods")));
+                        }
+                        if paid == 0 || paid > cap {
+                            return Err(StakeReject::BadClaim(format!("claim must be at most floor(D*B*voted/(W_elig*periods)) = {cap} atoms ({voted} of {periods} key periods voted)")));
+                        }
+                        Some(v.key_id)
+                    }
+                    (None, true) => return Err(StakeReject::BadClaim(format!("claims for epoch {epoch} name the bond's finality voting key"))),
+                    (Some(_), false) => return Err(StakeReject::BadClaim("a voting key binding is not accepted here".into())),
+                    (None, false) => {
+                        if paid != claim {
+                            return Err(StakeReject::BadClaim(format!("claim must be floor(D*B/W_elig) = {claim} atoms")));
+                        }
+                        None
+                    }
+                };
                 let used = match (session_period, week) {
                     (Some(q), _) => self.session_nullifier_used(q, &n) || stage.finality.registrations.iter().any(|(p, r)| *p == q && r.vote_nullifier == n),
                     (None, Some(w)) => self.week_nullifier_used(w, &n) || stage.finality.weekly.iter().any(|(x, r)| *x == w && r.vote_nullifier == n),
@@ -1912,12 +2001,15 @@ impl crate::Ledger {
                 self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &encode_attestation_context(&context), || {
                     verifier.verify_attestation(&tx.statement, &tx.proof, &context)
                 })?;
-                stage.supply.issue_staking_claim(epoch - 1, amount(claim)).map_err(|e| StakeReject::Claim(format!("{e:?}")))?;
+                stage.supply.issue_staking_claim(epoch - 1, amount(paid)).map_err(|e| StakeReject::Claim(format!("{e:?}")))?;
                 stage.leaves.push((commitment, s.protocol_version, OriginKindClaim::Reward));
                 stage.votes.push((
                     n,
-                    VoteRecord { epoch, denomination: d, checkpoint_id: s.checkpoint_id, claim_amount: claim, claim_commitment: commitment, height },
+                    VoteRecord { epoch, denomination: d, checkpoint_id: s.checkpoint_id, claim_amount: paid, claim_commitment: commitment, height },
                 ));
+                if let Some(k) = backed {
+                    stage.finality.claimed.push((epoch, k));
+                }
                 Ok(StakeSummary {
                     kind: tx.kind,
                     nullifiers: vec![],
@@ -1926,7 +2018,7 @@ impl crate::Ledger {
                     bond_commitment: None,
                     epoch: Some(epoch),
                     denomination: d,
-                    claim_amount: claim,
+                    claim_amount: paid,
                     fee: 0,
                 })
             }
@@ -1942,6 +2034,10 @@ impl crate::Ledger {
                     return Err(StakeReject::NotCanonical);
                 }
                 for s in [&evidence.first, &evidence.second] {
+                    // a statement names a voting key only where claims do
+                    if s.voter.is_some() && !self.duty_weighted(s.epoch) {
+                        return Err(StakeReject::StatementDecode);
+                    }
                     self.check_chain(&s.chain_id, s.protocol_version, &s.validation_tag)?;
                 }
                 let (pa, pb) = split_pair(&tx.proof).ok_or_else(|| StakeReject::Proof("evidence proof framing".into()))?;
@@ -2068,7 +2164,8 @@ pub fn stake_fees(txs: &[StakeTx]) -> u128 {
             | StakeKind::VoteBatch
             | StakeKind::VoteEvidence
             | StakeKind::RegistryUpdate
-            | StakeKind::Unbond => {}
+            | StakeKind::Unbond
+            | StakeKind::FreeRegistration => {}
         }
     }
     total

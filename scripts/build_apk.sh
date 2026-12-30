@@ -3,7 +3,7 @@
 # dist/android-arm64/ as assets. Run scripts/build_android.sh first.
 #
 # Output: dist/apk/z0node.apk (+ dist/apk/z0node.apk.sha256). Version/label come from
-# app/AndroidManifest.xml (versionName 2.2.0, versionCode 29, application label
+# app/AndroidManifest.xml (versionName 3.0.0, versionCode 30, application label
 # "Gabara Z0 Node", launcher label "Gabara Z0"). app/res/ holds the adaptive launcher icon
 # (black background, turquoise ring, white Gabara G; monochrome layer) and the dark AppTheme.
 #
@@ -109,12 +109,29 @@ fi
 for f in genesis.json payment-suites stake-suites epoch-roots; do
   [ -e "$APP/assets/network/$f" ] || { echo "build_apk.sh: app/assets/network/$f missing (incomplete network bundle)" >&2; exit 1; }
 done
+rm -rf "$APP/assets/bin"
 mkdir -p "$APP/assets/bin" "$APP/build" "$APP/gen" "$OUT"
 rm -rf "$APP/build"/* "$APP/gen"/*
 
-# bundled binaries + pinned upstream release list
+# bundled binaries + pinned upstream release list + embedded core version + their checksums
+# (the v3.0.0 migration stages every file, checks it against bin/SHA256SUMS, then renames it
+# into place; a stale file in app/assets/bin would otherwise be packaged).
 for b in $BUNDLE_BINS; do cp "$BINS/$b" "$APP/assets/bin/$b"; done
 cp "$ROOT/config/installed-releases.json" "$APP/assets/bin/installed-releases.json"
+printf '%s\n' "${Z0_CORE_VERSION:-3.0.0 (g0647314)}" > "$APP/assets/bin/core-version.txt"
+(cd "$APP/assets/bin" && sha256sum $BUNDLE_BINS installed-releases.json core-version.txt > SHA256SUMS)
+# v3.0.0 network manifests: the shipped bundle's checksums (network-manifest.txt) and the 2.2.0
+# bundle's checksums (network-legacy.txt, to recognise unmodified legacy app-managed files).
+for m in network-manifest.txt network-legacy.txt; do
+  [ -f "$APP/assets/$m" ] || { echo "build_apk.sh: app/assets/$m missing" >&2; exit 1; }
+done
+(cd "$APP/assets/network" && sha256sum -c --quiet ../network-manifest.txt) || { echo "build_apk.sh: app/assets/network does not match network-manifest.txt" >&2; exit 1; }
+n_net=$(cd "$APP/assets/network" && find . -type f | wc -l | tr -d ' ')
+n_man=$(grep -c . "$APP/assets/network-manifest.txt" | tr -d ' ')
+[ "$n_net" = "$n_man" ] || { echo "build_apk.sh: app/assets/network has $n_net files but the manifest lists $n_man" >&2; exit 1; }
+genesis_sha=$(sha256sum "$APP/assets/network/genesis.json" | cut -d' ' -f1)
+[ "$genesis_sha" = "95d115908a1cda0940fb70a28b786b5a6bf9014ecbb8621c3ce7471e02ee618c" ] || { echo "build_apk.sh: app/assets/network/genesis.json is not the z0-main genesis ($genesis_sha)" >&2; exit 1; }
+echo "== network bundle: $n_net files verified against network-manifest.txt (z0-main genesis $genesis_sha)"
 
 cd "$APP"
 RELEASE="${Z0_RELEASE:-0}"

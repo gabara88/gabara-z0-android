@@ -41,21 +41,22 @@ pub const KINDS: [(&str, crate::payment::KeyMode); 2] = [("pa2-v1", crate::payme
 /// the zero-knowledge `pa2-v1-pqzk` / `pa2-d2-pqzk`, and `pa2-d2n-pqzk` (d2 binding, circuit
 /// revision 2).
 #[cfg(feature = "pqzk")]
-pub const KINDS: [(&str, crate::payment::KeyMode); 4] = [
+pub const KINDS: [(&str, crate::payment::KeyMode); 5] = [
     ("pa2-v1-pqzk", crate::payment::KeyMode::V1),
     ("pa2-d2-pqzk", crate::payment::KeyMode::D2),
     ("pa2-d2n-pqzk", crate::payment::KeyMode::D2N),
     ("pa2-d2g-pqzk", crate::payment::KeyMode::D2G),
+    ("pa2-d2w-pqzk", crate::payment::KeyMode::D2W),
 ];
 
 /// The key binding of a suite kind of this build (`None`: a kind of another build or unknown).
-/// `pa2-d2g-pqzk` belongs to builds with the Keccak GKR only.
+/// `pa2-d2g-pqzk` and `pa2-d2w-pqzk` belong to builds with the Keccak GKR only.
 pub fn kind_mode(kind: &str) -> Option<crate::payment::KeyMode> {
     KINDS
         .iter()
         .find(|(k, _)| *k == kind)
         .map(|(_, m)| *m)
-        .filter(|m| cfg!(feature = "keccak-gkr") || *m != crate::payment::KeyMode::D2G)
+        .filter(|m| cfg!(feature = "keccak-gkr") || !m.gkr())
 }
 
 impl ShapeVerifier {
@@ -164,7 +165,7 @@ fn check_circuit(
     #[cfg(feature = "keccak-gkr")]
     {
         let wrong = || format!("the key is not of the {mode:?} circuit of this shape");
-        if mode != KeyMode::D2G {
+        if !mode.gkr() {
             return if vk.inner.keccak.is_empty() { Ok(None) } else { Err(wrong()) };
         }
         let airs = setup_airs(mode, shape, note_version)?;
@@ -269,10 +270,11 @@ pub fn read_suite_manifest(dir: &Path, manifest_sha3_512: &str) -> Result<Manife
     Ok(Manifest { maturity: maturity.unwrap_or(DEV_MATURITY), note_version: note.unwrap_or(NOTE_V2), entries: out })
 }
 
-/// The verifier of one shape, built when the shape is first used.
+/// The verifier of one shape, built when the shape is first used. The key is held until a build
+/// succeeds: a failed one (a cache that cannot be read, say) is tried again on the next use.
 pub struct LazyVerifier {
     vk: Mutex<Option<MultiStarkVerifyingKey<SC>>>,
-    built: OnceLock<Result<PaymentVerifier, String>>,
+    built: OnceLock<PaymentVerifier>,
 }
 
 /// One suite: a verifier per shape.
@@ -329,16 +331,27 @@ impl SuiteVerifier {
     /// The verifier of `shape`, built on first use.
     pub fn shape(&self, shape: Shape) -> Result<&PaymentVerifier, String> {
         let lazy = self.shapes.get(&shape).ok_or_else(|| format!("no pinned key for shape {}x{}", shape.n_in, shape.n_out))?;
-        let built = lazy.built.get_or_init(|| {
-            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
-            let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
-            let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
-            let mode = self.mode;
-            let airs = check_circuit(&vk, mode, shape, self.note_version)?;
-            let engine = crate::engine_of(&vk, mode)?;
-            PaymentVerifier::from_vk_airs(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref(), airs)
-        });
-        built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))
+        if let Some(v) = lazy.built.get() {
+            return Ok(v);
+        }
+        let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if lazy.built.get().is_none() {
+            let v = self.build(shape, lazy).map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))?;
+            let _ = lazy.built.set(v);
+        }
+        lazy.built.get().ok_or_else(|| "verifier not built".into())
+    }
+
+    fn build(&self, shape: Shape, lazy: &LazyVerifier) -> Result<PaymentVerifier, String> {
+        let mut key = lazy.vk.lock().unwrap_or_else(|e| e.into_inner());
+        let vk = key.clone().ok_or("verifying key already used")?;
+        let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
+        let mode = self.mode;
+        let airs = check_circuit(&vk, mode, shape, self.note_version)?;
+        let engine = crate::engine_of(&vk, mode)?;
+        let v = PaymentVerifier::from_vk_airs(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref(), airs)?;
+        *key = None;
+        Ok(v)
     }
 
     /// Build every shape now (to have the first payments verified without the wait).
@@ -367,7 +380,9 @@ impl SuiteVerifier {
     pub fn full_proof(&self, statement: &[u8], proof: &[u8], ctx: &TransportContext) -> Result<(Shape, &MultiStarkVerifyingKey<SC>, Proof<SC>), String> {
         let shape = Self::shape_of(statement)?;
         let v = self.shape(shape)?;
-        let full = v.full_proof(proof, statement, ctx).map_err(|e| format!("{e:?}"))?;
+        let full = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.full_proof(proof, statement, ctx)))
+            .map_err(|_| "proof check failed".to_string())?
+            .map_err(|e| format!("{e:?}"))?;
         Ok((shape, &v.inner.vk, full))
     }
 
@@ -377,6 +392,8 @@ impl SuiteVerifier {
         let st = PaymentStatement::from_bytes(statement).map_err(|e| format!("statement: {e:?}"))?;
         let shape = Shape::new(st.input_nullifiers.len(), st.outputs.len()).ok_or("unsupported shape")?;
         let v = self.shape(shape)?;
-        v.verify_bytes(proof, statement, ctx).map_err(|e| format!("{e:?}"))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.verify_bytes(proof, statement, ctx)))
+            .map_err(|_| "proof check failed".to_string())?
+            .map_err(|e| format!("{e:?}"))
     }
 }

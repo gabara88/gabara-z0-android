@@ -1,5 +1,9 @@
 # Troubleshooting
 
+> **v3.0.0 — first replay after the upgrade.** After updating from 2.2.0 the node shows **Replaying saved blocks N%** in the app and dashboard and does not answer RPC until the replay finishes; `logs/z0d.log` shows `z0d: loading blocks N%` and `z0d: checkpoint not used (…); replaying the block store`. This is normal once after the upgrade (and on any start without a usable checkpoint) and can take a long time on a tablet; the watchdog does not restart a replay that makes progress. Do not force-stop the app; if Android stops it the replay starts again. Only the corrected upstream build (`0647314`, reported as `3.0.0 (g0647314)`) is bundled — the replaced initial `970f6fa` build could stop at “loading blocks”.
+>
+> **v3.0.0 — storage settings.** Storage Saver ON = seven days (20,160 blocks); OFF = 2.2.0 stock retention (40,320 blocks, checkpoint only); the one-day profile (2,880) is an explicit choice for fresh installs and in the Storage retention profiles card. A pruning setting alone does not prove space was reclaimed: check **Actual space reclaimed** (measured allocated bytes).
+
 First stop: read `files/z0/logs/service.log` (the app watchdog's decisions) and
 `files/z0/logs/z0d.log` (node and voter output).
 

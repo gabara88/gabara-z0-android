@@ -13,6 +13,9 @@
 
 Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wallet, staking, voting and optional pool mining in one dashboard.
 
+> [!NOTE]
+> **v3.0.0 — Z0 core v3.0.0 update.** App 3.0.0 (versionCode 30) embeds official **Z0 v3.0.0** from the corrected upstream build commit `0647314`, ready before mainnet block 60,480 (expected 2 January 2027). Installing over 2.2.0 keeps your wallet, voter key and vote journal, chain data and storage settings; the app stages and verifies its bundled files, then the new core **replays the stored chain once** (shown as *Replaying saved blocks N%*). Back up before updating. See [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
+
 ![The white G sits above a closed eye when spending is locked. The eye opens when spending is unlocked.](docs/images/gabara/wallet-eye.gif)
 
 *An open eye means spending is unlocked. Staking can continue with the eye closed.*
@@ -39,13 +42,13 @@ A few screens of the app's dashboard, captured from the fixture server with fict
 | --- | --- |
 | Device | Android 9 or newer on a 64-bit ARM phone or tablet (`arm64-v8a`). No root required. |
 | Memory | At least 4 GB RAM. 6 GB or more recommended. |
-| Storage | 60 GB or more of free internal storage recommended for an unpruned node — requirements grow as the blockchain grows. The block file alone used about 46 GB in one test, and an unpruned node grows about 6–6.5 GB/day. Storage Saver, on by default on fresh installs, frees space from eligible older blocks. |
+| Storage | 60 GB or more of free internal storage recommended for an unpruned node — requirements grow as the blockchain grows. The block file alone used about 46 GB in one test, and an unpruned node grows about 6–6.5 GB/day. Fresh installs arm the one-day proof profile (2,880 blocks + 256 MiB statements cache) after the first caught-up sync; Storage Saver (seven days, 20,160 blocks) is a switch. |
 
 This build doesn’t support 32-bit ARM or x86 devices. It can’t store the chain on a microSD card or USB drive.
 
 ## Get started
 
-1. **Verify the APK.** Download the release APK (`GabaraZ0Node-v2.2.0-release.apk`) from the [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases) (or another trusted source) and check the SHA-256 against the release checksum. Later releases can be installed directly in the app under **Settings → Updates**.
+1. **Verify the APK.** Download the release APK (`GabaraZ0Node-v3.0.0-release.apk`) from the [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases) (or another trusted source) and check the SHA-256 against the release checksum. Later releases can be installed directly in the app under **Settings → Updates**.
 2. **Open the app on Wi-Fi.** Follow setup (it asks for notifications and the battery-optimisation exemption) and check the background-reliability steps for your device under **System → Device**.
 3. **Check sync.** Under **Node & Storage → Node**, look for peers and a block height approaching the [latest block](https://explorer.z0.network/).
 
@@ -53,21 +56,21 @@ This build doesn’t support 32-bit ARM or x86 devices. It can’t store the cha
 
 The first sync downloads the chain, so storage grows quickly at first. Wait for the sync to finish before judging daily growth. In **Node & Storage → Storage**, watch **Available storage** and **Physical blockchain size** (the space actually used on disk; the file's full length is shown underneath).
 
-**Fresh installations turn it on automatically.** Since v2.2.0, a new installation starts with **Storage Saver** on and the status **Waiting for initial sync**. Once the node is genuinely caught up — running, answering, with peers and new blocks arriving — and stays that way, the app saves its settings and performs **one controlled graceful restart** when no wallet operation or voting duty is active. The status becomes **Active** once the node is running with those settings. Network finality (a separate network-wide state shown next to the status) is not required.
+**Fresh installations arm the one-day profile automatically.** In v3.0.0 a new installation starts with **Storage Saver** in **Waiting for initial sync**. Once the node is genuinely caught up — running, answering, with peers and new blocks arriving — and stays that way, the app saves the **one-day profile** (`prune_depth 2880`, the upstream z0 3.0.0 default depth, with the 256 MiB statements cache) and performs **one controlled graceful restart** when no wallet operation or voting duty is active. The status becomes **Active** once the node runs with those settings. Network finality (a separate network-wide state shown next to the status) is not required. The one-day profile keeps only about one day of full proofs, so a reorganisation deeper than 2,880 blocks is not followed.
 
-**Your ON/OFF choice is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending** (saved and waiting for the node restart), **Disabled** and **Error**. Turning it off is permanent — automatic mode never turns it back on. Installations upgraded from a pre-release (v2.2.0-rc11 or earlier) are not switched on automatically, and custom `z0d.json` storage settings are never overwritten; use the switch.
+**Your ON/OFF choice is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending** (saved and waiting for the node restart), **Disabled** and **Error**. ON selects the seven-day Storage Saver profile (20,160 blocks + 256 MiB cache). OFF selects the **stock retention profile** (40,320 blocks, proofs pruned only below the assume-valid checkpoint, unbounded statements cache — the z0 2.2.0 stock rule), not the more aggressive one-day default: on z0 3.0.0 a node without prune settings keeps only one day. A **Storage retention profiles** card offers the three explicit choices — **Seven days** (20,160), **One day** (2,880, upstream default) and **Stock** (40,320, checkpoint only) — each confirmed before it is saved. Turning Storage Saver off is permanent — automatic mode never turns it back on. Existing installations keep their storage settings through the v3.0.0 migration (Storage Saver ON stays 20,160; archive and custom depths are kept; an opt-out keeps the 2.2.0 stock retention), and custom `z0d.json` settings are never overwritten.
 
-When active, **Storage Saver** keeps the latest **20,160 blocks** in full. It can replace eligible older blocks with summaries and free space on supported devices. It limits the statements cache (a rebuildable lookup index of block statements) to **256 MiB** and rebuilds older entries as needed.
+When active, **Storage Saver** keeps the latest **20,160 blocks** in full (the one-day profile keeps 2,880). It can replace eligible older blocks with summaries and free space on supported devices. It limits the statements cache (a rebuildable lookup index of block statements) to **256 MiB** and rebuilds older entries as needed.
 
 > [!IMPORTANT]
-> **Pruning can permanently remove older proofs before network finality.** Turning Storage Saver off won’t bring them back. You’ll need a backup or another node that still has those proofs.
+> **Pruning permanently removes older proofs.** Turning Storage Saver off won’t bring them back, and a reorganisation deeper than the proofs kept is not followed. You’ll need a backup or another node that still has those proofs.
 
 <details>
 <summary><strong>Tablet results and Windows comparison</strong></summary>
 
 On the test tablet (measured when Storage Saver first activated), pruning and the one-time cache reduction freed **2.70 GiB** of disk space. Over the next hour the block file grew by **311 MiB** in file length but used only **158 MiB** of additional disk space. One hour can’t establish a daily savings rate. Longer-term figures are labelled: the **Optimised growth** projection and, until enough measured samples exist, the lifespan estimate are projections or estimates — not multi-day measurements; **Measured daily growth** comes from measured physical (allocated) samples (3 stable samples over at least 20 min). [docs/PRUNING.md](docs/PRUNING.md) lists the measured results separately from the model projections.
 
-The [official Windows wallet v2.1.0](https://github.com/z0-Network/z0-Wallet/releases/tag/v2.1.0) can download compact history. Its [bundled node](https://github.com/z0-Network/z0/blob/20fab195effe76dfc430fc8752f24ac05197c03a/crates/z0-node/src/store.rs#L224-L243) leaves the space allocated when it rewrites older blocks on Windows. Gabara can release those gaps on supported Android storage. No Windows benchmark was run.
+The official Z0 v3.0.0 release reclaims digest-record space on Linux, macOS and Windows; Gabara's Android build uses `fallocate` hole punching on whole file-system blocks (ext4/F2FS), skipped automatically on a file system where punching releases nothing. No Windows benchmark was run.
 
 </details>
 
@@ -98,7 +101,7 @@ In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara A
 
 ## Install and build from source
 
-**Current release: `v2.2.0` (versionCode 29).** Built and tested on the host with fictitious fixtures and on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. This is an independent community project, unaffiliated with the official Z0 development team.
+**Current release: `v3.0.0` (versionCode 30), embedded core Z0 v3.0.0 (commit `0647314`).** Built and tested on the host with fictitious fixtures; the v2.2.0 build was also tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. The v3.0.0 in-place update from the signed v2.2.0 APK has not yet been observed on a physical device (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
 
 Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -113,7 +116,7 @@ bash scripts/build_apk.sh         # -> dist/apk/z0node.apk (+ .sha256)
 For a non-debuggable, release-signed build for distribution (`Z0_RELEASE=1` with your own keystore) and signing details, see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md#signing).
 
 - The app needs an **ARM64 (arm64-v8a)** device; 32-bit devices and x86 emulators are not supported.
-- For a fresh installation, Storage Saver starts in “Waiting for initial sync” and activates once the node is genuinely caught up. On an existing installation use the switch.
+- For a fresh installation, Storage Saver starts in “Waiting for initial sync” and arms the one-day profile (2,880 blocks + 256 MiB cache) once the node is genuinely caught up. On an existing installation the storage settings are preserved; use the switch or the Storage retention profiles.
 - The first-run wizard guides through permissions, wallet mode and services; the dashboard is reachable in-app and at `http://127.0.0.1:8080/` on the device. From a PC: run `adb forward tcp:18080 tcp:8080`, then open `http://127.0.0.1:18080/` and sign in with your dashboard token from **Settings → Access & security**.
 
 ## Documentation
@@ -123,7 +126,9 @@ For a non-debuggable, release-signed build for distribution (`Z0_RELEASE=1` with
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | requirements, install, first run, 24/7 operation, backups, updates |
 | [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) | toolchain, build steps, patches, signing (incl. release builds), tests, privacy scan |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | dashboard sections, native startup screen, wallet/staking/voting/rewards/mining, Storage Saver, configuration files |
-| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — eligibility, hole-punch backend, statements cache, automatic activation, measured results and projections, and the one-way caveat |
+| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — v3.0.0 retention profiles, eligibility, hole-punch backend, statements cache, automatic activation, measured results and projections, and the one-way caveat |
+| [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) | v3.0.0 upgrade: upstream pins, safe asset/config migration, first replay, legacy storage settings, tablet steps, limitations |
+| [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) | v3.0.0 release notes (also the GitHub release text) |
 | [docs/SECURITY.md](docs/SECURITY.md) | threat model, key handling, dashboard/API security, permissions, secrets layout, privacy and release hygiene |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, supervision, data layout, wallet bridge, Storage Saver backend, telemetry |
 | [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety |
@@ -150,17 +155,20 @@ dashboard/           z0-dashboard (Rust std + qrcodegen): main.rs (HTTP API, sta
                      backend), wallet.rs, insights.rs, sha256.rs, ui.html, ui.css, ui.js,
                      ui_icons.svg, gabara-wallet-eye.js, ui_logo.jpg
 dashboard/updater/   z0-updater: upstream release checker + --app app-update check
-native/              pristine upstream snapshots: z0 v2.0.0, z0-Miner v1.0.0, z0-Wallet v2.1.0,
-                     z0-Voter (z0 is MIT; z0-Miner is Apache-2.0 — see NOTICE)
-patches/             Android storage patches (lock fallbacks, prune punch, prune hardening,
-                     statements cache) and upstream wallet patches (owner binder, dry-run safety)
+native/              pristine upstream snapshots: z0 v3.0.0 (commit 0647314), z0-Miner v1.0.0,
+                     z0-Wallet v3.0.0 (desktop reference), z0-Voter (docs-only)
+                     (z0 is MIT; z0-Miner is Apache-2.0 — see NOTICE)
+patches/             Android patches: lock fallbacks, v3 storage (hole punch, probe gate, legacy
+                     config keys) + storage tests, statements cache; upstream wallet patches
+                     (owner binder, dry-run safety)
 scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java, update_android.sh,
                      secret_scan.sh (+ scan_image_meta.pl, utf16_extract.pl, find_archives.pl),
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
-tests/host/          pure-Java helper tests (71 checks) + StoragePolicy tests (57 checks); update-health tests (18 checks)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 301-step self-test,
+tests/host/          pure-Java helper tests (71) + StoragePolicy (57) + AssetSync/ReplayLog (71);
+                     update-health (18); published v2.2.0 updater compatibility (44)
+tests/ui/            UI harness: fixture server + fictitious fixtures, 307-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
                      tests/ui/README.md)
@@ -176,14 +184,15 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 45 tests
+(cd dashboard && cargo test --release --locked)          # 48 tests
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 71 + 57 checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 71 + 57 + 71 checks
 bash tests/host/test_update_health.sh                              # 18 checks
+bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (301 steps), API smoke test (174 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (307 steps), API smoke test (189 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

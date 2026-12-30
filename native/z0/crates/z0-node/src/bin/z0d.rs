@@ -37,12 +37,12 @@
 //! it answers only requests signed with a pairing secret. It stops with z0d. `--voter-setup` first takes a
 //! voter key the wallet made; once taken, the option is ignored on later starts.
 //!
-//! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
-//! that are under the compiled checkpoint; ids, statements and rewards stay, and every block a
-//! new node needs whole is still served. `--archive` (z0d.json `archive`) keeps every block
-//! whole, as seeds do. `--prune-depth N` also drops the proofs of blocks N blocks deep under
-//! the finalized height (N at least the reorg horizon): such a node no longer serves those
-//! blocks to nodes that sync.
+//! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks one day (2,880 blocks)
+//! below the tip; ids, statements and rewards stay. `--prune-depth N` (z0d.json `prune_depth`,
+//! N at least 2,880) keeps N blocks of proofs instead, 20160 for seven days. A node follows a
+//! reorganization only as deep as the proofs it keeps. `--archive` (z0d.json `archive`) keeps every block
+//! whole, as seeds do: only archive nodes serve the blocks a new node needs whole. It does not
+//! bring back proofs dropped before: an archive node starts on a new data directory.
 //!
 //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
 //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
@@ -77,6 +77,9 @@
 //! peers (and seeds). `--advertise` (default `auto` when the P2P address is not loopback, else
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
+//! `--parent-stdin` ends z0d when its standard input closes: a program that starts z0d holds
+//! the other end, so the node never outlives it. If its standard error is a file, z0d then
+//! keeps that file below 16 MiB (`z0_node::logfile`).
 //! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way),
 //! and so do SIGINT and SIGTERM (`z0_node::signals`).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
@@ -350,6 +353,7 @@ fn main() {
     let mut max_inbound: Option<usize> = None;
     let mut min_relay_fee: Option<u64> = None;
     let mut net_args = NetArgs::default();
+    let mut parent_stdin = false;
     let mut voter = VoterArgs::default();
     let mut args: Vec<String> = Vec::new();
     let mut raw = std::env::args().skip(1);
@@ -406,6 +410,8 @@ fn main() {
             net_args.epoch_threads = Some(v.parse().ok().filter(|n| (1..=64).contains(n)).unwrap_or_else(|| fail("--epoch-threads needs 1..=64".into())));
         } else if a == "--no-discovery" {
             net_args.no_discovery = true;
+        } else if a == "--parent-stdin" {
+            parent_stdin = true;
         } else if a == "--upnp" {
             net_args.upnp = true;
         } else if a == "--outbound" || a.starts_with("--outbound=") {
@@ -438,6 +444,9 @@ fn main() {
     let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{rpc_port}"));
     let mut p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
     z0_node::signals::catch().unwrap_or_else(|e| fail(format!("signals: {e}")));
+    if parent_stdin {
+        z0_node::signals::stop_with_stdin().unwrap_or_else(|e| fail(format!("--parent-stdin: {e}")));
+    }
     let open_files = z0_node::fds::raise_limit();
     // Main and test run only from the genesis.json that `z0d genesis` wrote: z0d never
     // invents genesis values. A dev network.json is created with dev defaults on first start.
@@ -514,21 +523,15 @@ fn main() {
     }
     if net_args.archive || config.archive == Some(true) {
         node.set_prune_depth(None);
-        eprintln!("z0d: archive node: every block is kept with its proofs");
+        eprintln!("z0d: archive node: no proofs are dropped");
     } else {
-        if let Some(depth) = net_args.prune_depth.or(config.prune_depth) {
-            if depth < z0_node::votes::REORG_HORIZON {
-                fail(format!("--prune-depth must be at least {} blocks (the reorg horizon)", z0_node::votes::REORG_HORIZON));
-            }
-            node.set_prune_depth(Some(depth));
-            node.set_prune_past_checkpoint(true);
-            eprintln!("z0d: proofs of blocks {depth} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)");
-        } else {
-            eprintln!(
-                "z0d: proofs of blocks {} below the tip and under the checkpoint are dropped (--archive keeps them)",
-                node.prune_depth().unwrap_or_default()
-            );
+        let depth = net_args.prune_depth.or(config.prune_depth).unwrap_or(z0_node::prune::MIN_DEPTH);
+        if depth < z0_node::prune::MIN_DEPTH {
+            fail(format!("--prune-depth must be at least {} blocks", z0_node::prune::MIN_DEPTH));
         }
+        node.set_prune_depth(Some(depth));
+        node.set_prune_past_checkpoint(true);
+        eprintln!("z0d: proofs of blocks {depth} below the tip are dropped (--archive keeps them)");
     }
     let epoch_prover = net_args.epoch_roots.then(|| epoch_prover(&node, &dir, net_args.epoch_threads.unwrap_or(2), net_args.epoch_force)).flatten();
     if epoch_prover.is_some() {
@@ -550,10 +553,26 @@ fn main() {
             Err(e) => eprintln!("z0d: statements index: {e}"),
         });
     }
+    if lock_node(&node).prune_depth().is_none() {
+        let node = node.clone();
+        std::thread::spawn(move || match z0_node::prune::highest_dropped(&node) {
+            Ok(Some(h)) => {
+                lock_node(&node).set_whole_from(h + 1);
+                eprintln!("z0d: WARNING: this data directory was pruned before: blocks up to {h} are held without their proofs and are not served whole; sync a new directory with --archive to hold them all");
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("z0d: looking for dropped proofs: {e}"),
+        });
+    }
     if lock_node(&node).prune_depth().is_some() {
         let node = node.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(60));
+            match z0_node::prune::reclaim(&node) {
+                Ok(b) if b > 0 => eprintln!("z0d: gave back {} MiB left by dropped proofs", b >> 20),
+                Ok(_) => {}
+                Err(e) => eprintln!("z0d: proof pruning: {e}"),
+            }
             loop {
                 match z0_node::prune::run(&node) {
                     Ok(p) if p.records > 0 => eprintln!("z0d: dropped the proofs of {} stored blocks ({} MiB)", p.records, p.freed >> 20),
@@ -726,15 +745,28 @@ fn main() {
     }
     {
         let (node, net) = (node.clone(), net.clone());
+        use z0_node::signals::say;
         z0_node::signals::on_stop(move || {
             net.shutdown();
-            let _held = node.lock().unwrap_or_else(|e| e.into_inner());
-            eprintln!("z0d: stopped");
+            // After a panic under the lock the state may be half updated: no checkpoint of it.
+            let sound = !node.is_poisoned();
+            let mut held = node.lock().unwrap_or_else(|e| e.into_inner());
+            match sound.then(|| held.checkpoint_at_stop()) {
+                Some(Ok(true)) => say(format_args!("checkpoint written at height {}", held.height())),
+                Some(Ok(false)) => {}
+                Some(Err(e)) => say(format_args!("checkpoint not written: {e}")),
+                None => say(format_args!("checkpoint not written: the node stopped on an error")),
+            }
+            say(format_args!("stopped"));
             std::process::exit(0);
         });
     }
     start_voter(&dir, &rpc_addr, &token_path, voter);
-    eprintln!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    let ready = format!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    eprintln!("{ready}");
+    if parent_stdin {
+        z0_node::logfile::keep_small(ready);
+    }
     if let Err(e) = rpc::serve_with(node, &rpc_addr, token, Some(net)) {
         fail(format!("RPC server failed: {e}"));
     }

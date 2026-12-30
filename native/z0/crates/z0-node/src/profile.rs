@@ -192,6 +192,8 @@ pub fn emission(params: &NetworkParams) -> &'static EmissionParams {
     match params.profile.as_ref().map(|p| p.name.as_str()) {
         Some("test") => EmissionParams::test(),
         Some(_) => EmissionParams::main(),
+        None if params.dev_duty_weighted_claims => EmissionParams::dev_upgrade_rehearsal(),
+        None if params.dev_long_claim_window => EmissionParams::dev_long_claim_window(),
         None => EmissionParams::dev(),
     }
 }
@@ -421,6 +423,26 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const PA2_MAIN_D2G8: SuitePackage = SuitePackage { name: "PA2-MAIN-D2G8", keys: "payment-suites/pa2-main-d2g8", manifest_sha3_512: PA2_TEST_D2G8.manifest_sha3_512 };
 
+    /// PA2-MAIN-D2W: the suite 4 shapes on the circuit of kind `pa2-d2w-pqzk` (one sponge for
+    /// the wide rates, the ML-DSA and ML-KEM product AIRs in the row layout) with rate 1/16 and
+    /// folding factor 3 at stacked height 2^19. Export:
+    /// `export_keys d2w <dir> --maturity 20160 --note 3 <suite 4 shapes, each @19>`.
+    #[cfg(not(feature = "one-day"))]
+    pub const PA2_MAIN_D2W: SuitePackage = SuitePackage {
+        name: "PA2-MAIN-D2W",
+        keys: "payment-suites/pa2-main-d2w",
+        manifest_sha3_512: "f55e033526f3d5b5b84a471d112c928f753d1aebfe17848620d46b28517de493b08ed2455bbad70167f14d9f4a9d4dbaa2a95bdec8ef43edb3eb3bd8a2243574",
+    };
+    /// PA2-TEST-D2W: the same shapes with test's reward maturity 2,880.
+    pub const PA2_TEST_D2W: SuitePackage = SuitePackage {
+        name: "PA2-TEST-D2W",
+        keys: "payment-suites/pa2-test-d2w",
+        manifest_sha3_512: "2a4a016cec46d4bd0660f50290a2420260d907430a171e5a7e912cedc05f7bb4243e08c558ce64231ff2097f7c6450d2e77067319d690836c80f8344ded03338",
+    };
+    /// One-day build: main takes the PA2-TEST-D2W package under the main names.
+    #[cfg(feature = "one-day")]
+    pub const PA2_MAIN_D2W: SuitePackage = SuitePackage { name: "PA2-MAIN-D2W", keys: "payment-suites/pa2-main-d2w", manifest_sha3_512: PA2_TEST_D2W.manifest_sha3_512 };
+
     /// A payment suite fork of main and test: the new suite, its key packages, its activation
     /// height and the retirement height of the suite it replaces. A release that ships a fork
     /// appends it to [`PAYMENT_FORKS`] with heights above the tip at release time.
@@ -447,19 +469,41 @@ pub mod rules {
         pub const fn batch(activation_height: u64, retirement_height: Option<u64>) -> Self {
             Self { suite: 4, kind: "pa2-d2g-pqzk", main: PA2_MAIN_D2G8, test: PA2_TEST_D2G8, activation_height, retires: 3, retirement_height }
         }
+
+        /// The fork to suite 5: the suite 4 shapes on the row layout circuit (PA2-MAIN-D2W),
+        /// replacing suite 4.
+        pub const fn rows(activation_height: u64, retirement_height: Option<u64>) -> Self {
+            Self { suite: 5, kind: "pa2-d2w-pqzk", main: PA2_MAIN_D2W, test: PA2_TEST_D2W, activation_height, retires: 4, retirement_height }
+        }
     }
 
     /// Payment suite forks of main and test: suite 3 from [`FORK_HEIGHT`], suite 2 retired one
     /// payment window later; suite 4 from the height of release 2.0.0 ([`WEEKLY_KEYS_FROM`]),
-    /// suite 3 retired one payment window after it.
+    /// suite 3 retired one payment window after it; suite 5 from the rules of the 2027 upgrade
+    /// ([`ROWS_HEIGHT`]), suite 4 retired [`ROWS_OVERLAP`] blocks after it.
     pub const PAYMENT_FORKS: &[PaymentForkRule] = match WEEKLY_KEYS_FROM {
-        Some(h) => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)), PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW))],
+        Some(h) => &[
+            PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)),
+            PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW)),
+            PaymentForkRule::rows(ROWS_HEIGHT, Some(ROWS_HEIGHT + ROWS_OVERLAP)),
+        ],
         None => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW))],
     };
 
     /// The height of the hard fork: the payment suite fork (suite 3 accepted from here, suite 2
     /// retired one payment window later) and the merged-mining lock start together.
     pub const FORK_HEIGHT: u64 = 18_750;
+
+    /// First height of payment suite 5: the rules height of the 2027 upgrade.
+    pub const ROWS_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
+    /// First height of free address registration: the rules height of the 2027 upgrade.
+    pub const FREE_REG_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
+    /// Free address registration (docs/short-addresses.md): Argon2id with 16 MiB, about 3,000
+    /// evaluations per registration (under a minute on a computer, a few minutes on a phone).
+    pub const FREE_REGISTRATION: crate::params::FreeRegPins = crate::params::FreeRegPins { activation_height: FREE_REG_HEIGHT, memory_kib: 16 * 1024, target: u64::MAX / 3_000 };
+    /// Blocks suite 4 stays accepted after suite 5 starts: seven days, so a wallet or exchange
+    /// that updates late still pays.
+    pub const ROWS_OVERLAP: u64 = 20_160;
 
     /// The aggregation rule of main and test: the root suite, its key packages, its
     /// activation height and size cap, and the leaf suites the root key covers.
@@ -487,6 +531,17 @@ pub mod rules {
     /// parent anchor, and z0 with Dogecoin alone mines Dogecoin as the parent.
     pub const AUX_LOCK_FREE_PARENTS: bool = false;
 
+    /// The parent reward split of main and test (`z0_mining::treasury::split_miner_ppm`):
+    /// from this height the parent miners keep a share that rises every quarter. It is the
+    /// upgrade height of the emission reset, so both change together.
+    pub const SPLIT_HEIGHT: u64 = z0_ledger::z0_core::UPGRADE_HEIGHT;
+    pub const PARENT_SPLIT_HEIGHT: Option<u64> = Some(SPLIT_HEIGHT);
+    /// Fork-choice tie rank for QPoW tips (`z0_mining::headers::tie_rank`).
+    pub const TIE_RANK_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
+    const _: () = assert!(matches!(WEEKLY_KEYS_FROM, Some(h) if h + 7 * 2880 == z0_ledger::z0_core::RULES_HEIGHT), "weekly keys start with the 2027 rules");
+
+    /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
+    /// history below it was validated under the old suites and has to replay unchanged.
     /// Every entry of [`PAYMENT_FORKS`], those already live included, activates and retires
     /// its suites above this height, and so do [`AUX_LOCK_HEIGHT`] and the aggregation rule
     /// (`check_fork_table`, from `check` at start). So it stays below the first fork:
@@ -495,7 +550,7 @@ pub mod rules {
 
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
-        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 1.6 MB each (suite 3), not aggregated";
+        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 1.6 MB each (suite 4), 1.0 to 1.4 MB from block 60,480 (suite 5), not aggregated";
 }
 
 /// The pinned payment and stake packages of main ([`rules::PA2_MAIN`], [`rules::SA2_MAIN`]) and
@@ -833,6 +888,9 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     if params.dev_stake_native && !dev_option(params, "native-stake") {
         return fail("native staking (NOT private) needs the `native-stake` dev option".into());
     }
+    if params.dev_long_claim_window || params.dev_duty_weighted_claims {
+        return fail("`dev_long_claim_window` and `dev_duty_weighted_claims` are for dev networks without a profile".into());
+    }
     let no_suites = dev_option(params, "no-proof-suites");
     // Main and test: only the zero-knowledge suites. Dev with `upstream-suites`: only the upstream
     // ones (the kind's parameter set is checked with the pins, `PaymentSuitePins::check`).
@@ -882,12 +940,21 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         if rules::AUX_LOCK_HEIGHT.is_some_and(|h| h <= rules::FORK_FLOOR) {
             return fail(format!("aux lock: the height must be above {}", rules::FORK_FLOOR));
         }
+        if params.parent_split.is_some() {
+            return fail("parent_split: main and test use the rule compiled into z0d; remove `parent_split`".into());
+        }
+        if rules::PARENT_SPLIT_HEIGHT.is_some_and(|h| h <= rules::FORK_FLOOR) {
+            return fail(format!("parent split: the height must be above {}", rules::FORK_FLOOR));
+        }
     }
     if params.aux_lock.is_some_and(|l| l.height == 0) {
         return fail("aux_lock: the height must be above 0".into());
     }
     if params.state_commitments == Some(0) {
         return fail("state_commitments: the height must be above 0".into());
+    }
+    if params.parent_split == Some(0) {
+        return fail("parent_split: the height must be above 0".into());
     }
     match params.aggregation_pins() {
         Ok(Some(a)) => {

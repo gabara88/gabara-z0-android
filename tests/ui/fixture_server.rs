@@ -205,6 +205,8 @@ struct St {
     // rc11: Storage Saver state override ("waiting" | "pending" | "active" | "error" |
     // "disabled-user" | "disabled"). None = the fixture base (disabled, stock profile).
     saver: Option<String>,
+    // v3.0.0 first-replay progress fixture ("&replay=N"): core_replay_active true, percent N.
+    replay: Option<u64>,
 }
 fn fixture_token(n: u8) -> String {
     // 64 hex chars (256-bit shape) — clearly a test value, never the real device token.
@@ -259,6 +261,7 @@ impl St {
             fake_busy_stage: "proving".into(),
             fake_daemon_paused: false,
             saver: None,
+            replay: None,
         }
     }
     fn apply_state(&mut self, name: &str) {
@@ -267,6 +270,7 @@ impl St {
         self.wizard = false;
         self.sync_error = false;
         self.saver = None;
+        self.replay = None;
         self.addr_contacts = ADDR_DEFAULT.into();
         self.miner_cfg = "{}".into();
         self.perf = PERF_DEFAULT_VALUE.into();
@@ -325,21 +329,25 @@ impl St {
     }
 }
 
-/// rc11: synthetic `storage_saver` status object for a given displayed state.
+/// rc11: synthetic `storage_saver` status object for a given displayed state (v3.0.0 profiles).
 fn saver_fixture_json(name: &str) -> String {
     // (json state, label, sub, switch_on, auto, user, verified, caught_up, attempts, detail)
     let (state, label, sub, sw, auto, user, ver, caught, att, detail) = match name {
-        "active" => ("active", "Active", "active", true, true, "auto", true, true, 0, "Full proofs are kept for the latest 20,160 blocks. Older proofs may be removed before network finality."),
+        "active" => ("active", "Active", "active", true, true, "auto", true, true, 0, "Full proofs are kept for the latest 20,160 blocks (seven days). Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed."),
         "waiting" => ("waiting", "Waiting for initial sync", "waiting-sync", true, true, "auto", false, false, 0, "Waiting for initial sync — the node has not caught up with the network yet."),
         "pending" => ("pending", "Activation pending", "pending-activate", true, true, "auto", true, true, 1, "Activation pending — one graceful node restart applies the saved Storage Saver profile."),
         "error" => ("error", "Error", "error", true, true, "auto", true, true, 2, "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log"),
         "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
         "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
-        _ => ("disabled", "Disabled", "disabled", false, false, "auto", false, true, 0, "Gabara Storage Saver is off. The node uses the stock checkpoint-only pruning rules and an unbounded statements index."),
+        _ => ("disabled", "Disabled", "stock-legacy", false, false, "auto", false, true, 0, "Gabara Storage Saver is off. Stock retention (z0 2.2.0): full proofs are kept for the latest 40,320 blocks (two weeks) and are only pruned below the assume-valid checkpoint; statements cache unbounded."),
     };
     let err = if state == "error" { jstr(detail) } else { "null".into() };
+    let profile = match name {
+        "active" | "waiting" | "pending" | "error" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
+        _ => "{\"prune_depth\":40320,\"prune_without_finality\":false,\"statements_cache_mb\":0}",
+    };
     format!(
-        "{{\"state\":\"{state}\",\"label\":\"{label}\",\"sub\":\"{sub}\",\"detail\":{},\"switch_on\":{sw},\"auto\":{auto},\"user\":\"{user}\",\"verified\":{ver},\"attempts\":{att},\"error\":{err},\"caught_up\":{caught},\"profile\":{{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}}}}",
+        "{{\"state\":\"{state}\",\"label\":\"{label}\",\"sub\":\"{sub}\",\"detail\":{},\"switch_on\":{sw},\"auto\":{auto},\"user\":\"{user}\",\"verified\":{ver},\"attempts\":{att},\"error\":{err},\"caught_up\":{caught},\"profile\":{profile}}}",
         jstr(detail)
     )
 }
@@ -422,18 +430,20 @@ fn status_json(st: &St) -> String {
     if ss_state == "active" || ss_state == "error" {
         for (a, b) in [
             ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
+            ("\"prune_checkpoint_only\":true", "\"prune_checkpoint_only\":false"),
             ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
             ("\"prune_experimental\":false", "\"prune_experimental\":true"),
-            ("\"prune_enabled\":false", "\"prune_enabled\":true"),
-            ("\"prune_mode\":\"disabled\"", "\"prune_mode\":\"experimental\""),
+            ("\"prune_mode\":\"checkpoint-only\"", "\"prune_mode\":\"depth\""),
             ("\"statements_cache_enabled\":false", "\"statements_cache_enabled\":true"),
             ("\"statements_cache_limit_mb\":null", "\"statements_cache_limit_mb\":256"),
             ("\"prune_running_explicit\":false", "\"prune_running_explicit\":true"),
             ("\"prune_running_depth\":40320", "\"prune_running_depth\":20160"),
+            ("\"prune_running_checkpoint_only\":true", "\"prune_running_checkpoint_only\":false"),
             ("\"prune_running_without_finality\":false", "\"prune_running_without_finality\":true"),
             ("\"statements_cache_running_mb\":null", "\"statements_cache_running_mb\":256"),
             ("\"prune_configured_explicit\":false", "\"prune_configured_explicit\":true"),
             ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":20160"),
+            ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
             ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
             ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
             ("\"prune_depth\":40320", "\"prune_depth\":20160"),
@@ -444,23 +454,20 @@ fn status_json(st: &St) -> String {
             s = s.replacen(a, b, 1);
         }
     } else if ss_state == "pending" {
-        // Saved profile differs from the running node: configured keys changed, running stock.
+        // Saved seven-day profile differs from the running legacy stock node.
         for (a, b) in [
-            ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
-            ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
-            ("\"prune_experimental\":false", "\"prune_experimental\":true"),
-            ("\"prune_enabled\":false", "\"prune_enabled\":true"),
-            ("\"prune_mode\":\"disabled\"", "\"prune_mode\":\"experimental\""),
-            ("\"statements_cache_enabled\":false", "\"statements_cache_enabled\":true"),
-            ("\"statements_cache_limit_mb\":null", "\"statements_cache_limit_mb\":256"),
             ("\"prune_configured_explicit\":false", "\"prune_configured_explicit\":true"),
             ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":20160"),
+            ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
             ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
             ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
-            ("\"prune_depth\":40320", "\"prune_depth\":20160"),
         ] {
             s = s.replacen(a, b, 1);
         }
+    }
+    if let Some(p) = st.replay {
+        s = s.replacen("\"core_replay_active\":false", "\"core_replay_active\":true", 1);
+        s = s.replacen("\"core_replay_percent\":null", &format!("\"core_replay_percent\":{p}"), 1);
     }
     if let Some(start) = s.find("\"storage_saver\":{") {
         let obj_start = start + "\"storage_saver\":".len();
@@ -1093,6 +1100,30 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 }
             }
         }
+        ("POST", "/api/storage/profile") => {
+            // v3.0.0 optional retention profile: one-day (2,880), seven-day Storage Saver
+            // (20,160) or stock (40,320, checkpoint only). Records the action and mirrors the
+            // resulting Saver state (pending for a profile, disabled-user for stock).
+            let prof = jstr_field(&body, "profile").unwrap_or_default();
+            match prof.as_str() {
+                "one-day" | "seven-day" | "stock" => {
+                    let mut g = st.lock().unwrap();
+                    g.saver = Some(match prof.as_str() {
+                        "stock" => "disabled-user".into(),
+                        _ => "pending".into(),
+                    });
+                    g.actions.push(format!("storage_profile:{prof}"));
+                    let out = format!(
+                        "{{\"ok\":true,\"profile\":{},\"storage_saver\":{}}}",
+                        jstr(&prof),
+                        saver_fixture_json(g.saver.as_deref().unwrap_or("disabled"))
+                    );
+                    drop(g);
+                    respond(&mut s, "200 OK", "application/json", &out);
+                }
+                _ => respond(&mut s, "400 Bad Request", "application/json", "{\"error\":\"profile must be one-day, seven-day or stock\"}"),
+            }
+        }
         ("POST", "/api/control") => {
             let action = jstr_field(&body, "action").unwrap_or_default();
             st.lock().unwrap().actions.push(format!("control:{action}"));
@@ -1397,6 +1428,9 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(sv) = q.get("saver") {
                 g.saver = if sv.is_empty() || sv == "base" { None } else { Some(sv.clone()) };
+            }
+            if let Some(r) = q.get("replay") {
+                g.replay = r.parse::<u64>().ok().filter(|v| *v > 0 && *v < 100);
             }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";

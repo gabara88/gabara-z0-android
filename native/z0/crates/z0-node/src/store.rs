@@ -56,7 +56,7 @@ pub const MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
 pub(crate) const KIND_BLOCK: u8 = 1;
 pub(crate) const KIND_STRIPPED: u8 = 2;
 /// Kind, header and seal length: the start of every payload.
-const HEAD: usize = 1 + HEADER_BYTES + 4;
+pub(crate) const HEAD: usize = 1 + HEADER_BYTES + 4;
 /// Pending in-place rewrites of the block store, next to it (`crate::prune`).
 pub const PRUNE_JOURNAL: &str = "blocks.z0.prune";
 /// Upper bound on one record (a block with maximum proofs); refuses absurd lengths early.
@@ -239,8 +239,104 @@ fn punch_hole(file: &File, offset: u64, len: u64) {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+/// APFS frees whole file system blocks only: the range is shrunk to them.
+#[cfg(target_os = "macos")]
+fn punch_hole(file: &File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    const BLOCK: u64 = 4096;
+    let start = offset.div_ceil(BLOCK) * BLOCK;
+    let end = (offset + len) / BLOCK * BLOCK;
+    if end <= start {
+        return;
+    }
+    let (Ok(start), Ok(len)) = (libc::off_t::try_from(start), libc::off_t::try_from(end - start)) else { return };
+    let arg = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: start, fp_length: len };
+    // SAFETY: fcntl reads `arg`, which lives for the call, on a descriptor `file` keeps open.
+    unsafe {
+        libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &arg);
+    }
+}
+
+/// NTFS: the file is made sparse once, then the range is zeroed, which frees its clusters.
+#[cfg(windows)]
+fn punch_hole(file: &File, offset: u64, len: u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let (Ok(start), Ok(end)) = (i64::try_from(offset), i64::try_from(offset.saturating_add(len))) else { return };
+    if len == 0 {
+        return;
+    }
+    let handle = file.as_raw_handle();
+    let zero = FILE_ZERO_DATA_INFORMATION { FileOffset: start, BeyondFinalZero: end };
+    let mut out = 0u32;
+    // SAFETY: both calls take a handle `file` keeps open, read only the buffers given with
+    // their sizes and write only `out`; no overlapped I/O.
+    unsafe {
+        DeviceIoControl(handle, FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut out, std::ptr::null_mut());
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_ZERO_DATA,
+            (&zero as *const FILE_ZERO_DATA_INFORMATION).cast(),
+            std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut out,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos", windows)))]
 fn punch_hole(_: &File, _: u64, _: u64) {}
+
+/// Bytes the file system holds for `file`: its allocated blocks on Unix, its size on disk
+/// on Windows (sparse ranges not counted).
+pub(crate) fn allocated(file: &File) -> io::Result<u64> {
+    let m = file.metadata()?;
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::fs::MetadataExt::blocks(&m) * 512)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO};
+        // SAFETY: the call writes at most size_of::<FILE_STANDARD_INFO>() bytes into `info`,
+        // on a handle `file` keeps open.
+        let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileStandardInfo, (&mut info as *mut FILE_STANDARD_INFO).cast(), std::mem::size_of::<FILE_STANDARD_INFO>() as u32)
+        };
+        Ok(if ok != 0 { u64::try_from(info.AllocationSize).unwrap_or(m.len()) } else { m.len() })
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(m.len())
+}
+
+/// Give back the unused bytes of the digest-form record whose length field is at `at`, in a
+/// file of `size` bytes: for a store copied without its holes. Returns how many bytes the
+/// record leaves unused, `None` if it is not a digest-form record.
+pub(crate) fn reclaim(file: &File, at: u64, size: u64) -> Option<u64> {
+    let mut len = [0u8; 8];
+    read_at(file, &mut len, at).ok()?;
+    let slot = u64::from_be_bytes(len);
+    if slot > MAX_RECORD || at.checked_add(whole(&len))? > size {
+        return None;
+    }
+    let mut head = vec![0u8; HEAD];
+    read_at(file, &mut head, at + 8).ok()?;
+    if head[0] != KIND_STRIPPED {
+        return None;
+    }
+    let seal_len = u32::from_be_bytes(head[HEAD - 4..].try_into().expect("4 bytes")) as u64;
+    let mut body_len = [0u8; 8];
+    read_at(file, &mut body_len, at + 8 + HEAD as u64 + seal_len).ok()?;
+    let used = (HEAD as u64).checked_add(seal_len)?.checked_add(8)?.checked_add(u64::from_be_bytes(body_len))?;
+    let unused = slot.checked_sub(used)?;
+    punch_hole(file, at + 8 + used, unused);
+    Some(unused)
+}
 
 /// The payload of the record whose length field is at `at` (`len` from that field), up to the
 /// end of its body: unused bytes after a digest-form body are not read.
@@ -508,10 +604,12 @@ pub struct StoreBodies {
 }
 
 impl BodySource for StoreBodies {
-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
+    /// A block whose proofs were dropped only during replay, which checks none.
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)> {
         let (_, at) = self.index.get(id)?;
         let reader = BlockReader::new(File::open(&self.path).ok()?);
-        decode_block_body(&reader.read(at).ok()?.body)
+        let b = reader.read_opened(at).ok()?;
+        (!b.stripped || crate::node::replaying()).then_some((b.body, b.stake, b.digest))
     }
 }
 
@@ -910,6 +1008,44 @@ mod tests {
 
     fn record(b: &StoredBlock) -> Record {
         Record::of(b).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rewritten_record_gives_its_bytes_back_and_a_copy_gets_them_back_again() {
+        let path = std::env::temp_dir().join(format!("z0store-holes-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let refs: Vec<BlockRef> = (1..=4).map(|n| store.append(&block(n, 1 << 20)).unwrap()).collect();
+        drop(store);
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let before = allocated(&file).unwrap();
+        for r in &refs {
+            let (slot, payload, check) = strip_record(&file, r.offset - 8, size).unwrap();
+            overwrite(&file, r.offset - 8, slot, &payload, &check).unwrap();
+        }
+        file.sync_all().unwrap();
+        let after = allocated(&file).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size, "the file keeps its length");
+        assert!(before - after > 3 << 20, "allocated {before} -> {after}");
+        // A copy made without holes holds the unused bytes again.
+        let (_, _, payload) = read_raw(&file, refs[0].offset - 8, size).unwrap();
+        write_at(&file, &vec![0u8; (1 << 20) - 1000], refs[0].offset + payload.len() as u64).unwrap();
+        file.sync_all().unwrap();
+        let filled = allocated(&file).unwrap();
+        assert!(filled - after > 1 << 19, "allocated {after} -> {filled}");
+        let unused = reclaim(&file, refs[0].offset - 8, size).unwrap();
+        assert!(unused > (1 << 20) - 4096, "unused {unused}");
+        assert_eq!(reclaim(&file, refs[0].offset - 8 + whole(&(refs[0].len.to_be_bytes())), size), Some(reclaim(&file, refs[1].offset - 8, size).unwrap()));
+        file.sync_all().unwrap();
+        assert!(allocated(&file).unwrap() <= after + 4096);
+        let (store, blocks, truncated) = BlockStore::open(&path).unwrap();
+        assert!(!truncated && blocks.len() == 4);
+        assert!(store.reader().read_loaded(refs[0]).unwrap().stripped);
+        assert_eq!(store.reader().read_statements(refs[3]).unwrap().header, block(4, 1 << 20).header);
+        drop(store);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

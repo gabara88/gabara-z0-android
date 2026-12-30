@@ -9,10 +9,12 @@ use serde_json::{json, Value};
 use z0_mining::chain::Seal;
 use z0_mining::header::ChildHeader;
 use z0_mining::headers::HeaderState;
-use z0_mining::parents::ProofFamily;
+use z0_mining::miner::mine_with;
+use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::TreasuryParams;
+use z0_mining::U320;
 use z0_node::{public_rpc, rpc, Node};
-use z0_wallet::headers::{light_sync, light_sync_until, LightRules, Server, STALE_TIP_SECS};
+use z0_wallet::headers::{light_sync, light_sync_until, HeaderChain, LightRules, Server, STALE_TIP_SECS};
 use z0_wallet::node::unwrap_response;
 use z0_wallet::{KdfParams, NodeRpc, SyncReport, Wallet, WalletError};
 
@@ -24,6 +26,13 @@ fn dir(tag: &str) -> PathBuf {
 
 fn open(tag: &str, genesis_time: u64) -> Mutex<Node> {
     Mutex::new(Node::open_with(&dir(tag).join("node"), z0_node::NetworkParams::dev(genesis_time)).unwrap().0)
+}
+
+/// An empty node for a long chain, with an easy SHA256d target.
+fn open_easy(tag: &str, genesis_time: u64) -> Mutex<Node> {
+    let mut p = z0_node::NetworkParams::dev(genesis_time);
+    p.sha256d_target_bits = 255;
+    Mutex::new(Node::open_with(&dir(tag).join("node"), p).unwrap().0)
 }
 
 fn seal_for(height: u64, commitment: [u8; 32], target_be: &[u8; 32]) -> Seal {
@@ -40,6 +49,22 @@ fn mine(node: &Mutex<Node>, payout: &str) {
     let seal = seal_for(r["height"].as_u64().unwrap(), commitment, &target);
     let sub = rpc::handle(node, &json!({"method": "submitblock", "params": {"header_hex": r["header_hex"], "body_hex": r["body_hex"], "seal_hex": hex::encode(seal.to_bytes())}}));
     assert_eq!(sub["result"], "extended", "{sub}");
+}
+
+/// Blocks `1..=blocks` on an empty node, `step` seconds apart, with SHA256d work: next to
+/// nothing to mine, for the long chains. The blocks at heights `ours` pay `w`.
+fn mine_long(node: &Mutex<Node>, w: &Wallet, blocks: u64, step: u64, ours: &[u64]) {
+    let mut n = node.lock().unwrap();
+    let start = n.params().genesis_time;
+    for h in 1..=blocks {
+        let (payout, time) = (if ours.contains(&h) { w.capability_hex() } else { "someone-else" }, start + step * h);
+        let t = n.template(ProofFamily::Sha256dAuxPow, payout, time).unwrap();
+        let script = TreasuryParams::dev().sha256d_script;
+        let seal = Seal::AuxPow(mine_with(t.commitment, 0x7A30, &U320::from_le_bytes(&t.header.target), None, 1, move |root, size, nonce| {
+            build_coinbase(&ECASH, 1, root, size, nonce, &[(100, script.clone())], b"").unwrap()
+        }));
+        n.submit(&t.header.to_bytes(), &seal.to_bytes(), &t.body_bytes(), time).unwrap();
+    }
 }
 
 /// Give `to` the best-chain blocks `1..=upto` of `from`.
@@ -552,4 +577,214 @@ fn nodes_that_disagree_are_reported_and_the_chain_with_more_work_is_followed() {
     let r = sync_with(&mut w, &rules, &mut [("a", &mut honest(&a)), ("b", &mut honest(&b))]).unwrap();
     assert_eq!((r.tip_height, r.rewound_blocks, r.new_notes), (6, 0, 0));
     assert!(r.warnings.len() == 1 && r.warnings[0].starts_with("b shows another chain from height 4") && r.warnings[0].contains("less work"), "{:?}", r.warnings);
+}
+
+/// The lowest heights the wallet asked `getheaders` and `getblocks` for (a forwarding node).
+struct Asked<'a> {
+    node: &'a Mutex<Node>,
+    headers: u64,
+    blocks: u64,
+}
+
+impl<'a> Asked<'a> {
+    fn new(node: &'a Mutex<Node>) -> Self {
+        Self { node, headers: u64::MAX, blocks: u64::MAX }
+    }
+}
+
+impl NodeRpc for Asked<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        let from = params["from"].as_u64().unwrap_or(u64::MAX);
+        match method {
+            "getheaders" => self.headers = self.headers.min(from),
+            "getblocks" => self.blocks = self.blocks.min(from),
+            _ => {}
+        }
+        honest(self.node).call(method, params)
+    }
+
+    fn third_party(&self) -> bool {
+        true
+    }
+}
+
+/// A new wallet reads neither the blocks made before it nor the headers below the shipped
+/// states, and still finds what is paid to it near the tip.
+#[test]
+fn a_new_wallet_starts_near_the_tip() {
+    const TIP: u64 = 300;
+    let mut w = wallet();
+    let node = open_easy("new-wallet", rpc::now() - 120 * (TIP + 1));
+    mine_long(&node, &w, TIP, 120, &[20, 100, TIP - 1]);
+    let rules = rules_of(&node);
+
+    // Most blocks are older than the wallet: the newest 240 are read all the same.
+    let mut fresh = Wallet::from_bytes(&w.to_bytes().unwrap(), b"light passphrase").unwrap();
+    fresh.scan_mut().created_unix = rpc::now();
+    let mut asked = Asked::new(&node);
+    let r = sync_with(&mut fresh, &rules, &mut [("a", &mut asked)]).unwrap();
+    assert_eq!((asked.headers, asked.blocks), (1, TIP - 239));
+    assert_eq!((r.tip_height, r.scanned_blocks, r.new_notes), (TIP, 240, 2));
+    let scan = fresh.scan();
+    assert_eq!((scan.birthday, scan.passed, scan.created_unix), (0, TIP - 239, 0), "decided once; the birthday stays");
+    // A rescan goes back to the birthday and finds what is in the blocks passed over.
+    fresh.scan_mut().rescan();
+    let r = sync_with(&mut fresh, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert_eq!((r.scanned_blocks, fresh.scan().notes.len()), (TIP + 1, 3));
+
+    // A wallet without a creation time reads the whole chain.
+    let r = sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert_eq!((r.scanned_blocks, r.new_notes), (TIP + 1, 3));
+
+    // The states of that wallet, shipped: a new wallet follows the headers from there.
+    let text = HeaderChain::restore(rules.clone(), &w.scan().headers).unwrap().start_text(50).unwrap();
+    assert_eq!(text.lines().count(), 50);
+    let shipped = rules.clone().with_start(&text);
+    assert_eq!(shipped.start.last().unwrap().height, 50);
+    let mut fresh = wallet();
+    fresh.scan_mut().created_unix = rpc::now();
+    let mut asked = Asked::new(&node);
+    let r = sync_with(&mut fresh, &shipped, &mut [("a", &mut asked)]).unwrap();
+    assert_eq!((asked.headers, asked.blocks), (51, TIP - 239));
+    assert_eq!((r.tip_height, r.scanned_blocks), (TIP, 240));
+    let tip = fresh.scan().headers.last().cloned();
+    assert_eq!(tip, w.scan().headers.last().cloned(), "the same chain state as from the genesis");
+
+    // A wallet from before the shipped states, or a restored one, still starts at the genesis.
+    let mut old = wallet();
+    let mut asked = Asked::new(&node);
+    sync_with(&mut old, &shipped, &mut [("a", &mut asked)]).unwrap();
+    assert_eq!((asked.headers, asked.blocks), (1, 0));
+
+    // States that are not a chain are not used.
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.remove(30);
+    assert!(rules.clone().with_start(&lines.join("\n")).start.is_empty());
+    assert!(rules.with_start("00").start.is_empty());
+}
+
+/// This computer's clock alone passes over no block: a chain that ends before the wallet's
+/// creation time, or well before the present, says the clock is ahead, and what a node claims
+/// as its tip counts for nothing.
+#[test]
+fn a_new_wallet_with_a_wrong_clock_reads_every_block() {
+    const TIP: u64 = 300;
+    let w = wallet();
+    let node = open_easy("new-wallet-clock", rpc::now() - 120 * (TIP + 1));
+    mine_long(&node, &w, TIP, 120, &[20, 100, TIP - 1]);
+    let rules = rules_of(&node);
+    let sync_new = |created: u64, now: u64, node: &mut dyn NodeRpc| {
+        let mut fresh = Wallet::from_bytes(&w.to_bytes().unwrap(), b"light passphrase").unwrap();
+        fresh.scan_mut().created_unix = created;
+        let r = sync_at(&mut fresh, &rules, &mut [("a", node)], now).unwrap();
+        (r.tip_height, fresh.scan().first_height(), fresh.scan().notes.len())
+    };
+    let now = rpc::now();
+    assert_eq!(sync_new(now, now, &mut honest(&node)), (TIP, TIP - 239, 2));
+    // Three hours ahead, and still so at the first sync.
+    let ahead = now + 3 * 3600;
+    assert_eq!(sync_new(ahead, ahead, &mut honest(&node)), (TIP, 1, 3));
+    // Set right before the first sync.
+    assert_eq!(sync_new(ahead, now, &mut honest(&node)), (TIP, 1, 3));
+    // Ahead by less than the chain has grown since the wallet was made.
+    assert_eq!(sync_new(now - 3 * 3600, ahead, &mut honest(&node)), (TIP, 1, 3));
+    // A tip that is only claimed does not make the newest blocks deep ones.
+    let mut boast = hostile(&node, |method, v| {
+        if method == "getinfo" {
+            v["height"] = json!(100_000);
+        }
+    });
+    assert_eq!(sync_new(now, now, &mut boast), (TIP, TIP - 239, 2));
+}
+
+/// A light node that offers free registration bound to `anchor`.
+struct Registrar<'a> {
+    rules: &'a LightRules,
+    anchor: (u64, String),
+    submitted: usize,
+}
+
+impl NodeRpc for Registrar<'_> {
+    fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
+        Ok(match method {
+            "resolveaddress" => json!({"found": false}),
+            "getfreeregistration" => json!({
+                "active_next": true, "activation_height": 1, "memory_kib": 8, "target": (u64::MAX / 4).to_string(),
+                "anchor_height": self.anchor.0, "anchor_id": self.anchor.1,
+            }),
+            "submitfreeregistration" => {
+                self.submitted += 1;
+                json!({"id": "ab"})
+            }
+            m => return Err(WalletError::Node(m.into())),
+        })
+    }
+
+    fn third_party(&self) -> bool {
+        true
+    }
+
+    fn verified(&mut self) -> Option<z0_wallet::headers::Verified<'_>> {
+        Some(z0_wallet::headers::Verified { rules: self.rules, servers: vec![] })
+    }
+}
+
+/// The work of a free registration is bound to a block this wallet checked, where it holds one
+/// at that height.
+#[test]
+fn free_registration_work_is_bound_to_a_checked_block() {
+    let mut w = wallet();
+    let node = chain("anchored-work", &w, 6, &[]);
+    let rules = rules_of(&node);
+    sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    let id = hex::encode(node.lock().unwrap().best_block_id_at(4).unwrap());
+    for (anchor, ok) in [((4, id.clone()), true), ((5, id), false), ((90, "77".repeat(64)), true)] {
+        let mut r = Registrar { rules: &rules, anchor: anchor.clone(), submitted: 0 };
+        let out = z0_wallet::free_register_checked(&w.chain_id(), w.capability(), &w.scan().headers, &mut r, &std::sync::atomic::AtomicBool::new(false), &mut |_, _| {});
+        assert_eq!((out.is_ok(), r.submitted), (ok, usize::from(ok)), "{anchor:?}: {out:?}");
+    }
+}
+
+/// The search for a new wallet's first block goes on where a time limit stopped it.
+#[test]
+fn a_new_wallet_finds_its_start_in_steps() {
+    const TIP: u64 = 300;
+    let mut w = wallet();
+    let node = open_easy("new-wallet-steps", rpc::now() - 120 * (TIP + 1));
+    mine_long(&node, &w, TIP, 120, &[20, TIP - 1]);
+    let rules = rules_of(&node);
+    w.scan_mut().created_unix = rpc::now();
+    let mut lowest = vec![];
+    for step in 0.. {
+        assert!(step < 10);
+        let mut asked = Asked::new(&node);
+        let mut servers = vec![Server { name: "a".into(), rpc: &mut asked }];
+        let r = light_sync_until(&mut w, &mut servers, &rules, rpc::now(), Some(std::time::Instant::now())).unwrap();
+        w = Wallet::from_bytes(&w.to_bytes().unwrap(), b"light passphrase").unwrap();
+        lowest.push(asked.headers);
+        if !r.partial {
+            break;
+        }
+    }
+    assert!(lowest.len() > 1 && lowest[1] > 1, "{lowest:?}");
+    assert_eq!((w.scan().first_height(), w.scan().notes.len(), w.scan().created_unix), (TIP - 239, 1, 0));
+}
+
+/// A node on another chain than the shipped states is refused, not followed.
+#[test]
+fn a_node_that_does_not_continue_the_shipped_states_is_not_followed() {
+    let mut w = wallet();
+    let node = open_easy("shipped", rpc::now() - 5000);
+    mine_long(&node, &w, 40, 120, &[]);
+    let rules = rules_of(&node);
+    sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    let text = HeaderChain::restore(rules.clone(), &w.scan().headers).unwrap().start_text(30).unwrap();
+    let shipped = rules.with_start(&text);
+    let other = Mutex::new(Node::open_with(&dir("shipped-other").join("node"), node.lock().unwrap().params().clone()).unwrap().0);
+    mine_long(&other, &w, 45, 100, &[1]);
+    let mut fresh = wallet();
+    fresh.scan_mut().created_unix = rpc::now() + 3 * 3600;
+    let r = sync_with(&mut fresh, &shipped, &mut [("b", &mut honest(&other)), ("a", &mut honest(&node))]).unwrap();
+    assert_eq!(r.tip_height, 40);
+    assert!(r.warnings.iter().any(|m| m.starts_with("b ")), "{:?}", r.warnings);
 }

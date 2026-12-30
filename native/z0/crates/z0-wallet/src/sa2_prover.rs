@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::prover::ProveProgress;
 use crate::WalletError;
@@ -84,6 +85,8 @@ pub struct Sa2Info {
     pub backend: String,
     pub params_id: String,
     pub kind: String,
+    /// The build reads its input from stdin (`--input -`).
+    pub stdin: bool,
 }
 
 /// Run `sa2-prover info`; only a CPU build is accepted (a GPU build would have to zero freed
@@ -104,7 +107,7 @@ pub fn prover_info(c: &Sa2Config) -> Result<Sa2Info, WalletError> {
         return Err(WalletError::Format(format!("sa2-prover info: {e}")));
     }
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let info = Sa2Info { backend: s("backend"), params_id: s("params_id"), kind: s("kind") };
+    let info = Sa2Info { backend: s("backend"), params_id: s("params_id"), kind: s("kind"), stdin: v.get("stdin").and_then(Value::as_bool) == Some(true) };
     if info.backend != "cpu" {
         return Err(WalletError::Format(format!("sa2-prover reports backend `{}`; only the CPU build is supported", info.backend)));
     }
@@ -150,11 +153,11 @@ pub fn check_stake_suite(c: &Sa2Config, rpc: &mut dyn crate::NodeRpc) -> Result<
 }
 
 /// The fastest build beside the configured prover ([`crate::prover::fast_twins`]) that proves
-/// the same kind and parameters, else the configured one.
+/// the same kind and parameters and takes its input the same way, else the configured one.
 fn fast_exe(c: &Sa2Config, base: &Sa2Info) -> PathBuf {
     crate::prover::fast_twins(&c.exe)
         .into_iter()
-        .find(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i.params_id == base.params_id && i.kind == base.kind))
+        .find(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i == *base))
         .unwrap_or_else(|| c.exe.clone())
 }
 
@@ -175,7 +178,9 @@ pub fn prove_sa2(
     let work = WorkDir::create(&base)?;
     let input_path = work.0.join("input.bin");
     let out_path = work.0.join("proof.bin");
-    write_private_file(&input_path, transport)?;
+    if !info.stdin {
+        write_private_file(&input_path, transport)?;
+    }
     let mut args: Vec<std::ffi::OsString> = vec![
         "prove".into(),
         "--keys".into(),
@@ -185,7 +190,7 @@ pub fn prove_sa2(
         "--cache".into(),
         c.cache.clone().into(),
         "--input".into(),
-        input_path.clone().into(),
+        if info.stdin { "-".into() } else { input_path.into() },
         "--out".into(),
         out_path.clone().into(),
     ];
@@ -201,7 +206,7 @@ pub fn prove_sa2(
         }
         _ => crate::prover::command(&exe),
     };
-    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&args).stdin(if info.stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start sa2-prover {}: {e}", exe.display())))?;
     let (tx, rx) = mpsc::channel::<String>();
@@ -219,6 +224,14 @@ pub fn prove_sa2(
         });
     }
     drop(tx);
+    if let Some(mut stdin) = child.stdin.take() {
+        // On its own thread: a prover may print before it reads. One that stopped early says why
+        // on its output.
+        let input = Zeroizing::new(transport.to_vec());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     let (mut last_line, mut error) = (String::new(), None::<String>);
     let take = |line: String, last_line: &mut String, error: &mut Option<String>| {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -350,6 +363,10 @@ mod tests {
         assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), b"none:T");
         let duty = [0x11u8; 32];
         assert_eq!(prove_sa2(&c, b"R", Some(&duty), &mut |_| {}, &no).unwrap(), format!("{}:R", hex::encode(duty)).into_bytes());
+        // a build that takes stdin gets no input file
+        let script = std::fs::read_to_string(&c.exe).unwrap().replace("\"kind\":\"sa2-v1\"", "\"kind\":\"sa2-v1\",\"stdin\":true");
+        std::fs::write(&c.exe, script.replace("cat \"$in\"", "printf '%s' \"$in\"; cat")).unwrap();
+        assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), b"none:-T");
         // the private work directories are gone
         assert_eq!(std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("z0-wallet-sa2-")).count(), 0);
         let node = |kind: &str, digest: &str, active: bool| {
@@ -361,6 +378,43 @@ mod tests {
         assert!(check_stake_suite(&c, &mut node("other", &pin, true)).unwrap_err().to_string().contains("kind"));
         // an upstream prover against a zero-knowledge suite: refused on the kind
         assert!(check_stake_suite(&c, &mut node("sa2-pqzk", &pin, true)).unwrap_err().to_string().contains("sa2-pqzk"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// More output than a pipe holds before the input is read, and an input larger than a pipe
+    /// that is never read: neither blocks the wallet.
+    #[cfg(unix)]
+    #[test]
+    fn a_prover_that_prints_before_it_reads_does_not_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("z0-wallet-sa2-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "attest x vk\n").unwrap();
+        let exe = d.join("sa2-prover");
+        let script = |body: &str| {
+            let text = format!(
+                "#!/bin/sh\nif [ \"$1\" = info ]; then echo '{{\"backend\":\"cpu\",\"params_id\":\"p\",\"kind\":\"sa2-v1\",\"stdin\":true}}'; exit 0; fi\n\
+                 out=\"\"; while [ $# -gt 0 ]; do case \"$1\" in --out) out=\"$2\";; esac; shift; done\n{body}\n"
+            );
+            std::fs::write(&exe, text).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let c = Sa2Config { exe: exe.clone(), suite: 2, keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache"), nice: None, work_dir: Some(d.clone()) };
+        let input: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        script("i=0; while [ $i -lt 4000 ]; do echo '{\"phase\":\"prove\",\"elapsed_s\":0,\"pad\":\"0123456789012345678901234567890123456789\"}'; i=$((i+1)); done; cat > \"$out\"");
+        assert!(prove_sa2(&c, &input, None, &mut |_| {}, &AtomicBool::new(false)).unwrap() == input);
+        script("exec sleep 60");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert!(prove_sa2(&c, &input, None, &mut |_| {}, &cancel).unwrap_err().to_string().contains("cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        t.join().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -4,7 +4,7 @@
 
 use openvm_stark_sdk::config::pq::{Ef10, Ef6};
 use p3_baby_bear::BabyBear;
-use p3_field::{BasedVectorSpace, PrimeCharacteristicRing};
+use p3_field::{BasedVectorSpace, ExtensionField, Field, PackedFieldExtension, PackedValue, PrimeCharacteristicRing, PrimeField32};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 fn plain_sum<const N: usize>(a: &[BabyBear; N], b: &[BabyBear; N]) -> BabyBear {
@@ -66,5 +66,53 @@ fn extension_products_equal_the_schoolbook_product() {
         assert_eq!(ext10(&a).square(), ext10(&a) * ext10(&a));
         let (a, b) = (&a[..6], &b[..6]);
         assert_eq!(coeffs(ext6(a) * ext6(b)), schoolbook::<6>(a, b, BabyBear::from_u32(22)));
+    }
+}
+
+/// The values at the edges of the centred form, in every position.
+#[test]
+fn degree_ten_products_at_the_edges() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let w = BabyBear::from_u32(11);
+    let ext10 = |c: &[BabyBear]| <Ef10 as BasedVectorSpace<BabyBear>>::from_basis_coefficients_slice(c).unwrap();
+    // Monty forms 0, 1, P / 2, P / 2 + 1 and P - 1.
+    let half = (BabyBear::ORDER_U32 - 1) / 2;
+    let r_inv = BabyBear::from_u64(1 << 32).inverse();
+    let edges = [0, 1, half, half + 1, BabyBear::ORDER_U32 - 1].map(|m| BabyBear::from_u32(m) * r_inv);
+    for x in edges {
+        for y in edges {
+            let (a, b) = ([x; 10], [y; 10]);
+            assert_eq!(coeffs(ext10(&a) * ext10(&b)), schoolbook::<10>(&a, &b, w));
+        }
+    }
+    for _ in 0..20_000 {
+        let a: [BabyBear; 10] = std::array::from_fn(|_| edges[rng.random_range(0..5)]);
+        let b: [BabyBear; 10] = std::array::from_fn(|_| edges[rng.random_range(0..5)]);
+        assert_eq!(coeffs(ext10(&a) * ext10(&b)), schoolbook::<10>(&a, &b, w));
+        assert_eq!(coeffs(ext10(&a) * b[0]), a.iter().map(|x| *x * b[0]).collect::<Vec<_>>());
+    }
+}
+
+/// Packed products give the scalar product in every lane.
+#[test]
+fn packed_degree_ten_products_match_the_scalar_product() {
+    type Packed = <Ef10 as ExtensionField<BabyBear>>::ExtensionPacking;
+    let lanes = <BabyBear as Field>::Packing::WIDTH;
+    let unpack = |x: Packed| -> Vec<Ef10> { <Packed as PackedFieldExtension<BabyBear, Ef10>>::to_ext_iter([x]).collect() };
+    let mut rng = StdRng::seed_from_u64(12);
+    let mut draw = |edge: bool| -> Vec<Ef10> {
+        let ends = [BabyBear::ZERO, BabyBear::ONE, BabyBear::NEG_ONE];
+        let mut coeff = || if edge { ends[rng.random_range(0..3)] } else { rng.random() };
+        (0..lanes).map(|_| <Ef10 as BasedVectorSpace<BabyBear>>::from_basis_coefficients_fn(|_| coeff())).collect()
+    };
+    for i in 0..2_000 {
+        let (a, b) = (draw(i % 2 == 0), draw(i % 4 < 2));
+        let (pa, pb): (Packed, Packed) = (PackedFieldExtension::from_ext_slice(&a), PackedFieldExtension::from_ext_slice(&b));
+        let [product, scaled, square] = [pa * pb, pa * b[0], pa.square()].map(unpack);
+        for l in 0..lanes {
+            assert_eq!(product[l], a[l] * b[l]);
+            assert_eq!(scaled[l], a[l] * b[0]);
+            assert_eq!(square[l], a[l] * a[l]);
+        }
     }
 }

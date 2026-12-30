@@ -1,0 +1,33 @@
+diff --git a/crates/z0-node/tests/prune.rs b/crates/z0-node/tests/prune.rs
+index 2ec3771..c900d9c 100644
+--- a/crates/z0-node/tests/prune.rs
++++ b/crates/z0-node/tests/prune.rs
+@@ -300,3 +300,28 @@ fn a_shallow_node_reorganizes_only_as_deep_as_it_keeps_proofs() {
+         let _ = std::fs::remove_dir_all(d);
+     }
+ }
++
++/// GABARA-ANDROID: a store whose file system cannot release punched bytes is left whole:
++/// rewriting records to digest form would drop their proofs without saving space. With
++/// punching working the same pass rewrites them and reports the released bytes.
++#[test]
++fn a_store_that_cannot_punch_holes_is_not_rewritten() {
++    let d = dir("nopunch");
++    let node = Mutex::new(Node::open_with_verifier(&d, params(), Arc::new(Padded)).unwrap().0);
++    for h in 1..=12u64 {
++        pay(&node, h as u8);
++        assert_eq!(mine(&node, &template(&node, "miner", T0 + 60 * h), T0 + 60 * h), Submitted::Extended);
++    }
++    node.lock().unwrap().set_prune_depth(Some(4));
++    node.lock().unwrap().set_prune_past_checkpoint(true);
++    let (stripped0, bytes0) = store_state(&d);
++    assert_eq!(stripped0, 0);
++    let done = prune::with_punch(false, || prune::with_floor(12, || prune::run(&node))).unwrap();
++    assert_eq!(done, prune::Pruned::default(), "no record is rewritten when punching releases nothing");
++    assert_eq!(store_state(&d), (stripped0, bytes0), "the store is left untouched");
++    let done = prune::with_punch(true, || prune::with_floor(12, || prune::run(&node))).unwrap();
++    assert_eq!(done.records, 12);
++    assert!(done.freed > 0, "the rewritten records report the bytes the file system released: {}", done.freed);
++    assert_eq!(store_state(&d).0, 12);
++    let _ = std::fs::remove_dir_all(&d);
++}

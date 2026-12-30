@@ -1151,9 +1151,7 @@ fn spent_between_reference_and_inclusion_is_refused() {
     assert_eq!(payment_error(l.accept_block(l.tip_id(), block(3, &[], vec![b]))), PaymentReject::NullifierSpent);
 }
 
-// ---------------------------------------------------------------------------------------------
 // Duplicate-commitment rule (burning attack)
-// ---------------------------------------------------------------------------------------------
 
 fn duplicate_error(r: Result<(BlockId, Accepted), LedgerError>) -> Digest64 {
     match r {
@@ -1379,12 +1377,14 @@ fn disconnected_blocks_are_pruned_as_side_blocks() {
 struct Shelf(std::sync::Arc<std::sync::Mutex<(HashMap<BlockId, BlockBody>, bool)>>);
 
 impl BodySource for Shelf {
-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)> {
         let s = self.0.lock().unwrap();
         if s.1 {
             return None;
         }
-        s.0.get(id).cloned().map(|b| (b, vec![]))
+        let body = s.0.get(id).cloned()?;
+        let digest = BodyDigest::of(&body, &[]);
+        Some((body, vec![], digest))
     }
 }
 
@@ -1523,6 +1523,7 @@ fn deep_reorganizations_rebuild_the_tree_frontiers_from_compact_undo() {
 }
 
 mod fee_floor;
+mod free_registration;
 mod miner_registration;
 mod reward_accounts;
 mod split_coinbase;

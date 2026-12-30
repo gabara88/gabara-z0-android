@@ -46,6 +46,7 @@ pub mod epoch_verifier;
 pub mod epochs;
 pub mod explorer;
 pub mod fds;
+pub mod logfile;
 pub mod mempool;
 pub mod node;
 pub mod p2p;
@@ -76,5 +77,5 @@ pub mod votes;
 pub mod wire;
 pub mod witness;
 
-pub use node::{submit_payment, submit_stake, Node, NodeError, TemplateInfo};
+pub use node::{submit_payment, submit_stake, Node, NodeError, TemplateInfo, TemplateTxs};
 pub use params::NetworkParams;

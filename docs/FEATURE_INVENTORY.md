@@ -1,5 +1,7 @@
 # Feature inventory — dashboard v6 → v7 (Phase 18, v2.2.0-rc1)
 
+> **v3.0.0 note:** new in this release: Z0 v3.0.0 core (suite 5 `PA2-MAIN-D2W` at block 60,480, free short-address registration, weekly voting keys, seven-epoch claim window, participation-weighted claims at 63,360, emission reset at 72,000), the safe asset/config migration, **Replaying saved blocks N%**, separate app/embedded-core/running-core versions, the Storage retention profiles card (seven days, one day, stock) and the read-only proxy methods `getparticipation`, `getfreeregistration`, `getstakepool`. See [MIGRATION_V3.md](MIGRATION_V3.md).
+
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
 in the v2.2.0-rc1 dashboard (v7, 8 sections) and lists what is new. Each row was checked against
 the UI source (`dashboard/src/ui.js`), the API smoke test (`tests/ui/api_smoke.sh`) and the UI

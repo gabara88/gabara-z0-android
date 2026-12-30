@@ -1,34 +1,39 @@
 diff --git a/crates/z0-node/src/bin/z0d.rs b/crates/z0-node/src/bin/z0d.rs
-index ad012cc..2b18082 100644
+index 5b17129..44a1b7d 100644
 --- a/crates/z0-node/src/bin/z0d.rs
 +++ b/crates/z0-node/src/bin/z0d.rs
-@@ -51,6 +51,14 @@
- //! them whole to peers, and it must never run next to `--epoch-roots` producing roots from its
- //! proofs.
+@@ -44,6 +44,19 @@
+ //! whole, as seeds do: only archive nodes serve the blocks a new node needs whole. It does not
+ //! bring back proofs dropped before: an archive node starts on a new data directory.
  //!
-+//! Statements cache (`z0_node::statements`, Gabara patch): `--statements-cache-mb N` (z0d.json
-+//! `statements_cache_mb`) bounds the statements index `blocks.z0.statements` to N MiB (from
-+//! [`z0_node::statements::MIN_CACHE_BYTES`], 8 KiB, up): when an append passes the cap the
-+//! oldest entries (oldest block offsets) are dropped first by rewriting the file to its newest
-+//! entries (temp file, sync, atomic rename); a miss is rebuilt from the block store on the read
-+//! that needs it (`getblocks`/`getstatements`) and the startup fill goes newest-first. Off by
-+//! default (the stock unbounded index); the block store itself is never changed.
++//! GABARA-ANDROID legacy options (Gabara Z0 Android 2.2.0 and earlier): `z0d.json`
++//! `prune_without_finality` and `statements_cache_mb` are accepted explicitly.
++//! `--prune-without-finality` / `prune_without_finality: true` is the v3 default (proofs at
++//! `prune_depth` past the checkpoint) and needs `prune_depth`; `--prune-checkpoint-only` /
++//! `prune_without_finality: false` keeps the 2.2.0 stock rule (proofs only below the compiled
++//! checkpoint, two-week default depth). `--statements-cache-mb N` / `statements_cache_mb`
++//! bounds the statements index `blocks.z0.statements` to N MiB (from
++//! [`z0_node::statements::MIN_CACHE_BYTES`], 8 KiB, up): past the cap the oldest entries are
++//! dropped first by rewriting the file to its newest entries (temp file, sync, atomic
++//! rename); a miss is rebuilt from the block store on the read that needs it and the startup
++//! fill goes newest-first. Off by default (the stock unbounded index); the block store itself
++//! is never changed.
 +//!
  //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
  //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
  //! the epochs that become final while it runs, on `--epoch-threads` low-priority threads
-@@ -406,6 +414,9 @@ fn main() {
-             net_args.prune_depth = Some(v.parse().unwrap_or_else(|_| fail("--prune-depth needs a number of blocks".into())));
-         } else if a == "--prune-without-finality" {
+@@ -405,6 +418,9 @@ fn main() {
              net_args.prune_without_finality = true;
+         } else if a == "--prune-checkpoint-only" {
+             net_args.prune_checkpoint_only = true;
 +        } else if a == "--statements-cache-mb" || a.starts_with("--statements-cache-mb=") {
 +            let v = a.strip_prefix("--statements-cache-mb=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
 +            net_args.statements_cache_mb = Some(v.parse().unwrap_or_else(|_| fail("--statements-cache-mb needs a number of MiB".into())));
          } else if a == "--epoch-roots" {
              net_args.epoch_roots = true;
          } else if a == "--epoch-force" {
-@@ -554,6 +565,16 @@ fn main() {
-     if node.prunes_without_finality() && net_args.epoch_roots {
+@@ -570,6 +586,16 @@ fn main() {
+     if legacy_without_finality && net_args.epoch_roots {
          fail("--prune-without-finality does not combine with --epoch-roots: a root producer needs the proofs it prunes".into());
      }
 +    if let Some(mb) = net_args.statements_cache_mb.or(config.statements_cache_mb) {
@@ -44,56 +49,70 @@ index ad012cc..2b18082 100644
      let epoch_prover = net_args.epoch_roots.then(|| epoch_prover(&node, &dir, net_args.epoch_threads.unwrap_or(2), net_args.epoch_force)).flatten();
      if epoch_prover.is_some() {
          node.record_epochs(true);
-@@ -778,6 +799,7 @@ struct NetArgs {
-     archive: bool,
+@@ -824,6 +850,7 @@ struct NetArgs {
      prune_depth: Option<u64>,
      prune_without_finality: bool,
+     prune_checkpoint_only: bool,
 +    statements_cache_mb: Option<u64>,
      epoch_roots: bool,
      epoch_threads: Option<usize>,
      epoch_force: bool,
 diff --git a/crates/z0-node/src/config.rs b/crates/z0-node/src/config.rs
-index d2010f6..efecc74 100644
+index 2a0be9a..0bb528e 100644
 --- a/crates/z0-node/src/config.rs
 +++ b/crates/z0-node/src/config.rs
-@@ -27,6 +27,8 @@
- //!   (`crate::prune`); `prune_depth` also prunes under the finalized height.
- //!   `prune_without_finality` (default false): as `--prune-without-finality` (Gabara patch,
- //!   experimental); needs `prune_depth`.
-+//!   `statements_cache_mb` (default 0: off): as `--statements-cache-mb` (Gabara patch, bounded
-+//!   statements cache; 0 keeps the stock unbounded index).
+@@ -24,11 +24,12 @@
+ //!   `advertise` (`auto`, `off` or `host:port`) and `upnp` (default false) as the z0d options
+ //!   of the same names.
+ //! * `archive` (default false) and `prune_depth`: as `--archive` and `--prune-depth`
+-//!   (`crate::prune`). GABARA-ANDROID: the `prune_without_finality` key Gabara Z0 Android
+-//!   2.2.0 and earlier wrote is accepted explicitly, never ignored or refused: `true` =
+-//!   proofs go at `prune_depth` past the assume-valid checkpoint (the v3 default; needs
+-//!   `prune_depth`), `false` = proofs only below the checkpoint (the v2.2.0 stock rule, with
+-//!   the two-week default depth when `prune_depth` is absent).
++//!   (`crate::prune`). GABARA-ANDROID: the two keys Gabara Z0 Android 2.2.0 and earlier
++//!   wrote are accepted explicitly, never ignored or refused: `prune_without_finality`
++//!   (`true`: proofs go at `prune_depth` past the assume-valid checkpoint, the v3 default and
++//!   it needs `prune_depth`; `false`: proofs only below the checkpoint, the v2.2.0 stock rule,
++//!   with the two-week default depth when `prune_depth` is absent) and `statements_cache_mb`
++//!   (bound the statements index to N MiB; 0 or absent keeps the stock unbounded index).
  
  use std::path::Path;
  use std::time::Duration;
-@@ -92,6 +94,10 @@ pub struct NodeConfig {
-     /// (`--prune-without-finality`, experimental; needs `prune_depth`).
+@@ -97,6 +98,11 @@ pub struct NodeConfig {
+     /// defaults to two weeks of blocks when `prune_depth` is absent).
      #[serde(default)]
      pub prune_without_finality: Option<bool>,
-+    /// Bound the statements cache to this many MiB (`--statements-cache-mb`, Gabara patch;
-+    /// 0 or absent: the stock unbounded index).
++    /// GABARA-ANDROID legacy key (Gabara Z0 Android 2.2.0 and earlier), as
++    /// `--statements-cache-mb`: bound the statements cache to this many MiB (0 or absent:
++    /// the stock unbounded index).
 +    #[serde(default)]
 +    pub statements_cache_mb: Option<u64>,
  }
  
  fn targets(list: &[PeerConfig]) -> Result<Vec<PeerTarget>, String> {
-@@ -181,8 +187,10 @@ mod tests {
+@@ -190,13 +196,13 @@ mod tests {
+         assert_eq!((p.archive, p.prune_depth), (Some(true), Some(50000)));
+         // GABARA-ANDROID: the legacy Gabara keys parse explicitly; other unknown keys stay refused.
+         let g: NodeConfig = serde_json::from_value(serde_json::json!({
+-            "prune_depth": 20160, "prune_without_finality": true, "proxy": "127.0.0.1:9050"
++            "prune_depth": 20160, "prune_without_finality": true, "statements_cache_mb": 256, "proxy": "127.0.0.1:9050"
+         }))
          .unwrap();
-         assert_eq!(d.seed_targets().unwrap()[0].pin, Some(id.fingerprint()));
-         assert_eq!((d.discovery, d.outbound, d.advertise.as_deref(), d.upnp), (Some(false), Some(4), Some("off"), Some(true)));
--        let p: NodeConfig = serde_json::from_value(serde_json::json!({"archive": true, "prune_depth": 50000, "prune_without_finality": true})).unwrap();
--        assert_eq!((p.archive, p.prune_depth, p.prune_without_finality), (Some(true), Some(50000), Some(true)));
-+        let p: NodeConfig = serde_json::from_value(serde_json::json!({"archive": true, "prune_depth": 50000, "prune_without_finality": true, "statements_cache_mb": 1024})).unwrap();
-+        assert_eq!((p.archive, p.prune_depth, p.prune_without_finality, p.statements_cache_mb), (Some(true), Some(50000), Some(true), Some(1024)));
-+        let p: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-+        assert_eq!(p.statements_cache_mb, None);
+-        assert_eq!((g.prune_depth, g.prune_without_finality), (Some(20160), Some(true)));
++        assert_eq!((g.prune_depth, g.prune_without_finality, g.statements_cache_mb), (Some(20160), Some(true), Some(256)));
+         assert_eq!(g.proxy.as_deref(), Some("127.0.0.1:9050"), "unrelated settings are kept");
+         let s: NodeConfig = serde_json::from_value(serde_json::json!({"prune_without_finality": false})).unwrap();
+-        assert_eq!((s.prune_depth, s.prune_without_finality), (None, Some(false)));
++        assert_eq!((s.prune_depth, s.prune_without_finality, s.statements_cache_mb), (None, Some(false), None));
          assert!(serde_json::from_value::<NodeConfig>(serde_json::json!({"prune_with_finality": true})).is_err(), "unknown fields are refused");
      }
  }
 diff --git a/crates/z0-node/src/node.rs b/crates/z0-node/src/node.rs
-index 7f2d4e3..0910123 100644
+index 7a85050..d8117c6 100644
 --- a/crates/z0-node/src/node.rs
 +++ b/crates/z0-node/src/node.rs
-@@ -2394,6 +2394,18 @@ impl Node {
+@@ -2660,6 +2660,18 @@ impl Node {
          self.statements.clone()
      }
  

@@ -1,5 +1,7 @@
 # Device compatibility matrix
 
+> **v3.0.0 note:** device requirements are unchanged (Android 9+, ARM64, 4 GB+ RAM, 60 GB+ free recommended). The v3.0.0 update was validated with host and fixture tests (see the release notes); the in-place update from the production-signed 2.2.0 APK was not observed on a physical device in this release run.
+
 **Honest status: compatibility beyond the reference device is not yet validated.** The app was
 developed and tested on one reference device, a Samsung Galaxy Tab A11+ (ARM64, Android 16,
 8 CPU cores, 5.6 GB RAM, 11-inch tablet). The same ARM64 binaries and Android APIs are used on

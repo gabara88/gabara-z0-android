@@ -80,6 +80,7 @@ Builds a block on the current tip for one family.
 | `payout` | string | yes | z0 address (long or short) or hex recipient capability; receives the miner amount that `payouts` does not assign |
 | `anchors` | array | for a valid block on main and test | `[{"kind": "parent" or "cochild", "chain": <registry id>}]`, at most 8, in the order the seal will carry them |
 | `payouts` | array | no | `[{"to": <address>, "atoms": <integer>, "credit": <bool, optional>}]`, section 10 |
+| `split` | bool | no | `true`: leave the transactions out of the answer (section 3.1.1) |
 
 Request:
 
@@ -132,6 +133,22 @@ Notes:
 4. While the finality conflict alarm is raised (`deployment.md` section 6), no template is given out.
 5. While `cochild_ready` is false, take the template again without the Dogecoin `cochild` declaration and drop Dogecoin from the merged-mining tree (section 6.4).
 
+#### 3.1.1 Templates without their transactions
+
+Templates on one tip carry the same payments and stake transactions whatever their payout. With `"split": true` the answer has these fields in place of `body_hex`:
+
+| Field | Meaning |
+|---|---|
+| `txs_id` | Id of the block's transactions, 64 bytes hex. Equal for every template with the same transactions. |
+| `txs_bytes` | Size of those transactions in the body. |
+| `payments` | Number of payments among them. |
+| `head_hex` | The body up to its payments: the reward outputs of this template. |
+| `openings_hex` | The reward openings, which follow the payments. |
+
+`gettemplatetxs {"txs_id": ...}` returns `{"txs_id", "payments_hex", "tail_hex"}`. Call it once per new `txs_id`. The whole body is `head_hex + payments_hex + openings_hex + tail_hex`.
+
+The node keeps the transactions of templates on its tip and on the block before it, the latest 64 sets. Keep `payments_hex` and `tail_hex` as long as jobs of that `txs_id` are open: a node that restarted or moved on answers `unknown txs_id`, and the block is then submitted with `body_hex`.
+
 ### 3.2 submitblock
 
 | Parameter | Type | Meaning |
@@ -139,6 +156,8 @@ Notes:
 | `header_hex` | hex | From the template, unchanged |
 | `seal_hex` | hex | The block seal (section 8.5) |
 | `body_hex` | hex | From the template, unchanged |
+
+For a split template, `txs_id`, `head_hex` and `openings_hex` replace `body_hex`. On the error `unknown txs_id`, submit the same header and seal with the whole `body_hex`.
 
 ```json
 {"method": "submitblock", "params": {"header_hex": "02000000...", "seal_hex": "03...", "body_hex": "..."}}
@@ -204,7 +223,7 @@ No parameters. The registry in force for the next block and the relayed tip of e
 
 | Field | Meaning |
 |---|---|
-| `enabled` | Anchoring is configured. When false, the answer is `{"enabled": false}` only. |
+| `enabled` | Anchoring is configured. When false, the answer has only `enabled`, `next_height` and `parent_split`. |
 | `required_from` | First z0 height at which every seal needs an anchor (0 on main and test). |
 | `next_height` | Height the state applies to. |
 | `chains[].families`, `parent`, `cochild_aux_chain_id` | Families and positions the chain may take. |
@@ -217,6 +236,9 @@ No parameters. The registry in force for the next block and the relayed tip of e
 | `chains[].freshness_n`, `max_tip_age` | Anchor freshness limits (section 6). |
 | `chains[].treasury_script_hex` | The script (Quantus: the 32-byte account id) the parent coinbase must pay. |
 | `chains[].treasury_share_ppm` | Share of the coinbase that goes to the treasury: 1,000,000 (100%). |
+| `chains[].miner_share_ppm` | Share of a parent reward the miner keeps at `next_height` (7.5); 0 before the split height. |
+| `chains[].miner_slot` | Quantus only: whether the next Quantus block is a miner slot (7.5). Null elsewhere. |
+| `parent_split` | null, or `{height, active}`: the first height of the parent split and whether `next_height` is at or above it. |
 | `chains[].bip34` | The coinbase must start with the BIP34 height push. |
 | `chains[].pooled_headers` | Admitted headers that are not yet relayed on the tip. |
 
@@ -514,7 +536,7 @@ Take the treasury scripts and the Quantus inner hash from `getregistry` (or `tre
 
 ### 7.4 Aux lock (from height `H_lock`)
 
-Every anchor chain a seal's work also mines pays its treasury 100%, solo or pool. Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. On main `H_lock` is block 18,750, the height of the 1.1.0 network upgrade (`profile::rules::AUX_LOCK_HEIGHT`); `getanchorstate` shows it as `aux_lock {height, free_parents, active}` (`free_parents` is false on main and test). Below `H_lock` every rule is the one above.
+Every anchor chain a seal's work also mines pays its treasury, solo or pool: 100%, and from `H_split` 100% less the miner share (7.5). Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. On main `H_lock` is block 18,750, the height of the 1.1.0 network upgrade (`profile::rules::AUX_LOCK_HEIGHT`); `getanchorstate` shows it as `aux_lock {height, free_parents, active}` (`free_parents` is false on main and test). Below `H_lock` every rule is the one above.
 
 1. Dogecoin is the only anchor chain that can be merge-mined as a child (DigiByte, Litecoin and Quantus have no AuxPoW). On Scrypt, take the tree's nonce `n` and depth `d` from the parent coinbase commitment; Dogecoin's slot is `expected_chain_index(n, 0x62, d)`. Unless Dogecoin is declared `cochild`, that slot must provably hold no Dogecoin block, or the block is refused (`Anchor(HiddenChild(2))`):
    - it is z0's own slot (every tree of depth 0 or 1: with z0's chain id Dogecoin's slot is z0's at depth 1 and two further at depth 2), or
@@ -535,6 +557,38 @@ What pools change:
 | Scrypt with free children at depth 2 or more, none in Dogecoin's half of z0's branch | none, if empty slots are the zero hash |
 | Scrypt that mines Dogecoin undeclared | declare it as `cochild`, its coinbase paying the Dogecoin treasury |
 | Scrypt with a free child next to or on Dogecoin's slot | add a `vacant` anchor to the seal (no template change); or a tree nonce that keeps the child out of the half of z0's branch holding Dogecoin's slot (next to it), or another depth (on it: slot distances depend only on chain ids and depth) |
+
+### 7.5 Parent split (from height `H_split`)
+
+From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is
+block 72,000, the 6 January 2027 network upgrade (`profile::rules::SPLIT_HEIGHT`). The share opens at 5% for
+two months of z0 blocks, then steps up every 262,800 blocks (a quarter), counted from `H_split`.
+From block 3,153,601, three years after launch, no treasury output is required and the miner keeps
+100%:
+
+| Z0 height (main) | 72,000 to 247,199 | then per 262,800 blocks (a quarter) | | | | | | | | | | 2,875,200 to 3,153,600 | from 3,153,601 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 100% |
+
+`getanchorstate` shows `parent_split {height, active}` and, per chain, `miner_share_ppm` for
+`next_height`.
+
+1. SHA256d and Scrypt. The treasury output (the parent's, and a co-child's) must carry at least
+   `ceil(R * (1,000,000 - miner_share_ppm) / 1,000,000)`, where `R` is the amount of 7.1 item 3.
+   The rest may go to any output, usually the pool's. The height that counts is the z0 block's,
+   not the parent's.
+2. QPoW. Quantus pays a block to one account, so the split is by Quantus block: block `n` is a
+   miner slot when `floor(n * s) > floor((n - 1) * s)` with `s = miner_share_ppm / 1,000,000`.
+   At the opening 5% the slot is block 20 of every 20. A seal on a miner slot may name any
+   rewards preimage; every other Quantus block must name the treasury's. `miner_slot` of the
+   Quantus chain says whether the next Quantus block is one.
+3. The slots move when the share steps up. Check the slot against the share at the height of
+   the z0 block being sealed, not the one before.
+4. Pools need a quantus-node that takes a rewards preimage per block (the pool kit's) to mine
+   the slots for themselves. A stock node with the treasury preimage keeps working: every block
+   then pays the treasury, as before.
+
+Below `H_split` every rule is the one above.
 
 ## 8. Seals
 

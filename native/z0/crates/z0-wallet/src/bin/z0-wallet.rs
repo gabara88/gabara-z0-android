@@ -528,11 +528,28 @@ enum Command {
         #[command(flatten)]
         node: NodeOpts,
     },
+    /// Note version 3 networks: register the short address with proof of work, without coins
+    /// (about a minute here; the node checks it). Usable once a block takes it and
+    /// it is final.
+    RegisterFree {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
     /// Scan the node's best chain for this wallet's notes (the passphrase decrypts the wallet
     /// file; received payments are found by `receive`, which also unseals the keys).
     Sync {
         #[command(flatten)]
         node: NodeOpts,
+    },
+    /// Write the checked header states that ship with a wallet release (`headers.start`) from
+    /// this wallet, synced in light mode with the network's rules. They end 900 blocks below the
+    /// tip.
+    HeaderStart {
+        /// `genesis.json` directory of the network.
+        #[arg(long)]
+        network_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Sync, then trial-decrypt payment outputs to find payments to this wallet and its change
     /// (unseals the spending keys).
@@ -1223,6 +1240,23 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 println!("capability ({} bytes, hex):\n{}", a.capability.len(), hex::encode(&a.capability));
             }
         }
+        Command::RegisterFree { node } => {
+            let w = open(cli)?;
+            if w.short_address(0).is_none() {
+                return Err(WalletError::Format("this wallet has no short address (note version 3 networks only)".into()));
+            }
+            let mut rpc = node.connect()?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut report = |n: u64, expected: u64| {
+                if n % 100 == 0 {
+                    eprintln!("working: {n} tries (about {expected} expected)");
+                }
+            };
+            match z0_wallet::free_register_checked(&w.chain_id(), w.capability(), &w.scan().headers, &mut rpc, &cancel, &mut report)? {
+                Some(id) => println!("submitted {id}: the short address is usable once the registration is final"),
+                None => println!("nothing to do: the short address is registered already, or the network takes no free registration now"),
+            }
+        }
         Command::Address { hex, request, amount, label, message, node, .. } => {
             let w = open(cli)?;
             if *request {
@@ -1258,6 +1292,16 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             if !w.scan().undecrypted.is_empty() {
                 println!("{} block(s) with payments not checked for incoming payments yet: run `z0-wallet receive`", w.scan().undecrypted.len());
             }
+        }
+        Command::HeaderStart { network_dir, out } => {
+            let w = open(cli)?;
+            let rules = z0_wallet::headers::LightRules::load(network_dir)?;
+            let chain = z0_wallet::headers::HeaderChain::restore(rules, &w.scan().headers)
+                .ok_or_else(|| WalletError::Refused("this wallet has not checked the header chain: sync it with public nodes and the network directory first".into()))?;
+            let height = chain.tip().height.saturating_sub(z0_wallet::headers::START_DEPTH);
+            let text = chain.start_text(height).ok_or_else(|| WalletError::Refused("too few checked headers are kept".into()))?;
+            std::fs::write(out, text)?;
+            println!("header states up to height {height} written to {}", out.display());
         }
         Command::Receive { node, prover, auto_register } => {
             let pass = passphrase(cli)?;
@@ -1662,7 +1706,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             let added = stake::recover_bonds(&mut w, &keys, &mut rpc, &cli.wallet)?;
             stake::rebuild_keystore(&mut w, &keys, &cli.wallet)?;
-            w.scan_mut().reset();
+            w.scan_mut().rescan();
             print_sync(&sync(&mut w, &mut rpc)?);
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             w.save(&cli.wallet)?;
@@ -1687,13 +1731,18 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             find_bonds_elsewhere(cli, &mut w, &keys, &mut rpc)?;
             top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
             drop(keys);
+            // The daemon follows a public node only as far as the headers checked here.
+            if !node.public_nodes.is_empty() {
+                print_sync(&sync(&mut w, &mut rpc)?);
+            }
             let key = stake::keystore_key(&mut w)?;
             w.staking_mut().auto_attest = true;
             w.save(&cli.wallet)?;
             let chain = w.chain_id();
             let held = stake::HeldBonds::of(&w);
+            let checked_height = w.scan().cursor().map(|c| c.height);
             drop(w);
-            let cfg = DaemonConfig { window_fraction: *window_fraction, poll: std::time::Duration::from_secs((*poll).max(1)), ..Default::default() };
+            let cfg = DaemonConfig { window_fraction: *window_fraction, poll: std::time::Duration::from_secs((*poll).max(1)), checked_height, ..Default::default() };
             let (mut daemon, start) = StakingDaemon::start(&cli.wallet, key, chain, &mut rpc, cfg)?;
             daemon.set_prover(prover.config());
             daemon.set_held_bonds(Some(held));

@@ -96,11 +96,26 @@ pub struct NetworkParams {
     /// (`profile::rules::WEEKLY_KEYS_FROM`); not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_commitments: Option<u64>,
+    /// First height of the parent reward split (`z0_mining::treasury::split_miner_ppm`).
+    /// Absent = no split. Main and test use the profile's compiled rule
+    /// (`profile::rules::PARENT_SPLIT_HEIGHT`); not part of the validation tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_split: Option<u64>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
     /// relation on revealed witnesses (z0d must be built with `dev-stake-native`; refused on
     /// main and test). Absent/false = stake transactions are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_stake_native: bool,
+    /// DEV ONLY: the dev emission with the long staking claim window from epoch 10
+    /// (`EmissionParams::dev_long_claim_window`), to rehearse the window main gets at height
+    /// 60,480. Refused with a profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_long_claim_window: bool,
+    /// DEV ONLY: `dev_long_claim_window` plus duty-weighted staking claims from epoch 22
+    /// (`EmissionParams::dev_upgrade_rehearsal`), to rehearse the 2027 upgrade. Refused with a
+    /// profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_duty_weighted_claims: bool,
     /// The old OpenVM pins of stake suite 1. No longer supported: z0d refuses to start when
     /// they are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +150,11 @@ pub struct NetworkParams {
     /// `note_version` 3. Consensus: every node of a network must agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryPins>,
+    /// Free address registration (docs/short-addresses.md). Absent = none. Needs `registry`.
+    /// Main and test use the profile's compiled rule. Consensus: every node of a network must
+    /// agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_registration: Option<FreeRegPins>,
     /// Fee floor of payments (docs/payments.md). Absent = none. Needs `note_version` 3.
     /// Consensus: every node of a network must agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +325,23 @@ pub struct RegistryPins {
 impl RegistryPins {
     pub fn params(&self) -> z0_ledger::RegistryParams {
         z0_ledger::RegistryParams { activation_height: self.activation_height, burn: self.burn, max_per_block: self.max_per_block }
+    }
+}
+
+/// network.json `free_registration`: the rules of `z0_ledger::freereg::FreeRegParams`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeRegPins {
+    /// First block height that may carry free registrations.
+    pub activation_height: u64,
+    /// Argon2id memory per evaluation, KiB.
+    pub memory_kib: u32,
+    /// The work value must be below this.
+    pub target: u64,
+}
+
+impl FreeRegPins {
+    pub fn params(&self) -> z0_ledger::freereg::FreeRegParams {
+        z0_ledger::freereg::FreeRegParams { activation_height: self.activation_height, memory_kib: self.memory_kib, target: self.target }
     }
 }
 
@@ -502,10 +539,14 @@ pub enum PaymentKind {
     Pa2D2nPqzk,
     /// Circuit revision 2 with the Keccak-f instances proven by the Keccak GKR, d2 binding.
     Pa2D2gPqzk,
+    /// The Keccak GKR circuit with one shared sponge for the wide rates and the ML-DSA and
+    /// ML-KEM product AIRs in the row layout, rate 1/16 and folding factor 3, d2 binding.
+    Pa2D2wPqzk,
 }
 
 impl PaymentKind {
-    pub const ALL: [Self; 6] = [Self::Pa2V1, Self::Pa2D2, Self::Pa2V1Pqzk, Self::Pa2D2Pqzk, Self::Pa2D2nPqzk, Self::Pa2D2gPqzk];
+    pub const ALL: [Self; 7] =
+        [Self::Pa2V1, Self::Pa2D2, Self::Pa2V1Pqzk, Self::Pa2D2Pqzk, Self::Pa2D2nPqzk, Self::Pa2D2gPqzk, Self::Pa2D2wPqzk];
 
     pub fn parse(kind: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name() == kind)
@@ -519,13 +560,14 @@ impl PaymentKind {
             Self::Pa2D2Pqzk => "pa2-d2-pqzk",
             Self::Pa2D2nPqzk => "pa2-d2n-pqzk",
             Self::Pa2D2gPqzk => "pa2-d2g-pqzk",
+            Self::Pa2D2wPqzk => "pa2-d2w-pqzk",
         }
     }
 
     pub fn params_id(self) -> &'static str {
         match self {
             Self::Pa2V1 | Self::Pa2D2 => UPSTREAM_PARAMS_ID,
-            Self::Pa2V1Pqzk | Self::Pa2D2Pqzk | Self::Pa2D2nPqzk | Self::Pa2D2gPqzk => PQZK_PARAMS_ID,
+            Self::Pa2V1Pqzk | Self::Pa2D2Pqzk | Self::Pa2D2nPqzk | Self::Pa2D2gPqzk | Self::Pa2D2wPqzk => PQZK_PARAMS_ID,
         }
     }
 
@@ -674,7 +716,10 @@ impl NetworkParams {
             aggregation: None,
             aux_lock: None,
             state_commitments: None,
+            parent_split: None,
             dev_stake_native: false,
+            dev_long_claim_window: false,
+            dev_duty_weighted_claims: false,
             staking_proofs: None,
             stake_suites: vec![],
             finality: None,
@@ -682,6 +727,7 @@ impl NetworkParams {
             profile: None,
             note_version: None,
             registry: None,
+            free_registration: None,
             fee_floor: None,
             reward_accounts: None,
             protocol: None,
@@ -702,6 +748,15 @@ impl NetworkParams {
         Ok(match crate::profile::Profile::of(self)? {
             p @ (crate::profile::Profile::Main | crate::profile::Profile::Test) => crate::profile::fork_pins(p),
             crate::profile::Profile::Dev => self.payment_forks.clone(),
+        })
+    }
+
+    /// The free registration rule in force: the profile's compiled rule on main and test, else
+    /// the file's.
+    pub fn free_registration_pins(&self) -> Result<Option<FreeRegPins>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            crate::profile::Profile::Main | crate::profile::Profile::Test => Some(crate::profile::rules::FREE_REGISTRATION),
+            crate::profile::Profile::Dev => self.free_registration,
         })
     }
 
@@ -743,12 +798,21 @@ impl NetworkParams {
         })
     }
 
-    /// The first height a payment suite fork, the merged-mining lock or the state commitments
-    /// change the rules at; a release older than that rule may have stored blocks from there
-    /// on that it refuses.
+    /// The parent reward split in force: the profile's compiled height on main and test,
+    /// else the file's.
+    pub fn parent_split_height(&self) -> Result<Option<u64>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            crate::profile::Profile::Main | crate::profile::Profile::Test => crate::profile::rules::PARENT_SPLIT_HEIGHT,
+            crate::profile::Profile::Dev => self.parent_split,
+        })
+    }
+
+    /// The first height a payment suite fork, the merged-mining lock, the state
+    /// commitments or the parent split change the rules at; a release older than that
+    /// rule may have stored blocks from there on that it refuses.
     pub fn first_fork_height(&self) -> Result<Option<u64>, String> {
         let forks = self.payment_forks()?.into_iter().map(|f| f.suite.activation_height);
-        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).chain(self.state_commit_height()?).min())
+        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).chain(self.state_commit_height()?).chain(self.parent_split_height()?).min())
     }
 
     /// `payment_suites` with every fork applied: each new suite added, each retired suite's
@@ -905,6 +969,11 @@ impl NetworkParams {
                 Some("main" | "test") => self.emission().founder_reward_blocks + 1,
                 _ => 0,
             },
+            parent_split_height: self.parent_split_height().ok().flatten().unwrap_or(0),
+            tie_rank_height: match self.profile.as_ref().map(|p| p.name.as_str()) {
+                Some("main" | "test") => crate::profile::rules::TIE_RANK_HEIGHT,
+                _ => self.parent_split_height().ok().flatten().unwrap_or(0),
+            },
             aux_chain_id: self.aux_chain_id,
             // 60 s on dev rules; 30 s (90 s per family) on mainnet rules.
             block_spacing: self.emission().block_target_seconds,
@@ -984,6 +1053,7 @@ impl NetworkParams {
             if let Some(serde_json::Value::Object(f)) = m.get_mut("finality") {
                 f.remove("weekly_from");
             }
+            m.remove("parent_split");
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);

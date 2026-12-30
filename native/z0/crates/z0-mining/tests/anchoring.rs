@@ -151,7 +151,7 @@ fn registry(required_from: u64) -> AnchorParams {
     }
 }
 
-fn work_params() -> WorkParams {
+fn work_params(parent_split_height: u64) -> WorkParams {
     WorkParams {
         genesis_time: G,
         families: [ProofFamily::Sha256dAuxPow, ProofFamily::QuantusQpow, ProofFamily::ScryptAuxPow]
@@ -165,13 +165,19 @@ fn work_params() -> WorkParams {
         family_min_spacing: 0,
         rules_v2_height: 0,
         treasury_end_height: 0,
+        parent_split_height,
+        tie_rank_height: parent_split_height,
         treasury: TreasuryParams::dev(),
     }
 }
 
 fn chain_with(params: AnchorParams) -> Chain {
+    chain_split(params, 0)
+}
+
+fn chain_split(params: AnchorParams, parent_split_height: u64) -> Chain {
     let lp = ChainParams { chain_id: [0x35; 32], protocol_version: 1, validation_tag: [0x46; 32], anchor_window: 100, payment_window: 100 };
-    let mut c = Chain::new(lp, work_params(), Box::new(NoProofs), Box::new(ZeroRewards)).unwrap();
+    let mut c = Chain::new(lp, work_params(parent_split_height), Box::new(NoProofs), Box::new(ZeroRewards)).unwrap();
     c.set_anchoring(params).unwrap();
     c
 }
@@ -927,9 +933,9 @@ fn anchor_treasury_rule() {
         subsidy: None,
     };
     let cb = coinbase(7, None, &[(58, xec_treasury()), (32, vec![0x51]), (10, vec![0x52])]);
-    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7), Ok(()));
+    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7, 0), Ok(()));
     let cb = coinbase(7, None, &[(58, xec_treasury()), (42, vec![0x52])]);
-    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7), Err(AnchorError::Underpaid { paid: 58, required: 100 }));
+    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7, 0), Err(AnchorError::Underpaid { paid: 58, required: 100 }));
 }
 
 #[test]
@@ -1025,7 +1031,11 @@ const LD: [(u8, u8); 2] = [(0, LTC), (1, DOGE)];
 
 /// Block 1 (QPoW, exempt under the dev flag) relays three DOGE and three LTC headers.
 fn doge_chain(required_from: u64) -> (Chain, [u8; 64], Vec<[u8; 80]>, [u8; 32]) {
-    let mut c = chain_with(ltc_registry(required_from));
+    doge_chain_split(required_from, 0)
+}
+
+fn doge_chain_split(required_from: u64, parent_split_height: u64) -> (Chain, [u8; 64], Vec<[u8; 80]>, [u8; 32]) {
+    let mut c = chain_split(ltc_registry(required_from), parent_split_height);
     let g = c.ledger().genesis_id();
     let hs = doge_headers(sha256d(&doge_genesis()), 3, G - 300);
     let ls = ltc_headers(sha256d(&ltc_genesis()), 3, G - 500);
@@ -1099,6 +1109,30 @@ fn the_ltc_parent_coinbase_always_pays_the_ltc_treasury() {
     assert_eq!(try_(with(vec![(50_000, ltc_treasury())], LTC_CP + 3)), AnchorError::Bip34);
     // A parent header on a tip nobody relayed (a synthetic or unknown-chain block declared as LTC).
     assert_eq!(try_(Some(LtcParent { prev: [0xAA; 32], height: LTC_CP + 4, pay: vec![(50_000, ltc_treasury())] })), AnchorError::UnknownAnchor);
+}
+
+#[test]
+fn ltc_parent_and_doge_cochild_split_from_the_split_height() {
+    let split = |treasury: Vec<u8>, kept: u64| vec![(50_000 - kept, treasury), (kept, vec![0x51])];
+    let h = DOGE_CP + 4;
+    // Block 2 is at the split height: both coinbases keep the opening 5% (2_500 of 50_000)
+    // for the miner.
+    let (mut c, b1, hs, ltc) = doge_chain_split(2, 2);
+    let tip = sha256d(&hs[2]);
+    let lp = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 2_500) });
+    submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 2_500), |_| {})).unwrap();
+    // One unit more for the miner, on the co-child or on the parent, is refused.
+    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 2_501), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 47_499, required: 47_500 });
+    let greedy = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 2_501) });
+    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &greedy, tip, h, split(doge_treasury(), 2_500), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 47_499, required: 47_500 });
+    // One block before the split height the same seal owes everything.
+    let (mut c, b1, hs, ltc) = doge_chain_split(2, 3);
+    let tip = sha256d(&hs[2]);
+    let lp = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 2_500) });
+    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 2_500), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 47_500, required: 50_000 });
 }
 
 #[test]
@@ -1254,7 +1288,7 @@ fn quantus_anchor_on_an_unrelayed_tip_and_the_qpow_dev_flag() {
 #[test]
 fn anchoring_off_refuses_anchor_sections_and_registry_validation() {
     let lp = ChainParams { chain_id: [0x35; 32], protocol_version: 1, validation_tag: [0x46; 32], anchor_window: 100, payment_window: 100 };
-    let mut c = Chain::new(lp, work_params(), Box::new(NoProofs), Box::new(ZeroRewards)).unwrap();
+    let mut c = Chain::new(lp, work_params(0), Box::new(NoProofs), Box::new(ZeroRewards)).unwrap();
     let g = c.ledger().genesis_id();
     let body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
     assert_eq!(c.template_anchored(&g, SHA, &body, &[], &[], &[(0, XEC)], G + 60), Err(ChainError::Anchor(AnchorError::NotEnabled)));
@@ -1278,9 +1312,9 @@ fn quantus_treasury_account_rule() {
     let account = z0_qpow::rewards_account(&preimage).unwrap();
     let t = AnchorTreasury { script: account.to_vec(), share_ppm: 1_000_000, reduced: None, subsidy: None };
     let seal = z0_qpow::QuantusSeal { header: z0_qpow::test_header(3, preimage), nonce: [1; 64] };
-    assert_eq!(z0_mining::anchor::check_quantus_treasury(&t, &seal), Ok(()));
+    assert_eq!(z0_mining::anchor::check_quantus_treasury(&t, &seal, 0), Ok(()));
     let other = z0_qpow::QuantusSeal { header: z0_qpow::test_header(3, [0x11; 32]), nonce: [1; 64] };
-    assert!(z0_mining::anchor::check_quantus_treasury(&t, &other).is_err());
+    assert!(z0_mining::anchor::check_quantus_treasury(&t, &other, 0).is_err());
     // A non-canonical preimage (a limb >= the Goldilocks prime) pays nobody.
     assert_eq!(z0_qpow::rewards_account(&[0xff; 32]), None);
 }

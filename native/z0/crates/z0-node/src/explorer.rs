@@ -19,7 +19,8 @@
 //!   or `output` for a commitment, `spend` for a payment nullifier, `payment` for a payment id
 //!   (best chain or mempool; a mempool payment adds `reference_height`).
 //! * `getblockinfo` {height} | {id} -> one block: header fields, `target_hex` (the family PoW
-//!   target the block met, big-endian as in `getblocktemplate`), size, `anchors` (from the seal's
+//!   target the block met, big-endian as in `getblocktemplate`), size (as stored, proofs
+//!   included), `proofs_dropped` (the block is kept in digest form: `proof_bytes` are 0), `anchors` (from the seal's
 //!   anchor list: `[{chain, chain_name, kind: "parent"|"cochild", parent_hash, parent_height}]`,
 //!   `parent_hash` in the byte order of `getanchorstate` `tip_hash`, `parent_height` null when
 //!   the header is not relayed), coinbase openings (role, amount, recipient address), and per
@@ -130,8 +131,7 @@ fn record(n: &Node, h: u64) -> Option<BlockRec> {
     if h == 0 {
         return Some(BlockRec { id: n.chain().ledger().genesis_id(), ..BlockRec::default() });
     }
-    let (id, stored) = n.best_block_at(h)?;
-    let (body, _) = decode_block_body(&stored.body)?;
+    let (id, body, digest) = n.best_body_digests_at(h)?;
     let mut r = BlockRec { id, ..BlockRec::default() };
     let budget = n.chain().ledger().epoch_supply_at(h - 1)?.block_budget(h).ok()?;
     r.miner = budget.miner().atomic();
@@ -155,8 +155,8 @@ fn record(n: &Node, h: u64) -> Option<BlockRec> {
             RewardRole::Claim => {}
         }
     }
-    for p in &body.payments {
-        r.payment_ids.push(crate::mempool::payment_id(p));
+    for (p, d) in body.payments.iter().zip(&digest.payments) {
+        r.payment_ids.push(z0_ledger::payment_id_from_digests(&d.statement, &d.proof, d.reference_height, d.suite));
         if let Ok(s) = PaymentStatement::from_bytes(&p.statement) {
             r.payment_fees += s.native_fee.atomic();
             r.nullifiers.extend(s.input_nullifiers.iter().copied());
@@ -313,8 +313,8 @@ fn tx_status(n: &Node, p: &Value) -> Result<Value, String> {
                 lo = mid + 1;
             }
         }
-        let (id, reward) = match n.best_block_at(lo) {
-            Some((id, stored)) => (id, decode_block_body(&stored.body).is_some_and(|(b, _)| b.reward_outputs.contains(&c))),
+        let (id, reward) = match n.best_block_lean_at(lo) {
+            Some((id, stored, _)) => (id, decode_block_body(&stored.body).is_some_and(|(b, _)| b.reward_outputs.contains(&c))),
             None => return Err("leaf index and block store disagree".into()),
         };
         let base = json!({"found": true, "kind": if reward { "reward_output" } else { "output" }, "height": lo, "block_id": hex::encode(id)});
@@ -403,6 +403,16 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
     let (id, stored) = n.best_block_at(height).ok_or("block not found")?;
     let header = ChildHeader::from_bytes(&stored.header).ok_or("bad header")?;
     let (body, stake) = decode_block_body(&stored.body).ok_or("bad body")?;
+    let (size, stripped) = n
+        .best_ref_at(height)
+        .and_then(|(_, r)| Some(((r.len as usize).saturating_sub(crate::store::HEAD - z0_mining::header::HEADER_BYTES), n.block_reader().read_head(r).ok()?.2)))
+        .unwrap_or((stored.header.len() + stored.seal.len() + stored.body.len(), false));
+    // The id binds the proof, which a block kept in digest form no longer carries.
+    let digests = n.best_body_digests_at(height).map(|(_, _, d)| d.payments);
+    let payment_id = |i: usize, tx: &PaymentTx| match digests.as_ref().and_then(|d| d.get(i)) {
+        Some(d) => z0_ledger::payment_id_from_digests(&d.statement, &d.proof, d.reference_height, d.suite),
+        None => crate::mempool::payment_id(tx),
+    };
     let chain_id = n.params().chain().chain_id;
     let openings = n.chain().ledger().expand_reward_openings(&body.reward_openings).unwrap_or_else(|_| body.reward_openings.clone());
     let founders = n.params().v2_capabilities().ok().flatten().map(|(_, f)| f);
@@ -436,11 +446,12 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
     let payments: Vec<Value> = body
         .payments
         .iter()
-        .map(|tx: &PaymentTx| {
+        .enumerate()
+        .map(|(i, tx): (usize, &PaymentTx)| {
             let s = PaymentStatement::from_bytes(&tx.statement).ok();
             let leaf = z0_ledger::aggregate::leaf_suite(tx.proof_suite);
             let mut p = json!({
-                "id": hex::encode(crate::mempool::payment_id(tx)),
+                "id": hex::encode(payment_id(i, tx)),
                 "fee": s.as_ref().map(|s| s.native_fee.atomic()),
                 "proof_suite": tx.proof_suite,
                 "statement_bytes": tx.statement.len(),
@@ -479,7 +490,8 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
             "time": header.time,
             "target_hex": target_hex(&header),
             "anchors": anchors_json(n, &stored.seal),
-            "size": stored.header.len() + stored.seal.len() + stored.body.len(),
+            "size": size,
+            "proofs_dropped": stripped,
             "payment_fees": fees,
             "rewards": rewards,
             "payments": payments,
@@ -505,7 +517,7 @@ fn block_summary(n: &Node, p: &Value) -> Result<Value, String> {
             out.push(json!({"height": 0, "id": hex::encode(n.chain().ledger().genesis_id()), "family": Value::Null, "time": n.params().genesis_time, "target_hex": Value::Null, "miner": 0, "development": 0, "payments": 0, "stake": 0, "fees": 0, "size": 0}));
             continue;
         }
-        let Some((id, stored)) = n.best_block_at(h) else { continue };
+        let Some((id, stored, size)) = n.best_block_lean_at(h) else { continue };
         let header = ChildHeader::from_bytes(&stored.header);
         let body = decode_block_body(&stored.body);
         out.push(json!({
@@ -519,7 +531,7 @@ fn block_summary(n: &Node, p: &Value) -> Result<Value, String> {
             "payments": body.as_ref().map_or(0, |(b, _)| b.payments.len()),
             "stake": body.as_ref().map_or(0, |(_, s)| s.len()),
             "fees": fees,
-            "size": stored.header.len() + stored.seal.len() + stored.body.len(),
+            "size": size,
         }));
     }
     Ok(json!({"tip_height": tip, "finalized_height": n.finalized_height(), "blocks": out}))

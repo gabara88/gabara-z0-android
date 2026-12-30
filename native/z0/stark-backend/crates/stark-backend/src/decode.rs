@@ -1,7 +1,7 @@
 use std::io::{Error, ErrorKind, Read, Result};
 
 use crate::{
-    codec::{decode_into_vec, vec_with_capped_capacity, DecodableConfig, Decode},
+    codec::{count_vecs, decode_into_vec, vec_with_capped_capacity, DecodableConfig, Decode, VecCount},
     keygen::types::MultiStarkVerifyingKey0,
     proof::{
         BatchConstraintProof, GkrLayerClaims, GkrProof, Proof, StackingProof, TraceVData,
@@ -132,11 +132,31 @@ pub(crate) struct ProofPreamble<SC: StarkProtocolConfig> {
     pub public_values: Vec<Vec<SC::F>>,
 }
 
+/// The largest trace height a proof may name when no key gives the bound: above what any
+/// parameter set reaches, and a shift by it fits a 32-bit `usize`.
+pub(crate) const MAX_LOG_HEIGHT: usize = 30;
+
+/// The largest trace height a proof under `mvk` may name (as `verify_proof_shape` checks).
+pub(crate) fn max_log_height<SC: StarkProtocolConfig>(mvk: Option<&MultiStarkVerifyingKey0<SC>>) -> usize {
+    mvk.map_or(MAX_LOG_HEIGHT, |vk| (vk.params.l_skip + vk.params.n_stack).min(MAX_LOG_HEIGHT))
+}
+
+/// Refuses trace heights above `max`: later layout code shifts by them.
+pub(crate) fn check_log_heights<SC: StarkProtocolConfig>(trace_vdata: &[Option<TraceVData<SC>>], max: usize) -> Result<()> {
+    match trace_vdata.iter().flatten().find(|v| v.log_height > max) {
+        Some(v) => Err(Error::other(format!("trace log_height {} above {max}", v.log_height))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn decode_trace_vdata<SC: DecodableConfig, R: Read>(
     reader: &mut R,
     cached_len: Option<usize>,
 ) -> Result<TraceVData<SC>> {
     let log_height = usize::decode(reader)?;
+    if log_height > MAX_LOG_HEIGHT {
+        return Err(Error::other(format!("trace log_height {log_height} above {MAX_LOG_HEIGHT}")));
+    }
     let len = decode_len(reader, cached_len, "cached_commitments length")?;
     Ok(TraceVData {
         log_height,
@@ -159,6 +179,12 @@ pub(crate) fn decode_preamble<SC: DecodableConfig, R: Read>(
 
     let expected_num_airs = mvk.map(|vk| vk.per_air.len());
     let num_airs = decode_len(reader, expected_num_airs, "trace_vdata length")?;
+    match expected_num_airs {
+        Some(n) if n != num_airs => return Err(invalid(format!("trace_vdata length: {num_airs}, the key has {n}"))),
+        Some(_) => {}
+        // an absent AIR takes one bit on the wire and a whole entry here
+        None => count_vecs(num_airs)?,
+    }
     let bitmap = decode_into_vec::<u8, _>(reader, num_airs.div_ceil(8))?;
     if !num_airs.is_multiple_of(8) && bitmap.last().unwrap() >> (num_airs % 8) != 0 {
         return Err(Error::other("trace_vdata bitmap padding bits set"));
@@ -176,6 +202,7 @@ pub(crate) fn decode_preamble<SC: DecodableConfig, R: Read>(
                 .transpose()?,
         );
     }
+    check_log_heights(&trace_vdata, max_log_height(mvk))?;
 
     let num_pvs = decode_len(reader, expected_num_airs, "public_values length")?;
     let mut public_values = vec_with_capped_capacity(num_pvs);
@@ -387,8 +414,10 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
         .into_iter()
         .chain(std::iter::repeat_n(0, num_commits - decoded_widths))
     {
+        count_vecs(1)?;
         let mut queries = vec_with_capped_capacity(initial_queries);
         for _ in 0..initial_queries {
+            count_vecs(1)?;
             let mut rows = vec_with_capped_capacity(k_exp);
             for _ in 0..k_exp {
                 rows.push(SC::decode_base_field_n(reader, width)?);
@@ -400,6 +429,11 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
 
     let mut initial_round_merkle_proofs = vec_with_capped_capacity(num_commits);
     for _ in 0..num_commits {
+        count_vecs(1)?;
+        #[cfg(feature = "compact-proof")]
+        if limit.is_none() {
+            count_vecs(initial_queries.saturating_mul(initial_depth))?;
+        }
         #[cfg(feature = "compact-proof")]
         let queries =
             crate::compact_paths::decode_paths::<SC, _>(reader, initial_queries, initial_depth)?;
@@ -448,6 +482,9 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
             check_len(depth, limit_depth, "WHIR non-initial Merkle depth")?;
             #[cfg(feature = "compact-proof")]
             {
+                if limit.is_none() {
+                    count_vecs(opened.len().saturating_mul(depth))?;
+                }
                 queries = crate::compact_paths::decode_paths::<SC, _>(reader, opened.len(), depth)?;
             }
             #[cfg(not(feature = "compact-proof"))]
@@ -467,6 +504,7 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
         const MAX_SALT_WIDTH: usize = 64;
         let mut initial_round_salts = vec_with_capped_capacity(num_commits);
         for _ in 0..num_commits {
+            count_vecs(1)?;
             let w = decode_len(reader, Some(MAX_SALT_WIDTH), "initial round salt width")?;
             let mut queries = vec_with_capped_capacity(initial_queries);
             for _ in 0..initial_queries {
@@ -513,6 +551,7 @@ impl<SC: DecodableConfig> Proof<SC> {
         mvk: &MultiStarkVerifyingKey0<SC>,
         reader: &mut R,
     ) -> Result<Self> {
+        let _count = VecCount::start();
         let preamble = decode_preamble(reader, Some(mvk))?;
         #[allow(unused_mut)]
         let mut limits = ProofLimits::from_vk(mvk);

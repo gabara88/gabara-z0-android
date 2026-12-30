@@ -569,9 +569,16 @@ public class MainActivity extends Activity {
 
         // ---- synchronisation card (same caught-up rule as Storage Saver) ----
         boolean caught = running && rpcOk && height > 0 && peersOut >= 1 && !stalled && tipAge >= 0 && tipAge <= 600;
+        // z0 3.0.0 first replay: the core validates the stored chain once after the upgrade; the
+        // real percentage comes from the z0d log (run/manager.state replay_active/replay_percent).
+        boolean replaying = running && st.optBoolean("replay_active", false);
+        int replayPct = st.optInt("replay_percent", -1);
         String syncText;
         int syncColor;
-        if (!running) {
+        if (replaying) {
+            syncText = "Replaying saved blocks" + (replayPct >= 0 ? " " + replayPct + "%" : "…");
+            syncColor = BLUE;
+        } else if (!running) {
             syncText = "Node offline";
             syncColor = RED;
         } else if (!rpcOk || height <= 0) {
@@ -593,7 +600,10 @@ public class MainActivity extends Activity {
         String peersTxt = peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") : "";
         String ageTxt = tipAge >= 0 ? (caught ? " · tip is " + fmtDur(tipAge) + " old" : " · last block " + fmtDur(tipAge) + " ago") : "";
         String syncSubTxt = heightTxt + peersTxt + ageTxt;
-        if (!running) syncSubTxt = "The node will sync with the network once it is running.";
+        if (replaying) {
+            syncSubTxt = "First replay of the stored chain after the core update — z0d is validating stored blocks"
+                    + (replayPct >= 0 ? " (" + replayPct + "% in the z0d log)" : "") + ".\nRestarts are paused while the replay makes progress; RPC and syncing resume when it finishes.";
+        } else if (!running) syncSubTxt = "The node will sync with the network once it is running.";
         else if (!caught && rpcOk && height > 0) syncSubTxt += "\nInitial sync or catch-up in progress — storage estimates are calculated after synchronisation.";
         syncSub.setText(syncSubTxt);
 
@@ -608,11 +618,11 @@ public class MainActivity extends Activity {
         String saverDetail = sav != null ? optStr(sav, "detail", "") : "";
         long savUpdated = sav != null ? sav.optLong("updated", 0) : 0;
         if (savUpdated > 0 && nowS - savUpdated > 120) saverLabel = "";
-        boolean syncing = running && rpcOk && height > 0 && !caught;
+        boolean syncing = running && ((rpcOk && height > 0 && !caught) || replaying);
 
         storageValue.setText(freeMb >= 0 ? fmtMb(freeMb) + " free" : "—");
         storageValue.setTextColor(FG);
-        storageSub.setText(syncing ? "Initial synchronisation in progress — estimates appear after sync." : "Physical (allocated) measurements from the last 6 hours.");
+        storageSub.setText(replaying ? "First replay of stored blocks in progress — estimates appear after it finishes." : syncing ? "Initial synchronisation in progress — estimates appear after sync." : "Physical (allocated) measurements from the last 6 hours.");
         storageRows[0].setText(freeMb >= 0 ? fmtMb(freeMb) : "—");                                         // available storage
         storageRows[1].setText(allocMb >= 0 ? fmtMb(allocMb) : (logicalMb >= 0 ? fmtMb(logicalMb) : "—")); // physical blockchain size
         if (logicalMb >= 0 && allocMb >= 0) storageRows[2].setText(fmtMb(Math.max(0, logicalMb - allocMb))); // actual space reclaimed
@@ -690,6 +700,12 @@ public class MainActivity extends Activity {
         }
         StringBuilder sb = new StringBuilder();
         sb.append("App: Gabara Z0 Node ").append(appVer.isEmpty() ? "?" : appVer).append('\n');
+        if (st != null) {
+            String cv = optStr(st, "core_version", "");
+            String rv = optStr(st, "core_running_version", "");
+            if (!cv.isEmpty()) sb.append("Embedded core (z0d): ").append(cv).append(rv.isEmpty() ? "" : " · running z0d reports " + rv).append('\n');
+            if (st.optBoolean("replay_active", false)) sb.append("First replay: in progress").append(st.optInt("replay_percent", -1) >= 0 ? " (" + st.optInt("replay_percent", -1) + "%)" : "").append('\n');
+        }
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" · Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("ABIs: ").append(Build.SUPPORTED_ABIS == null ? "?" : java.util.Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');

@@ -1,5 +1,7 @@
 # Installation Guide
 
+> **v3.0.0 note:** install over 2.2.0 in place (same production signing key, versionCode 30). Back up first. The first start migrates the bundled files and **replays the stored chain once** (shown as *Replaying saved blocks N%*); a 2.2.0 checkpoint cannot be reused. Existing wallets, voter key/journal, chain data and storage settings are preserved. See [MIGRATION_V3.md](MIGRATION_V3.md).
+
 This guide installs **Gabara Z0 Node** on an ARM64 Android tablet or phone (Android 9+, tested
 on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and security model see
 [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).

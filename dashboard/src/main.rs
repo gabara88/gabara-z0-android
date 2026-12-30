@@ -827,9 +827,16 @@ fn json_or_null(o: Option<String>) -> J {
 // ---------------------------------------------------------------------------------------------
 
 const BLOCKS_MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
-const DEFAULT_PRUNE_DEPTH: u64 = 40_320; // two weeks at 30 s blocks (upstream default_depth)
-const MAIN_COMPILED_CHECKPOINT: u64 = 28_700; // compiled assume-valid checkpoint of z0 2.0.0
-const REORG_HORIZON_DASH: u64 = 20_160; // z0-node votes::REORG_HORIZON (prune depth floor, reorg base)
+/// z0 3.0.0 default: proofs of the last day (2,880 blocks of 30 s; `prune::MIN_DEPTH`).
+const DEFAULT_PRUNE_DEPTH: u64 = 2_880;
+/// z0 3.0.0 compiled assume-valid checkpoint (blocks 1..=46,500).
+const MAIN_COMPILED_CHECKPOINT: u64 = 46_500;
+/// z0 2.2.0 stock profile, kept for existing installs: two weeks of proofs (40,320 blocks),
+/// pruned only below the assume-valid checkpoint (`prune_without_finality: false`).
+const LEGACY_STOCK_DEPTH: u64 = 40_320;
+/// One-day storage profile (upstream z0 3.0.0 default plus the 256 MiB statements cache).
+const ONE_DAY_DEPTH: u64 = 2_880;
+const REORG_HORIZON_DASH: u64 = 20_160; // z0-node votes::REORG_HORIZON (undo data horizon)
 
 /// Heights closer than this to the scanned tip are the "recent" window used by the growth model
 /// (2,880 blocks = one day of 30 s blocks).
@@ -1045,17 +1052,19 @@ fn fs_type_of(path: &Path) -> String {
     best.map(|(_, t)| t).unwrap_or_default()
 }
 
-/// Storage-related options of the running z0d (RC9: the four storage patches' options).
+/// Storage-related options of the running z0d (the Android storage patch's and upstream v3's).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct NodeArgs {
     prune_depth: Option<u64>,
     archive: bool,
     prune_without_finality: bool,
+    prune_checkpoint_only: bool,
     statements_cache_mb: Option<u64>,
 }
 
 /// `--prune-depth N`, `--prune-depth=N`, `--archive`, `--prune-without-finality`,
-/// `--statements-cache-mb N` and `--statements-cache-mb=N` from a command line.
+/// `--prune-checkpoint-only`, `--statements-cache-mb N` and `--statements-cache-mb=N` from a
+/// command line.
 fn parse_node_args(args: &[String]) -> NodeArgs {
     let mut out = NodeArgs::default();
     let mut i = 0;
@@ -1065,6 +1074,8 @@ fn parse_node_args(args: &[String]) -> NodeArgs {
             out.archive = true;
         } else if a == "--prune-without-finality" {
             out.prune_without_finality = true;
+        } else if a == "--prune-checkpoint-only" {
+            out.prune_checkpoint_only = true;
         } else if a == "--prune-depth" {
             if let Some(v) = args.get(i + 1).and_then(|x| x.parse::<u64>().ok()) {
                 out.prune_depth = Some(v);
@@ -1091,17 +1102,32 @@ fn parse_node_args(args: &[String]) -> NodeArgs {
 
 /// Effective storage configuration of the running z0d: its /proc/<pid>/cmdline, then
 /// `data/z0d.json` (same precedence as z0d itself: a command-line value wins over the file).
+/// z0 3.0.0 semantics: every non-archive node prunes (`prune_depth`; default one day = 2,880
+/// blocks) past the assume-valid checkpoint; the legacy Gabara key `prune_without_finality:
+/// false` keeps the 2.2.0 stock rule (proofs only below the checkpoint, two-week default).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct PruneConfig {
-    /// Configured prune depth; `None` means z0d's compiled default (40,320 blocks).
+    /// Configured prune depth; `None` means the default of the mode (2,880 past the checkpoint,
+    /// 40,320 with `checkpoint_only`).
     depth: Option<u64>,
     archive: bool,
     /// True when an explicit `--prune-depth`/`prune_depth` was given.
     explicit: bool,
-    /// Experimental `--prune-without-finality` (`prune_without_finality` in z0d.json).
+    /// `--prune-without-finality` / `prune_without_finality: true` (v2.2.0 name; the v3 default).
     without_finality: bool,
+    /// Proofs only below the compiled assume-valid checkpoint (legacy stock; v2.2.0 default).
+    checkpoint_only: bool,
     /// Bounded statements cache limit in MiB; `None` or 0 = stock unbounded index.
     cache_mb: Option<u64>,
+}
+
+/// The depth a configuration resolves to (None for archive mode).
+fn config_depth(c: &PruneConfig) -> Option<u64> {
+    if c.archive {
+        None
+    } else {
+        Some(c.depth.unwrap_or(if c.checkpoint_only { LEGACY_STOCK_DEPTH } else { DEFAULT_PRUNE_DEPTH }))
+    }
 }
 
 fn prune_config(root: &Path, z0d_pids: &[u32]) -> PruneConfig {
@@ -1113,6 +1139,7 @@ fn prune_config(root: &Path, z0d_pids: &[u32]) -> PruneConfig {
             c.depth = a.prune_depth;
             c.archive = a.archive;
             c.without_finality = a.prune_without_finality;
+            c.checkpoint_only = a.prune_checkpoint_only;
             c.cache_mb = a.statements_cache_mb;
         }
     }
@@ -1120,8 +1147,11 @@ fn prune_config(root: &Path, z0d_pids: &[u32]) -> PruneConfig {
         if matches!(j.get("archive"), Some(J::Bool(true))) {
             c.archive = true;
         }
-        if matches!(j.get("prune_without_finality"), Some(J::Bool(true))) {
-            c.without_finality = true;
+        match j.get("prune_without_finality") {
+            Some(J::Bool(true)) => c.without_finality = true,
+            // legacy Gabara key: false = the 2.2.0 stock rule (proofs below the checkpoint only)
+            Some(J::Bool(false)) => c.checkpoint_only = true,
+            _ => {}
         }
         if c.depth.is_none() {
             if let Some(n) = j.get("prune_depth").and_then(|v| v.f()) {
@@ -1139,6 +1169,7 @@ fn prune_config(root: &Path, z0d_pids: &[u32]) -> PruneConfig {
         c.depth = None;
         c.explicit = false;
         c.without_finality = false;
+        c.checkpoint_only = false;
     }
     if c.cache_mb == Some(0) {
         c.cache_mb = None;
@@ -1156,9 +1187,10 @@ struct RunningPruneConfig {
     archive: bool,
     /// Effective prune depth printed by z0d (None when archive mode).
     depth: Option<u64>,
-    /// True when an explicit `--prune-depth` / `prune_depth` was loaded (not the stock default).
+    /// True when an explicit `--prune-depth` / `prune_depth` was loaded (not the default).
     explicit: bool,
     without_finality: bool,
+    checkpoint_only: bool,
     cache_mb: Option<u64>,
 }
 
@@ -1170,22 +1202,21 @@ fn parse_running_prune_block(block: &str) -> RunningPruneConfig {
     for line in block.lines() {
         let l = line.trim_end_matches('\r');
         if !p.known {
+            // v3: "z0d: archive node: no proofs are dropped"; v2: "... every block is kept ..."
             if l.starts_with("z0d: archive node:") {
                 p.known = true;
                 p.archive = true;
                 p.depth = None;
                 p.explicit = false;
                 p.without_finality = false;
+                p.checkpoint_only = false;
             } else if let Some(rest) = l.strip_prefix("z0d: proofs of blocks ") {
                 if let Some(d) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
                     p.known = true;
                     p.depth = Some(d);
-                    if l.contains("experimental --prune-without-finality") {
-                        p.without_finality = true;
-                        p.explicit = true;
-                    } else if l.contains("or the finalized height") {
-                        p.explicit = true;
-                    }
+                    p.checkpoint_only = l.contains("under the checkpoint");
+                    p.without_finality = l.contains("experimental --prune-without-finality");
+                    p.explicit = p.depth != Some(DEFAULT_PRUNE_DEPTH) || l.contains("experimental --prune-without-finality") || l.contains("or the finalized height");
                 }
             }
         }
@@ -1237,12 +1268,11 @@ fn prune_policy_matches(c: &PruneConfig, r: &RunningPruneConfig) -> bool {
     if !r.known {
         return false;
     }
-    let c_depth = if c.archive { None } else { Some(c.depth.unwrap_or(DEFAULT_PRUNE_DEPTH)) };
+    let c_depth = config_depth(c);
     let r_depth = if r.archive { None } else { r.depth };
     c.archive == r.archive
-        && c.explicit == r.explicit
         && c_depth == r_depth
-        && c.without_finality == r.without_finality
+        && c.checkpoint_only == r.checkpoint_only
         && c.cache_mb == r.cache_mb
 }
 
@@ -1423,6 +1453,10 @@ struct SaverAuto {
     auto: bool,
     /// None = no explicit user choice (auto, or untouched existing install), Some(true) = ON, Some(false) = OFF.
     user_on: Option<bool>,
+    /// Depth of the profile Storage Saver applies (0 = not chosen yet): 20,160 for the
+    /// seven-day Storage Saver (explicit ON, or an install that already activated in 2.2.0),
+    /// 2,880 for the one-day profile a fresh z0 3.0.0 installation arms automatically.
+    profile_depth: u64,
     verify_since: u64,
     verify_height: u64,
     verify_last_at: u64,
@@ -1447,6 +1481,7 @@ fn saver_auto_json(a: &SaverAuto) -> J {
         ("attempts".into(), J::Num(a.attempts as f64)),
         ("attempt_last_at".into(), J::Num(a.attempt_last_at as f64)),
         ("activated_at".into(), J::Num(a.activated_at as f64)),
+        ("profile_depth".into(), J::Num(a.profile_depth as f64)),
         ("error".into(), if a.error.is_empty() { J::Null } else { J::Str(a.error.clone()) }),
         ("error_at".into(), J::Num(a.error_at as f64)),
         ("initialized_at".into(), J::Num(a.initialized_at as f64)),
@@ -1468,6 +1503,7 @@ fn saver_auto_load(root: &Path) -> Option<SaverAuto> {
         attempts: j.get("attempts").and_then(|v| v.f()).unwrap_or(0.0).max(0.0) as u32,
         attempt_last_at: n("attempt_last_at"),
         activated_at: n("activated_at"),
+        profile_depth: n("profile_depth"),
         error: j.get("error").and_then(|v| v.s()).unwrap_or("").to_string(),
         error_at: n("error_at"),
         initialized_at: n("initialized_at"),
@@ -1493,19 +1529,53 @@ fn read_install_fresh(root: &Path) -> Option<bool> {
 }
 
 fn prune_is_saver(c: &PruneConfig) -> bool {
-    !c.archive && c.explicit && c.depth == Some(SAVER_DEPTH) && c.without_finality && c.cache_mb == Some(SAVER_CACHE_MB)
+    config_is_profile(c, SAVER_DEPTH)
+}
+/// The profile with `depth` blocks of proofs and the 256 MiB statements cache (not archive,
+/// not checkpoint-only).
+fn config_is_profile(c: &PruneConfig, depth: u64) -> bool {
+    !c.archive && c.depth == Some(depth) && !c.checkpoint_only && c.cache_mb == Some(SAVER_CACHE_MB)
+}
+/// The one-day profile: 2,880 blocks of proofs (the upstream z0 3.0.0 default depth) and the
+/// 256 MiB statements cache.
+fn config_is_one_day(c: &PruneConfig) -> bool {
+    config_is_profile(c, ONE_DAY_DEPTH)
+}
+/// Stock defaults of z0 3.0.0: no prune keys (one day of proofs past the checkpoint, unbounded
+/// statements cache).
+fn config_is_stock_one_day(c: &PruneConfig) -> bool {
+    !c.archive && c.depth.is_none() && !c.checkpoint_only && c.cache_mb.is_none()
+}
+/// The z0 2.2.0 stock profile, kept for existing installs and used by Storage Saver OFF: two
+/// weeks of proofs (40,320 blocks), only below the assume-valid checkpoint, unbounded cache.
+fn config_is_legacy_stock(c: &PruneConfig) -> bool {
+    !c.archive && c.depth == Some(LEGACY_STOCK_DEPTH) && c.checkpoint_only && c.cache_mb.is_none()
+}
+fn running_is_profile(r: &RunningPruneConfig, depth: u64) -> bool {
+    r.known && !r.archive && r.depth == Some(depth) && !r.checkpoint_only && r.cache_mb == Some(SAVER_CACHE_MB)
 }
 fn running_is_saver(r: &RunningPruneConfig) -> bool {
-    r.known && !r.archive && r.explicit && r.depth == Some(SAVER_DEPTH) && r.without_finality && r.cache_mb == Some(SAVER_CACHE_MB)
+    running_is_profile(r, SAVER_DEPTH)
 }
+fn running_is_one_day(r: &RunningPruneConfig) -> bool {
+    running_is_profile(r, ONE_DAY_DEPTH)
+}
+fn running_is_legacy_stock(r: &RunningPruneConfig) -> bool {
+    r.known && !r.archive && r.depth == Some(LEGACY_STOCK_DEPTH) && r.checkpoint_only && r.cache_mb.is_none()
+}
+fn running_is_stock_one_day(r: &RunningPruneConfig) -> bool {
+    r.known && !r.archive && r.depth == Some(DEFAULT_PRUNE_DEPTH) && !r.checkpoint_only && r.cache_mb.is_none()
+}
+/// Pruning is active on every non-archive node of z0 3.0.0; "on" here keeps its old meaning of
+/// a bounded profile (depth or statements cache) for the legacy status fields.
 fn running_pruning_on(r: &RunningPruneConfig) -> bool {
-    r.known && !r.archive && r.explicit
+    r.known && !r.archive && (r.cache_mb.is_some() || r.depth.is_some_and(|d| d != DEFAULT_PRUNE_DEPTH) || r.checkpoint_only)
 }
 fn config_pruning_on(c: &PruneConfig) -> bool {
-    !c.archive && c.explicit
+    !c.archive && (c.explicit || c.checkpoint_only || c.cache_mb.is_some())
 }
 fn saver_custom_config_present(c: &PruneConfig) -> bool {
-    c.explicit || c.archive || c.cache_mb.is_some()
+    c.explicit || c.archive || c.cache_mb.is_some() || c.checkpoint_only
 }
 
 fn saver_z0d_read(root: &Path) -> Result<Option<Vec<(String, J)>>, String> {
@@ -1535,12 +1605,14 @@ fn obj_remove(v: &mut Vec<(String, J)>, k: &str) {
     v.retain(|(a, _)| a != k);
 }
 
-fn saver_z0d_set_profile(root: &Path) -> Result<(), String> {
+/// Write the Storage Saver profile with `depth` blocks of proofs (20,160 seven days, or 2,880
+/// the one-day profile) and the 256 MiB statements cache; archive mode is switched off.
+fn saver_z0d_set_profile(root: &Path, depth: u64) -> Result<(), String> {
     let mut v = saver_z0d_read(root)?.unwrap_or_default();
     if matches!(v.iter().find(|(a, _)| a == "archive").map(|(_, b)| b), Some(J::Bool(true))) {
         obj_remove(&mut v, "archive");
     }
-    obj_set(&mut v, "prune_depth", J::Num(SAVER_DEPTH as f64));
+    obj_set(&mut v, "prune_depth", J::Num(depth as f64));
     obj_set(&mut v, "prune_without_finality", J::Bool(true));
     obj_set(&mut v, "statements_cache_mb", J::Num(SAVER_CACHE_MB as f64));
     if saver_write_atomic(&root.join("data/z0d.json"), &J::Obj(v).to_json()) {
@@ -1550,22 +1622,19 @@ fn saver_z0d_set_profile(root: &Path) -> Result<(), String> {
     }
 }
 
-fn saver_z0d_clear_profile(root: &Path) -> Result<(), String> {
-    let Some(mut v) = saver_z0d_read(root)? else { return Ok(()) };
-    let had = v.iter().any(|(k, _)| matches!(k.as_str(), "prune_depth" | "prune_without_finality" | "statements_cache_mb"));
-    for k in ["prune_depth", "prune_without_finality", "statements_cache_mb"] {
-        obj_remove(&mut v, k);
-    }
-    if !had {
+/// Storage Saver OFF (and the 2.2.0 stock profile kept for existing installs): two weeks of
+/// proofs below the assume-valid checkpoint, unbounded statements cache. In z0 3.0.0 removing
+/// the keys would mean the MORE aggressive one-day default, so OFF writes this explicit
+/// profile instead. Archive mode is left untouched.
+fn saver_z0d_set_legacy_stock(root: &Path) -> Result<(), String> {
+    let mut v = saver_z0d_read(root)?.unwrap_or_default();
+    if matches!(v.iter().find(|(a, _)| a == "archive").map(|(_, b)| b), Some(J::Bool(true))) {
         return Ok(());
     }
-    if v.is_empty() {
-        match fs::remove_file(root.join("data/z0d.json")) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("cannot remove data/z0d.json: {e}")),
-        }
-    } else if saver_write_atomic(&root.join("data/z0d.json"), &J::Obj(v).to_json()) {
+    obj_set(&mut v, "prune_depth", J::Num(LEGACY_STOCK_DEPTH as f64));
+    obj_set(&mut v, "prune_without_finality", J::Bool(false));
+    obj_remove(&mut v, "statements_cache_mb");
+    if saver_write_atomic(&root.join("data/z0d.json"), &J::Obj(v).to_json()) {
         Ok(())
     } else {
         Err("cannot write data/z0d.json".into())
@@ -1625,7 +1694,7 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
         a.initialized_at = o.now;
     }
     // Auto mode never overrides an existing custom storage configuration: stand down once.
-    if a.user_on.is_none() && a.auto && a.verified_at == 0 && !prune_is_saver(&o.configured) && saver_custom_config_present(&o.configured) {
+    if a.user_on.is_none() && a.auto && a.verified_at == 0 && !prune_is_saver(&o.configured) && !config_is_one_day(&o.configured) && saver_custom_config_present(&o.configured) {
         a.auto = false;
         dirty = true;
     }
@@ -1689,9 +1758,18 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                 }
             }
             if a.verified_at > 0 {
-                let mut cfg_now_saver = prune_is_saver(&o.configured);
+                // The profile depth: 20,160 blocks (seven days) for the explicit Storage Saver
+                // switch and for installations that already activated a profile under 2.2.0;
+                // 2,880 blocks (one day, the z0 3.0.0 default) for the automatic mode of a
+                // fresh installation.
+                if a.profile_depth == 0 {
+                    a.profile_depth = if a.user_on == Some(true) || a.activated_at > 0 || o.configured.depth == Some(SAVER_DEPTH) { SAVER_DEPTH } else { ONE_DAY_DEPTH };
+                    dirty = true;
+                }
+                let target = a.profile_depth;
+                let mut cfg_now_saver = config_is_profile(&o.configured, target);
                 if !cfg_now_saver {
-                    match saver_z0d_set_profile(root) {
+                    match saver_z0d_set_profile(root, target) {
                         Ok(_) => {
                             cfg_now_saver = true;
                             cfg_changed = true;
@@ -1707,7 +1785,7 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                     }
                 }
                 if cfg_now_saver {
-                    if running_is_saver(&o.running) {
+                    if running_is_profile(&o.running, target) {
                         if a.activated_at == 0 {
                             a.activated_at = o.now;
                             dirty = true;
@@ -1741,8 +1819,13 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
             }
         }
         Some(false) => {
-            if saver_custom_config_present(&o.configured) {
-                match saver_z0d_clear_profile(root) {
+            // Storage Saver OFF = the z0 2.2.0 stock retention (two weeks of proofs, only below
+            // the assume-valid checkpoint, unbounded statements cache). In z0 3.0.0 removing
+            // the prune keys would select the MORE aggressive one-day default, so the explicit
+            // stock profile is written instead. A custom configuration that is not a Storage
+            // Saver or one-day profile (custom depth, archive) is never touched.
+            if !o.configured.archive && (config_is_profile(&o.configured, SAVER_DEPTH) || config_is_profile(&o.configured, ONE_DAY_DEPTH)) {
+                match saver_z0d_set_legacy_stock(root) {
                     Ok(_) => {
                         cfg_changed = true;
                         dirty = true;
@@ -1756,7 +1839,8 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                     }
                 }
             }
-            if o.node_running && !o.node_user_stopped && !o.low_storage_stop && running_pruning_on(&o.running) {
+            let matches = o.running.known && prune_policy_matches(&o.configured, &o.running);
+            if o.node_running && o.running_known && !o.node_user_stopped && !o.low_storage_stop && !matches && !cfg_changed {
                 let defer = o.wallet_busy || o.voter_voting_recent;
                 let in_flight = a.attempt_last_at > 0 && o.now.saturating_sub(a.attempt_last_at) < SAVER_RESTART_CONFIRM_SECS;
                 if !defer && !in_flight {
@@ -1770,7 +1854,7 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                         requests_restart = true;
                     }
                 }
-            } else if !running_pruning_on(&o.running) && (a.attempts != 0 || a.attempt_last_at != 0) {
+            } else if (matches || cfg_changed) && (a.attempts != 0 || a.attempt_last_at != 0) {
                 a.attempts = 0;
                 a.attempt_last_at = 0;
                 dirty = true;
@@ -1803,42 +1887,59 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
 fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_supported: bool) -> J {
     let caught = saver_caught_up(o);
     let running_saver = running_is_saver(&o.running);
-    let running_prune = running_pruning_on(&o.running);
+    let running_one_day = running_is_one_day(&o.running);
+    let running_legacy = running_is_legacy_stock(&o.running);
+    let running_stock = running_is_stock_one_day(&o.running);
+    let running_archive = o.running.known && o.running.archive;
+    let running_prune = o.running.known && !o.running.archive;
     let cfg_saver = prune_is_saver(&o.configured);
-    let cfg_prune = config_pruning_on(&o.configured);
     let pending_restart = o.node_running && o.running_known && !prune_policy_matches(&o.configured, &o.running);
     let desired: Option<bool> = match a.user_on {
         Some(v) => Some(v),
         None if a.auto => Some(true),
         None => None,
     };
+    let target_depth = if a.profile_depth != 0 {
+        a.profile_depth
+    } else if a.user_on == Some(true) || a.activated_at > 0 || o.configured.depth == Some(SAVER_DEPTH) {
+        SAVER_DEPTH
+    } else {
+        ONE_DAY_DEPTH
+    };
+    let running_target = running_is_profile(&o.running, target_depth);
     let switch_on = match desired {
         Some(v) => v,
-        None => running_prune || cfg_prune,
+        None => running_saver || running_one_day || cfg_saver || config_is_one_day(&o.configured) || (running_prune && !running_legacy && !running_stock && !pending_restart),
     };
     let has_err = a.error_at > 0 && !a.error.is_empty();
-    let active_detail = |is_saver: bool| -> String {
-        if is_saver {
-            "Full proofs are kept for the latest 20,160 blocks. Older proofs may be removed before network finality.".into()
-        } else {
-            "Proof pruning is active with a custom storage policy — see Effective policy.".into()
+    let active_detail = |kind: &str| -> String {
+        match kind {
+            "saver" => "Full proofs are kept for the latest 20,160 blocks (seven days). Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed.".into(),
+            "one-day" => "One-day profile (upstream z0 3.0.0 default): full proofs are kept for the latest 2,880 blocks (about one day). Older proofs are removed; a reorganisation deeper than that is not followed. Statements cache bounded to 256 MiB.".into(),
+            _ => "Proof pruning is active with a custom storage policy — see Effective policy.".into(),
         }
     };
     let unsupported = "The data filesystem does not support hole punching, so pruning cannot release space on this volume.";
+    let legacy_detail = "Gabara Storage Saver is off. Stock retention (z0 2.2.0): full proofs are kept for the latest 40,320 blocks (two weeks) and are only pruned below the assume-valid checkpoint; statements cache unbounded.";
+    let stock_detail = "Gabara Storage Saver is off. Stock default of z0 3.0.0: one day of proofs (2,880 blocks) and an unbounded statements cache.";
+    let archive_detail = "Archive mode is on: every block is kept with its proofs; nothing is pruned.";
+    let pending_disable = || -> (&'static str, &'static str, String) { ("pending", "pending-restart", "Restart required to finish disabling Storage Saver.".into()) };
     let (state, sub, detail): (&str, &str, String) = if desired == Some(false) {
-        if cfg_prune || running_prune {
-            if !o.node_running && !cfg_prune {
-                ("disabled", "disabled", "Gabara Storage Saver is disabled.".into())
-            } else {
-                ("pending", "pending-restart", "Restart required to finish disabling Storage Saver.".into())
-            }
-        } else if o.configured.cache_mb.is_some() && o.node_running && !pending_restart {
-            ("disabled", "cache-only", "Statements cache is limited; proof pruning is off.".into())
+        if pending_restart {
+            pending_disable()
+        } else if o.configured.archive || running_archive {
+            ("disabled", "archive", archive_detail.into())
+        } else if running_legacy || config_is_legacy_stock(&o.configured) {
+            ("disabled", "stock-legacy", legacy_detail.into())
+        } else if running_stock || config_is_stock_one_day(&o.configured) {
+            ("disabled", "stock-one-day", stock_detail.into())
+        } else if running_prune {
+            pending_disable()
         } else {
-            ("disabled", "disabled", "Gabara Storage Saver is disabled.".into())
+            ("disabled", "disabled", "Gabara Storage Saver is off.".into())
         }
     } else if desired == Some(true) {
-        if running_prune && !pending_restart && (running_saver || !cfg_saver) {
+        if running_target && !pending_restart {
             if !last_prune_error.is_empty() {
                 ("error", "failing", last_prune_error.to_string())
             } else if !punch_supported {
@@ -1846,9 +1947,9 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
             } else if o.low_storage_stop {
                 ("pending", "pending-restart", "Low-storage stop is active — the node is paused to protect your data; Storage Saver applies when it resumes.".into())
             } else {
-                ("active", "active", active_detail(running_saver))
+                ("active", "active", active_detail(if target_depth == SAVER_DEPTH { "saver" } else { "one-day" }))
             }
-        } else if has_err && !running_saver {
+        } else if has_err && !running_target {
             ("error", "error", a.error.clone())
         } else if a.verified_at == 0 {
             let d = if !o.node_running {
@@ -1875,6 +1976,22 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
             };
             ("pending", "pending-activate", d)
         }
+    } else if running_archive {
+        ("disabled", "archive", archive_detail.into())
+    } else if running_legacy {
+        ("disabled", "stock-legacy", legacy_detail.into())
+    } else if running_stock && !pending_restart {
+        ("disabled", "stock-one-day", stock_detail.into())
+    } else if running_saver || running_one_day {
+        if !last_prune_error.is_empty() {
+            ("error", "failing", last_prune_error.to_string())
+        } else if !punch_supported {
+            ("error", "unsupported", unsupported.into())
+        } else if pending_restart {
+            ("pending", "pending-restart", "Saved settings differ from the running node. Restart the node to apply the saved profile.".into())
+        } else {
+            ("active", "active", active_detail(if running_saver { "saver" } else { "one-day" }))
+        }
     } else if running_prune {
         if !last_prune_error.is_empty() {
             ("error", "failing", last_prune_error.to_string())
@@ -1883,15 +2000,17 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         } else if pending_restart {
             ("pending", "pending-restart", "Saved settings differ from the running node. Restart the node to apply the saved profile.".into())
         } else {
-            ("active", "active", active_detail(running_saver))
+            ("active", "active", active_detail("custom"))
         }
-    } else if cfg_prune {
-        let d = if o.node_running { "Saved settings differ from the running node. Restart the node to apply the saved profile." } else { "The saved Storage Saver profile applies when the node starts." };
+    } else if config_pruning_on(&o.configured) || o.configured.archive {
+        let d = if o.node_running {
+            "Saved settings differ from the running node. Restart the node to apply the saved profile."
+        } else {
+            "The saved Storage Saver profile applies when the node starts."
+        };
         ("pending", "pending-restart", d.into())
-    } else if o.configured.cache_mb.is_some() {
-        ("disabled", "cache-only", "Statements cache is limited; proof pruning is off.".into())
     } else {
-        ("disabled", "disabled", "Gabara Storage Saver is off. The node uses the stock checkpoint-only pruning rules and an unbounded statements index.".into())
+        ("disabled", "disabled", "Gabara Storage Saver is off.".into())
     };
     let label = match state {
         "active" => "Active",
@@ -1905,6 +2024,15 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         Some(false) => "off",
         None => "auto",
     };
+    let (pdepth, pwithout, pcache) = if o.running.known && !o.running.archive {
+        (o.running.depth.unwrap_or(DEFAULT_PRUNE_DEPTH), !o.running.checkpoint_only, o.running.cache_mb.unwrap_or(0))
+    } else if let Some(d) = config_depth(&o.configured) {
+        (d, !o.configured.checkpoint_only, o.configured.cache_mb.unwrap_or(0))
+    } else if o.configured.archive {
+        (0, false, 0)
+    } else {
+        (DEFAULT_PRUNE_DEPTH, true, 0)
+    };
     J::Obj(vec![
         ("state".into(), J::Str(state.into())),
         ("label".into(), J::Str(label.into())),
@@ -1917,10 +2045,11 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         ("attempts".into(), J::Num(a.attempts as f64)),
         ("error".into(), if has_err { J::Str(a.error.clone()) } else { J::Null }),
         ("caught_up".into(), J::Bool(caught)),
+        ("profile_depth".into(), J::Num(target_depth as f64)),
         ("profile".into(), J::Obj(vec![
-            ("prune_depth".into(), J::Num(SAVER_DEPTH as f64)),
-            ("prune_without_finality".into(), J::Bool(true)),
-            ("statements_cache_mb".into(), J::Num(SAVER_CACHE_MB as f64)),
+            ("prune_depth".into(), J::Num(pdepth as f64)),
+            ("prune_without_finality".into(), J::Bool(pwithout)),
+            ("statements_cache_mb".into(), J::Num(pcache as f64)),
         ])),
     ])
 }
@@ -1933,6 +2062,9 @@ fn saver_set_enabled(b: &Arc<Base>, enabled: bool) -> Result<(), String> {
     let now = now_unix();
     let mut a = saver_auto_load(root).unwrap_or_else(|| SaverAuto { auto: read_install_fresh(root) == Some(true), initialized_at: now, ..Default::default() });
     a.user_on = Some(enabled);
+    // Explicit ON = the seven-day Storage Saver profile (20,160 blocks); OFF clears the chosen
+    // profile (the tick then writes the 2.2.0 stock retention).
+    a.profile_depth = if enabled { SAVER_DEPTH } else { 0 };
     a.attempts = 0;
     a.attempt_last_at = 0;
     a.error.clear();
@@ -1941,6 +2073,35 @@ fn saver_set_enabled(b: &Arc<Base>, enabled: bool) -> Result<(), String> {
         a.verified_at = 0;
         a.verify_since = 0;
         a.verify_height = 0;
+    }
+    if a.initialized_at == 0 {
+        a.initialized_at = now;
+    }
+    if saver_auto_save(root, &a) {
+        Ok(())
+    } else {
+        Err("cannot write run/saver.auto.json".into())
+    }
+}
+
+/// Optional storage profile choice for existing installations (POST /api/storage/profile):
+/// "one-day" arms the one-day profile (2,880 blocks + 256 MiB cache, the upstream z0 3.0.0
+/// default depth) as an explicit, consented choice; "seven-day" is the Storage Saver ON
+/// profile; "stock" is Storage Saver OFF (2.2.0 stock retention, 40,320 blocks checkpoint-only).
+fn saver_set_profile(b: &Arc<Base>, depth: u64) -> Result<(), String> {
+    let _g = b.saver_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let root = &b.root;
+    let now = now_unix();
+    let mut a = saver_auto_load(root).unwrap_or_else(|| SaverAuto { auto: read_install_fresh(root) == Some(true), initialized_at: now, ..Default::default() });
+    a.user_on = Some(true);
+    a.profile_depth = depth;
+    a.attempts = 0;
+    a.attempt_last_at = 0;
+    a.error.clear();
+    a.error_at = 0;
+    // An explicit profile choice is applied at once (no 10-minute caught-up verification wait).
+    if a.verified_at == 0 {
+        a.verified_at = now;
     }
     if a.initialized_at == 0 {
         a.initialized_at = now;
@@ -1988,6 +2149,32 @@ fn status(b: &Arc<Base>) -> String {
         .and_then(|s| parse_json(&s).ok())
         .and_then(|j| j.get("z0-Network/z0").and_then(|v| v.s().map(|s| s.to_string())))
         .unwrap_or_default();
+    // Embedded core version of this app build (run/core-version written by the v3 migration,
+    // else manager.state), the version the running z0d reports in getinfo, and the first-replay
+    // progress / migration state the Android service reports in run/manager.state.
+    let core_version = fs::read_to_string(root.join("run/core-version"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = mstr("core_version");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+        .unwrap_or_default();
+    let core_running_version = info
+        .as_ref()
+        .and_then(|i| i.get("version"))
+        .and_then(|v| v.s().map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mstr("core_running_version"));
+    let replay_active = mbool("replay_active");
+    let replay_percent = mnum("replay_percent");
+    let replayed_blocks = mnum("replayed_blocks");
+    let migration = json_or_null(fs::read_to_string(root.join("run/migration-v3.json")).ok());
     let z0d_uptime = z0d_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("z0d_uptime_s"));
     let voter_uptime = voter_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("voter_uptime_s"));
     let dash_uptime = dash_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("dash_uptime_s"));
@@ -2202,44 +2389,44 @@ fn status(b: &Arc<Base>) -> String {
     };
     let running_known = !z0d_pids.is_empty() && running.known;
     let pending_restart = !z0d_pids.is_empty() && running_known && !prune_policy_matches(&configured, &running);
-    let cfg_depth: Option<u64> = if configured.archive { None } else { Some(configured.depth.unwrap_or(DEFAULT_PRUNE_DEPTH)) };
+    let cfg_depth: Option<u64> = config_depth(&configured);
     let applied = if running_known {
         PruneConfig {
-            depth: if running.explicit { running.depth } else { None },
+            depth: running.depth,
             archive: running.archive,
             explicit: running.explicit,
             without_finality: running.without_finality,
+            checkpoint_only: running.checkpoint_only,
             cache_mb: running.cache_mb,
         }
     } else {
         configured.clone()
     };
-    let (archive, explicit_depth) = (applied.archive, applied.explicit);
-    let without_finality = applied.without_finality;
-    let prune_depth: Option<u64> = if archive { None } else { Some(applied.depth.unwrap_or(DEFAULT_PRUNE_DEPTH)) };
+    let archive = applied.archive;
+    let checkpoint_only = applied.checkpoint_only;
+    let explicit_depth = applied.explicit;
+    // z0 3.0.0: every non-archive node drops proofs past the checkpoint; only the legacy
+    // checkpoint-only rule (`prune_without_finality: false`) stays below the checkpoint.
+    let without_finality = !archive && !checkpoint_only;
+    let prune_depth: Option<u64> = config_depth(&applied);
     let cache_mb: Option<u64> = applied.cache_mb;
     let fin_h = fin.and_then(|f| f.get("finalized_height")).and_then(|v| v.f()).map(|v| v as u64).unwrap_or(0);
     let tip_h = info.as_ref().and_then(|i| i.get("height")).and_then(|v| v.f()).map(|v| v as u64).unwrap_or(0);
-    // Pruning is effective only when an explicit depth is configured and either finality has
-    // advanced or the experimental --prune-without-finality switch lifts the checkpoint cap.
-    let prune_experimental = !archive && explicit_depth && without_finality;
-    let prune_enabled = !archive && explicit_depth && (without_finality || fin_h > 0);
+    // Pruning is active on every non-archive node (depth default 2,880 blocks; 40,320 with the
+    // legacy checkpoint-only rule). `prune_experimental` is kept for the status schema: an
+    // explicit depth pruned past the checkpoint.
+    let prune_experimental = !archive && explicit_depth && !checkpoint_only;
+    let prune_enabled = !archive;
     let eligible = if archive || tip_h == 0 {
         None
     } else {
         let d = prune_depth.unwrap_or(DEFAULT_PRUNE_DEPTH);
-        let deep = tip_h.saturating_sub(d);
-        Some(if without_finality && explicit_depth {
-            // bounds(): without finality main = side = min(tip - depth, reorg base tip - 20,160).
-            tip_h.saturating_sub(d.max(crate::REORG_HORIZON_DASH))
-        } else if explicit_depth {
-            if fin_h > 0 {
-                deep.min(fin_h)
-            } else {
-                0
-            }
+        Some(if checkpoint_only {
+            // bounds() checkpoint-only: min(tip - depth, assume-valid checkpoint).
+            tip_h.saturating_sub(d).min(MAIN_COMPILED_CHECKPOINT)
         } else {
-            deep.min(MAIN_COMPILED_CHECKPOINT)
+            // bounds() past the checkpoint: min(tip - depth, reorg base) = tip - depth.
+            tip_h.saturating_sub(d)
         })
     };
     let plog = tail_file(&root.join("logs/z0d.log"), 400_000);
@@ -2342,11 +2529,12 @@ fn status(b: &Arc<Base>) -> String {
         ("punch_supported".into(), J::Bool(punch_ok)),
         ("prune_depth".into(), num_or_null(prune_depth)),
         ("archive".into(), J::Bool(archive)),
-        ("past_checkpoint".into(), J::Bool(explicit_depth)),
+        ("past_checkpoint".into(), J::Bool(!archive && !checkpoint_only)),
         ("prune_without_finality".into(), J::Bool(without_finality)),
+        ("prune_checkpoint_only".into(), J::Bool(checkpoint_only)),
         ("prune_experimental".into(), J::Bool(prune_experimental)),
         ("prune_enabled".into(), J::Bool(prune_enabled)),
-        ("prune_mode".into(), J::Str(if archive { "archive" } else if prune_experimental { "experimental" } else if prune_enabled { "finality" } else { "disabled" }.into())),
+        ("prune_mode".into(), J::Str(if archive { "archive" } else if checkpoint_only { "checkpoint-only" } else if explicit_depth { "depth" } else { "stock" }.into())),
         ("statements_cache_enabled".into(), J::Bool(cache_mb.is_some())),
         ("statements_cache_limit_mb".into(), num_or_null(cache_mb)),
         ("statements_cache_limit_bytes".into(), cache_mb.map(|mb| J::Num(mb as f64 * 1_048_576.0)).unwrap_or(J::Null)),
@@ -2357,12 +2545,16 @@ fn status(b: &Arc<Base>) -> String {
         ("prune_running_depth".into(), num_or_null(if running_known && !running.archive { running.depth } else { None })),
         ("prune_running_explicit".into(), J::Bool(running_known && running.explicit)),
         ("prune_running_without_finality".into(), J::Bool(running_known && running.without_finality)),
+        ("prune_running_checkpoint_only".into(), J::Bool(running_known && running.checkpoint_only)),
+        ("prune_running_checkpoint_only".into(), J::Bool(running_known && running.checkpoint_only)),
         ("statements_cache_running_mb".into(), num_or_null(if running_known { running.cache_mb } else { None })),
         ("prune_pending_restart".into(), J::Bool(pending_restart)),
         ("prune_configured_archive".into(), J::Bool(configured.archive)),
         ("prune_configured_depth".into(), num_or_null(cfg_depth)),
         ("prune_configured_explicit".into(), J::Bool(configured.explicit)),
         ("prune_configured_without_finality".into(), J::Bool(configured.without_finality)),
+        ("prune_configured_checkpoint_only".into(), J::Bool(configured.checkpoint_only)),
+        ("prune_configured_checkpoint_only".into(), J::Bool(configured.checkpoint_only)),
         ("statements_cache_configured_mb".into(), num_or_null(configured.cache_mb)),
         ("reclaimed_logged_bytes".into(), J::Num(reclaimed_logged as f64)),
         ("finalized_height".into(), J::Num(fin_h as f64)),
@@ -2497,6 +2689,12 @@ fn status(b: &Arc<Base>) -> String {
         // Strength of the device dashboard token (128 = legacy 32-hex token, 256 = fresh install).
         ("auth_bits".into(), J::Num((cur_dash_token(b).len() * 4) as f64)),
         ("upstream_z0_version".into(), os(&upstream_z0)),
+        ("core_version".into(), os(&core_version)),
+        ("core_running_version".into(), os(&core_running_version)),
+        ("core_replay_active".into(), J::Bool(replay_active)),
+        ("core_replay_percent".into(), o(replay_percent)),
+        ("core_replayed_blocks".into(), o(replayed_blocks)),
+        ("migration".into(), migration),
         ("keeper_alive".into(), J::Bool(keeper_alive)),
         ("updates".into(), updates),
         ("storage".into(), storage_json),
@@ -3067,6 +3265,33 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
                 },
             }
         }
+        ("POST", "/api/storage/profile") => {
+            // Optional storage profile for existing installations: an explicit, consented
+            // choice. "one-day" = 2,880 blocks + 256 MiB cache (the upstream z0 3.0.0 default
+            // depth, shorter reorganisation window); "seven-day" = the Storage Saver profile
+            // (20,160 blocks); "stock" = Storage Saver OFF (the 2.2.0 stock retention, 40,320
+            // blocks, proofs only below the checkpoint).
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            let prof = j.get("profile").and_then(|v| v.s()).unwrap_or("").to_string();
+            let res = match prof.as_str() {
+                "one-day" => saver_set_profile(b, ONE_DAY_DEPTH),
+                "seven-day" => saver_set_enabled(b, true),
+                "stock" => saver_set_enabled(b, false),
+                _ => {
+                    respond(&mut s, "400 Bad Request", "application/json", "", "{\"error\":\"profile must be one-day, seven-day or stock\"}");
+                    return;
+                }
+            };
+            match res {
+                Ok(_) => {
+                    let st = status(b);
+                    let sv = parse_json(&st).ok().and_then(|x| x.get("storage_saver").cloned()).unwrap_or(J::Null);
+                    let body = J::Obj(vec![("ok".into(), J::Bool(true)), ("profile".into(), J::Str(prof)), ("storage_saver".into(), sv)]).to_json();
+                    respond(&mut s, "200 OK", "application/json", "", &body);
+                }
+                Err(e) => jreply(&mut s, Err(e)),
+            }
+        }
         ("POST", "/api/walletjob") => {
             let cmd = parse_json(&r.body).ok().and_then(|j| j.get("cmd").and_then(|a| a.s().map(|x| x.to_string()))).unwrap_or_default();
             let ok = matches!(cmd.as_str(), "balance" | "bonds" | "transfers" | "notes" | "addresses" | "address" | "pending");
@@ -3387,10 +3612,10 @@ async function tick(){
   const r=await fetch('/api/status');if(r.status===401){location.reload();return}
   const s=await r.json();const n=s.node,f=s.finality,v=s.voter,m=s.miner,y=s.system,wal=s.wallet_legacy||{};
   $('clock').textContent=new Date().toLocaleTimeString();
-  $('ver').textContent='app '+(s.app_version||'?')+(s.upstream_z0_version?' · z0 '+s.upstream_z0_version:'');
+  $('ver').textContent='app '+(s.app_version||'?')+((s.core_version||s.upstream_z0_version)?' · core '+(s.core_version||s.upstream_z0_version):'');
   let h='';
   h+=card('Node', row('Status', n.running?(n.rpc_ok?'<span class="ok">running · RPC ok</span>':'<span class="warn">running · RPC starting/unreachable</span>'):'<span class="bad">stopped</span>')
-    +row('App build', esc(s.app_version||'—')+' · upstream z0 '+esc(s.upstream_z0_version||'—'))
+    +row('App build', esc(s.app_version||'—')+' · embedded core '+esc(s.core_version||'—')+' · upstream z0 '+esc(s.upstream_z0_version||'—'))
     +row('Node uptime', n.uptime_secs!=null?fmtDur(n.uptime_secs):'—')
     +row('Height', n.height!=null?Number(n.height).toLocaleString():'—')
     +row('Finalized', n.finalized_height!=null?Number(n.finalized_height).toLocaleString():'—')
@@ -3658,6 +3883,7 @@ mod tests {
             parse_node_args(&a(&["z0d", "--statements-cache-mb=512", "--prune-without-finality"])),
             NodeArgs { statements_cache_mb: Some(512), prune_without_finality: true, ..Default::default() }
         );
+        assert_eq!(parse_node_args(&a(&["z0d", "--prune-checkpoint-only", "--prune-depth", "40320"])), NodeArgs { prune_depth: Some(40320), prune_checkpoint_only: true, ..Default::default() });
     }
 
     #[test]
@@ -3670,42 +3896,55 @@ mod tests {
         // the RC9 optimised configuration from z0d.json
         fs::write(dir.join("data/z0d.json"), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#).unwrap();
         let c = prune_config(&dir, &[]);
-        assert_eq!((c.depth, c.explicit, c.archive, c.without_finality, c.cache_mb), (Some(20160), true, false, true, Some(256)));
+        assert_eq!((c.depth, c.explicit, c.archive, c.without_finality, c.checkpoint_only, c.cache_mb), (Some(20160), true, false, true, false, Some(256)));
+        // legacy Gabara key prune_without_finality: false = the 2.2.0 stock rule (proofs below the checkpoint only)
+        fs::write(dir.join("data/z0d.json"), r#"{"prune_depth":40320,"prune_without_finality":false}"#).unwrap();
+        let c = prune_config(&dir, &[]);
+        assert_eq!((c.depth, c.explicit, c.without_finality, c.checkpoint_only), (Some(40320), true, false, true));
+        // a custom depth without the key: v3 prunes past the checkpoint at that depth
+        fs::write(dir.join("data/z0d.json"), r#"{"prune_depth":20160,"proxy":"127.0.0.1:9050"}"#).unwrap();
+        let c = prune_config(&dir, &[]);
+        assert_eq!((c.depth, c.without_finality, c.checkpoint_only, c.cache_mb), (Some(20160), false, false, None));
         // archive wins and hides pruning; 0 cache MiB means unbounded (stock)
         fs::write(dir.join("data/z0d.json"), r#"{"archive":true,"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":0}"#).unwrap();
         let c = prune_config(&dir, &[]);
-        assert_eq!((c.depth, c.explicit, c.archive, c.without_finality, c.cache_mb), (None, false, true, false, None));
+        assert_eq!((c.depth, c.explicit, c.archive, c.without_finality, c.checkpoint_only, c.cache_mb), (None, false, true, false, false, None));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn running_prune_banner_parses_stock_explicit_finality_and_cache() {
-        let stock = "z0d: P2P identity aa (data/p2p-identity)\n\
+    fn running_prune_banner_parses_stock_explicit_checkpoint_and_cache() {
+        // legacy checkpoint-only banner (prune_without_finality: false, depth 40320)
+        let legacy = "z0d: P2P identity aa (data/p2p-identity)\n\
                      z0d: proofs of blocks 40320 below the tip and under the checkpoint are dropped (--archive keeps them)\n\
                      z0d: mempool up to 64 MiB\n";
         assert_eq!(
-            parse_running_prune_block(stock),
-            RunningPruneConfig { known: true, archive: false, depth: Some(40320), explicit: false, without_finality: false, cache_mb: None }
+            parse_running_prune_block(legacy),
+            RunningPruneConfig { known: true, archive: false, depth: Some(40320), explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None }
         );
-        let with_finality = "z0d: P2P identity aa\n\
-                             z0d: proofs of blocks 20160 below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)\n\
-                             z0d: statements cache bounded to 512 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
+        // z0 3.0.0 stock default banner: one day of proofs past the checkpoint, no cache bound
+        let stock = "z0d: P2P identity aa\n\
+                     z0d: proofs of blocks 2880 below the tip are dropped (--archive keeps them)\n";
         assert_eq!(
-            parse_running_prune_block(with_finality),
-            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: false, cache_mb: Some(512) }
+            parse_running_prune_block(stock),
+            RunningPruneConfig { known: true, archive: false, depth: Some(2880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None }
         );
+        // the seven-day Storage Saver profile: depth 20160 past the checkpoint + 256 MiB cache
         let active = "z0d: P2P identity aa\n\
-                      z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n\
+                      z0d: proofs of blocks 20160 below the tip are dropped (--archive keeps them)\n\
                       z0d: statements cache bounded to 256 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
         assert_eq!(
             parse_running_prune_block(active),
-            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: true, cache_mb: Some(256) }
+            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(256) }
         );
-        let archive = "z0d: archive node: every block is kept with its proofs\n";
+        // the v3 archive banner and the 2.2.0 wording both mean archive mode
+        let archive = "z0d: archive node: no proofs are dropped\n";
         assert_eq!(
             parse_running_prune_block(archive),
-            RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, cache_mb: None }
+            RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None }
         );
+        let archive_v2 = "z0d: archive node: every block is kept with its proofs\n";
+        assert_eq!(parse_running_prune_block(archive_v2), parse_running_prune_block(archive));
         // an arbitrary log fragment is not mistaken for a startup banner
         assert!(!parse_running_prune_block("z0d: peer 1.2.3.4:9931 is full\n").known);
     }
@@ -3720,7 +3959,7 @@ mod tests {
         fs::write(dir.join("data/z0d.json"), json).unwrap();
         let cfg = prune_config(&dir, &[123]);
         let startup = "z0d: P2P identity aa\n\
-                       z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n\
+                       z0d: proofs of blocks 20160 below the tip are dropped (--archive keeps them)\n\
                        z0d: statements cache bounded to 256 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
         // first run in the appended log: an older stock start followed by 70 KB of peer chatter
         let mut log = String::from("z0d: P2P identity old\n");
@@ -3735,14 +3974,14 @@ mod tests {
         fs::write(dir.join("logs/z0d.log"), &log).unwrap();
         let block = read_last_startup_block(&dir.join("logs/z0d.log")).expect("startup block");
         let running = parse_running_prune_block(&block);
-        assert_eq!((running.depth, running.explicit, running.without_finality, running.cache_mb), (Some(20160), true, true, Some(256)));
+        assert_eq!((running.depth, running.explicit, running.without_finality, running.checkpoint_only, running.cache_mb), (Some(20160), true, false, false, Some(256)));
         assert!(prune_policy_matches(&cfg, &running), "all three configured settings are active on the running node");
         // a config-preserving refresh/restart leaves z0d.json byte-identical and still matching
         assert_eq!(fs::read_to_string(dir.join("data/z0d.json")).unwrap(), json);
         assert_eq!(prune_config(&dir, &[123]), cfg);
         // partial application: running node has depth + without finality but no bounded cache
         let partial = "z0d: P2P identity aa\n\
-                       z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n";
+                       z0d: proofs of blocks 20160 below the tip are dropped (--archive keeps them)\n";
         assert!(!prune_policy_matches(&cfg, &parse_running_prune_block(partial)));
         // changed config while the old process still runs: restart pending, not active
         fs::write(dir.join("data/z0d.json"), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":512}"#).unwrap();
@@ -3750,7 +3989,7 @@ mod tests {
         assert!(!prune_policy_matches(&changed, &running));
         // after restart the new banner matches the new configuration again
         let restarted = "z0d: P2P identity aa\n\
-                         z0d: proofs of blocks 20160 below the tip and under the reorg base are dropped whatever the checkpoint or the finalized height (experimental --prune-without-finality; --archive keeps them)\n\
+                         z0d: proofs of blocks 20160 below the tip are dropped (--archive keeps them)\n\
                          z0d: statements cache bounded to 512 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
         assert!(prune_policy_matches(&changed, &parse_running_prune_block(restarted)));
         // stopped node / no startup marker: unknown, never assumed active
@@ -4133,11 +4372,23 @@ mod saver_tests {
     }
 
     fn saver_running() -> RunningPruneConfig {
-        RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: true, cache_mb: Some(SAVER_CACHE_MB) }
+        RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) }
     }
 
     fn saver_config() -> PruneConfig {
-        PruneConfig { depth: Some(SAVER_DEPTH), archive: false, explicit: true, without_finality: true, cache_mb: Some(SAVER_CACHE_MB) }
+        PruneConfig { depth: Some(SAVER_DEPTH), archive: false, explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) }
+    }
+
+    fn one_day_running() -> RunningPruneConfig {
+        RunningPruneConfig { known: true, archive: false, depth: Some(ONE_DAY_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) }
+    }
+
+    fn one_day_config() -> PruneConfig {
+        PruneConfig { depth: Some(ONE_DAY_DEPTH), archive: false, explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) }
+    }
+
+    fn legacy_stock_running() -> RunningPruneConfig {
+        RunningPruneConfig { known: true, archive: false, depth: Some(LEGACY_STOCK_DEPTH), explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None }
     }
 
     fn obs(now: u64) -> SaverObs {
@@ -4168,12 +4419,30 @@ mod saver_tests {
         a
     }
 
+    fn saver_set_enabled_for_test(root: &Path, enabled: bool) -> SaverAuto {
+        let now = now_unix();
+        let mut a = saver_auto_load(root).unwrap_or_else(|| SaverAuto { auto: read_install_fresh(root) == Some(true), initialized_at: now, ..Default::default() });
+        a.user_on = Some(enabled);
+        a.profile_depth = if enabled { SAVER_DEPTH } else { 0 };
+        a.attempts = 0;
+        a.attempt_last_at = 0;
+        a.error.clear();
+        a.error_at = 0;
+        if !enabled {
+            a.verified_at = 0;
+            a.verify_since = 0;
+            a.verify_height = 0;
+        }
+        saver_auto_save(root, &a);
+        a
+    }
+
     #[test]
-    fn saver_profile_writes_and_clears_z0d_json_preserving_other_keys() {
+    fn saver_profile_writes_seven_day_one_day_and_legacy_stock_preserving_other_keys() {
         let d = tdir("profile");
-        // Existing custom keys are preserved; archive is turned off by the Storage Saver profile.
+        // Existing custom keys are preserved; archive is turned off by a Saver profile.
         fs::write(d.join("data/z0d.json"), r#"{"p2p_port":9931,"archive":true,"note":"keep me"}"#).unwrap();
-        saver_z0d_set_profile(&d).unwrap();
+        saver_z0d_set_profile(&d, SAVER_DEPTH).unwrap();
         let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
         assert_eq!(j.get("p2p_port").and_then(|v| v.f()), Some(9931.0));
         assert_eq!(j.get("note").and_then(|v| v.s()), Some("keep me"));
@@ -4181,26 +4450,100 @@ mod saver_tests {
         assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(SAVER_DEPTH as f64));
         assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("statements_cache_mb").and_then(|v| v.f()), Some(SAVER_CACHE_MB as f64));
-        // Clearing removes only the Storage Saver keys; other custom keys stay.
-        saver_z0d_clear_profile(&d).unwrap();
+        // The one-day profile (upstream 3.0.0 default depth 2,880) with the 256 MiB cache.
+        saver_z0d_set_profile(&d, ONE_DAY_DEPTH).unwrap();
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(ONE_DAY_DEPTH as f64));
+        assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("statements_cache_mb").and_then(|v| v.f()), Some(SAVER_CACHE_MB as f64));
+        // Storage Saver OFF = the 2.2.0 stock profile: two weeks, checkpoint-only, unbounded cache.
+        saver_z0d_set_legacy_stock(&d).unwrap();
         let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
         assert_eq!(j.get("p2p_port").and_then(|v| v.f()), Some(9931.0));
         assert_eq!(j.get("note").and_then(|v| v.s()), Some("keep me"));
-        assert!(j.get("prune_depth").is_none() && j.get("prune_without_finality").is_none() && j.get("statements_cache_mb").is_none());
-        // A file that held only the Storage Saver profile is removed when cleared.
-        fs::remove_file(d.join("data/z0d.json")).unwrap();
-        saver_z0d_set_profile(&d).unwrap();
-        saver_z0d_clear_profile(&d).unwrap();
-        assert!(!d.join("data/z0d.json").exists());
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(LEGACY_STOCK_DEPTH as f64));
+        assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(false));
+        assert!(j.get("statements_cache_mb").is_none());
+        // Legacy stock never touches archive mode.
+        fs::write(d.join("data/z0d.json"), r#"{"archive":true,"prune_depth":20160}"#).unwrap();
+        saver_z0d_set_legacy_stock(&d).unwrap();
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("archive").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(20160.0));
         // Invalid JSON is never overwritten.
         fs::write(d.join("data/z0d.json"), "{not json").unwrap();
-        assert!(saver_z0d_set_profile(&d).is_err());
+        assert!(saver_z0d_set_profile(&d, SAVER_DEPTH).is_err());
+        assert!(saver_z0d_set_legacy_stock(&d).is_err());
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), "{not json");
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn saver_view_maps_all_five_display_states() {
+    fn fresh_auto_arms_the_one_day_profile_and_existing_installs_keep_seven_days() {
+        // Fresh installation: automatic mode verifies caught-up sync then applies the one-day
+        // profile (2,880 blocks + 256 MiB cache) with one graceful restart.
+        let d = tdir("auto-one-day");
+        fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
+        let mut o = obs(10_000);
+        let mut a = SaverAuto::default();
+        for i in 0..=6u64 {
+            o.now = 10_000 + i * 100;
+            o.height = 100 + i;
+            a = tick_and_refresh(&d, &mut o);
+        }
+        assert!(a.verified_at > 0, "verified after 600 s of caught-up observations");
+        assert_eq!(a.profile_depth, ONE_DAY_DEPTH);
+        assert_eq!(a.attempts, 1, "one graceful restart requested");
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        assert!(one_day_config() == o.configured, "one-day profile saved to data/z0d.json: {:?}", o.configured);
+        let j1 = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j1.get("prune_depth").and_then(|v| v.f()), Some(2_880.0));
+        assert_eq!(j1.get("statements_cache_mb").and_then(|v| v.f()), Some(256.0));
+        // Before the running node reports the new profile, no second restart within the window.
+        let _ = fs::remove_file(d.join("run/ctl"));
+        o.now += 60;
+        o.height += 1;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert!(!d.join("run/ctl").exists());
+        // New z0d start reports the one-day profile: Active, attempts cleared.
+        o.now += 30;
+        o.running_known = true;
+        o.running = one_day_running();
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 0);
+        assert!(a.error.is_empty());
+        assert!(a.activated_at > 0);
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("active"));
+        let _ = fs::remove_dir_all(&d);
+
+        // Existing installation already activated with the seven-day profile under 2.2.0: it
+        // stays on 20,160 blocks; the one-day profile is never applied silently.
+        let d2 = tdir("keep-seven-day");
+        fs::write(d2.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"2.2.0 (29)"}"#).unwrap();
+        fs::write(d2.join("data/z0d.json"), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#).unwrap();
+        let now = now_unix();
+        let a0 = SaverAuto { auto: true, user_on: None, verified_at: now - 1000, activated_at: now - 900, initialized_at: now - 2000, profile_depth: 0, ..Default::default() };
+        assert!(saver_auto_save(&d2, &a0));
+        let mut o2 = obs(now);
+        o2.install_fresh = Some(true);
+        o2.running_known = true;
+        o2.running = saver_running();
+        o2.configured = prune_config(&d2, &[]);
+        assert!(prune_is_saver(&o2.configured));
+        let a2 = tick_and_refresh(&d2, &mut o2);
+        assert_eq!(a2.profile_depth, SAVER_DEPTH, "an already activated installation keeps 20,160 blocks");
+        assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#);
+        let v = saver_view(&a2, &o2, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        assert_eq!(v.get("profile").and_then(|p| p.get("prune_depth")).and_then(|x| x.f()), Some(20_160.0));
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn saver_view_maps_all_five_display_states_and_v3_stock_profiles() {
         let d = tdir("view");
         let mut o = obs(1_000);
         // Fresh install, node not running yet: Waiting for initial sync.
@@ -4216,7 +4559,8 @@ mod saver_tests {
         o.rpc_ok = true;
         o.configured = saver_config();
         o.running_known = true;
-        let a2 = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, ..Default::default() };
+        let mut a2 = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, ..Default::default() };
+        a2.profile_depth = SAVER_DEPTH;
         let v = saver_view(&a2, &o, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Activation pending"));
@@ -4233,33 +4577,50 @@ mod saver_tests {
         let v = saver_view(&a2, &o, "", false);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("unsupported"));
-        // Existing installation with stock defaults: Disabled, switch off.
+        // Existing installation with the preserved 2.2.0 stock profile: Disabled, switch off.
         let mut e = obs(1_000);
         e.install_fresh = Some(false);
         e.running_known = true;
+        e.running = legacy_stock_running();
         let a3 = SaverAuto { auto: false, initialized_at: 1, ..Default::default() };
         let v = saver_view(&a3, &e, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Disabled"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        // Stock default of z0 3.0.0 (no keys, one day of proofs, unbounded cache): Disabled.
+        let mut s = e.clone();
+        s.running = RunningPruneConfig { known: true, archive: false, depth: Some(2_880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
+        let v = saver_view(&a3, &s, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-one-day"));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        // Archive mode: Disabled, never reported as the Saver being active.
+        let mut ar = e.clone();
+        ar.running = RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
+        let v = saver_view(&a3, &ar, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
         // Existing installation with a custom pruning config stays intact and reads Active.
         let mut c = e.clone();
-        c.running_known = true;
-        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, cache_mb: Some(512) };
-        c.configured = PruneConfig { depth: Some(40_320), archive: false, explicit: true, without_finality: true, cache_mb: Some(512) };
+        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
+        c.configured = PruneConfig { depth: Some(40_320), archive: false, explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
         let v = saver_view(&a3, &c, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
-        // User switched OFF while the node still prunes: Activation pending (restart needed).
+        // User switched OFF while the node still runs the Saver profile: restart required first.
         let mut off = c.clone();
-        off.configured = PruneConfig::default();
+        off.configured = saver_config();
         let a4 = SaverAuto { auto: true, user_on: Some(false), initialized_at: 1, ..Default::default() };
         let v = saver_view(&a4, &off, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
-        off.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: false, without_finality: false, cache_mb: None };
+        // After the restart the node runs the 2.2.0 stock profile: Disabled.
+        off.running = legacy_stock_running();
+        off.configured = PruneConfig { depth: Some(LEGACY_STOCK_DEPTH), archive: false, explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None };
         let v = saver_view(&a4, &off, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -4308,27 +4669,7 @@ mod saver_tests {
         assert!(a.verified_at > 0, "verified after 600 s of caught-up observations");
         assert_eq!(a.attempts, 1, "one graceful restart requested");
         assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
-        assert!(saver_config() == t.configured, "Storage Saver profile saved to data/z0d.json");
-        // Before the running node reports the new profile, no second restart is requested
-        // inside the confirmation window.
-        let j1 = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
-        assert_eq!(j1.get("prune_depth").and_then(|v| v.f()), Some(20_160.0));
-        let _ = fs::remove_file(d.join("run/ctl"));
-        t.running_known = true; // old stock startup banner still the latest one
-        t.now += 60;
-        t.height += 1;
-        let a = tick_and_refresh(&d, &mut t);
-        assert_eq!(a.attempts, 1);
-        assert!(!d.join("run/ctl").exists());
-        // New z0d start reports the profile: Active, attempts cleared, no error.
-        t.now += 30;
-        t.running = saver_running();
-        let a = tick_and_refresh(&d, &mut t);
-        assert_eq!(a.attempts, 0);
-        assert!(a.error.is_empty());
-        assert!(a.activated_at > 0);
-        let v = saver_view(&a, &t, "", true);
-        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
+        assert!(one_day_config() == t.configured, "one-day profile saved to data/z0d.json");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -4345,7 +4686,7 @@ mod saver_tests {
             a = tick_and_refresh(&d, &mut o);
         }
         assert!(a.verified_at > 0);
-        assert!(saver_config() == o.configured, "profile saved while deferring the restart");
+        assert!(one_day_config() == o.configured, "profile saved while deferring the restart");
         assert_eq!(a.attempts, 0);
         assert!(!d.join("run/ctl").exists(), "no restart during a wallet operation");
         o.wallet_busy = false;
@@ -4374,10 +4715,10 @@ mod saver_tests {
         a = tick_and_refresh(&d, &mut o);
         assert!(a.verified_at > 0);
         assert_eq!(a.attempts, 1);
-        assert!(saver_config() == o.configured);
-        // The node runs with the OLD stock policy forever (startup banner still known).
+        assert!(saver_config() == o.configured, "explicit ON = the seven-day Storage Saver profile");
+        // The node runs with the stock policy forever (startup banner known).
         o.running_known = true;
-        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: false, without_finality: false, cache_mb: None };
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(2_880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
         let _ = fs::remove_file(d.join("run/ctl"));
         // Inside the confirmation window: no new request, no error.
         o.now += 120;
@@ -4409,23 +4750,6 @@ mod saver_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    fn saver_set_enabled_for_test(root: &Path, enabled: bool) -> SaverAuto {
-        let now = now_unix();
-        let mut a = saver_auto_load(root).unwrap_or_else(|| SaverAuto { auto: read_install_fresh(root) == Some(true), initialized_at: now, ..Default::default() });
-        a.user_on = Some(enabled);
-        a.attempts = 0;
-        a.attempt_last_at = 0;
-        a.error.clear();
-        a.error_at = 0;
-        if !enabled {
-            a.verified_at = 0;
-            a.verify_since = 0;
-            a.verify_height = 0;
-        }
-        saver_auto_save(root, &a);
-        a
-    }
-
     #[test]
     fn saver_tick_never_overrides_disable_or_existing_custom_config() {
         // User disabled: the auto default never re-enables it and no profile is written.
@@ -4453,7 +4777,7 @@ mod saver_tests {
         let mut c = obs(70_000);
         c.configured = prune_config(&d2, &[]);
         c.running_known = true;
-        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, cache_mb: Some(512) };
+        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
         let a = tick_and_refresh(&d2, &mut c);
         assert!(!a.auto, "auto stood down for the custom configuration");
         assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), custom);
@@ -4462,5 +4786,68 @@ mod saver_tests {
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
         let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn saver_off_switch_turns_a_saver_profile_into_the_legacy_stock_profile() {
+        let d = tdir("off-switch");
+        fs::write(d.join("run/install.json"), r#"{"fresh":false,"at":1,"version":"2.2.0 (29)"}"#).unwrap();
+        fs::write(d.join("data/z0d.json"), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256,"proxy":"127.0.0.1:9050"}"#).unwrap();
+        let mut o = obs(80_000);
+        o.install_fresh = Some(false);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = saver_running();
+        saver_set_enabled_for_test(&d, false);
+        // First tick writes the stock profile (never the more aggressive one-day default).
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 0, "no restart requested in the tick that changed the config");
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(LEGACY_STOCK_DEPTH as f64));
+        assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(false));
+        assert!(j.get("statements_cache_mb").is_none());
+        assert_eq!(j.get("proxy").and_then(|v| v.s()), Some("127.0.0.1:9050"), "unrelated settings are kept");
+        // Next tick: the running node still has the Saver profile -> one restart is requested.
+        o.now += 10;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        // After the restart the node reports the checkpoint-only stock banner -> Disabled.
+        o.now += 30;
+        o.running = legacy_stock_running();
+        o.running_known = true;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 0);
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn existing_legacy_stock_install_choosing_one_day_profile_gets_2880_with_cache() {
+        // State the /api/storage/profile "one-day" choice persists: explicit user ON, profile
+        // depth 2,880, already verified. The tick writes the one-day profile and requests one
+        // restart; the audit trail is in the persisted SaverAuto (profile_depth = 2,880).
+        let d = tdir("one-day-endpoint");
+        fs::write(d.join("run/install.json"), r#"{"fresh":false,"at":1,"version":"2.2.0 (29)"}"#).unwrap();
+        fs::write(d.join("data/z0d.json"), r#"{"prune_depth":40320,"prune_without_finality":false}"#).unwrap();
+        let now = now_unix();
+        let a0 = SaverAuto { auto: false, user_on: Some(true), profile_depth: ONE_DAY_DEPTH, verified_at: now, initialized_at: now, ..Default::default() };
+        assert!(saver_auto_save(&d, &a0));
+        let mut o = obs(now);
+        o.install_fresh = Some(false);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = legacy_stock_running();
+        let a2 = tick_and_refresh(&d, &mut o);
+        assert_eq!(a2.profile_depth, ONE_DAY_DEPTH);
+        assert_eq!(a2.attempts, 1, "one restart to apply the one-day profile");
+        assert!(one_day_config() == o.configured, "one-day profile written: {:?}", o.configured);
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(2_880.0));
+        assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("statements_cache_mb").and_then(|v| v.f()), Some(256.0));
+        let _ = fs::remove_dir_all(&d);
     }
 }

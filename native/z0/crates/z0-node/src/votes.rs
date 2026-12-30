@@ -19,6 +19,7 @@
 //!   it keeps: undo data for `REORG_HORIZON` blocks, side-branch bodies for the depth hint.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::time::Duration;
 
 use z0_ledger::finality::{VoteBatch, VoteLink, MAX_BLOCK_VOTE_BATCHES, MAX_BLOCK_VOTE_BYTES, VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
@@ -50,11 +51,11 @@ pub fn apply_finality(chain: &mut Chain) {
     }
 }
 
-/// Drop undo data older than the horizon and, with `side_depth`, side-branch bodies more
-/// than that many blocks below the tip.
-pub fn prune_reorg_data(chain: &mut Chain, side_depth: Option<u64>) {
+/// Drop undo data more than `horizon` blocks below the tip and, with `side_depth`, side-branch
+/// bodies more than that many blocks below it.
+pub fn prune_reorg_data(chain: &mut Chain, horizon: u64, side_depth: Option<u64>) {
     let tip = chain.ledger().tip_height();
-    chain.prune(tip.saturating_sub(REORG_HORIZON), side_depth.map_or(0, |d| tip.saturating_sub(d)));
+    chain.prune(tip.saturating_sub(horizon), side_depth.map_or(0, |d| tip.saturating_sub(d)));
 }
 
 struct Entry {
@@ -70,6 +71,14 @@ pub const MAX_POOLED_VOTES: usize = 2400;
 pub struct VotePool {
     links: BTreeMap<(u64, u64, Vec<u8>), (VoteLink, BTreeMap<u32, Entry>)>,
     ids: HashMap<Digest64, ((u64, u64, Vec<u8>), u32)>,
+    /// Changes with every admission, prune and embargo change.
+    revision: u64,
+}
+
+/// The range of the keys of every link with target slot `slot`; the last slot has no next one.
+fn slot_keys(slot: u64) -> (Bound<(u64, u64, Vec<u8>)>, Bound<(u64, u64, Vec<u8>)>) {
+    let end = slot.checked_add(1).map_or(Bound::Unbounded, |next| Bound::Excluded((next, 0, vec![])));
+    (Bound::Included((slot, 0, vec![])), end)
 }
 
 fn link_key(l: &VoteLink) -> (u64, u64, Vec<u8>) {
@@ -105,7 +114,7 @@ impl VotePool {
         }
         // The same key with another link of the same target slot: an offence, not pooled.
         let slot = batch.link.target_slot;
-        if self.links.range((slot, 0, vec![])..(slot + 1, 0, vec![])).any(|(k, (l, e))| *k != key && l.period == batch.link.period && e.contains_key(&index)) {
+        if self.links.range(slot_keys(slot)).any(|(k, (l, e))| *k != key && l.period == batch.link.period && e.contains_key(&index)) {
             return Err(StakeRefusal::Conflict);
         }
         if self.ids.len() >= MAX_POOLED_VOTES {
@@ -114,6 +123,7 @@ impl VotePool {
         let weight = ledger.check_vote(&batch).map_err(|r| StakeRefusal::Invalid(StakeReject::Vote(r)))?;
         self.links.entry(key.clone()).or_insert_with(|| (batch.link, BTreeMap::new())).1.insert(index, Entry { id, signature, embargoed: false });
         self.ids.insert(id, (key, index));
+        self.revision += 1;
         let summary = StakeSummary {
             kind: StakeKind::VoteBatch,
             nullifiers: vec![],
@@ -141,21 +151,38 @@ impl VotePool {
         Some((e.id, VoteBatch::single(*l, index, e.signature.clone())))
     }
 
+    pub fn contains(&self, id: &Digest64) -> bool {
+        self.ids.contains_key(id)
+    }
+
     /// The pooled vote `id` as its single-vote transaction.
     pub fn get(&self, id: &Digest64) -> Option<StakeTx> {
         let (link, index, e) = self.entry(id)?;
         Some(VoteBatch::single(*link, index, e.signature.clone()).to_tx())
     }
 
+    /// As [`Self::get`], without a vote still on the stem.
+    pub fn get_fluffed(&self, id: &Digest64) -> Option<StakeTx> {
+        self.entry(id).filter(|(_, _, e)| !e.embargoed).and_then(|_| self.get(id))
+    }
+
     pub fn set_embargoed(&mut self, id: &Digest64, on: bool) -> bool {
         let Some((key, index)) = self.ids.get(id).cloned() else { return false };
         match self.links.get_mut(&key).and_then(|(_, e)| e.get_mut(&index)) {
             Some(e) => {
-                e.embargoed = on;
+                if e.embargoed != on {
+                    e.embargoed = on;
+                    self.revision += 1;
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// Changes whenever the batches a template may take change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn is_embargoed(&self, id: &Digest64) -> bool {
@@ -192,6 +219,9 @@ impl VotePool {
                 }
             }
         }
+        if !drop.is_empty() {
+            self.revision += 1;
+        }
         for (key, index, id) in drop {
             self.ids.remove(&id);
             if let Some((_, entries)) = self.links.get_mut(&key) {
@@ -201,5 +231,21 @@ impl VotePool {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keys_of_the_last_slot_have_a_range() {
+        let mut links = BTreeMap::new();
+        links.insert((u64::MAX - 1, 7, vec![1]), ());
+        links.insert((u64::MAX, 0, vec![]), ());
+        links.insert((u64::MAX, 9, vec![2]), ());
+        assert_eq!(links.range(slot_keys(u64::MAX)).count(), 2);
+        assert_eq!(links.range(slot_keys(u64::MAX - 1)).count(), 1);
+        assert_eq!(links.range(slot_keys(3)).count(), 0);
     }
 }

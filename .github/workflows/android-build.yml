@@ -20,7 +20,7 @@ on:
       build_version:
         description: "App build version embedded in the dashboard (default 2.2.0)"
         required: false
-        default: "2.2.0"
+        default: "3.0.0"
   push:
     tags: ['android-v*']
 
@@ -36,7 +36,8 @@ jobs:
       ANDROID_NDK_VERSION: "r28c"
       ANDROID_API_LEVEL: "36"
       ANDROID_BUILD_TOOLS: "37.0.0"
-      Z0_BUILD_VERSION: ${{ inputs.build_version || '2.2.0' }}
+      Z0_BUILD_VERSION: ${{ inputs.build_version || '3.0.0' }}
+      Z0D_GIT_DESCRIBE: "g0647314"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

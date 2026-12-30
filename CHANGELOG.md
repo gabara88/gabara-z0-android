@@ -7,12 +7,66 @@ history; dates are the year-month of the local build.
 
 ## [Unreleased]
 
-- **README main page screens:** after the v2.2.0 release, the README main page shows a small
-  curated set of app screens — Storage Saver (active), the Staking Daemon card, System → Resources,
-  System → Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet
-  portrait) and Node & Storage → Storage (phone). All are fixture captures with fictitious demo
-  data and none shows wallet balances or addresses; the full capture set stays local and
-  git-ignored.
+- **README main page screens (v2.2.0):** the README main page shows a small curated set of app
+  screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
+  Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)
+  and Node & Storage → Storage (phone). All are fixture captures with fictitious demo data and
+  none shows wallet balances or addresses; the full capture set stays local and git-ignored.
+
+## [3.0.0] — 2026-12
+
+Z0 core v3.0.0 update (versionName `3.0.0`, versionCode 30). See `docs/RELEASE_NOTES-v3.0.0.md`
+and `docs/MIGRATION_V3.md`.
+
+- **Core:** embedded Z0 upgraded from v2.0.0 to official **Z0 v3.0.0**, corrected build
+  `06473144918d9bb972201fb76bb689c952ef7697` (the first `970f6fa` build could hang at "loading
+  blocks" on a node keeping only recent proofs). `z0d`, `z0-wallet`, `z0-wallet-rpc`,
+  `z0-voter`, `pa2-prover` and `sa2-prover` rebuilt from that source; `z0d` reports
+  `3.0.0 (g0647314)` (`Z0D_GIT_DESCRIBE=g0647314`). Miner stays on `z0-Miner` v1.0.0; desktop
+  wallet reference snapshot updated to `z0-Wallet` v3.0.0; voter docs snapshot unchanged.
+- **Network bundle:** official v3.0.0 `network/` (114 files): adds suite 5
+  `payment-suites/pa2-main-d2w` and `pa2-test-d2w` (24 new files); the 90 existing files
+  (genesis.json, suites, epoch roots) are byte-identical to 2.2.0.
+- **Upstream v3.0.0 rules now embedded (by height):** suite 5 at block 60,480 (suite 4 until
+  80,640), free short-address registration, seven-epoch claim window, weekly voting keys,
+  participation-weighted claims at 63,360, emission reset at 72,000.
+- **Safe asset migration (new `AssetSync` + `NodeService.ensureMigratedV3`):** stage every
+  binary/network file as `*.v3tmp`, verify SHA-256 against bundled manifests
+  (`bin/SHA256SUMS`, `network-manifest.txt`, `network-legacy.txt`), atomic rename, post-verify,
+  then mark `run/migration-v3.json` complete; resumable; defers below 256 MB free; waits for a
+  wallet operation; stops node/voter/dashboard/miner gracefully first; blocks on unknown
+  modifications without changing anything; cleans stale `.new`/`.v3tmp`; refreshes
+  `data/installed-releases.json` and writes `run/core-version`. Never touches `blocks.z0`, the
+  voter directory/journal, wallets, backups or settings.
+- **Legacy config migration (`data/z0d.json`):** the v3 parser's `deny_unknown_fields` is
+  extended to accept Gabara's `prune_without_finality` and `statements_cache_mb` explicitly;
+  existing Storage Saver (20160 + 256 MiB) and archive configs keep their meaning; custom
+  depths get `prune_without_finality: false`; stock / opt-out installs get the 2.2.0 stock
+  retention (`prune_depth 40320`, checkpoint-only); unrelated keys kept; backup
+  `run/z0d.json.before-v3`.
+- **First-replay handling:** the watchdog reads `z0d: loading blocks N%` from the z0d log,
+  suppresses RPC-unreachable and stall restarts while a replay makes progress, and reports
+  real progress (`replay_active`, `replay_percent`, `replayed_blocks`, `core_version`,
+  `core_running_version`) in `run/manager.state`; the native screen and dashboard show
+  "Replaying saved blocks N%".
+- **Storage patches rebased on v3.0.0:** `android-v3-storage.patch` (Android `fallocate` hole
+  punching on whole file-system blocks, probe gate, actual released-byte counting,
+  `--prune-checkpoint-only` and legacy keys), `android-statements-cache.patch`,
+  `android-v3-storage-tests.patch`; `android-prune-punch.patch`/`android-prune-hardening.patch`
+  retired (journal recovery and digest-form replay are upstream in v3.0.0). Lock fallbacks,
+  owner-binder and dry-run patches rebased (`stake_preview` test adapted to v3's Wallet API).
+- **Dashboard:** v3-aware prune-policy parsing and banners, compiled checkpoint 46,500, default
+  depth 2,880, `prune_checkpoint_only` status fields, core version / running core version /
+  replay fields; Storage Saver OFF writes the stock retention profile instead of removing the
+  keys; fresh-install auto arms the one-day profile (2,880 + 256 MiB cache), installs that
+  already activated keep 20,160; new **Storage retention profiles** card and
+  `POST /api/storage/profile` (`one-day`, `seven-day`, `stock`) with explicit confirmations;
+  read-only node proxy additionally allows `getparticipation`, `getfreeregistration`,
+  `getstakepool`; app and embedded core versions shown separately.
+- **Tests:** host Java tests extended (`AssetSync`/`ReplayLog`, 71 checks); dashboard tests
+  rewritten for v3 profiles (48 pass); UI self-test fixtures and 6 new checks (307/307);
+  API smoke and update simulation updated; pruning-gate regression test in
+  `android-v3-storage-tests.patch`.
 
 ## [2.2.0] — 2026-12
 

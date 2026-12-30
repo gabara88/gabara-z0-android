@@ -16,7 +16,7 @@
 //! wallet). It tracks the ids of the last [`RETAINED_BLOCK_IDS`] blocks so a reorg reported by
 //! the node rewinds notes above the fork point; a reorg deeper than that rescans from genesis.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use z0_ledger::issuance::{RewardOpening, RewardRole};
@@ -188,6 +188,14 @@ pub struct ScanState {
     /// First height to scan (a restore's `--birthday`; 0 scans from genesis).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub birthday: u64,
+    /// When this wallet's keys were made here (Unix seconds; 0: unknown, restored, or used
+    /// already: light mode decides once, from the headers it checked, where the scan starts).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_unix: u64,
+    /// Blocks below this height were made before this wallet and are not scanned (light mode,
+    /// a new wallet). `birthday` stays as it was given, so [`Self::rescan`] can go back to it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub passed: u64,
     /// Genesis time of the chain this state was scanned on (0: not yet known).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub genesis_time: u64,
@@ -227,6 +235,20 @@ pub struct ScanState {
     /// each once one does. Kept across rescans.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_sends: Vec<QueuedSend>,
+    /// The search of the blocks a public node serves for spends of newly learned notes, while
+    /// it is not finished ([`crate::receive`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_search: Option<SpendSearch>,
+}
+
+/// How far a search for spends got: blocks below `next` were searched for the notes `notes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendSearch {
+    pub next: u64,
+    /// Note commitments (hex).
+    pub notes: Vec<String>,
+    /// Nullifier (hex) to the height that spends it.
+    pub found: BTreeMap<String, u64>,
 }
 
 /// A payment the user confirmed that waits for a spendable note. The recipient is kept as it
@@ -454,7 +476,12 @@ impl ScanState {
 
     /// Height of the next block to scan.
     pub fn next_height(&self) -> u64 {
-        self.cursor().map_or(self.birthday, |c| c.height + 1)
+        self.cursor().map_or(self.first_height(), |c| c.height + 1)
+    }
+
+    /// Height of the first block a scan of this wallet reads.
+    pub fn first_height(&self) -> u64 {
+        self.birthday.max(self.passed)
     }
 
     /// Subaddress index a note was paid to (0: the primary address).
@@ -560,8 +587,11 @@ impl ScanState {
         }
         if !self.rewound.is_empty() {
             // Found again another way (a bond exit, trial decryption).
-            let notes = &self.notes;
-            self.rewound.retain(|r| !notes.iter().any(|n| n.commitment == r.commitment));
+            let gone: HashSet<&str> = self.rewound.iter().map(|r| r.commitment.as_str()).collect();
+            let back: HashSet<&str> = self.notes.iter().map(|n| n.commitment.as_str()).filter(|c| gone.contains(c)).collect();
+            if !back.is_empty() {
+                self.rewound.retain(|r| !back.contains(r.commitment.as_str()));
+            }
         }
         self.recent.push(BlockRef { height: b.height, id: block_id });
         if self.recent.len() > RETAINED_BLOCK_IDS {
@@ -671,6 +701,10 @@ impl ScanState {
                     }
                 }
                 self.undecrypted.retain(|h| *h <= height);
+                if let Some(s) = &mut self.spend_search {
+                    s.next = s.next.min(height + 1);
+                    s.found.retain(|_, h| *h <= height);
+                }
             }
             _ => self.reset(),
         }
@@ -707,9 +741,18 @@ impl ScanState {
         self.recent.clear();
         self.set_aside(|_| true);
         self.undecrypted.clear();
+        self.spend_search = None;
         for p in &mut self.pending {
             p.mined_height = None;
         }
+    }
+
+    /// As [`Self::reset`], and scan again from the birthday the wallet was given, whatever was
+    /// passed over when it was new.
+    pub fn rescan(&mut self) {
+        self.passed = 0;
+        self.created_unix = 0;
+        self.reset();
     }
 
     /// Drop the notes `off` selects; payment notes with an opening go to `rewound`.
@@ -752,11 +795,25 @@ impl ScanState {
     /// below the anchor height (so an eligible anchor contains it) and, for rewards, mature at
     /// the scanned tip.
     pub fn is_spendable(&self, n: &Note) -> bool {
+        self.is_ripe(n) && !self.is_pending(n)
+    }
+
+    /// [`Self::is_spendable`] whether or not a pending send locks `n`.
+    fn is_ripe(&self, n: &Note) -> bool {
         let tip = self.cursor().map_or(0, |c| c.height);
-        n.spent_height.is_none()
-            && !self.is_pending(n)
-            && n.height <= self.spendable_height()
-            && (!n.is_reward() || is_mature_after(n.height, tip, self.maturity()))
+        n.spent_height.is_none() && n.height <= self.spendable_height() && (!n.is_reward() || is_mature_after(n.height, tip, self.maturity()))
+    }
+
+    /// The commitments pending sends lock, for [`Self::is_pending`] of many notes: a wallet
+    /// keeps its mined sends as pending until they are final, which can be all of them.
+    pub fn locked(&self) -> HashSet<&str> {
+        self.pending.iter().filter(|p| p.mined_height.is_none()).flat_map(|p| p.inputs.iter().map(String::as_str)).collect()
+    }
+
+    /// Every note that can be spent now ([`Self::is_spendable`]).
+    pub fn spendable_notes(&self) -> impl Iterator<Item = &Note> {
+        let locked = self.locked();
+        self.notes.iter().filter(move |n| self.is_ripe(n) && !locked.contains(n.commitment.as_str()))
     }
 
     /// Drop pending sends that can no longer be mined (`tip >= valid_until_height` and not
@@ -792,11 +849,16 @@ impl ScanState {
         let tip = self.cursor().map_or(0, |c| c.height);
         let lag = tip.saturating_sub(self.spendable_height());
         let mut out = Vec::new();
+        let mut payments: HashMap<&str, Vec<&SentPayment>> = HashMap::new();
+        for s in &self.sent {
+            payments.entry(&s.id).or_default().push(s);
+        }
+        let known: HashSet<&str> = self.notes.iter().map(|n| n.commitment.as_str()).collect();
         for p in &self.pending {
             // A payment to several recipients has one entry per recipient; the change is the
             // first of its other outputs.
-            let mut sent = self.sent.iter().filter(|s| s.id == p.id).peekable();
-            let Some(first) = sent.peek() else { continue };
+            let Some(sent) = payments.get(p.id.as_str()) else { continue };
+            let first = sent[0];
             let mut own_outputs = Vec::new();
             if p.change > 0 && !first.change_outputs.is_empty() {
                 own_outputs.push((first.change_outputs[0].as_str(), p.change));
@@ -808,7 +870,7 @@ impl ScanState {
             }
             let at = p.mined_height.unwrap_or(tip + 1) + lag;
             for (c, amount) in own_outputs {
-                if !self.notes.iter().any(|n| n.commitment == c) {
+                if !known.contains(c) {
                     out.push((amount, at));
                 }
             }
@@ -829,8 +891,10 @@ impl ScanState {
             b.total = b.total.saturating_add(amount);
             confirm(&mut b, amount, at);
         }
+        let locked = self.locked();
         for n in self.notes.iter().filter(|n| n.spent_height.is_none()) {
-            if self.is_pending(n) {
+            let pending = locked.contains(n.commitment.as_str());
+            if pending {
                 b.pending_out = b.pending_out.saturating_add(n.amount);
             } else {
                 b.total = b.total.saturating_add(n.amount);
@@ -840,10 +904,10 @@ impl ScanState {
                 b.mature = b.mature.saturating_add(n.amount);
             } else if n.is_reward() {
                 b.immature = b.immature.saturating_add(n.amount);
-            } else if !self.is_pending(n) {
+            } else if !pending {
                 confirm(&mut b, n.amount, n.height + lag);
             }
-            if self.is_spendable(n) {
+            if !pending && self.is_ripe(n) {
                 b.spendable = b.spendable.saturating_add(n.amount);
             }
             let role = match n.role {

@@ -116,17 +116,31 @@ pub fn advance(work_params: &WorkParams, parent: &Ancestry<'_>, header: &ChildHe
     Ok(Advance { families, family_work, references, recent, weight, score })
 }
 
-/// Fork-choice order by work: the higher score, then the smaller block id.
-pub fn beats(score: &U320, id: &BlockId, other_score: &U320, other: &BlockId) -> bool {
-    match score.cmp(other_score) {
+/// Tie rank of a block: from the tie rank height, a QPoW block ranks by the Quantus height its
+/// seal builds on; every other block is 0. That height is the miner's own claim on a dev network
+/// without a Quantus anchor (`dev_qpow_unanchored`).
+pub fn tie_rank(work_params: &WorkParams, height: u64, seal: &Seal) -> u32 {
+    match seal {
+        Seal::Qpow(q) if work_params.tie_rank_height > 0 && height >= work_params.tie_rank_height => q.header.number,
+        _ => 0,
+    }
+}
+
+/// Fork-choice order by work: the higher score, then the higher rank (`tie_rank`; unranked
+/// blocks are 0), then the smaller block id. One total order, so every node picks the same tip
+/// whatever order the blocks arrive in. The rank comes from the seal a node holds for a
+/// block: a block sealed twice may rank differently on two nodes until the next block.
+pub fn beats(score: &U320, rank: u32, id: &BlockId, other_score: &U320, other_rank: u32, other: &BlockId) -> bool {
+    match score.cmp(other_score).then(rank.cmp(&other_rank)) {
         Ordering::Equal => id < other,
         o => o == Ordering::Greater,
     }
 }
 
-/// Leading byte of [`HeaderState::to_bytes`]. Older versions (2: no family anchor and
-/// offset) are refused: a client holding one checks its headers again from the genesis.
-pub const HEADER_STATE_VERSION: u8 = 3;
+/// Leading byte of [`HeaderState::to_bytes`]. Version 3 (no tie rank) is still read, with rank
+/// 0; older ones (2: no family anchor and offset) are refused: a client holding one checks its
+/// headers again from the genesis.
+pub const HEADER_STATE_VERSION: u8 = 4;
 
 /// One checked header as a headers-only client keeps it: the block's place in the chain and
 /// the ancestry values the next header is checked against.
@@ -142,6 +156,8 @@ pub struct HeaderState {
     pub families: Vec<FamilyState>,
     pub family_work: Vec<U320>,
     pub references: Vec<U320>,
+    /// `tie_rank` of this block.
+    pub rank: u32,
 }
 
 impl HeaderState {
@@ -159,6 +175,7 @@ impl HeaderState {
             families: vec![FamilyState::genesis(work_params.genesis_time); n],
             family_work: vec![U320::ZERO; n],
             references: work_params.families.iter().map(|f| work(f.initial_target)).collect(),
+            rank: 0,
         }
     }
 
@@ -175,8 +192,9 @@ impl HeaderState {
         }
     }
 
-    /// The state of the block `id` with `header`, after [`check_header`] gave `fam` and `target`.
-    pub fn child(&self, work_params: &WorkParams, id: BlockId, header: &ChildHeader, fam: usize, target: U320) -> Result<Self, ChainError> {
+    /// The state of the block `id` with `header` and `seal`, after [`check_header`] gave `fam`
+    /// and `target`.
+    pub fn child(&self, work_params: &WorkParams, id: BlockId, header: &ChildHeader, seal: &Seal, fam: usize, target: U320) -> Result<Self, ChainError> {
         let a = advance(work_params, &self.ancestry(), header, fam, target)?;
         Ok(Self {
             id,
@@ -189,6 +207,7 @@ impl HeaderState {
             families: a.families,
             family_work: a.family_work,
             references: a.references,
+            rank: tie_rank(work_params, header.height, seal),
         })
     }
 
@@ -213,12 +232,14 @@ impl HeaderState {
             put_u320(&mut out, &self.family_work[i]);
             put_u320(&mut out, &self.references[i]);
         }
+        out.extend_from_slice(&self.rank.to_le_bytes());
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
-        if r.take(1)? != [HEADER_STATE_VERSION] {
+        let version = r.take(1)?[0];
+        if version != 3 && version != HEADER_STATE_VERSION {
             return None;
         }
         let id = r.take(64)?.try_into().ok()?;
@@ -241,7 +262,8 @@ impl HeaderState {
             family_work.push(r.u320()?);
             references.push(r.u320()?);
         }
-        r.0.is_empty().then_some(Self { id, parent, height, time, family, recent, score, families, family_work, references })
+        let rank = if version == 3 { 0 } else { u32::from_le_bytes(r.take(4)?.try_into().ok()?) };
+        r.0.is_empty().then_some(Self { id, parent, height, time, family, recent, score, families, family_work, references, rank })
     }
 }
 

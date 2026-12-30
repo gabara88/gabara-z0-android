@@ -1,6 +1,6 @@
 # Native issuance (consensus)
 
-The base subsidy of every block splits into 60% for miners, 30% for stakers and 10% for development. On main and test the development share ends with the founders' reward: from height 3,153,601 the split is 60% miners and 40% stakers. The main and test profiles also issue a genesis premine and a founders' reward. There is no protocol pool. Parent-chain revenue (DigiByte, Dogecoin and Quantus coinbases) follows a separate rule, 100% to the treasury addresses (`parent-chains.md`).
+The base subsidy of every block splits into 60% for miners, 30% for stakers and 10% for development. On main and test the development share ends with the founders' reward: from height 3,153,601 the split is 60% miners and 40% stakers. The main and test profiles also issue a genesis premine and a founders' reward. There is no protocol pool. Parent-chain revenue (DigiByte, Dogecoin and Quantus coinbases) follows a separate rule: 100% to the treasury addresses until block 72,000, then a share that passes to the miners step by step (`parent-chains.md`).
 
 ## Supply and allocation (main profile)
 
@@ -18,11 +18,11 @@ The base subsidy splits per block:
 | Share of the base subsidy | Rule | Z0 over the whole schedule | Share of cap |
 |---|---|---:|---:|
 | Miner | the rest: 60% plus every rounding atom | 35,154,000 | 55.80% |
-| Staking budget | `floor(3c/10)`, from height 3,153,601 `floor(4c/10)`, paid only against claims | about 20,408,145 | 32.39% |
-| Development | `floor(c/10)` through height 3,153,600, then 0 | about 3,027,855 | 4.81% |
+| Staking budget | `floor(3c/10)`, from height 3,153,601 `floor(4c/10)`, paid only against claims | about 21,134,050 | 33.55% |
+| Development | `floor(c/10)` through height 3,153,600, then 0 | about 2,301,950 | 3.65% |
 
-1. Totals of 58,590,000 Z0 of base issuance, 30,278,552 Z0 of it in the first three years. Because of the floors the development and staking totals are slightly lower and the miner total slightly higher.
-2. Premine, founders' reward and development share together: 1,890,000 + 2,520,000 + 3,027,855 = 7,437,855 Z0, 11.81% of the cap.
+1. Totals of 58,590,000 Z0 of base issuance, 23,019,503 Z0 of it in the first three years. Because of the floors the development and staking totals are slightly lower and the miner total slightly higher.
+2. Premine, founders' reward and development share together: 1,890,000 + 2,520,000 + 2,301,950 = 6,711,950 Z0, 10.65% of the cap.
 3. Staking budget that is not claimed is never issued, so the issued total can stay below 63,000,000 Z0 permanently.
 4. The dev profile has no premine and no founders' reward and uses a different schedule (section "Dev profile amounts").
 
@@ -30,9 +30,9 @@ The base subsidy splits per block:
 
 ![z0 block reward and total supply over 30 years](img/emission.svg)
 
-1. The base block reward starts at 13.37671661 Z0 and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. There is no halving and no sudden step.
-2. After one year a block pays 10.50 Z0, after five years 3.98 Z0, after ten 1.18 Z0.
-3. About 24% of the cap exists after one year, 72% after five, 92% after ten and 99% after twenty. The last block reward is paid about 72.5 years after launch, and the total is then exactly 63,000,000 Z0.
+1. The base block reward is 13.37671661 Z0 until block 72,000 (6 January 2027), where it is reset to 8.92 Z0. From there it falls by 1/75 every 87,600 blocks, about once a month at 30 s blocks. There is no halving.
+2. After one year a block pays 7.70 Z0, after five years 4.04 Z0, after ten 1.81 Z0.
+3. About 19% of the cap exists after one year, 60% after five, 83% after ten and 98% after twenty. The last block reward is paid about 25.5 years after launch (block 26,787,033), and the total is then exactly 63,000,000 Z0.
 4. The chart counts the whole staking share. Staking budget that nobody claims is never issued, so the real supply can stay below the curve.
 5. `scripts/emission-chart.py` draws the chart from the same integer rules as `z0-core`.
 
@@ -145,25 +145,26 @@ Limits:
 - **Epochs.** The epoch length L is a profile value: 2,880 blocks on main and test, 1,440 on dev (`STAKING_EPOCH_BLOCKS`). `staking_epoch(h) = h / L` (genesis is in epoch 0).
 - **Blocks.** `issue_block(h, coinbase_staking)` issues the miner and development shares at once. `coinbase_staking` must be 0 (`CoinbaseStakingRefused` otherwise). The block's staking share `floor(3c/10)` is added to `B_e` for `e = staking_epoch(h)`. `B_e` is a counter, not a pool: nothing is issued and no note exists.
 - **Claims.** `issue_staking_claim(e, amount)` issues a private claim for a **closed** epoch (`e < current epoch`). It needs `0 < amount <= B_e - Sum claims(e)` and an open window. Claims count as issued.
-- **Claim window `K = STAKING_CLAIM_WINDOW_EPOCHS = 1`.** Claims for epoch `e` are accepted in blocks of epoch `e+1` only. This is the attestation window: attestations for checkpoint `C_{e+1}` pay from `B_e` and are valid only during epoch `e+1`. A compile-time assertion keeps `K*L` within the reward maturity, i.e. `K <= U = 7` (the unlock lag in epochs), so the attesting bond is still locked for every claim.
+- **Claim window K.** Claims for epoch `e` are accepted in blocks of epochs `e+1 ..= e+K`. Until height 60,480 on main `K = STAKING_CLAIM_WINDOW_EPOCHS = 1`: attestations for checkpoint `C_{e+1}` pay from `B_e` and are valid only during epoch `e+1`. From there (`EmissionParams::long_claim_window_from`, the first block of epoch 21) `K = LONG_CLAIM_WINDOW_EPOCHS = 7`: the epoch whose one-epoch window is open at that height, and every later one, keeps its budget claimable for a week, so a wallet opened once a week still collects every day. A compile-time assertion keeps `K*L` within the reward maturity, i.e. `K <= U = 7` (the unlock lag in epochs), so the attesting bond is still locked for every claim.
 - **Expiry.** The first block of epoch `e + K + 1` discards `B_e - Sum claims(e)` (`expired_staking()` in its receipt). That budget is **never issued**: no pool, no redirection, no burn. A claim after the window is refused (`ClaimWindowClosed`).
 - **Cap rule: reservation.** Open budgets are reserved against the cap: `reserved = Sum (B_e - claims(e))` over the current and still-claimable epochs. A block's subsidy is clipped to `ISSUANCE_CAP - issued - reserved`, so `issued + reserved <= 63M` after every step. A valid claim can therefore never cross the cap, even if every claim arrives, and is never refused for it. Near the cap, the capacity can run out mid-epoch; later blocks then issue nothing until a window expires. Expiry releases the reservation, but the released atoms are not issued to anyone. It only stops clipping later blocks' own scheduled subsidies, exactly as unearned staking does in the per-block model. Burns restore neither capacity nor budget.
 - **Order within a block.** Apply the coinbase (`issue_block`) first, then that block's claims. The window is judged against the epoch of the last issued block.
-- **Restore.** `EpochSupplyState::new(issued, burned, current_epoch, &open_epochs)` checks: `burned <= issued`; every listed epoch lies in `current - K ..= current` and appears once; `claimed <= budget`; the current epoch has no claims; and `issued + reserved <= cap`. Persist `open_epochs()` (at most `K + 1 = 2` counters), the totals and the current epoch per block, for reorgs.
+- **Restore.** `EpochSupplyState::new(issued, burned, current_epoch, &open_epochs)` checks: `burned <= issued`; every listed epoch lies in `current - K ..= current` and appears once; `claimed <= budget`; the current epoch has no claims; and `issued + reserved <= cap`. Persist `open_epochs()` (at most `K + 1` counters: 2, and 8 once `K` is 7), the totals and the current epoch per block, for reorgs.
 - **Per-block API kept.** `SupplyState::issue_block(h, earned_staking)` is the per-block model and is unchanged. Its golden vectors are unchanged too. Far from the cap, both models issue identical coinbases.
 - **Vectors.** `research/emission/reference_model.py --staking-epochs` writes `staking_epochs.csv`. It has 9 scenarios and 65 steps: full, partial and zero claims; expiry; claims before close, after the window and over budget; a zero claim; an epoch gap; a mid-window restore; epoch 15 spanning the period boundary 21900/21901; near-cap full claims with cap exhaustion mid-epoch; and cap exhaustion followed by expiry. `crates/z0-core/tests/staking_epochs.rs` replays it block by block.
 
 ### Staking in the ledger
 
 In short: 30% of every block subsidy (40% from height 3,153,601) goes to the staking budget of
-its epoch (2,880 blocks, about a day). In the next epoch every active bond that attests is paid
+its epoch (2,880 blocks, about a day). In the next epoch (from height 60,480 in any of the next seven) every active bond that attests is paid
 its share of that budget, in proportion to its size, as a reward note that matures after 20,160
-blocks (about 7 days). A bond that does not attest is not paid, and the part of the budget that
+blocks (about 7 days). From height 63,360 the share also depends on the finality votes behind the
+claim ("Claims" below). A bond that does not attest is not paid, and the part of the budget that
 nobody claims is never issued. How to stake: `wallet.md`, "Staking".
 
 - **Budget.** Every block adds its staking share to `B_e` of its epoch (above). The coinbase never pays staking.
-- **Claims.** An attestation transaction for epoch E, included in a block of epoch E at height `>= E*L + 60`, mints one claim note of exactly `floor(D * B_{E-1} / W_elig(E))` atoms, issued through `EpochSupplyState::issue_staking_claim(E - 1, amount)`. `W_elig(E)` is the public weight of the bonds active in E (minus provably active slashed bonds). The claim note is a `RewardOpening` with role `Staking`, carried in the attestation statement (not in `reward_openings`), and enters the trees as a **reward-origin** note: it matures like any reward note (20,160 blocks on main and test).
-- **Expiry.** Claims for `E - 1` are accepted only in epoch E. Whatever is unclaimed when epoch E + 1 starts is never issued.
+- **Claims.** An attestation transaction for epoch E, included in a block of epoch E at height `>= E*L + 60` (or, while the claim window of `B_{E-1}` is open, in any later block), mints one claim note of exactly `floor(D * B_{E-1} / W_elig(E))` atoms, issued through `EpochSupplyState::issue_staking_claim(E - 1, amount)`. From height 63,360 on main (`EmissionParams::duty_weighted_claims_from`, the first block of epoch 22; votes count from 60,480, the first block of epoch 21) the attestation also names one of the bond's finality voting keys with that key's signature over the claim (stake statement v4). The key must have been registered for a bond of the claiming bond's denomination `D`; a key of another denomination does not back the claim. The note is at most `floor(D * B_{E-1} * voted / (W_elig(E) * periods))` atoms, where `voted` is the number of key periods of epoch `E-1` in which that key cast a counted vote and `periods = L / K` (8 on main: 2,880 / 360). A key that cast no vote in the epoch has nothing to claim; a key backs one claim per epoch; a claim without a key, or a key without a vote, is refused. The node keeps the votes per key for nine epochs (`getparticipation`). A weekly key votes for a whole week, so the votes of a bond's week are grouped under one key, and the number of periods a key voted in is public: anyone can read which registered keys were online in an epoch. `W_elig(E)` is the public weight of the bonds active in E (minus provably active slashed bonds). The claim note is a `RewardOpening` with role `Staking`, carried in the attestation statement (not in `reward_openings`), and enters the trees as a **reward-origin** note: it matures like any reward note (20,160 blocks on main and test).
+- **Expiry.** Claims for `E - 1` are accepted in epoch E, and from height 60,480 through epoch `E + 6`. Whatever is unclaimed when the window closes is never issued. A bond attests each epoch once, late or not.
 - **Issued counter.** `Ledger::total_issued()` = coinbase issuance + claims. Bond creation and exit move existing value (inputs into a bond, a bond back into an ordinary note); they issue nothing and their fees join `total_fees`.
 - **Refusal.** Stake transactions are refused unless the ledger has a stake proof verifier. On main and test it is the `sa2-pqzk` suite. A dev network may use the dev-native verifier (feature `dev-stake-native`), which is not private and is refused on main and test.
 
@@ -189,13 +190,14 @@ Implemented in `z0-core` as the profile parameters `EmissionParams::main()` (and
 |---|---|---|
 | Hard cap (cumulative issuance) | 63,000,000 Z0, no tail emission | 63,000,000 Z0, 0.5 Z0 tail until the cap |
 | Block time (`block_target_seconds`) | 30 s (2,880 blocks a day; a 365-day year is 1,051,200 blocks) | 60 s |
-| Base subsidy | geometric: -2% every 87,600 blocks (one "protocol month", about 30.4 days) | frozen 240-period table, 21,900-block periods |
+| Base subsidy | geometric: -2% every 87,600 blocks (one "protocol month", about 30.4 days); from height 72,000 restarted at 8.92 Z0 with -1/75 per interval | frozen 240-period table, 21,900-block periods |
 | Genesis premine | 1,890,000 Z0 (3%) to the launch reserve | none |
 | Founders' reward | 1,260,000 Z0 (2%) to each of two founders, over heights 1 to 3,153,600 (three years at 30 s) | none |
 | Base split | 60% miner / 30% staking budget / 10% development, 60% / 40% / 0 from height 3,153,601 | 60 / 30 / 10 |
 | Staking epoch | 2,880 blocks (24 h) | 1,440 blocks |
 | Reward maturity | 20,160 blocks (one week) | 10,080 blocks |
-| Claim window K | 1 epoch | 1 epoch |
+| Claim window K | 1 epoch; 7 epochs from height 60,480 | 1 epoch |
+| Claims weighted by votes | from height 63,360: at most `floor(D*B*voted/(W*periods))` for the named voting key | never (`dev_duty_weighted_claims`: epoch 22) |
 
 Every amount is a pure function of the height (`EmissionParams::block_reward(h)`, `base_subsidy(h)`, `founder_reward(h)`, `scheduled_issuance_through(h)`, `emission_end_height()`).
 
@@ -209,8 +211,9 @@ Every amount is a pure function of the height (`EmissionParams::block_reward(h)`
 - `s_0 = 1,337,671,661` atoms (13.37671661 Z0); `s_{k+1} = floor(s_k * 49 / 50)` (iterated floor, integers only).
 - With `S(h) = M * Sum_{j<k} s_j + ((h - 1) - k*M) * s_k` (the base scheduled before `h`), the base subsidy is `min(s_k, 58,590,000 Z0 - S(h))`, and 0 once that is <= 0. The block that would cross the budget pays the remainder; every later block pays 0.
 - **Choice of `s_0`.** The real series `M * s_0 * Sum 0.98^k = 50 * M * s_0` equals the budget for `s_0 = 1,337,671,232.88` atoms. The iterated floors lose a little in each period, so `s_0` is the **smallest integer whose iterated-floor series reaches the budget**: 1,337,671,661 atoms (428 atoms more). `s_0 - 1` falls short (test `v2_initial_subsidy_is_the_smallest_that_reaches_the_budget`). The base issuance therefore reaches exactly 58,590,000 Z0.
-- **End of emission.** The base reaches its budget at height **76,238,800** (period 870, `s_870 = 6` atoms; about 72.5 years at 30 s). The last block pays the remaining 6 atoms exactly. Total issuance is then exactly 63,000,000 Z0, and every later block pays nothing.
-- The tail is tiny: 99.27% of the cap is scheduled by year 20 and 99.94% by year 30. From period 827 (year 68.9) the subsidy is below 50 atoms, and below 10 atoms the development share is 0 (the existing "zero share has no note" rule).
+- **Reset at block 72,000** (the 2027 upgrade, voted December 2026; `BaseReset`). From height 72,000 the subsidy starts over at `r_0 = 892,000,000` atoms (8.92 Z0) and `r_{j+1} = floor(r_j * 74 / 75)`, one step per interval `M` counted from the reset height. Block 71,999 pays 13.37671661 Z0 (the reset comes before the first 2% step), block 72,000 pays 8.92 Z0. The interval and the 58,590,000 Z0 budget stay, so the cap does not move: the series still ends by paying the remainder of the same budget.
+- **End of emission.** With the reset the base reaches its budget at height **26,787,033** (about 25.5 years at 30 s), while the subsidy is still 0.05918162 Z0: that block pays the remainder exactly. Total issuance is then exactly 63,000,000 Z0, and every later block pays nothing. Without the reset the series would have run to height 76,238,800 (about 72.5 years).
+- 97.80% of the cap is scheduled by year 20.
 
 ### Initial rewards per block (height 1)
 
@@ -224,11 +227,11 @@ Every amount is a pure function of the height (`EmissionParams::block_reward(h)`
 | Founder 2 | 39,954,338 | 0.39954338 |
 | **Block total** | **1,417,580,337** | **14.17580337** |
 
-The split is the existing `planned_allocation`: staking `floor(3c/10)`, development `floor(c/10)`, miner the rest (60% plus every rounding atom). The first reductions: 13.10918227 Z0 at height 87,601, 12.84699862 Z0 at 175,201.
+The split is the existing `planned_allocation`: staking `floor(3c/10)`, development `floor(c/10)`, miner the rest (60% plus every rounding atom). The first changes: 8.92 Z0 from block 72,000 (the reset), then 8.80106666 Z0 at 159,600.
 
 ### Per proof family (20 / 20 / 20)
 
-A block is sealed by one proof family (SHA256d, Scrypt or QPoW), and its miner receives the whole 60% miner share of that block, plus the block's fees (unchanged). Each family runs its own difficulty adjustment at `block_target_seconds x active families` (90 s on main with all three mining, the most, `EmissionParams::family_block_target_seconds`), so each family mines a third of the blocks and its miners receive **20% of the base emission**. A family is active while its latest block is less than 20 block spacings of chain time older than the parent (10 minutes on main and test, `ACTIVE_SPACINGS`), so the chain aims at 30 s overall with one, two or three families. If a family stops, the others keep their 90 s pace until that window has passed without a block of it, then aim at 60 s each (30 s with one left), so the chain returns to 30 s and the remaining families share the absent family's blocks. The emission per block is unchanged, so the schedule by height is unchanged too. The staking epochs, claim windows (K = 1), the reservation cap rule and the one-week maturity are unchanged; on main they are counted in 30 s blocks (epoch 2,880, maturity 20,160).
+A block is sealed by one proof family (SHA256d, Scrypt or QPoW), and its miner receives the whole 60% miner share of that block, plus the block's fees (unchanged). Each family runs its own difficulty adjustment at `block_target_seconds x active families` (90 s on main with all three mining, the most, `EmissionParams::family_block_target_seconds`), so each family mines a third of the blocks and its miners receive **20% of the base emission**. A family is active while its latest block is less than 20 block spacings of chain time older than the parent (10 minutes on main and test, `ACTIVE_SPACINGS`), so the chain aims at 30 s overall with one, two or three families. If a family stops, the others keep their 90 s pace until that window has passed without a block of it, then aim at 60 s each (30 s with one left), so the chain returns to 30 s and the remaining families share the absent family's blocks. The emission per block is unchanged, so the schedule by height is unchanged too. The staking epochs, the claim windows, the reservation cap rule and the one-week maturity are unchanged; on main they are counted in 30 s blocks (epoch 2,880, maturity 20,160).
 
 ### Founders' reward
 
@@ -242,20 +245,19 @@ A block is sealed by one proof family (SHA256d, Scrypt or QPoW), and its miner r
 - 1,890,000 Z0 (189,000,000,000,000 atoms), issued by the genesis block (height 0) to the launch reserve, unlocked. `EpochSupplyState::issue_block(0, 0)` issues it.
 - Recipient: the launch-reserve capability of `genesis.json` (`z0d genesis --premine`). It is one capability. The protocol places no lock, vesting or spending rule on this output, and the code states no purpose for it beyond the name.
 
-### Cumulative issuance (main, scheduled)
+### Cumulative issuance (main, scheduled, with the reset at 72,000)
 
 | Years (30 s) | Height | Total issued (Z0) | Share of cap | Base part (Z0) | Each founder (Z0) | Base subsidy then (atoms) |
 |---|---:|---:|---:|---:|---:|---:|
 | genesis | 0 | 1,890,000.00000000 | 3.00% | 0 | 0 | 0 |
-| 1 | 1,051,200 | 15,343,451.16884400 | 24.35% | 12,613,451.16673200 | 420,000.00105600 | 1,071,115,632 |
-| 2 | 2,102,400 | 26,081,437.19004000 | 41.40% | 22,511,437.18578000 | 840,000.00211200 | 840,522,343 |
-| 3 | 3,153,600 | 34,688,552.28678000 | 55.06% | 30,278,552.28678000 | 1,260,000 | 659,571,934 |
-| 5 | 5,256,000 | 45,566,374.01974800 | 72.33% | 41,156,374.01974800 | 1,260,000 | 406,151,419 |
-| 8 | 8,409,600 | 54,575,851.88445600 | 86.63% | 50,165,851.88445600 | 1,260,000 | 196,257,686 |
-| 10 | 10,512,000 | 57,812,581.57236000 | 91.77% | 53,402,581.57236000 | 1,260,000 | 120,851,614 |
-| 20 | 21,024,000 | 62,540,730.07628400 | 99.27% | 58,130,730.07628400 | 1,260,000 | 10,699,922 |
-| 30 | 31,536,000 | 62,959,347.99987600 | 99.94% | 58,549,347.99987600 | 1,260,000 | 947,324 |
-| ~72.5 (end) | 76,238,800 | 63,000,000.00000000 | 100% | 58,590,000 | 1,260,000 | 6 |
+| 1 | 1,051,200 | 11,857,780.59707706 | 18.82% | 9,127,780.59496506 | 420,000.00105600 | 769,555,367 |
+| 2 | 2,102,400 | 20,201,841.95630768 | 32.07% | 16,631,841.95208368 | 840,000.00211200 | 655,066,429 |
+| 3 | 3,153,600 | 27,429,502.78790277 | 43.54% | 23,019,502.78790277 | 1,260,000 | 557,610,338 |
+| 5 | 5,256,000 | 37,495,273.52652716 | 59.52% | 33,085,273.52652716 | 1,260,000 | 404,037,577 |
+| 8 | 8,409,600 | 47,643,564.21842548 | 75.62% | 43,233,564.21842548 | 1,260,000 | 249,205,809 |
+| 10 | 10,512,000 | 52,142,133.08825793 | 82.77% | 47,732,133.08825793 | 1,260,000 | 180,571,454 |
+| 20 | 21,024,000 | 61,613,563.21437598 | 97.80% | 57,203,563.21437598 | 1,260,000 | 36,066,459 |
+| ~25.5 (end) | 26,787,033 | 63,000,000.00000000 | 100% | 58,590,000 | 1,260,000 | 5,918,162 |
 
 "Scheduled" counts the whole 30% staking share. Staking budget that nobody claims is never issued (no pool, no redirection, as today), so a chain's issued counter can stay below these numbers and below 63M for ever; the schedule is never stretched to make up for it.
 

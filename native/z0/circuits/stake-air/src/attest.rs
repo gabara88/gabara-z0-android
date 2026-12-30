@@ -57,7 +57,6 @@ use crate::{
 
 pub const DEPTH: usize = 32;
 
-// ------------------------------------------------------------------------------------------
 // input (private)
 
 #[derive(Clone)]
@@ -151,7 +150,6 @@ pub fn encode_attestation_input(f: &AttestFields) -> Vec<u8> {
     o
 }
 
-// ------------------------------------------------------------------------------------------
 // public statement (verifier side)
 
 #[derive(Clone, Debug)]
@@ -214,7 +212,11 @@ pub fn public_attestation(statement_bytes: &[u8], ctx: &TransportAttestationCont
     if reward == Amount::ZERO {
         return Err("zero claim".into());
     }
-    if st.claim.amount != reward {
+    if st.voter.is_some() {
+        if st.claim.amount == Amount::ZERO || st.claim.amount > reward {
+            return Err("claim amount above floor(D*B/W)".into());
+        }
+    } else if st.claim.amount != reward {
         return Err("claim amount differs from floor(D*B/W)".into());
     }
     let session_binding = key_binding(&st.session_public_key).map_err(|e| format!("session key: {e:?}"))?;
@@ -242,7 +244,6 @@ pub fn public_attestation(statement_bytes: &[u8], ctx: &TransportAttestationCont
     })
 }
 
-// ------------------------------------------------------------------------------------------
 // the program
 
 #[derive(Clone, Debug)]
@@ -449,7 +450,6 @@ pub fn expected_statement(ids: &AttestIds, pubs: &PublicAttestation) -> Expected
     s
 }
 
-// ------------------------------------------------------------------------------------------
 // prover
 
 pub struct BuiltStake<I> {
@@ -538,7 +538,7 @@ fn assemble(p: Program, ids: AttestIds, nv: &Native, key: &D2Key, nat: &MldsaNat
     traces.extend(t);
     let stream = nv.vals[ids.dsa.stream as usize].clone();
     let din = MldsaIn { u: 0, objs: &ids.dsa, nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
-    let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT);
+    let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT, false);
     airs.extend(a);
     traces.extend(t);
     dsa_trs.extend(trs);
@@ -553,7 +553,6 @@ fn assemble(p: Program, ids: AttestIds, nv: &Native, key: &D2Key, nat: &MldsaNat
     BuiltStake { program: p, ids, airs, traces, n_program_airs }
 }
 
-// ------------------------------------------------------------------------------------------
 // verifier
 
 /// Attestation verifier: the pinned key of the attestation program and the public value rebuild.

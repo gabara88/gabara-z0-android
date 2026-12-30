@@ -2,13 +2,15 @@
 //! (`crate::stripped`), which keeps their ids, body roots and statements and drops their
 //! payment and stake proofs.
 //!
-//! By default a block is pruned once it is at or below the assume-valid checkpoint, the height
-//! up to which a new node takes blocks in digest form, so every node can still serve each block
-//! a syncing peer needs whole. With [`Node::prunes_past_checkpoint`] (`--prune-depth`) a
-//! best-chain block also goes once it is at or below the finalized height, and a side-branch
-//! block once it is deep enough. Either way it is [`Node::prune_depth`] blocks below the tip
-//! and at or below the ledger's reorg base, so no reorganization this node can still make needs
-//! it whole. A node started with `--archive` prunes nothing.
+//! A block is pruned once it is [`Node::prune_depth`] blocks below the tip and at or below the
+//! ledger's reorg base, so no reorganization this node can still make needs it whole. Without
+//! [`Node::prunes_past_checkpoint`] it must also be at or below the assume-valid checkpoint, the
+//! height up to which a new node takes blocks in digest form. With it (z0d's default) the node
+//! keeps undo data for only `prune_depth` blocks when that is less than the reorg horizon
+//! ([`Node::reorg_horizon`]): it cannot follow a deeper reorganization, which it counts as
+//! beyond its horizon, and takes the chain again from peers once restarted from a snapshot.
+//! A node started with `--archive` prunes nothing; on a store pruned before it says from which
+//! height it is whole ([`highest_dropped`]).
 //!
 //! The store is walked in file order from a cursor. Each batch of rewrites is first written to
 //! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
@@ -24,7 +26,7 @@ use std::sync::Mutex;
 use sha3::{Digest, Sha3_512};
 
 use crate::node::{assumed_valid, checkpoint_height, lock_node, Node};
-use crate::store::{self, KIND_BLOCK, PRUNE_JOURNAL};
+use crate::store::{self, KIND_BLOCK, KIND_STRIPPED, PRUNE_JOURNAL};
 
 const MAGIC: &[u8; 16] = b"z0.prune.v1\0\0\0\0\0";
 /// Records looked at per batch; the node lock is taken once per batch.
@@ -49,6 +51,9 @@ pub struct Pruned {
     pub freed: u64,
 }
 
+/// The least depth z0d takes, and its default: one day of 30 s blocks.
+pub const MIN_DEPTH: u64 = 2_880;
+
 /// The default depth: two weeks of blocks at `block_seconds`, never less than the reorg horizon.
 pub fn default_depth(block_seconds: u64) -> u64 {
     (14 * 86_400 / block_seconds.max(1)).max(crate::votes::REORG_HORIZON)
@@ -64,7 +69,7 @@ thread_local! {
 }
 
 /// TEST HOOK (feature `test-hooks`, never in z0d): run `f` on this thread as if the reorg
-/// base, the finalized height and the checkpoint were all `floor`.
+/// base and the checkpoint were both `floor`.
 #[cfg(feature = "test-hooks")]
 pub fn with_floor<T>(floor: u64, f: impl FnOnce() -> T) -> T {
     FLOOR.with(|c| c.set(Some(floor)));
@@ -84,18 +89,18 @@ pub fn limits(node: &Node) -> Option<(u64, u64)> {
         Some(id) if checkpoint > 0 && assumed_valid(checkpoint, &id) => checkpoint,
         _ => 0,
     };
-    let (base, finalized) = (ledger.reorg_base(), ledger.finalized_height());
+    let base = ledger.reorg_base();
     #[cfg(feature = "test-hooks")]
-    let (base, finalized, assumed) = FLOOR.with(std::cell::Cell::get).map_or((base, finalized, assumed), |f| (f, f, f));
-    Some(bounds(tip, depth, base, finalized, assumed, node.prunes_past_checkpoint()))
+    let (base, assumed) = FLOOR.with(std::cell::Cell::get).map_or((base, assumed), |f| (f, f));
+    Some(bounds(tip, depth, base, assumed, node.prunes_past_checkpoint()))
 }
 
-/// [`limits`] from the heights: the tip, the depth, the reorg base, the finalized height and
-/// the assume-valid checkpoint (0 if the chain does not hold it).
-fn bounds(tip: u64, depth: u64, base: u64, finalized: u64, assumed: u64, past_checkpoint: bool) -> (u64, u64) {
+/// [`limits`] from the heights: the tip, the depth, the reorg base and the assume-valid
+/// checkpoint (0 if the chain does not hold it).
+fn bounds(tip: u64, depth: u64, base: u64, assumed: u64, past_checkpoint: bool) -> (u64, u64) {
     let deep = tip.saturating_sub(depth).min(base);
     if past_checkpoint {
-        (deep.min(finalized.max(assumed)), deep)
+        (deep, deep)
     } else {
         (deep.min(assumed), deep.min(assumed))
     }
@@ -194,17 +199,68 @@ fn apply(store: &File, rewrites: &[Rewrite]) -> io::Result<()> {
 /// name is still there; otherwise the journal belongs to a store since replaced and is dropped.
 /// Opening the store calls it first.
 pub fn recover(path: &Path) -> io::Result<()> {
+    finish(path, apply).map(|_| ())
+}
+
+/// Finish the rewrites the journal still holds, through `rewrite`, and return the cursor to
+/// go on from. A pass never goes on behind rewrites it has not finished.
+fn finish(path: &Path, rewrite: impl FnOnce(&File, &[Rewrite]) -> io::Result<()>) -> io::Result<u64> {
     let (cursor, rewrites) = read_journal(path)?;
     if rewrites.is_empty() {
-        return Ok(());
+        return Ok(cursor);
     }
     let store = OpenOptions::new().read(true).write(true).open(path)?;
     if !rewrites.iter().all(|r| store::is_rewrite_of(&store, r.at, r.slot, &r.payload)) {
         eprintln!("z0d: prune journal does not match the block store; dropped");
-        return write_journal(path, 0, &[]);
+        write_journal(path, 0, &[])?;
+        return Ok(0);
     }
-    apply(&store, &rewrites)?;
-    write_journal(path, cursor, &[])
+    rewrite(&store, &rewrites)?;
+    write_journal(path, cursor, &[])?;
+    Ok(cursor)
+}
+
+/// The highest best-chain block held without its proofs, looked for from the tip down: an
+/// archive node may run on a store that was pruned, or synced in digest form, before.
+pub fn highest_dropped(node: &Mutex<Node>) -> io::Result<Option<u64>> {
+    let (mut top, reader) = {
+        let n = lock_node(node);
+        (n.height(), n.block_reader())
+    };
+    while top > 0 {
+        let low = top.saturating_sub(BATCH as u64 - 1).max(1);
+        let refs: Vec<_> = {
+            let n = lock_node(node);
+            (low..=top).rev().filter_map(|h| n.best_ref_at(h).map(|(_, r)| (h, r))).collect()
+        };
+        for (h, r) in refs {
+            if reader.read_head(r)?.2 {
+                return Ok(Some(h));
+            }
+        }
+        top = low - 1;
+    }
+    Ok(None)
+}
+
+/// Give back the unused bytes of every record already in digest form: a store copied without
+/// its holes holds them again. Returns the bytes the file system gave back.
+pub fn reclaim(node: &Mutex<Node>) -> io::Result<u64> {
+    let (path, size) = {
+        let n = lock_node(&node);
+        (n.store_path(), n.store_end())
+    };
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    let before = store::allocated(&file)?;
+    let mut at = store::MAGIC.len() as u64;
+    while let Some((kind, _, whole)) = store::read_head(&file, at, size) {
+        if kind == KIND_STRIPPED {
+            store::reclaim(&file, at, size);
+        }
+        at += whole;
+    }
+    file.sync_data()?;
+    Ok(before.saturating_sub(store::allocated(&file)?))
 }
 
 /// Prune what the limits allow, a batch at a time, without holding the node lock while
@@ -217,7 +273,10 @@ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
         }
         (n.store_path(), n.block_reader())
     };
-    let (mut cursor, _) = read_journal(&path)?;
+    let mut cursor = finish(&path, |store, rewrites| {
+        let offsets: Vec<u64> = rewrites.iter().map(|r| r.at + 8).collect();
+        reader.rewriting(&offsets, || apply(store, rewrites))
+    })?;
     let file = File::open(&path)?;
     let store = OpenOptions::new().write(true).open(&path)?;
     // A cursor left behind by a store cut short since is no record start: walk from the top.
@@ -320,6 +379,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_finishes_the_rewrites_an_earlier_pass_left() {
+        let dir = std::env::temp_dir().join(format!("z0prune-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocks.z0");
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let ra = store.append(&block(1, 100_000)).unwrap();
+        store.append(&block(2, 10)).unwrap();
+        let reader = store.reader();
+        let file = File::open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let (slot, payload, check) = store::strip_record(&file, ra.offset - 8, size).unwrap();
+        write_journal(&path, ra.offset - 8 + 1, &[Rewrite { at: ra.offset - 8, slot, payload: payload.clone(), check }]).unwrap();
+        // The write failed after the new payload, before its check; the node kept running.
+        store::overwrite(&OpenOptions::new().write(true).open(&path).unwrap(), ra.offset - 8, slot, &payload, &[0; 64]).unwrap();
+        assert!(reader.read_loaded(ra).is_err(), "damaged until the rewrite is finished");
+        // A failure again leaves the journal as it is; then the pass finishes the rewrite.
+        assert!(finish(&path, |_, _| Err(io::Error::other("disk"))).is_err());
+        assert_eq!(read_journal(&path).unwrap().1.len(), 1);
+        assert_eq!(finish(&path, apply).unwrap(), ra.offset - 8 + 1);
+        assert!(reader.read_loaded(ra).unwrap().stripped);
+        assert_eq!(read_journal(&path).unwrap(), (ra.offset - 8 + 1, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_journal_left_next_to_another_store_is_dropped() {
         let dir = std::env::temp_dir().join(format!("z0prune-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -350,14 +435,16 @@ mod tests {
     }
 
     #[test]
-    fn by_default_only_blocks_under_the_checkpoint_lose_their_proofs() {
-        // Tip 100 000, depth 1 000, reorg base 99 000, finalized 98 000, checkpoint 50 000.
-        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, false), (50_000, 50_000));
-        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, true), (98_000, 99_000));
+    fn limits_without_and_with_pruning_past_the_checkpoint() {
+        // Tip 100 000, depth 1 000, reorg base 99 000, checkpoint 50 000.
+        assert_eq!(bounds(100_000, 1_000, 99_000, 50_000, false), (50_000, 50_000));
+        assert_eq!(bounds(100_000, 1_000, 99_000, 50_000, true), (99_000, 99_000));
+        // One day deep: the node keeps one day of undo data, so the reorg base is there too.
+        assert_eq!(bounds(100_000, 2_880, 97_120, 50_000, true), (97_120, 97_120));
         // A chain still below its checkpoint, or one without it.
-        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 0, false), (0, 0));
-        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 25_000, false), (25_000, 25_000));
-        assert_eq!(bounds(30_000, 1_000, 28_000, 29_000, 25_000, true), (28_000, 28_000));
+        assert_eq!(bounds(30_000, 1_000, 29_500, 0, false), (0, 0));
+        assert_eq!(bounds(30_000, 1_000, 29_500, 25_000, false), (25_000, 25_000));
+        assert_eq!(bounds(30_000, 1_000, 28_000, 25_000, true), (28_000, 28_000));
     }
 
     #[test]

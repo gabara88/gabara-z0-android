@@ -46,6 +46,7 @@ pub mod rewards;
 pub mod sa2_prover;
 pub mod scan;
 pub mod consolidate;
+pub mod free_register;
 pub mod governance;
 pub mod send;
 pub mod stake;
@@ -70,8 +71,9 @@ use sha3::{Digest, Sha3_256};
 pub use address_book::{AddressBook, Contact};
 pub use light::{connect, NodeChoice, NodeClient, PublicNodes};
 pub use node::{sync, sync_until, HttpNode, NodeInfo, NodeRpc, SyncReport};
-pub use prover::{check_suite, follow_node, follow_node_among, prove, Pa2Config, Pa2Options, ProveProgress, ProverConfig};
-pub use receive::{receive, ReceiveReport};
+pub use free_register::{free_register, free_register_checked, free_registration_info, FreeRegInfo};
+pub use prover::{check_suite, follow_node, follow_node_among, key_manifest_digest, prove, Pa2Config, Pa2Options, ProveProgress, ProverConfig};
+pub use receive::{receive, receive_until, ReceiveReport};
 pub use scan::{Balance, BlockRef, Note, NoteRole, PendingSpend, ScanBlock, ScanState, TransferRequest};
 pub use send::{
     auto_register, auto_register_when_funded, fee_floor, is_registered, is_standard_fee, parse_amount, parse_fee, prepare_send, prepare_send_inputs, prepare_send_with, record_pending, registry_burn, resolve_address, select_inputs, standard_fee, submit,

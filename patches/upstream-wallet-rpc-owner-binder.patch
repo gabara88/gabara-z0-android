@@ -1,9 +1,9 @@
 diff --git a/crates/z0-wallet/src/bin/z0-wallet-rpc.rs b/crates/z0-wallet/src/bin/z0-wallet-rpc.rs
-index 5d4644c..400a07c 100644
+index 0cd180b..e2930cd 100644
 --- a/crates/z0-wallet/src/bin/z0-wallet-rpc.rs
 +++ b/crates/z0-wallet/src/bin/z0-wallet-rpc.rs
-@@ -216,6 +216,26 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
-     Ok(Some((seats, suite, check, what, cap, shapes)))
+@@ -269,6 +269,26 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
+     Ok(Some((seats, suite, check, what, cap, shapes, later)))
  }
  
 +/// Attach the payment suite's d2 owner binder to the wallet this server is about to serve.
@@ -29,7 +29,7 @@ index 5d4644c..400a07c 100644
  fn run(cli: &Cli) -> Result<(), WalletError> {
      if !cli.listen.starts_with("127.0.0.1:") && !cli.listen.starts_with("localhost:") && !cli.listen.starts_with("[::1]:") {
          eprintln!("z0-wallet-rpc: warning: listening on {} (not localhost); put TLS and a firewall in front of it", cli.listen);
-@@ -225,7 +245,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -278,7 +298,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
          None => Zeroizing::new(std::env::var(&cli.passphrase_env).map_err(|_| WalletError::Keys(format!("no passphrase: set {} or pass --passphrase-file", cli.passphrase_env)))?),
      };
      let pass = Zeroizing::new(pass.lines().next().unwrap_or("").to_string());
@@ -38,7 +38,7 @@ index 5d4644c..400a07c 100644
      let keys = if wallet.is_watch_only() { None } else { Some(wallet.unlock(pass.as_bytes())?) };
      drop(pass);
  
-@@ -248,6 +268,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -301,6 +321,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
      let node: NodeFactory = Arc::new(move || Box::new(HttpNode::new(&url, &nt)) as Box<dyn NodeRpc>);
  
      let watch = keys.is_none();
@@ -48,7 +48,7 @@ index 5d4644c..400a07c 100644
      // A watch-only wallet never proves: its prover options are not even read.
      let slot = ProverSlot { path: cli.prover_slot.clone() };
      let prover = if watch { None } else { prover(cli, &node, &slot)? };
-@@ -304,3 +327,52 @@ fn main() -> ExitCode {
+@@ -359,3 +382,52 @@ fn main() -> ExitCode {
          }
      }
  }
@@ -102,10 +102,10 @@ index 5d4644c..400a07c 100644
 +    }
 +}
 diff --git a/crates/z0-wallet/tests/exchange_rpc.rs b/crates/z0-wallet/tests/exchange_rpc.rs
-index 5fd981a..401be8f 100644
+index 3b68115..7b31865 100644
 --- a/crates/z0-wallet/tests/exchange_rpc.rs
 +++ b/crates/z0-wallet/tests/exchange_rpc.rs
-@@ -156,3 +156,257 @@ fn without_a_background_sync_every_read_is_current() {
+@@ -158,3 +158,257 @@ fn without_a_background_sync_every_read_is_current() {
      assert_eq!(t["transfers"][0]["safe"], t["transfers"][0]["final"], "two blocks are not the default depth");
      std::fs::remove_dir_all(&d).ok();
  }

@@ -23,13 +23,13 @@ the computer, so it needs more than a light client.
   proved in a separate process whose peak is the rest: about 0.7 GB for one input and two
   outputs, 1.1 GB for two inputs and 2.2 GB for eight, whatever the number of cores. With 8 GB
   the wallet proves every shape next to the node; with less it puts fewer notes in each proof.
-* Disk: the node keeps every block, and a payment adds 1.4 to 2.8 MB of proof to the chain, so
-  the size follows the use of the chain. The proving keys the wallet caches take about 200 MB.
+* Disk: the built-in node keeps the proofs of the last day (1.0 to 1.6 MB a payment) and the
+  statements of every block, so the size follows the use of the chain. The proving keys the wallet caches take about 200 MB.
 * Processor: a one-input payment takes about 20 s on eight cores with the fork suite; fewer cores take longer. The
   wallet works while it proves; a closed window keeps proving in the tray.
 * Network: the node needs inbound and outbound TCP on its P2P port; the wallet alone needs only
   outbound access. Public nodes (Settings, Public nodes only) need no disk and little memory,
-  but then staking is off and the node sees your queries.
+  but then the node sees your queries.
 
 ## Architecture
 
@@ -381,7 +381,8 @@ A light wallet has no node of its own: it talks to public nodes (`z0d --public-r
 * **Failover.** The URLs are tried in order. A node that cannot be reached, times out, is busy or rate-limits (`429`/`502`/`503`/`504`), or does not answer like z0d, is skipped and the next one stays current. A node's own refusal (a payment refused, a method not public) is returned as is. Every node after the first answer must serve the same chain id (or the wallet's, when given).
 * **Local.** Keys, view keys and scanning (trial decryption of every block's outputs) stay on the device. Proving is local.
 * **Spend witnesses with decoys.** A payment needs the witness paths of its input notes; asking names them. Against a public node the wallet asks one `getspendwitness` of 8 commitments: its inputs and decoys, shuffled, under the newest final anchor. Decoys are real notes of the chain, of the kind of the inputs (reward or payment output) when the chain has them, half drawn uniformly over the final chain and half from the last 5,760 blocks. To find them the wallet downloads 8-block windows at random, and the window around each real input the same way, in random order. A retry (the tip moved) sends the same set. An input that is not under a final anchor yet is never named: the wallet asks the user to wait.
-* **What the node still learns.** That one note of the set of 8 is about to be spent (2 of 8 for two inputs; up to 8 inputs leave no decoys), with the candidates' ages to weigh; the payment itself and the client's IP address at `submitpayment` (and the nullifiers checked with `isspent` just before, which the payment publishes anyway); what `resolveaddress` and `gettxstatus` look up; when the wallet syncs, and from which height (a restore hints at the wallet's birthday). Use Tor or a VPN to hide the address. Staking (bond creation, claims, votes) still names its notes and is not offered on public nodes.
+* **What the node still learns.** That one note of the set of 8 is about to be spent (2 of 8 for two inputs; up to 8 inputs leave no decoys), with the candidates' ages to weigh; the payment itself and the client's IP address at `submitpayment` (and the nullifiers checked with `isspent` just before, which the payment publishes anyway); what `resolveaddress` and `gettxstatus` look up; when the wallet syncs, and from which height (a restore hints at the wallet's birthday). Use Tor or a VPN to hide the address. Staking is covered by the next point.
+* **Staking.** The note a bond is made from is asked for among decoys, like the input of a payment. For the path of one of its bonds the wallet asks for the bond's whole group: the registry's bonds of the same denomination, eight at a time in creation order. Every owner in the group asks for the same set each time. Unstake requests and registrations are looked up in the full public lists. The node still sees which IP address submits a stake transaction or a vote, and a group that is not full yet has fewer than eight bonds.
 * **Trust.** With the network's rules file the wallet checks the chain itself (next section). Without it a public node is trusted for the chain it serves: a lying node can hide incoming payments or show notes the real chain does not have (a spend of one is refused by honest nodes), and every sync says so in a warning. In both cases a node cannot spend and never sees a key.
 
 ### Light mode: what the wallet checks itself
@@ -418,7 +419,7 @@ The proof that a note or a spend is in a block is a hash list (the block's rewar
 4. **Note tree roots.** The anchor and the origin snapshot of a payment are not bound by any header. With several nodes all that know the heights must give the same context, else nothing is sent. One node alone can give a false root with a path that fits it: the payment is then proven for nothing and refused by honest nodes. No funds are lost.
 5. **Registry and payment status.** The capability `resolveaddress` returns is checked against the short address by hash; that the registration is final, and what `gettxstatus` says about a payment proof, is the node's word.
 6. **Deep reorganizations.** The wallet keeps 1,024 header states. A node whose chain left the wallet's more than about 1,000 blocks back is reported, not followed; a rescan follows it.
-7. **First sync.** Every header and seal from the genesis is downloaded and checked, also for a restored wallet with a birthday (only the scan starts at the birthday). No header snapshot is pinned in a release yet.
+7. **First sync.** A new wallet scans from two hours before it was made and always the newest 240 blocks; older blocks cannot pay it. With a `headers.start` next to `genesis.json` it also follows the headers from there: 64 checked header states written by `z0-wallet header-start` from a synced wallet, ending 900 blocks below its tip. That file is trusted like the release itself, and a node whose chain does not continue it is not followed. Without the file, and for a restored wallet without a birthday, every header and seal from the genesis is downloaded and checked.
 
 **What a node learns in light mode.** As listed above under "What the node still learns", plus: `getheaders` follows the same pattern as `getblocks`; every node of the list sees the sync, not only the first; before a send every node is asked for the context of the anchor and reference heights (public values), which tells them a payment is being prepared. The decoy scheme covers one thing: which note of the set of 8 a witness is wanted for. It does not hide the payment at submission, the client's address, or what `resolveaddress` and `gettxstatus` look up.
 
@@ -565,7 +566,12 @@ z0-wallet recover-bonds                    # after a restore
   epoch's reward, exactly `floor(D*B_{E-1}/W_elig(E))` (`issuance.md`), to a fresh capability
   of this wallet (derived per bond and epoch) as a `staking` reward note. It matures after the
   reward maturity: 20,160 blocks (about 7 days) on main, 2,880 on test. `sync` finds the notes;
-  `bonds` and the GUI list them. Spending one uses its derived keys automatically.
+  `bonds` and the GUI list them. Spending one uses its derived keys automatically. From block
+  63,360 (epoch 22, paying for votes counted from 60,480) the attestation names a finality voting
+  key registered for a bond of the same denomination, and the reward is that key's share:
+  the full amount when the key voted in every key period of the epoch before, a half when it
+  voted in half of them, nothing when it cast no vote (the daemon then logs `unpaid` and skips
+  the proof). A wallet or voter that is online all the time collects the whole reward.
 * **Unstake.** The unbond request (mined in epoch E, signed by the owner key, no fee) stops the
   bond counting from E + 1; the bond can exit from E + 8, so the coins are back 7 to 8 days after
   the request. `withdraw` returns `denomination - fee` as an ordinary payment note, with no
@@ -577,8 +583,9 @@ z0-wallet recover-bonds                    # after a restore
   remove the bond from staking; its coins come back through a normal exit. Two conflicting
   checkpoint votes of one session key remove that key from voting for the rest of its key
   period; the bond is not forfeited. The journal below prevents both for an honest wallet.
-* **Keep the node running.** Attesting and voting need the wallet's own node; public nodes
-  (light mode) do not stake.
+* **Without an own node.** A wallet on public nodes stakes, collects and unstakes like any
+  other. A voter that is online (`z0-voter`, or a wallet left open) casts the finality votes the
+  full reward asks for.
 
 ### Fixed-term bonds (note version 2 dev networks)
 
@@ -624,7 +631,9 @@ Claim keys of an open bond are derived 400 epochs ahead and extended by `stake` 
   every epoch of the term. With it one can attest (and, dev-native, deanonymize the bond); one
   cannot spend anything (no owner key, no nullifier secrets, no claim keys).
 * **Auto-lock.** The GUI wipes the data key after the idle time, but staking must go
-  on. Turning auto-attest on is an explicit opt-in with the passphrase (once per session); the
+  on. Auto-attest turns itself on for a wallet with a stake, with a note on the Stake page, unless
+  the user turned it off or the chain shows a vote or voting key of another installation for one
+  of its bonds; turning it on by hand asks for the passphrase (once per session). The
   worker then keeps only `K_s` in memory and runs the daemon in its own tick. The idle auto-lock
   signs the wallet out and **keeps the daemon running**; signing out by hand, switching
   auto-attest off or quitting stops it. The choice is remembered, so the next sign-in (which has
@@ -646,8 +655,9 @@ checkpoint**, so the statement for one checkpoint is always the same message), s
 the journal, check it against the relation locally and `submitattestation`. z0d relays it along
 the Dandelion stem, so the submitting node's IP is not trivially linked to the bond.
 
-On networks with weekly keys the daemon registers one voting key per bond for the next week and
-falls back to per-period keys for a week it missed. While the weekly keys of a week fall short
+On networks with weekly keys the daemon registers one voting key per bond for the next week; a
+wallet first opened in the middle of a week also registers a key for that week and votes with
+it from the next epoch. It falls back to per-period keys for a week it missed. While the weekly keys of a week fall short
 of a quorum on their own it registers per-period keys as well, since the two tallies are never
 added. Open the wallet at least once a week,
 or pair a voter on an always-on machine and let the wallet register its keys. A node operator
@@ -695,16 +705,22 @@ a different checkpoint (or message) for a recorded bond and epoch.
   own encrypted log `<wallet>.staking-log`. At start it opens the journal at that tip; if the
   journal is missing, damaged or does not contain the tip, it is moved aside and a NEW journal
   starts with a **restore barrier** at the current epoch: `max(node epoch, min(clock epoch,
-  node epoch + 1))` (a lagging node cannot pull it down by more than one epoch). No epoch at or
-  below the barrier is ever signed from it. Because an attestation for epoch E is only valid
-  inside E's window, nothing an older copy of the keys signed can be contradicted later. A new
-  journal (first use or after a restore) therefore skips at most the current epoch.
+  node epoch + 1))` (a lagging node cannot pull it down by more than one epoch). A journal the
+  wallet cannot read at all (a file error rather than damage) stays where it is and auto attest
+  starts again later. An epoch at or below the barrier gets the **restore check**: on a chain
+  whose registrations name their bond no such epoch is ever signed from the new journal; on
+  main and test (they do not) the bond's vote for the epoch is looked up on chain, a vote means
+  an earlier copy of the keys attested it and it is left alone, and without one the epoch is
+  signed in the last quarter of its window, after another copy's vote has had time to land,
+  with one more look at the chain right before signing. A restore therefore costs no epoch
+  unless two copies of the keys run at once.
 * **On-chain check:** before signing, the bond's vote nullifier for E is looked up.
 * **An optional independent anchor** (`stake_signer::TrustedAnchorDirectory`, unix) is still
   available to integrations that can keep a second, independently trusted copy of the tip.
 * **NOT covered:** the same staking keys auto-attesting on two machines at once. Each has its
   own journal; if their nodes see different checkpoints for one epoch, both sign and the bond is
-  removed from staking. The GUI and CLI warn about this.
+  removed from staking. The GUI and CLI warn about this, and the GUI does not start by itself
+  where the chain shows the other one; a machine that has not signed yet cannot be seen.
 
 ### What a restore needs
 
@@ -718,8 +734,8 @@ registry (`getbonds`, the bond's denomination and epochs are public), stopping 2
 indices after the last match; it rebuilds the keystore; a rescan then finds every claim. The
 GUI does this during both restores (backup files and 24 words) when the node is reachable. A
 backup made before a bond existed still recovers it. The new machine gets a new journal with a
-restore barrier at the current epoch (above). Not recovered: a bond creation that was submitted
-but never mined (its input note is released again).
+restore barrier at the current epoch and the restore check (above). Not recovered: a bond
+creation that was submitted but never mined (its input note is released again).
 
 ### RPC used
 
@@ -737,10 +753,12 @@ request), `getendedset` (the daemon's ended-set witness), and `getblocks {statem
   (fresh capabilities, rebuildable with derived keys) -> unstake at unlock + 7; plus a crash
   between signing and submitting (identical resubmission), a changed checkpoint for a signed
   epoch (refused, epoch missed, next epoch normal), a restore on another machine (bonds and
-  claims recovered, barrier refuses the current epoch even with the earlier vote hidden), and
-  the one-daemon lock.
-* `crates/z0-wallet/tests/stake_journal.rs`: barrier semantics, self-anchored open, and the
-  daemon's journal start rule (first use, rollback, loss, lagging node).
+  claims recovered; with the earlier vote hidden the current epoch is signed late in its window
+  and the chain refuses the repeat; with the vote visible it is left alone), and the
+  one-daemon lock.
+* `crates/z0-wallet/tests/stake_journal.rs`: barrier semantics, self-anchored open, the
+  daemon's journal start rule (first use, rollback, loss, unreadable file, lagging node), and
+  the staking files of wallets 1.1.3 through 2.1.0 opening in this build without a new journal.
 * `crates/z0-wallet/tests/stake_{history,signer,ledger}.rs`: the journal and signer (fsync
   phases, damage, rollback with an independent anchor, conflicting checkpoints).
 * `crates/z0-node/tests/stake_relay.rs`: P2P relay (stem, fluff, admission at every hop).

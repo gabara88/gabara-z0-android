@@ -9,7 +9,13 @@
 //! * founders' reward 1,260,000 Z0 (2%) to each of two founders, paid per block over the first
 //!   3,153,600 blocks (three years at 30 s), as separate outputs on top of the base subsidy;
 //! * base budget 58,590,000 Z0, paid by a geometric block subsidy that drops 2% every 87,600
-//!   blocks, split 60/30/10 like every other profile ([`crate::planned_allocation`]).
+//!   blocks, split 60/30/10 like every other profile ([`crate::planned_allocation`]);
+//! * from [`UPGRADE_HEIGHT`] (the 2027 upgrade, voted December 2026) the base subsidy restarts
+//!   at 8.92 Z0 and drops 1/75 per interval ([`BaseReset`]). The interval and the budget stay,
+//!   so the cap does not move; the scheduled issuance is piecewise and the clip is unchanged;
+//! * from [`RULES_HEIGHT`] the claim window is seven epochs, and from the epoch after it a
+//!   staking claim names the bond's finality voting key and is paid for the key periods that
+//!   key voted in the epoch before (`duty_weighted_claims_from`).
 //!
 //! Every amount is a pure function of the height. Block time and every interval are fields of
 //! the profile; the logic never assumes 30 s. Rewards are defined per block, so a change of the
@@ -45,6 +51,32 @@ pub enum RecipientSlot {
     Capability(&'static [u8]),
 }
 
+/// Height of the emission reset and the parent reward split: 6 January 2027 00:00 UTC on the
+/// 30 s schedule.
+pub const UPGRADE_HEIGHT: u64 = 72_000;
+
+/// Height of the other rules of the 2027 upgrade: 2 January 2027 00:00 UTC, the start of epoch
+/// 21 and of the first week with weekly keys. The long claim window, votes counted towards
+/// claims, the fork-choice tie rank and the new payment circuit start here.
+pub const RULES_HEIGHT: u64 = 60_480;
+
+/// First height of the long staking claim window on main: claims for an epoch stay open for
+/// [`crate::LONG_CLAIM_WINDOW_EPOCHS`] epochs instead of one, so a wallet opened once a week
+/// collects every day. An epoch whose one-epoch window is still open at this height gets the
+/// long window too.
+pub const LONG_CLAIM_WINDOW_FROM: u64 = RULES_HEIGHT;
+
+/// A restart of a geometric base schedule: from `height` the base subsidy starts over at
+/// `initial_atoms` and drops by `ratio` per interval. The interval and the budget stay the
+/// profile's, so the series still ends by paying the remainder of the same budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BaseReset {
+    pub height: u64,
+    pub initial_atoms: u64,
+    pub ratio_numerator: u64,
+    pub ratio_denominator: u64,
+}
+
 /// The base block subsidy rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BaseSchedule {
@@ -75,6 +107,8 @@ pub struct EmissionParams {
     /// the 60% miner share of those blocks: 20% of the base emission per family with three.
     pub pow_families: u64,
     pub base: BaseSchedule,
+    /// A restart of the geometric schedule at a fork; `None` on the dev rule.
+    pub base_reset: Option<BaseReset>,
     /// Issued by the genesis block (height 0) to `launch_reserve`.
     pub genesis_premine_atoms: u64,
     pub launch_reserve: RecipientSlot,
@@ -96,6 +130,14 @@ pub struct EmissionParams {
     /// The evidence window: a bond exits no earlier than this many epochs after its last
     /// attested epoch. At most the reward maturity in epochs.
     pub staking_unlock_lag_epochs: u64,
+    /// From this height the staking claim window is [`crate::LONG_CLAIM_WINDOW_EPOCHS`]
+    /// epochs; `None` keeps the one-epoch window for ever.
+    pub long_claim_window_from: Option<u64>,
+    /// From this height a staking claim is weighted by the finality voting duty of the key the
+    /// attestation names: `floor(D * B * voted / (W_elig * periods))` for the key periods of
+    /// the epoch before in which that key cast a counted vote. `None`: every attestation claims
+    /// the full share.
+    pub duty_weighted_claims_from: Option<u64>,
 }
 
 const DEV: EmissionParams = EmissionParams {
@@ -107,6 +149,7 @@ const DEV: EmissionParams = EmissionParams {
         table: &PERIOD_SUBSIDIES_ATOMIC,
         long_term_atoms: 50_000_000,
     },
+    base_reset: None,
     genesis_premine_atoms: 0,
     launch_reserve: RecipientSlot::None,
     founder_reward_atoms: 0,
@@ -117,6 +160,8 @@ const DEV: EmissionParams = EmissionParams {
     reward_maturity_blocks: 10_080,
     staking_activation_epochs: 2,
     staking_unlock_lag_epochs: 7,
+    long_claim_window_from: None,
+    duty_weighted_claims_from: None,
 };
 
 /// Main's reward maturity and staking activation and unlock lag (blocks, epochs, epochs). The
@@ -140,6 +185,12 @@ const MAIN: EmissionParams = EmissionParams {
         ratio_denominator: 50,
         budget_atoms: 5_859_000_000_000_000,
     },
+    base_reset: Some(BaseReset {
+        height: UPGRADE_HEIGHT,
+        initial_atoms: 892_000_000,
+        ratio_numerator: 74,
+        ratio_denominator: 75,
+    }),
     genesis_premine_atoms: 189_000_000_000_000,
     launch_reserve: RecipientSlot::Placeholder("main launch reserve (genesis.json)"),
     founder_reward_atoms: 126_000_000_000_000,
@@ -153,6 +204,9 @@ const MAIN: EmissionParams = EmissionParams {
     reward_maturity_blocks: MAIN_TIMING.0,
     staking_activation_epochs: MAIN_TIMING.1,
     staking_unlock_lag_epochs: MAIN_TIMING.2,
+    long_claim_window_from: Some(LONG_CLAIM_WINDOW_FROM),
+    // Epoch 22: its claims pay for the votes of epoch 21, the first counted.
+    duty_weighted_claims_from: Some(RULES_HEIGHT + 2880),
 };
 
 const TEST: EmissionParams = EmissionParams {
@@ -171,10 +225,54 @@ const TEST: EmissionParams = EmissionParams {
 /// The dev profile, shared by every state that does not name a profile.
 pub(crate) const DEV_PARAMS: &EmissionParams = &DEV;
 
+/// The dev profile with the long staking claim window from epoch 10 (height 14,400): for dev
+/// networks that rehearse the window.
+const DEV_LONG_CLAIM_WINDOW: EmissionParams = EmissionParams { long_claim_window_from: Some(10 * DEV.staking_epoch_blocks), ..DEV };
+
+/// The dev profile with the long claim window from epoch 10 and duty-weighted claims from
+/// epoch 22 (height 31,680): for dev networks that rehearse the 2027 upgrade.
+const DEV_UPGRADE_REHEARSAL: EmissionParams = EmissionParams { duty_weighted_claims_from: Some(22 * DEV.staking_epoch_blocks), ..DEV_LONG_CLAIM_WINDOW };
+
+/// The dev profile with the long claim window from the first epoch: the widest window of any
+/// profile.
+const DEV_WIDEST_CLAIM_WINDOW: EmissionParams = EmissionParams { long_claim_window_from: Some(0), ..DEV };
+
 impl EmissionParams {
+    /// The profile a codec reads staking counters under before it knows the chain's own: no
+    /// profile keeps an epoch open longer.
+    pub const fn widest_claim_window() -> &'static Self {
+        &DEV_WIDEST_CLAIM_WINDOW
+    }
+
     /// Dev networks without a `profile` (also the default of `EpochSupplyState::genesis`).
     pub const fn dev() -> &'static Self {
         &DEV
+    }
+
+    /// The dev profile with the long claim window from epoch 10.
+    pub const fn dev_long_claim_window() -> &'static Self {
+        &DEV_LONG_CLAIM_WINDOW
+    }
+
+    /// The dev profile with the long claim window and duty-weighted claims (from epoch 22).
+    pub const fn dev_upgrade_rehearsal() -> &'static Self {
+        &DEV_UPGRADE_REHEARSAL
+    }
+
+    /// The first staking epoch whose claims are weighted by voting duty, if any.
+    pub const fn duty_weighted_from_epoch(&self) -> Option<u64> {
+        match self.duty_weighted_claims_from {
+            Some(h) => Some(h / self.staking_epoch_blocks),
+            None => None,
+        }
+    }
+
+    /// Whether claims for staking epoch `epoch` are weighted by voting duty.
+    pub const fn duty_weighted(&self, epoch: u64) -> bool {
+        match self.duty_weighted_from_epoch() {
+            Some(e) => epoch >= e,
+            None => false,
+        }
     }
 
     /// Mainnet emission v2.
@@ -317,20 +415,18 @@ impl EmissionParams {
         else {
             return None;
         };
-        let (mut subsidy, mut issued, mut period) = (u128::from(initial_atoms), 0u128, 0u64);
         let budget = u128::from(budget_atoms);
-        let base_end = loop {
-            if subsidy == 0 {
-                break period * interval_blocks;
+        let base_end = match self.base_reset {
+            Some(r) => {
+                let first = r.height - 1;
+                let (_, before) = series_position(initial_atoms, interval_blocks, ratio_numerator, ratio_denominator, budget, 0, first);
+                if before >= budget {
+                    series_end(initial_atoms, interval_blocks, ratio_numerator, ratio_denominator, budget, 0)
+                } else {
+                    first + series_end(r.initial_atoms, interval_blocks, r.ratio_numerator, r.ratio_denominator, budget, before)
+                }
             }
-            let full = u128::from(interval_blocks) * subsidy;
-            if issued + full >= budget {
-                let blocks = (budget - issued).div_ceil(subsidy) as u64;
-                break period * interval_blocks + blocks;
-            }
-            issued += full;
-            subsidy = subsidy * u128::from(ratio_numerator) / u128::from(ratio_denominator);
-            period += 1;
+            None => series_end(initial_atoms, interval_blocks, ratio_numerator, ratio_denominator, budget, 0),
         };
         Some(base_end.max(if self.founder_reward_atoms > 0 {
             self.founder_reward_blocks
@@ -362,7 +458,8 @@ impl EmissionParams {
     }
 
     /// (subsidy of the period of `index`, scheduled base issuance before `index`), unclipped
-    /// except that a period starting past the budget has subsidy 0.
+    /// except that a period starting past the budget has subsidy 0. With a reset, the series
+    /// in force at `index` is walked with everything scheduled before it.
     fn geometric_position(&self, index: u64) -> (u64, u128) {
         let BaseSchedule::Geometric {
             initial_atoms,
@@ -374,20 +471,53 @@ impl EmissionParams {
         else {
             unreachable!("geometric schedule only")
         };
-        let period = index / interval_blocks;
-        let offset = index % interval_blocks;
-        let (mut subsidy, mut before) = (u128::from(initial_atoms), 0u128);
-        let mut k = 0;
-        // Ends after about 900 periods on main: the subsidy reaches 0 or the budget is spent.
-        while k < period {
-            if subsidy == 0 || before >= u128::from(budget_atoms) {
-                return (0, before);
+        let budget = u128::from(budget_atoms);
+        if let Some(r) = self.base_reset {
+            let first = r.height - 1;
+            if index >= first {
+                let (_, before) = series_position(initial_atoms, interval_blocks, ratio_numerator, ratio_denominator, budget, 0, first);
+                return series_position(r.initial_atoms, interval_blocks, r.ratio_numerator, r.ratio_denominator, budget, before, index - first);
             }
-            before += u128::from(interval_blocks) * subsidy;
-            subsidy = subsidy * u128::from(ratio_numerator) / u128::from(ratio_denominator);
-            k += 1;
         }
-        (subsidy as u64, before + u128::from(offset) * subsidy)
+        series_position(initial_atoms, interval_blocks, ratio_numerator, ratio_denominator, budget, 0, index)
+    }
+}
+
+/// (subsidy at `index` into a geometric series, scheduled issuance before it), with `before`
+/// already scheduled ahead of the series; subsidy 0 once the budget is spent.
+fn series_position(initial: u64, interval: u64, num: u64, den: u64, budget: u128, mut before: u128, index: u64) -> (u64, u128) {
+    let period = index / interval;
+    let offset = index % interval;
+    let mut subsidy = u128::from(initial);
+    let mut k = 0;
+    // Ends after at most a few hundred periods on main: the subsidy reaches 0 or the budget
+    // is spent.
+    while k < period {
+        if subsidy == 0 || before >= budget {
+            return (0, before);
+        }
+        before += u128::from(interval) * subsidy;
+        subsidy = subsidy * u128::from(num) / u128::from(den);
+        k += 1;
+    }
+    (subsidy as u64, before + u128::from(offset) * subsidy)
+}
+
+/// Indexes a geometric series pays until its budget is spent, with `issued` already scheduled
+/// ahead of it.
+fn series_end(initial: u64, interval: u64, num: u64, den: u64, budget: u128, mut issued: u128) -> u64 {
+    let (mut subsidy, mut period) = (u128::from(initial), 0u64);
+    loop {
+        if subsidy == 0 {
+            break period * interval;
+        }
+        let full = u128::from(interval) * subsidy;
+        if issued + full >= budget {
+            break period * interval + (budget - issued).div_ceil(subsidy) as u64;
+        }
+        issued += full;
+        subsidy = subsidy * u128::from(num) / u128::from(den);
+        period += 1;
     }
 }
 
@@ -436,6 +566,12 @@ impl BlockReward {
 const _: () = assert!(
     MAIN.genesis_premine_atoms + 2 * MAIN.founder_reward_atoms + 5_859_000_000_000_000
         == ISSUANCE_CAP_ATOMIC
+);
+
+// The long claim window fits in the unlock lag, except with the one-epoch lag of test and the
+// one-day build.
+const _: () = assert!(
+    ONE_DAY || crate::LONG_CLAIM_WINDOW_EPOCHS <= MAIN.staking_unlock_lag_epochs
 );
 
 // The unlock lag fits in the reward maturity on every profile.

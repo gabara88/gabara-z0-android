@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Reproducible Android ARM64 build of every native binary the app bundles or ships with:
-#   z0d            official z0 node (z0 v2.0.0) + patches/android-prune-punch.patch
-#                  + patches/android-prune-hardening.patch (journal recovery, probe retry,
-#                  digest-form restore on replay, experimental --prune-without-finality)
+#   z0d            official z0 node (z0 v3.0.0, commit 0647314) + patches/android-v3-storage.patch
+#                  (Android fallocate hole punching on whole file-system blocks, hole-punch
+#                  probe gate, actually-released byte counting, legacy z0d.json keys
+#                  prune_without_finality / statements_cache_mb and --prune-checkpoint-only)
 #                  + patches/android-statements-cache.patch (bounded statements cache,
 #                  --statements-cache-mb N; off by default)
+#                  + patches/android-v3-storage-tests.patch (punching-gate regression test)
 #   z0-voter       finality voter (from the z0 repo, with patches/android-lock-fallbacks.patch)
 #   z0-wallet, z0-wallet-rpc   official wallet CLI + hot-wallet JSON-RPC (bundled, app v2.1+;
 #                  same z0-wallet crate with patches/android-lock-fallbacks.patch)
@@ -14,14 +16,16 @@
 #                  + patches/upstream-wallet-dry-run-safety.patch (RC10: stake --denomination
 #                  --dry-run is a true preview and never creates/submits a bond; send dry runs do
 #                  not wait on the prover slot; fixed-term unstake dry run is a true preview)
-#   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only)
+#   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only;
+#                  upstream z0-Miner v1.0.0, unchanged: it is a pool client, the pool sets the
+#                  parent reward split)
 #   z0-dashboard   this project's dashboard + stability-test logger
 #   z0-updater     this project's release checker (dashboard Updates card)
 #   sa2-prover, pa2-prover     proving backends from the z0 repo
 #
 # Inputs:  native/z0, native/z0-Miner (pristine upstream sources), dashboard/, patches/
 # Output:  dist/android-arm64/<binary> + SHA256SUMS
-# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 2.2.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
+# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 3.0.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
 # Privacy: scripts/android_env.sh remaps the builder's home/profile paths out of every binary
 #          (--remap-path-prefix + clang -ffile-prefix-map); this script also strips symbols,
 #          debug sections and .comment, then refuses to finish if any personal path string
@@ -32,7 +36,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=android_env.sh
 . "$ROOT/scripts/android_env.sh"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10 CARGO_HTTP_MULTIPLEXING=false
-Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-2.2.0}"
+Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-3.0.0}"
+# Embedded core version: the upstream commit this snapshot came from (z0 v3.0.0, corrected build
+# 0647314). Without this, z0-node/build.rs would run `git describe` in this checkout and print
+# an unrelated tag of this repository in `z0d version` / getinfo.
+export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-g0647314}"
+export Z0_BUILD_VERSION
 # Privacy hardening: no personal build paths in binaries; strip symbols, debug info and compiler
 # comments from every output binary. CARGO_PROFILE_RELEASE_DEBUG=0 also overrides the upstream
 # circuits' [profile.release] debug = 1 so no DWARF is generated for the provers.
@@ -80,16 +89,21 @@ apply_patch() { # apply_patch <dir> <patch-file>
   fi
 }
 echo "== patches"
-# RC10 wallet fixes (upstream-compatible, independent of the storage stack below): make
+# Wallet fixes (upstream-compatible, independent of the storage stack below): make
 # z0-wallet-rpc attach the payment suite's d2 owner binder after opening a hot wallet, and make
 # every wallet dry-run preview a true no-submit path (stake --denomination --dry-run, send dry
-# run without the prover slot, fixed-term unstake dry run).
+# run without the prover slot, fixed-term unstake dry run, open-bond unstake preview).
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-owner-binder.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-dry-run-safety.patch"
-# The patches touch overlapping lines, so after the full stack is applied an earlier patch no
-# longer reverse-applies on its own. The stack is recognised as applied when the last patch
-# reverse-applies; only a tree without the full stack goes through the per-patch path.
-LAST_PATCH="$ROOT/patches/android-statements-cache.patch"
+# Android storage stack, rebased on z0 v3.0.0 (commit 0647314): the v2.0.0 prune-punch and
+# prune-hardening patches are superseded by upstream's v3 proof pruning plus
+# android-v3-storage.patch (Android hole punching, probe gate, released-byte counting, legacy
+# z0d.json keys), android-statements-cache.patch and the punching-gate regression test.
+# After the full stack is applied an earlier patch may no longer reverse-apply on its own: the
+# stack is recognised by the reverse of the last patch, and only a tree without it goes through
+# the per-patch path.
+LAST_PATCH="$ROOT/patches/android-v3-storage-tests.patch"
+STACK_PATCHES=(android-lock-fallbacks.patch android-v3-storage.patch android-statements-cache.patch android-v3-storage-tests.patch)
 STACK_APPLIED=0
 PTOP="$(git -C "$ROOT/native/z0" rev-parse --show-toplevel 2>/dev/null || true)"
 PREL=""
@@ -100,15 +114,12 @@ elif (cd "$ROOT/native/z0" && git apply --check --reverse "$LAST_PATCH" >/dev/nu
   STACK_APPLIED=1
 fi
 if [ "$STACK_APPLIED" = "1" ]; then
-  for p in android-lock-fallbacks.patch android-prune-punch.patch android-prune-hardening.patch android-statements-cache.patch; do echo "   already applied: $p"; done
+  for p in "${STACK_PATCHES[@]}"; do echo "   already applied: $p"; done
 else
-  apply_patch "$ROOT/native/z0" "$ROOT/patches/android-lock-fallbacks.patch"
-  apply_patch "$ROOT/native/z0" "$ROOT/patches/android-prune-punch.patch"
-  apply_patch "$ROOT/native/z0" "$ROOT/patches/android-prune-hardening.patch"
-  apply_patch "$ROOT/native/z0" "$ROOT/patches/android-statements-cache.patch"
+  for p in "${STACK_PATCHES[@]}"; do apply_patch "$ROOT/native/z0" "$ROOT/patches/$p"; done
 fi
 
-echo "== z0d (z0 node, with the Android hole-punch pruning patch)"
+echo "== z0d (z0 node v3.0.0, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2
 
 echo "== z0-voter, z0-wallet, z0-wallet-rpc"

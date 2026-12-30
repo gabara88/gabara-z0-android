@@ -6,20 +6,22 @@ This project packages, patches and builds third-party open-source software. The 
 copyright notices and license texts of that software are kept in its source directories under
 native/, app/libs/ and apply to the corresponding files and binaries:
 
-  z0 (node, voter, wallet, wallet-rpc, provers — bundled in the APK)   native/z0/
+  z0 v3.0.0 (node, voter, wallet, wallet-rpc, provers — bundled in the APK)   native/z0/
       MIT License — Copyright (c) 2026 th0rigin
       See native/z0/LICENSE. Third-party components bundled inside the z0 source tree are
       listed in native/z0/THIRD_PARTY_NOTICES.md with their own licenses.
+      Pinned upstream source: z0-Network/z0 tag v3.0.0, corrected build commit
+      06473144918d9bb972201fb76bb689c952ef7697 (the initial 970f6fa build was replaced).
       Bundled binaries: z0d, z0-voter, z0-wallet, z0-wallet-rpc, pa2-prover, sa2-prover - built
       from this source tree with the patches in patches/ applied by scripts/build_android.sh
-      (android-lock-fallbacks, android-prune-punch, android-prune-hardening,
-      android-statements-cache, upstream-wallet-rpc-owner-binder, upstream-wallet-dry-run-safety;
-      per-binary notes in docs/BUILD_GUIDE.md).
+      (android-lock-fallbacks, upstream-wallet-rpc-owner-binder, upstream-wallet-dry-run-safety,
+      android-v3-storage, android-statements-cache, android-v3-storage-tests; per-binary notes
+      in docs/BUILD_GUIDE.md).
 
-  z0-Wallet reference clone                  native/z0-Wallet/
+  z0-Wallet v3.0.0 reference clone (not built for Android)   native/z0-Wallet/
       MIT License — Copyright (c) 2026 th0rigin (see native/z0-Wallet/LICENSE)
 
-  z0-Voter reference clone                   native/z0-Voter/
+  z0-Voter reference clone (docs-only upstream, unchanged)   native/z0-Voter/
       MIT License — Copyright (c) 2026 th0rigin (see native/z0-Voter/LICENSE)
 
   z0-Miner (CPU miner, bundled as an OPTIONAL binary, disabled by default)   native/z0-Miner/
@@ -43,9 +45,11 @@ native/, app/libs/ and apply to the corresponding files and binaries:
 
   Official Z0 mainnet network bundle         app/assets/network/
       genesis.json, payment-suites/, stake-suites/, epoch-roots/ — public network
-      configuration/verifier-key data taken unmodified from the official Z0 One release
-      (bin/network/) and shipped so that a fresh install can start a mainnet node. Not our
-      original work; it is the network's canonical public bootstrap data.
+      configuration/verifier-key data taken unmodified from the official Z0 v3.0.0 release
+      archive (z0-3.0.0-g0647314-x86_64-linux-gnu.tar.gz, network/) and shipped so that a
+      fresh install can start a mainnet node. Not our original work; it is the network's
+      canonical public bootstrap data. app/assets/network-manifest.txt lists its checksums and
+      app/assets/network-legacy.txt those of the v2.2.0 bundle.
 
   Dashboard, updater, punchtest              dashboard/, dashboard/updater/, tests/punchtest/
       Pure Rust. The dashboard depends only on qrcodegen 1.8.0 (MIT) and the Rust standard

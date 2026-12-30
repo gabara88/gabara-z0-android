@@ -115,16 +115,6 @@ impl<F, Digest: Clone> StackedPcsData<F, Digest> {
         self.layout.mat_view(unstacked_mat_idx, &self.matrix)
     }
 
-    /// The same data without the codeword and the Merkle layers below the root.
-    #[cfg(feature = "shared-preprocessed")]
-    pub(crate) fn without_tree(mut self) -> Self {
-        let root = self.tree.digest_layers.pop().unwrap_or_default();
-        self.tree.backing_matrix = ColMajorMatrix::empty();
-        self.tree.digest_layers = vec![root];
-        #[cfg(feature = "hiding-merkle")]
-        self.tree.salts.clear();
-        self
-    }
 }
 
 #[instrument(level = "info", skip_all)]
@@ -618,6 +608,18 @@ impl<EF: Field, Digest> MerkleTree<EF, Digest>
 where
     Digest: Copy + Send + Sync,
 {
+    /// A tree with no codeword and no layers, for data that is committed later as a whole.
+    #[cfg(feature = "shared-preprocessed")]
+    pub(crate) fn placeholder(rows_per_query: usize) -> Self {
+        Self {
+            backing_matrix: ColMajorMatrix::empty(),
+            digest_layers: Vec::new(),
+            rows_per_query,
+            #[cfg(feature = "hiding-merkle")]
+            salts: Vec::new(),
+        }
+    }
+
     #[instrument(name = "merkle_tree", skip_all)]
     pub fn new<H: MerkleHasher<Digest = Digest>>(
         hasher: &H,
@@ -851,7 +853,7 @@ mod p24_fast {
     use std::any::Any;
 
     use p3_baby_bear::BabyBear;
-    use p3_field::{ExtensionField, Field};
+    use p3_field::{ExtensionField, Field, PackedValue};
 
     use crate::{
         hasher::MerkleHasher,
@@ -860,9 +862,10 @@ mod p24_fast {
         prover::{ColMajorMatrix, MatrixDimensions, MatrixView},
     };
 
+    /// `Off` stands for the packed field, on targets that have one.
     fn level<H: MerkleHasher>(hasher: &H) -> Option<Level> {
         (hasher as &dyn Any).downcast_ref::<P24MerkleHasher>()?;
-        Some(simd::level()).filter(|&l| l != Level::Off)
+        Some(simd::level()).filter(|&l| l != Level::Off || <BabyBear as Field>::Packing::WIDTH > 1)
     }
 
     fn base<F: Field>(x: F) -> BabyBear {
@@ -891,7 +894,11 @@ mod p24_fast {
             let e = if c < w { matrix.get(r, c).copied().unwrap_or(EF::ZERO) } else { salt(r, c - w) };
             base(e.as_basis_coefficients_slice()[k % d])
         };
-        Some(back(simd::hash_rows(level, n, (w + n_salt) * d, elem)))
+        let len = (w + n_salt) * d;
+        Some(back(match level {
+            Level::Off => simd::hash_rows_packed(n, len, elem),
+            _ => simd::hash_rows(level, n, len, elem),
+        }))
     }
 
     pub(super) fn compress<H: MerkleHasher>(
@@ -900,10 +907,14 @@ mod p24_fast {
         pair: &(impl Fn(usize) -> (H::Digest, H::Digest) + Sync),
     ) -> Option<Vec<H::Digest>> {
         let level = level(hasher).filter(|_| n > 0)?;
-        Some(back(simd::compress(level, n, |i| {
+        let pair = |i| {
             let (l, r) = pair(i);
             (digest(&l), digest(&r))
-        })))
+        };
+        Some(back(match level {
+            Level::Off => simd::compress_packed(n, pair),
+            _ => simd::compress(level, n, pair),
+        }))
     }
 }
 

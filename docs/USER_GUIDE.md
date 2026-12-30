@@ -1,5 +1,7 @@
 # User Guide
 
+> **v3.0.0 (Z0 core v3.0.0):** the app embeds official Z0 v3.0.0 (commit `0647314`). After installing over 2.2.0 the node stops once, the app migrates its bundled files safely and the core replays the stored chain once (**Replaying saved blocks N%**, RPC resumes when it finishes; restarts are paused while progress is logged). Storage profiles: Storage Saver ON = seven days (20,160 blocks + 256 MiB cache), OFF = 2.2.0 stock retention (40,320 blocks, checkpoint only, unbounded cache), and the optional **one-day** profile (2,880 blocks, upstream default; fresh installs arm it after the first caught-up sync) — see Node & Storage → Storage. App and embedded core versions are shown separately. Full details: [MIGRATION_V3.md](MIGRATION_V3.md), [RELEASE_NOTES-v3.0.0.md](RELEASE_NOTES-v3.0.0.md).
+
 Applies to **`v2.2.0`** (versionCode 29) — the first official release (experimental; see the README disclaimer): automatic Gabara Storage Saver for fresh installs, permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
 
 ## Dashboard v7 (v2.2.0-rc1)

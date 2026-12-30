@@ -81,6 +81,9 @@ const NODE_READ_METHODS: &[&str] = &[
     "getendedset", "getepochroot", "getfinality", "getvotekeys", "getcheckpoint", "getvotetarget",
     "getrewardaccount", "getmininginfo", "getpeerinfo", "getmempool", "getsupply", "getissuance",
     "getregistry", "getpaymentsuites", "getstakesuites", "gettxstatus", "getvote",
+    // z0 3.0.0 read-only methods: participation-weighted claims, free short-address registration
+    // rules (the submission itself is a wallet operation) and the stake pool summary.
+    "getparticipation", "getfreeregistration", "getstakepool",
 ];
 // Not proxied: the explorer methods `getblocksummary` and `getblockinfo`. On 2026-12-28 a single
 // `getblockinfo` call on the synced mainnet tablet held the node lock and kept z0d's RPC thread

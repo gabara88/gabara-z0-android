@@ -1,5 +1,7 @@
 # Recovery Guide
 
+> **v3.0.0 note:** updating from 2.2.0 never touches wallet files, the voter key or vote journal, `blocks.z0`, backups or tokens. Back up before updating. The first start replays the stored block store once; never roll back a vote journal. See [MIGRATION_V3.md](MIGRATION_V3.md).
+
 This is the **separate database recovery procedure** for Gabara Z0 Node. It covers what an APK
 rollback can and cannot restore, how to back up the irreplaceable files, and how to recover the
 chain store when pruning or a crash left it in a bad state.

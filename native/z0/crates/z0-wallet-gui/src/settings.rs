@@ -45,8 +45,7 @@ pub struct NodeConfig {
     pub url: String,
     /// z0d's `<data_dir>/rpc-token`.
     pub token_file: PathBuf,
-    /// Light wallet: reach the chain through `public_urls` instead of the own node. Sending and
-    /// receiving work; staking needs an own node.
+    /// Light wallet: reach the chain through `public_urls` instead of the own node.
     #[serde(default)]
     pub public: bool,
     /// Public light-wallet nodes (`z0d --public-rpc`), tried in order.
@@ -114,6 +113,15 @@ pub struct Settings {
     /// settings without that choice; cleared once the user closes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub peers_notice: bool,
+    /// The note that auto attest turned itself on; cleared once the user closes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attest_notice: bool,
+    /// The wallet whose auto attest was turned off while a stake or a merge had it open, until
+    /// the choice is in its file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attest_off: Option<PathBuf>,
+    /// The block explorer that payment ids open in.
+    pub explorer: String,
 }
 
 impl Default for Settings {
@@ -137,6 +145,9 @@ impl Default for Settings {
             auto_lock_minutes: crate::AUTO_LOCK_MINUTES,
             tidy: crate::tidy::TidySettings::default(),
             peers_notice: false,
+            attest_notice: false,
+            attest_off: None,
+            explorer: crate::EXPLORER_URL.into(),
         }
     }
 }
@@ -279,6 +290,24 @@ fn in_other_wallet(exe: &Path, ours: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_defaults_and_links() {
+        assert_eq!(Settings::default().explorer, crate::EXPLORER_URL);
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.explorer, crate::EXPLORER_URL);
+        let id = "AB".repeat(64);
+        let page = format!("https://explorer.z0.network/tx/{}", "ab".repeat(64));
+        assert_eq!(crate::explorer_link("", &id).as_deref(), Some(page.as_str()));
+        assert_eq!(crate::explorer_link("https://explorer.z0.network/", &id).as_deref(), Some(page.as_str()));
+        assert_eq!(crate::explorer_link("http://127.0.0.1:8080", &id), Some(format!("http://127.0.0.1:8080/tx/{}", "ab".repeat(64))));
+        assert_eq!(crate::explorer_link("explorer.z0.network", &id), None);
+        assert_eq!(crate::explorer_link("https://", &id), None);
+        assert_eq!(crate::explorer_link("https://a b", &id), None);
+        assert_eq!(crate::explorer_link("https://x\"&calc", &id), None);
+        assert_eq!(crate::explorer_link("", "1234"), None);
+        assert_eq!(crate::explorer_link("", &format!("{}&x", "ab".repeat(64))), None);
+    }
 
     /// A saved prover with an earlier release's keys gives way to the shipped one, and the
     /// proving keys cached for it go; a first start just takes the shipped one.
