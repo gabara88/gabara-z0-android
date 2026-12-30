@@ -14,7 +14,7 @@
 Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wallet, staking, voting and optional pool mining in one dashboard.
 
 > [!NOTE]
-> **v3.0.0 — Z0 core v3.0.0 update.** App 3.0.0 (versionCode 30) embeds official **Z0 v3.0.0** from the corrected upstream build commit `0647314`, ready before mainnet block 60,480 (expected 2 January 2027). Installing over 2.2.0 keeps your wallet, voter key and vote journal, chain data and storage settings; the app stages and verifies its bundled files, then the new core **replays the stored chain once** (shown as *Replaying saved blocks N%*). Back up before updating. See [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
+> **v3.0.1 — restore fix and navigation cleanup.** App 3.0.1 (versionCode 31) keeps the embedded official **Z0 v3.0.0** core from the corrected upstream build commit `0647314`, ready before mainnet block 60,480 (expected 2 January 2027). It fixes **Restore app backup** on a fresh install (the node's auto-created, never-used voter identity no longer blocks the restore) and moves the native Node screen into the sidebar below **System** (Reload is now inside the Node screen). Updating over 3.0.0 keeps everything; installing over 2.2.0 keeps your wallet, voter key and vote journal, chain data and storage settings, then the core **replays the stored chain once** (shown as *Replaying saved blocks N%*). Back up before updating. See [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md), [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
 
 ![The white G sits above a closed eye when spending is locked. The eye opens when spending is unlocked.](docs/images/gabara/wallet-eye.gif)
 
@@ -101,7 +101,7 @@ In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara A
 
 ## Install and build from source
 
-**Current release: `v3.0.0` (versionCode 30), embedded core Z0 v3.0.0 (commit `0647314`).** Built and tested on the host with fictitious fixtures; the v2.2.0 build was also tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. The v3.0.0 in-place update from the signed v2.2.0 APK has not yet been observed on a physical device (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
+**Current release: `v3.0.1` (versionCode 31), embedded core Z0 v3.0.0 (commit `0647314`).** Built and tested on the host with fictitious fixtures; the v2.2.0 build was also tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development. The v3.0.0 in-place update from the signed v2.2.0 APK has not yet been observed on a physical device (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
 
 Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -129,6 +129,7 @@ For a non-debuggable, release-signed build for distribution (`Z0_RELEASE=1` with
 | [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — v3.0.0 retention profiles, eligibility, hole-punch backend, statements cache, automatic activation, measured results and projections, and the one-way caveat |
 | [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) | v3.0.0 upgrade: upstream pins, safe asset/config migration, first replay, legacy storage settings, tablet steps, limitations |
 | [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) | v3.0.0 release notes (also the GitHub release text) |
+| [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md) | v3.0.1 release notes (restore fix, navigation cleanup; also the GitHub release text) |
 | [docs/SECURITY.md](docs/SECURITY.md) | threat model, key handling, dashboard/API security, permissions, secrets layout, privacy and release hygiene |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, supervision, data layout, wallet bridge, Storage Saver backend, telemetry |
 | [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety |
@@ -166,9 +167,9 @@ scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
-tests/host/          pure-Java helper tests (71) + StoragePolicy (57) + AssetSync/ReplayLog (71);
+tests/host/          pure-Java helper tests (86) + StoragePolicy (57) + AssetSync/ReplayLog (71);
                      update-health (18); published v2.2.0 updater compatibility (44)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 307-step self-test,
+tests/ui/            UI harness: fixture server + fictitious fixtures, 314-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
                      tests/ui/README.md)
@@ -186,13 +187,13 @@ assets/              project icon
 ```bash
 (cd dashboard && cargo test --release --locked)          # 48 tests
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 71 + 57 + 71 checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
 bash tests/host/test_update_health.sh                              # 18 checks
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (307 steps), API smoke test (189 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (314 steps), API smoke test (189 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

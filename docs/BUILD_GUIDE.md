@@ -148,7 +148,7 @@ What the script does:
 (cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 71 + 57 checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 checks
 bash tests/host/test_update_health.sh                              # 18 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
@@ -214,11 +214,11 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```bash
 (cd dashboard && cargo test --locked)                           # 48 tests
 (cd dashboard/updater && cargo test --locked)                   # 4 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 71 + 57 + 71 checks
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
 bash tests/host/test_update_health.sh                           # 18 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 307 steps
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 314 steps
 bash tests/ui/api_smoke.sh                                      # 189 checks
 bash tests/ui/update_sim_test.sh                                # 45 checks
 ```

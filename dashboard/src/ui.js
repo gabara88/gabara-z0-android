@@ -2605,12 +2605,26 @@ const NAV = [
 function renderNav() {
   const sn = $("sideNav");
   if (sn) {
-    sn.innerHTML = NAV.map((n) => `<button class="side-link ${S.tab === n.id ? "active" : ""}" onclick="openTab('${n.id}')" title="${esc(n.label)}" aria-current="${S.tab === n.id ? "page" : "false"}">${icon(n.icon)}<span class="lbl">${esc(n.label)}</span></button>`).join("");
+    // The native Node screen (status, battery, storage, service controls) sits in the sidebar
+    // right below "System"; it exists only inside the Android app (Z0Native.openNodeScreen).
+    const nativeNode = nativeHas("openNodeScreen")
+      ? `<button class="side-link" onclick="openNodeScreen()" title="Node screen — native status, battery, storage and service controls">${icon("cpu")}<span class="lbl">Node screen</span></button>`
+      : "";
+    sn.innerHTML = NAV.map((n) => `<button class="side-link ${S.tab === n.id ? "active" : ""}" onclick="openTab('${n.id}')" title="${esc(n.label)}" aria-current="${S.tab === n.id ? "page" : "false"}">${icon(n.icon)}<span class="lbl">${esc(n.label)}</span></button>` + (n.id === "system" ? nativeNode : "")).join("");
   }
   const bn = $("bottomNav");
   if (bn) {
     bn.innerHTML = NAV.map((n) => `<button class="bn-item ${S.tab === n.id ? "on" : ""}" onclick="openTab('${n.id}')" aria-label="${esc(n.label)}">${icon(n.icon)}<span class="bn-l">${esc(n.short)}</span></button>`).join("");
   }
+}
+function openNodeScreen() {
+  if (nativeHas("openNodeScreen")) {
+    try {
+      Z0Native.openNodeScreen();
+      return;
+    } catch (e) {}
+  }
+  toast("The native Node screen is available in the Gabara Z0 Node app", "info", 2400);
 }
 function renderTopbar() {
   const el = $("topbar");
@@ -5918,7 +5932,7 @@ function systemServices() {
       <div><h3 style="font-size:13px;margin:0 0 8px">Node &amp; voter</h3><div class="rowf"><button class="btn btn-primary" onclick="ctl('start')" ${n.running ? "disabled" : ""}>${icon("play")}Start</button><button class="btn btn-ghost" onclick="ctl('restart','Restart the node and voter?')">${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('stop','Stop the node and voter?', true)" ${!n.running ? "disabled" : ""}>${icon("square")}Stop</button></div><div class="note mt6">Starts or stops z0d and its voter child; the wallet and staking daemon are separate.</div></div>
       <div><h3 style="font-size:13px;margin:0 0 8px">Wallet &amp; staking</h3><div class="rowf">${ws.unlocked ? `<button class="btn btn-ghost" onclick="doLockSpending()">${icon("lock")}Lock spending${ws.staking ? " (keep staking)" : ""}</button>` : `<button class="btn btn-primary" onclick="openUnlockModal()">${icon("unlock")}Unlock wallet</button>`}${ws.staking ? `<button class="btn btn-ghost" onclick="stopDaemonFlow()">${icon("square")}Stop staking daemon</button>` : `<button class="btn btn-ghost" onclick="startDaemonFlow()" ${ws.mode !== "full" || !ws.unlocked ? "disabled" : ""}>${icon("layers")}Start staking daemon</button>`}</div><div class="note mt6">Restricted signing: the staking daemon never holds spending keys. Auto-lock applies to spending only.</div></div>
       <div><h3 style="font-size:13px;margin:0 0 8px">Pool miner</h3><div class="rowf"><button class="btn btn-primary" onclick="ctl('miner-start','Start the pool miner with the saved configuration?')" ${!cfg.address || m.running ? "disabled" : ""}>${icon("play")}Start miner</button><button class="btn btn-ghost" onclick="ctl('miner-restart','Restart the miner?')" ${!cfg.address ? "disabled" : ""}>${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('miner-stop','Stop the miner?', true)" ${!m.running ? "disabled" : ""}>${icon("square")}Stop miner</button></div><div class="note mt6">Optional; paused automatically on thermal/battery limits. Configure on the Mining page.</div></div>
-      <div><h3 style="font-size:13px;margin:0 0 8px">Dashboard</h3><div class="rows tight">${krow("Dashboard PIDs", fmtN(y.dashboard_pids))}${krow("Dashboard uptime", fmtDur(y.dashboard_uptime_secs))}${krow("Keeper watchdog", s.keeper_alive ? `<span class="ok">running</span>` : `<span class="bad">NOT running</span>`)}${krow("App build", esc(String(s.app_version || "—")))}</div></div>
+      <div><h3 style="font-size:13px;margin:0 0 8px">Dashboard</h3><div class="rows tight">${krow("Dashboard PIDs", fmtN(y.dashboard_pids))}${krow("Dashboard uptime", fmtDur(y.dashboard_uptime_secs))}${krow("Keeper watchdog", s.keeper_alive ? `<span class="ok">running</span>` : `<span class="bad">NOT running</span>`)}${krow("App build", esc(String(s.app_version || "—")))}${nativeHas("openNodeScreen") ? `<div class="rowf mt8"><button class="btn btn-soft btn-sm" onclick="openNodeScreen()">${icon("cpu")}Open node screen</button></div>` : ""}</div></div>
     </div>
   </div>`;
   html += `<div class="card mt16"><div class="card-h"><div class="card-ic blue">${icon("server")}</div><h2>Processes</h2></div><div class="table-wrap"><table class="tbl"><thead><tr><th>Service</th><th>State</th><th class="num">PID</th><th class="num">Uptime</th></tr></thead><tbody>

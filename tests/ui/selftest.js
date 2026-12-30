@@ -137,7 +137,7 @@
     step("shell: 8 primary sections in sidebar", qa("#sideNav .side-link").length === 8, qa("#sideNav .side-link").length);
     step("shell: 8 bottom navigation items", qa("#bottomNav .bn-item").length === 8, qa("#bottomNav .bn-item").length);
     step("shell: topbar shows node online + wallet chip", /Node online/.test(txt("#topbar")) && /Wallet unlocked/.test(txt("#topbar")), txt("#topbar"));
-    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.0\.0 \(30\)/.test(txt("#sideFoot")) && /core 3\.0\.0 \(g0647314\)/.test(txt("#sideFoot")), txt("#sideFoot"));
+    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.0\.1 \(31\)/.test(txt("#sideFoot")) && /core 3\.0\.0 \(g0647314\)/.test(txt("#sideFoot")), txt("#sideFoot"));
     await until(() => S.bonds && S.bonds.count === 5, 7000);
     await until(() => S.history && S.history.points && S.history.points.length > 50, 6000);
     step("bonds: parsed 5 fixture bonds (500 total, 300 active, 200 pending)", S.bonds && S.bonds.count === 5 && S.bonds.total === 500e8 && S.bonds.active === 300e8 && S.bonds.pending === 200e8, S.bonds ? JSON.stringify({ c: S.bonds.count, t: S.bonds.total, a: S.bonds.active, p: S.bonds.pending }) : "no bonds");
@@ -1257,7 +1257,7 @@
     sub("Updates");
     await sleep(500);
     let upv = txt("#view");
-    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.0\.0 \(30\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.0\.1 \(31\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
     step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
     await reset();
     setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");
@@ -1424,10 +1424,13 @@
       requestNotifications: () => { window.__permReq = "notif"; },
       requestBatteryExemption: () => { window.__permReq = "batt"; },
       openSecuritySettings: () => { window.__permReq = "sec"; },
+      importAppBackup: () => {},
+      openNodeScreen: () => { window.__nodeScreen = true; },
     };
     z.startWizard(false);
     await until(() => modal() && /Step 1 of 5/.test(mtext()), 2500);
     step("fresh: first-run setup opens automatically on a new installation", /Step 1 of 5 · Welcome/.test(mtext()) && /Get started/.test(mtext()), mtext().slice(0, 240));
+    step("fresh: wizard step 1 offers restoring an existing installation while no wallet or voter is in use", /Restoring an existing installation\?/.test(mtext()) && /Restore from backup/.test(mtext()) && /Available while this installation has no wallet or voter key/.test(mtext()), mtext().slice(-260));
     click(btn(modal(), "Get started"));
     await until(() => /Step 2 of 5/.test(mtext()), 2500);
     wv = mtext();
@@ -1485,6 +1488,33 @@
     step("fresh: completed setup is remembered (z0wiz done + onboarding saved) and a refresh does not reopen it", /"done":1/.test(wizDoneCookie) && !S.wizard.open && !modal() && await (async () => { await z.refreshStatus(true); await sleep(150); return !S.wizard.open && !q("#overlay .wiz-modal"); })());
     step("fresh: Storage Saver is enabled by default on a fresh install (Waiting for initial sync, switch ON, sync phase syncing)", S.status.storage_saver && S.status.storage_saver.state === "waiting" && S.status.storage_saver.switch_on === true && S.status.storage_saver.user === "auto" && S.status.storage.sync_phase === "syncing");
     await sleep(300);
+    // v3.0.1: the native "Node screen" entry lives in the sidebar directly below "System" (the
+    // old native top-left toolbar is gone) and calls Z0Native.openNodeScreen. The bottom bar
+    // keeps its 8 items; without the native bridge (PC browser) the entry is hidden.
+    z.openTab("overview");
+    await sleep(150);
+    const sideLinks = qa("#sideNav .side-link");
+    const sideLabels = sideLinks.map((b) => b.textContent.trim());
+    const iSys = sideLabels.indexOf("System");
+    step("nav: Node screen entry sits in the sidebar directly below System", sideLinks.length === 9 && iSys >= 0 && sideLabels[iSys + 1] === "Node screen" && sideLabels[iSys + 2] === "Settings", sideLabels.join(" | "));
+    const nodeEntry = sideLinks[iSys + 1];
+    step("nav: Node screen entry uses the same side-link style as the other items", !!nodeEntry && nodeEntry.className === "side-link" && !!nodeEntry.querySelector(".lbl") && !!nodeEntry.querySelector("svg.ic"), nodeEntry ? nodeEntry.className : "missing");
+    window.__nodeScreen = false;
+    if (nodeEntry) nodeEntry.click();
+    await sleep(120);
+    step("nav: Node screen entry calls the native bridge (Z0Native.openNodeScreen)", window.__nodeScreen === true);
+    step("nav: bottom navigation keeps its 8 items (no native entry on the phone bottom bar)", qa("#bottomNav .bn-item").length === 8);
+    z.openTab("system", "services");
+    await sleep(250);
+    const nsBtn = qa("#view button").find((b) => /Open node screen/.test(b.textContent));
+    window.__nodeScreen = false;
+    if (nsBtn) nsBtn.click();
+    await sleep(120);
+    step("system/services: Open node screen button calls the native bridge (phone entry)", !!nsBtn && window.__nodeScreen === true);
+    delete window.Z0Native.openNodeScreen;
+    z.openTab("overview");
+    await sleep(150);
+    step("nav: without the native bridge entry the sidebar stays at 8 items (PC browser)", qa("#sideNav .side-link").length === 8);
     delete window.Z0Native;
     await setState("full");
     click(nav("Overview"));

@@ -76,8 +76,9 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
    protection) → services (node & voter on, staking set up later, miner off by default). It can
    be skipped and reopened from Settings → Advanced → Run setup wizard. Progress is remembered.
 2. **Launcher = dashboard.** Opening the app shows the in-app dashboard (loopback WebView, signed
-   in automatically; the token is not typed). The **‹ Node screen** button opens the native
-   startup screen with node, synchronisation, storage, battery and background cards.
+   in automatically; the token is not typed). The **Node screen** sidebar entry (below
+   **System**; on phones **System → Services → Open node screen**) opens the native startup
+   screen with node, synchronisation, storage, battery and background cards.
 3. **Node sync.** `z0d` starts with the foreground service and syncs from the bundled official
    mainnet network bundle. On first start this can take a long time; the native screen and the
    dashboard show height, peers and tip age. Do not kill the app during the first sync.

@@ -345,6 +345,22 @@ public class MainActivity extends Activity {
         row.addView(start, half);
         row.addView(stop, half2);
         box.addView(row, rlp);
+
+        // Moved here from the dashboard's old native toolbar: reload the dashboard page inside
+        // the app (same as a browser refresh) and bring the control panel to the front.
+        Button reload = outlineButton("Reload control panel", FG2);
+        reload.setOnClickListener(v -> {
+            try {
+                Intent i = new Intent(this, DashboardActivity.class);
+                i.putExtra(DashboardActivity.EXTRA_RELOAD, true);
+                i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                startActivity(i);
+            } catch (Throwable ignored) {
+            }
+        });
+        LinearLayout.LayoutParams rlp2 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
+        rlp2.topMargin = dp(8);
+        box.addView(reload, rlp2);
         return box;
     }
 

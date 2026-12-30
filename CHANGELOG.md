@@ -13,6 +13,43 @@ history; dates are the year-month of the local build.
   and Node & Storage → Storage (phone). All are fixture captures with fictitious demo data and
   none shows wallet balances or addresses; the full capture set stays local and git-ignored.
 
+## [3.0.1] — 2026-12
+
+Patch release (versionName `3.0.1`, versionCode 31; embedded core unchanged: Z0 v3.0.0,
+`3.0.0 (g0647314)`). Fixes the restore-on-fresh-install flow and cleans up the app's navigation.
+
+- **Restore app backup on a fresh install works again:** z0d is started with `--voter` and
+  creates a new voter identity by itself (`z0-voter init`: `voter.key`, an empty `voter.json`,
+  a header-only vote journal) within seconds of the first start, before the dashboard can offer
+  **Settings → Backup & recovery → Restore app backup**. `BackupZip.isFreshInstall` counted
+  those files as existing voter data and disabled the restore (the first-run wizard's
+  "Restoring an existing installation?" card and the Settings card showed "only on a fresh
+  installation (existing wallet or voter data found)"). A never-used auto-created identity
+  (nothing issued or counted in `voter.json`, no vote record in the journal) now still counts
+  as a fresh installation; an identity that has issued/counted session keys or voted never
+  does, and any wallet file still makes the installation non-fresh.
+- **Restore finishes the job:** after restoring, the installation is always marked non-fresh
+  (`run/install.json`), a backup without a Storage Saver decision gets the neutral
+  `run/saver.auto.json` (restored old backups can never auto-arm Storage Saver), a restored
+  `data/z0d.json` goes through the same upgrade rules as an in-place upgrade (2.2.0 stock with
+  no prune keys keeps its 40,320-block checkpoint-only retention instead of falling to the
+  one-day default), and the service is asked for a graceful node restart (the `run/ctl` file) so
+  the restored RPC token, p2p identity, voter identity and configuration take effect. The app
+  waits for the restarted dashboard before reloading the page with the restored token
+  (`BackupZip.restoreWithNames`, `BackupManager`, `DashboardActivity`).
+- **Navigation cleanup:** the Android-native top toolbar above the dashboard (the
+  **‹ Node screen** and **Reload** buttons) is removed. The native Node screen is now the last
+  sidebar entry, **Node screen**, directly below **System** and in the same style as the other
+  sidebar items (`Z0Native.openNodeScreen`); on phones, where the sidebar is hidden, it is
+  also at **System → Services → Open node screen**. **Reload** moved into the native Node
+  screen as **Reload control panel** (it brings the dashboard to the front and reloads the
+  page). Unsupported-CPU devices get an **Open node screen** button on the start screen.
+- **Tests:** host Java helpers 86 checks (+15: pristine auto-created voter identity, used
+  identity never fresh, restore over it, `restoreWithNames`); UI self-test 314/314 (+7: wizard
+  restore card with a fresh identity, Node screen sidebar entry position/style/bridge call,
+  System → Services button, hidden in a PC browser); API smoke 189, update simulation 45,
+  update health 18, dashboard 48, updater 4 and the v2.2.0 updater compatibility 44 unchanged.
+
 ## [3.0.0] — 2026-12
 
 Z0 core v3.0.0 update (versionName `3.0.0`, versionCode 30). See `docs/RELEASE_NOTES-v3.0.0.md`

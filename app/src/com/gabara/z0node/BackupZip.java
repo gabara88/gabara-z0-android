@@ -44,15 +44,74 @@ final class BackupZip {
             "run/app-update-source.txt", "run/install.json", "run/saver.auto.json"));
 
     /**
-     * True when this installation has no wallet and no voter data yet: the only state in which
-     * restoring a backup (which overwrites wallet, voter key and settings) is safe and offered.
+     * True when this installation has no wallet and no used voter identity yet: the only state
+     * in which restoring a backup (which overwrites wallet, voter key and settings) is safe and
+     * offered.
+     *
+     * On a fresh start z0d is launched with --voter and creates a new voter identity by itself
+     * (z0-voter init: voter.key, an empty voter.json and a header-only vote journal) before the
+     * dashboard can offer "Restore app backup". That auto-created, never-used identity holds no
+     * user history, so the installation still counts as fresh and a restore may replace it.
+     * Once the voter has issued or counted any session key, or the journal has a vote record,
+     * the identity is in use and the installation is never fresh.
      */
     static boolean isFreshInstall(File z0Base) {
-        String[] sensitive = {"data/wallet/z0-wallet.json", "data/wallet/z0-wallet.json.stakesign", "data/voter/voter.key", "data/voter/votes"};
-        for (String s : sensitive) {
+        for (String s : new String[]{"data/wallet/z0-wallet.json", "data/wallet/z0-wallet.json.stakesign"}) {
             if (new File(z0Base, s).exists()) return false;
         }
+        File key = new File(z0Base, "data/voter/voter.key");
+        File state = new File(z0Base, "data/voter/voter.json");
+        File journal = new File(z0Base, "data/voter/votes");
+        if (!key.exists() && !state.exists() && !journal.exists()) return true;
+        return pristineVoter(state, journal);
+    }
+
+    /** True for an auto-created voter identity that has never issued/counted a key or voted. */
+    static boolean pristineVoter(File state, File journal) {
+        if (!state.isFile()) return !journal.exists(); // `z0-voter init` has only made the key so far
+        String js = readSmallText(state);
+        if (js == null || !emptyJsonArray(js, "issued") || !emptyJsonArray(js, "counted")) return false;
+        if (journal.exists()) {
+            String j = readSmallText(journal);
+            if (j == null) return false;
+            // The journal is a JSON header line plus one line per vote record: an unused journal
+            // has only its header.
+            int lines = 0;
+            for (String ln : j.split("\n", -1)) {
+                if (!ln.trim().isEmpty()) lines++;
+            }
+            if (lines > 1) return false;
+        }
         return true;
+    }
+
+    private static String readSmallText(File f) {
+        try {
+            if (f.length() > 1024L * 1024L) return null;
+            byte[] b = new byte[(int) f.length()];
+            try (InputStream in = new FileInputStream(f)) {
+                int off = 0, r;
+                while (off < b.length && (r = in.read(b, off, b.length - off)) > 0) off += r;
+                if (off != b.length) return null;
+            }
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** True when the JSON object text has "key": [] (empty array; whitespace allowed). */
+    private static boolean emptyJsonArray(String json, String key) {
+        int i = json.indexOf("\"" + key + "\"");
+        if (i < 0) return false;
+        int c = json.indexOf(':', i + key.length() + 2);
+        if (c < 0) return false;
+        int p = c + 1;
+        while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+        if (p >= json.length() || json.charAt(p) != '[') return false;
+        p++;
+        while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+        return p < json.length() && json.charAt(p) == ']';
     }
 
     private static boolean validWalletName(String n) {
@@ -133,10 +192,18 @@ final class BackupZip {
      * the number of files restored; throws when the archive contains no recognised files.
      */
     static int restore(File z0Base, InputStream in) throws IOException {
+        return restoreWithNames(z0Base, in).size();
+    }
+
+    /**
+     * As {@link #restore}; returns the archive names that were actually written (allowlisted
+     * entries, in archive order) so the caller can tell what the backup carried.
+     */
+    static List<String> restoreWithNames(File z0Base, InputStream in) throws IOException {
         ZipInputStream zis = new ZipInputStream(in);
         byte[] buf = new byte[1 << 16];
         long total = 0;
-        int n = 0;
+        List<String> done = new ArrayList<>();
         ZipEntry e;
         while ((e = zis.getNextEntry()) != null) {
             String name = e.getName();
@@ -168,9 +235,9 @@ final class BackupZip {
                 tmp.delete();
                 throw new IOException("could not write " + name);
             }
-            n++;
+            done.add(name);
         }
-        if (n == 0) throw new IOException("no recognised Gabara files were found in the backup");
-        return n;
+        if (done.isEmpty()) throw new IOException("no recognised Gabara files were found in the backup");
+        return done;
     }
 }

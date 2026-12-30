@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.gabara.z0node"
-    android:versionCode="30"
-    android:versionName="3.0.0">
+    android:versionCode="31"
+    android:versionName="3.0.1">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
 
@@ -34,7 +34,7 @@
         android:usesCleartextTraffic="true">
 
         <!-- The launcher opens the dashboard directly inside the app (in-app WebView, loopback
-             only); the native node screen is one tap away in its toolbar. -->
+             only); the native node screen is the sidebar entry below "System" (and System → Services). -->
         <activity
             android:name=".DashboardActivity"
             android:exported="true"

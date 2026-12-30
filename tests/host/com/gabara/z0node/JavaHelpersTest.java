@@ -268,10 +268,88 @@ public class JavaHelpersTest {
         rm(target);
     }
 
+    /**
+     * On a fresh install z0d is started with --voter and creates a new voter identity by itself
+     * (z0-voter init: voter.key, an empty voter.json and a header-only journal) before the
+     * dashboard can offer the restore. That pristine auto-created identity must keep the
+     * installation restorable; a used identity (keys issued/counted, vote records) must not.
+     */
+    static void testPristineVoterRestore() throws Exception {
+        String header = "{\"format\":\"z0.vote.journal\",\"version\":1,\"chain\":\"7a302d6d61696e00000000000000000000000000000000000000000000000000\",\"installation\":\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"}\n";
+        String emptyState = "{\n  \"chain_id\": \"7a302d6d61696e00000000000000000000000000000000000000000000000000\",\n  \"issued\": [],\n  \"counted\": []\n}";
+        // Auto-created, never-used voter identity on a fresh install.
+        File fresh = tmp("fresh-auto-voter");
+        write(new File(fresh, "data/voter/voter.key"), "AUTO-VOTER-KEY");
+        write(new File(fresh, "data/voter/voter.json"), emptyState);
+        write(new File(fresh, "data/voter/votes"), header);
+        check("isFreshInstall: true with an auto-created, never-used voter identity", BackupZip.isFreshInstall(fresh));
+        check("pristineVoter: empty issued/counted and a header-only journal", BackupZip.pristineVoter(new File(fresh, "data/voter/voter.json"), new File(fresh, "data/voter/votes")));
+
+        // A real backup restores over it (this was refused before the fix).
+        File real = tmp("real-install");
+        write(new File(real, "data/wallet/z0-wallet.json"), "WALLET");
+        write(new File(real, "data/wallet/z0-wallet.json.stakesign"), "STAKESIGN");
+        write(new File(real, "data/voter/voter.key"), "REAL-VOTER-KEY");
+        write(new File(real, "data/voter/voter.json"), "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"counted\":[]}");
+        write(new File(real, "data/voter/votes"), header + "{\"record\":1}\n");
+        write(new File(real, "run/dashboard-token"), "TOK");
+        write(new File(real, "run/install.json"), "{\"fresh\":false}");
+        write(new File(real, "run/saver.auto.json"), "{\"v\":1,\"auto\":false,\"user\":\"on\"}");
+        check("isFreshInstall: false once the voter has issued keys and voted", !BackupZip.isFreshInstall(real));
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        int n = BackupZip.create(real, bos);
+        byte[] sealed = BackupCrypto.seal(bos.toByteArray(), "restore-pass-123");
+        List<String> names = BackupZip.restoreWithNames(fresh, new ByteArrayInputStream(BackupCrypto.open(sealed, "restore-pass-123")));
+        eq("restoreWithNames: reports every restored entry", n, names.size());
+        check("restoreWithNames: carries token, install and Storage Saver state", names.contains("run/dashboard-token") && names.contains("run/install.json") && names.contains("run/saver.auto.json"));
+        eq("restore over the auto-created voter: original voter key restored", "REAL-VOTER-KEY", read(new File(fresh, "data/voter/voter.key")));
+        eq("restore over the auto-created voter: wallet restored", "WALLET", read(new File(fresh, "data/wallet/z0-wallet.json")));
+        eq("restore over the auto-created voter: user Storage Saver decision kept", "{\"v\":1,\"auto\":false,\"user\":\"on\"}", read(new File(fresh, "run/saver.auto.json")));
+        check("restore over the auto-created voter: installation is no longer fresh", !BackupZip.isFreshInstall(fresh));
+
+        // Used identities are never fresh.
+        File issued = tmp("voter-issued");
+        write(new File(issued, "data/voter/voter.key"), "K");
+        write(new File(issued, "data/voter/voter.json"), "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"counted\":[]}");
+        write(new File(issued, "data/voter/votes"), header);
+        check("isFreshInstall: false when a session key was issued (paired voter)", !BackupZip.isFreshInstall(issued));
+        File counted = tmp("voter-counted");
+        write(new File(counted, "data/voter/voter.key"), "K");
+        write(new File(counted, "data/voter/voter.json"), "{\"chain_id\":\"x\",\"issued\":[],\"counted\":[[\"p\",1,2]]}");
+        check("isFreshInstall: false when keys were counted", !BackupZip.isFreshInstall(counted));
+        File voted = tmp("voter-voted");
+        write(new File(voted, "data/voter/voter.key"), "K");
+        write(new File(voted, "data/voter/voter.json"), emptyState);
+        write(new File(voted, "data/voter/votes"), header + "{\"record\":1}\n");
+        check("isFreshInstall: false when the journal has a vote record", !BackupZip.isFreshInstall(voted));
+        File keyOnly = tmp("voter-key-only");
+        write(new File(keyOnly, "data/voter/voter.key"), "K");
+        check("isFreshInstall: true when z0-voter init has only made the key so far", BackupZip.isFreshInstall(keyOnly));
+        File keyJournal = tmp("voter-key-journal");
+        write(new File(keyJournal, "data/voter/voter.key"), "K");
+        write(new File(keyJournal, "data/voter/votes"), header);
+        check("isFreshInstall: false when voter state is missing but a journal exists", !BackupZip.isFreshInstall(keyJournal));
+        File walletOnly = tmp("wallet-only");
+        write(new File(walletOnly, "data/wallet/z0-wallet.json"), "W");
+        write(new File(walletOnly, "data/voter/voter.key"), "K");
+        write(new File(walletOnly, "data/voter/voter.json"), emptyState);
+        check("isFreshInstall: false with a wallet file even if the voter looks pristine", !BackupZip.isFreshInstall(walletOnly));
+
+        rm(fresh);
+        rm(real);
+        rm(issued);
+        rm(counted);
+        rm(voted);
+        rm(keyOnly);
+        rm(keyJournal);
+        rm(walletOnly);
+    }
+
     public static void main(String[] args) throws Exception {
         testAppUpdate();
         testBackupCrypto();
         testBackupZip();
+        testPristineVoterRestore();
         System.out.println();
         System.out.println("Java helper tests: " + pass + " passed, " + fail + " failed");
         if (fail != 0) System.exit(1);

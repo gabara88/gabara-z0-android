@@ -1,6 +1,6 @@
 # Roadmap
 
-> **v3.0.0 note:** the current release is app 3.0.0 (versionCode 30) with Z0 core v3.0.0 (commit `0647314`); open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage).
+> **v3.0.1 note:** the current release is app 3.0.1 (versionCode 31) with the same Z0 core v3.0.0 (commit `0647314`); open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage).
 
 Status: **v2.2.0** (versionCode 29) is the current official release (experimental — see the
 README disclaimer). It runs on ARM64 Android 9+; the reference environment is a Samsung Galaxy

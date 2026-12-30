@@ -151,7 +151,7 @@ rc7):
 ## What's new in v2.2.0-rc5
 
 - **Launcher = dashboard inside the app.** Opening the app shows the dashboard directly
-  (in-app WebView, loopback only); **`‹ Node screen`** opens the native screen described below.
+  (in-app WebView, loopback only); the native screen described below is the sidebar entry **Node screen** (below **System**; on phones **System → Services**).
   The app signs in automatically and remembers the session — you do not type the dashboard token
   on the tablet.
 - **Settings → Access & security** (new): token strength (256-bit for fresh installs; existing
@@ -193,8 +193,9 @@ rc7):
 ## The app screen
 
 Opening the app goes straight to the in-app dashboard (`DashboardActivity`, WebView, loopback
-only). The native startup screen (`MainActivity`) is opened with **`‹ Node screen`** in the
-toolbar. Since v2.2.0 it is a dark card screen matching the dashboard (data from
+only). The native startup screen (`MainActivity`) is the sidebar entry **Node screen**
+(immediately below **System**; on phones **System → Services → Open node screen**). Since
+v2.2.0 it is a dark card screen matching the dashboard (data from
 `files/z0/run/manager.state` and the dashboard's `run/storage-saver.json`, refreshed every 2 s;
 the dashboard keeps running in the background):
 
@@ -207,6 +208,7 @@ the dashboard keeps running in the background):
 | **Battery temperature** | battery %, charge state, USB/AC, temperature with colour thresholds (amber ≥ 38 °C, red ≥ 42 °C) and Android thermal status |
 | **Background operation** | battery-optimisation exemption state (must be ON for reliable 24/7 operation) with **Allow running in the background** when not exempt; foreground-service check |
 | **Open control panel** | brings the in-app dashboard to the front |
+| **Reload control panel** | brings the dashboard to the front and reloads its page (same as a browser refresh) |
 | **Start node service** | starts the foreground service (also started automatically on open/boot; clears a Stop All Services) |
 | **Stop all services** | confirmation dialog, then stops the service and kills node, voter, wallet/staking, dashboard and miner; stays stopped after a reboot until started again |
 | **Advanced** (collapsed) | app version, device / Android / ABIs (with an UNSUPPORTED CPU notice on non-ARM64 devices), PIDs, RPC / height / peers / tip age, thermal status, restarts, state age, loopback URL `http://127.0.0.1:8080/`, the note that the dashboard token is hidden here (use Settings → Access & security → Show token), `adb forward tcp:18080 tcp:8080`, and log paths |

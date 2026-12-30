@@ -69,6 +69,8 @@ public class DashboardActivity extends Activity {
     private static final int REQ_NOTIF = 106;
     private static final int REQ_BACKUP_EXPORT = 107;
     private static final int REQ_BACKUP_IMPORT = 108;
+    /** Intent extra: the native Node screen asks this activity to reload its WebView page. */
+    public static final String EXTRA_RELOAD = "z0_reload";
     private static final int BG = 0xFF070B14;
     private static final int FG = 0xFFE9EFFC;
     private static final int FG2 = 0xFFBCC9E0;
@@ -111,31 +113,10 @@ public class DashboardActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
-        // thin toolbar: the page itself has its own header/navigation
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        int pad = (int) (8 * d);
-        bar.setPadding(pad, pad / 2, pad, pad / 2);
-        Button nodeBtn = new Button(this);
-        nodeBtn.setText("‹ Node screen");
-        nodeBtn.setAllCaps(false);
-        nodeBtn.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(DashboardActivity.this, MainActivity.class));
-            } catch (Throwable ignored) {
-            }
-        });
-        bar.addView(nodeBtn);
-        Button reload = new Button(this);
-        reload.setText("Reload");
-        reload.setAllCaps(false);
-        reload.setOnClickListener(v -> {
-            if (web != null) web.reload();
-        });
-        bar.addView(reload);
-        root.addView(bar);
-
+        // No native toolbar: the page has its own header and sidebar. The "Node screen" entry
+        // lives in the sidebar below "System" (calls Z0Native.openNodeScreen) and the dashboard
+        // reload lives in the native node screen (MainActivity opens this activity with
+        // EXTRA_RELOAD); see onNewIntent.
         content = new FrameLayout(this);
         startText = new TextView(this);
         startText.setText("Starting Gabara Z0 Node…");
@@ -227,7 +208,24 @@ public class DashboardActivity extends Activity {
             return;
         }
         if (!NodeService.abiSupported()) {
-            startText.setText("This device's CPU architecture is not supported.\n\nGabara Z0 Node needs an ARM64 (arm64-v8a) device. The node, voter, wallet and miner cannot run here.\n\nTap ‹ Node screen for details.");
+            startText.setText("This device's CPU architecture is not supported.\n\nGabara Z0 Node needs an ARM64 (arm64-v8a) device. The node, voter, wallet and miner cannot run here.\n\nOpen the node screen for details.");
+            if (content.findViewWithTag("nodeScreenBtn") == null) {
+                Button b = new Button(this);
+                b.setTag("nodeScreenBtn");
+                b.setText("Open node screen");
+                b.setAllCaps(false);
+                b.setOnClickListener(v -> {
+                    try {
+                        startActivity(new Intent(DashboardActivity.this, MainActivity.class));
+                    } catch (Throwable ignored) {
+                    }
+                });
+                float d = getResources().getDisplayMetrics().density;
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+                lp.leftMargin = (int) (20 * d);
+                lp.topMargin = (int) (140 * d);
+                content.addView(b, lp);
+            }
         } else {
             startText.setText("Starting Gabara Z0 Node…\n\nWaiting for the node service to create the dashboard access token.");
         }
@@ -397,6 +395,19 @@ public class DashboardActivity extends Activity {
             startActivityForResult(i, REQ_UNLOCK);
         } catch (Throwable t) {
             if (lockMsg != null) lockMsg.setText(shortErr(t));
+        }
+    }
+
+    /** singleTask activity: the native Node screen's "Reload control panel" brings it here. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra(EXTRA_RELOAD, false) && web != null && !locked) {
+            try {
+                web.reload();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -642,6 +653,17 @@ public class DashboardActivity extends Activity {
             return true;
         }
 
+        /** Sidebar "Node screen" entry: open the native status and service screen. */
+        @JavascriptInterface
+        public void openNodeScreen() {
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(DashboardActivity.this, MainActivity.class));
+                } catch (Throwable ignored) {
+                }
+            });
+        }
+
         @JavascriptInterface
         public void downloadAppUpdate(final String apkUrl, final String shaUrl, final String apkName) {
             new Thread(() -> {
@@ -838,9 +860,11 @@ public class DashboardActivity extends Activity {
                 new Thread(() -> {
                     try {
                         String msg = BackupManager.importFrom(DashboardActivity.this, uri, pass);
-                        // The dashboard restarts with the restored token: wait for it, then point
-                        // this WebView at the restored origin with the restored cookie.
-                        Thread.sleep(2600);
+                        // The node restarts and the dashboard starts again with the restored
+                        // token: wait until it answers, then point this WebView at the restored
+                        // origin with the restored cookie.
+                        waitForDashboard(15000);
+                        Thread.sleep(250);
                         String t = readToken();
                         if (!t.isEmpty()) {
                             setCookieToken(t);
@@ -869,6 +893,24 @@ public class DashboardActivity extends Activity {
             } catch (Throwable ignored) {
             }
         });
+    }
+
+    /** Wait until the loopback dashboard accepts a TCP connection (up to timeoutMs). */
+    private static boolean waitForDashboard(long timeoutMs) {
+        long end = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < end) {
+            try (java.net.Socket s = new java.net.Socket()) {
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", 8080), 400);
+                return true;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /** Call a JS callback (window.z0NativeCb) on the UI thread; data is JSON-quoted. */
