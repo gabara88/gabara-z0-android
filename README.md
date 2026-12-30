@@ -17,6 +17,22 @@ Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wal
 
 *An open eye means spending is unlocked. Staking can continue with the eye closed.*
 
+## App screens
+
+A few screens of the app's dashboard, captured from the fixture server with fictitious demo data. None of them shows wallet balances or addresses; the full capture set stays local and is not published.
+
+| **System → Resources** — live CPU, memory, battery and storage readings | **System → Services** — service controls and process status |
+| :---: | :---: |
+| ![System Resources screen: CPU, memory, battery and free storage charts](docs/images/gabara/system-resources.png) | ![System Services screen: service controls and process list](docs/images/gabara/system-services.png) |
+
+| **Staking & Voting → Voting** — voter process, finality and key registration | **Settings → Appearance** — dark and light themes, bundled offline assets |
+| :---: | :---: |
+| ![Staking and Voting screen: voter process, finality and key registration schedule](docs/images/gabara/staking-voting.png) | ![Settings Appearance screen in the light theme](docs/images/gabara/settings-appearance.png) |
+
+| **System → Device** on a tablet — compatibility verdicts for this device | **Node & Storage → Storage** on a phone — Storage Saver controls |
+| :---: | :---: |
+| ![System Device screen on a tablet portrait viewport: device detection and feature compatibility](docs/images/gabara/tablet-device.png) | ![Node and Storage screen on a phone viewport with Storage Saver disabled](docs/images/gabara/phone-storage.png) |
+
 ## Will the APK work on my device?
 
 | Requirement | What to check |
@@ -62,6 +78,19 @@ The [official Windows wallet v2.1.0](https://github.com/z0-Network/z0-Wallet/rel
 - **Verify your backup** before clearing data or [uninstalling](https://developer.android.com/training/data-storage/app-specific). Both remove local app files.
 - **Use one active voter per identity.** Never run a duplicate or roll back the voting journal.
 - **Before sharing screenshots or logs**, hide balances, addresses, QR codes, tokens and personal details.
+
+<details>
+<summary><strong>See the storage and staking screens</strong></summary>
+
+**Storage Saver** is ON and **Active**: the card shows the ON/OFF switch, the running profile, available storage, physical and logical size, reclaimed space, measured growth and cache usage. This example uses demo figures.
+
+![Gabara Storage Saver active with its ON/OFF switch, measured physical figures and cache readings](docs/images/gabara/storage-saver.png)
+
+**Automatic attestations** have their own status. Here, spending is unlocked and the staking daemon is stopped.
+
+![The staking daemon is stopped and the wallet is unlocked for spending](docs/images/gabara/attestations.webp)
+
+</details>
 
 ## Updates
 
@@ -133,7 +162,8 @@ config/              example configuration (z0d pruning/archive, voter.addr, sto
 tests/host/          pure-Java helper tests (71 checks) + StoragePolicy tests (57 checks); update-health tests (18 checks)
 tests/ui/            UI harness: fixture server + fictitious fixtures, 301-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
-                     git-ignored and not published; see tests/ui/README.md)
+                     git-ignored; only the small curated set on this page is published; see
+                     tests/ui/README.md)
 tests/punchtest/     standalone hole-punch filesystem test tool (Rust + libc)
 tests/locktest/      Rust file-lock probe (historical)
 docs/                installation, build, user, architecture, pruning, security, recovery,
@@ -153,7 +183,7 @@ bash tests/host/test_update_health.sh                              # 18 checks
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (301 steps), API smoke test (174 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder and no app screenshots are published in this repository.
+The UI self-test (301 steps), API smoke test (174 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

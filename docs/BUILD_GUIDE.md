@@ -149,7 +149,8 @@ bash tests/ui/api_smoke.sh               # 174 checks against the real host dash
 bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
 # self-test (301 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
-# a git-ignored local folder — screenshots are not published in this repository)
+# a git-ignored local folder — the full capture set is not published; only the small curated set
+# of screens on the README main page is)
 ```
 
 The z0 patch tests (`prune`, `prune_finality`, `prune_reorg`, `statements_cache`, `stripped_sync`,

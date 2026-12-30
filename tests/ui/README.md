@@ -54,7 +54,8 @@ bash scripts/secret_scan.sh [--adb]
 
 `fixture_server.exe` / `.pdb` and `logs/host-java-tests/` are local build outputs and are
 git-ignored. Screenshot captures are local-only as well: the capture scripts write into a
-git-ignored `screenshots/` folder and no screenshots are published in this repository. The
+git-ignored `screenshots/` folder and the full capture set is not published in this repository;
+only the small curated set of balance-free screens shown on the README main page is included. The
 fixture server and headless Chrome are stopped after the runs; the production
 tablet is never contacted (only `secret_scan.sh --adb` reads secrets from it, read-only, and
 never prints them).

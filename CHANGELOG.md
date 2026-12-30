@@ -5,6 +5,15 @@ All notable changes to Gabara Z0 Android. Official releases follow the version p
 features; each release increments `versionCode`). Earlier `v2.x.0-rcN` entries are pre-release
 history; dates are the year-month of the local build.
 
+## [Unreleased]
+
+- **README main page screens:** after the v2.2.0 release, the README main page shows a small
+  curated set of app screens — Storage Saver (active), the Staking Daemon card, System → Resources,
+  System → Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet
+  portrait) and Node & Storage → Storage (phone). All are fixture captures with fictitious demo
+  data and none shows wallet balances or addresses; the full capture set stays local and
+  git-ignored.
+
 ## [2.2.0] — 2026-12
 
 First official public release (versionName `2.2.0`, versionCode 29, tag `v2.2.0`, repository

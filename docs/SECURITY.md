@@ -140,8 +140,9 @@ and [RECOVERY.md](RECOVERY.md) before enabling it on data you may need to verify
   to package a binary that still contains one.
 - Test fixtures contain only fictitious wallet and device data (placeholder addresses containing
   `fixture`, sample balances, a fictional demo device). Screenshots captured with the test tooling
-  come from the fixture server, not from a real wallet, and are kept local: `screenshots/` is
-  git-ignored and no app screenshots are published in this repository.
+  come from the fixture server, not from a real wallet, and the full capture set is kept local:
+  `screenshots/` is git-ignored. Only the small curated set of balance-free screens shown on the
+  README main page is published in this repository.
 - `scripts/secret_scan.sh` (see [BUILD_GUIDE.md](BUILD_GUIDE.md)) scans the tree and Git history,
   the entire project folder including ignored/untracked files (`--all-files`), the compiled
   binaries and both APKs, including TAR/TAR.GZ/GZ/XZ/BZ2 archives, nested archives, image metadata
