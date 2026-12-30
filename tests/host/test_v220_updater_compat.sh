@@ -44,7 +44,7 @@ APK_SIZE=60300000
 if [ -n "$APK" ]; then APK_SIZE="$(stat -c %s "$APK" 2>/dev/null || wc -c < "$APK")"; fi
 
 # --- 2. build the v2.2.0 updater (its sources are the pinned v2.2.0 files) and the mock API ----
-export PATH="/c/Users/gabar/.cargo/bin:/c/Users/gabar/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1 && [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; export PATH; fi
 UPD="$OUT/z0-updater-v220"
 ( cd "$ROOT/dashboard/updater" && cargo build --quiet --locked --release 2>&1 | tail -3 )
 BUILT="$ROOT/dashboard/updater/target/release/z0-updater.exe"
