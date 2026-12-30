@@ -76,12 +76,14 @@ for significant funds.
   missing sidecar only prints the computed hash); it backs up the running APK, snapshots voter
   key/journal hashes and restores the previous APK automatically when the node does not come up
   healthy. Android itself
-  refuses upgrades signed with a different key. Gabara app updates (Settings → Updates) use the
-  configured GitHub Releases repository only ("Update source not configured." until set): the
-  updater only reads release metadata; the app downloads the APK only over https from GitHub
-  hosts after the release's SHA-256 matches, the package name is `com.gabara.z0node`, the
-  versionCode is strictly newer and the signing certificate is identical to the installed app,
-  then hands it to Android's PackageInstaller, which asks the user to confirm.
+  refuses upgrades signed with a different key. Gabara app updates (Settings → Updates) use a
+  GitHub Releases repository only — by default the project repository
+  `gabara88/gabara-z0-android`; another `owner/repo` can be entered, and **Clear** disables the
+  check ("Update source not configured."). The updater only reads release metadata; the app
+  downloads the APK only over https from GitHub hosts after the release's SHA-256 matches, the
+  package name is `com.gabara.z0node`, the versionCode is strictly newer and the signing
+  certificate is identical to the installed app, then hands it to Android's PackageInstaller,
+  which asks the user to confirm.
 - **Encrypted app backup.** Settings → Backup & recovery exports the essential app data (wallet
   file + staking keystore, voter key/journal, token, settings) as a PBKDF2-HMAC-SHA256 +
   AES-256-GCM archive with an allowlist and 64 MB cap (chain DB/logs excluded); restore is only

@@ -1133,7 +1133,7 @@
     const devv = txt("#view");
     step("device: hardware detection (manufacturer/model/Android/CPU/RAM/WebView)", /Device Detection/.test(devv) && /gabara DemoTab A11/i.test(devv) && /16 · API 36/.test(devv) && /arm64-v8a/.test(devv) && /RAM total \/ available/.test(devv) && /Android WebView/.test(devv) && /Chromium/.test(devv));
     step("device: feature compatibility verdicts computed", /Feature Compatibility/.test(devv) && /Full node \(z0d\)/.test(devv) && /Supported/.test(devv) && /External storage/.test(devv) && /Not in this build/.test(devv) && /x86_64 emulators/.test(devv) && /Unsupported/.test(devv));
-    step("device: storage sizing from measured physical chain size/growth", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Estimated remaining lifespan/.test(devv) && /≈ 5\.2 days to the 5 GiB safe-stop reserve/.test(devv) && /Available storage/.test(devv) && !/6\.5 GB/.test(devv));
+    step("device: storage sizing from measured physical chain size/growth", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Estimated remaining lifespan/.test(devv) && /≈ 5\.2 days to the 5 GiB safe-stop reserve/.test(devv) && /Available storage/.test(devv) && /60 GB or more/.test(devv) && !/6\.5 GB/.test(devv));
     step("device: manufacturer-specific background guide for detected brand", /Background Reliability — Other Android devices/.test(devv) && /Unrestricted/.test(devv));
 
     // ---------------------------------------------------------------- settings
@@ -1223,15 +1223,15 @@
     sub("Updates");
     await sleep(500);
     let upv = txt("#view");
-    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /2\.2\.0-rc11 \(28\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv));
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /2\.2\.0-rc11 \(28\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
     step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
     await reset();
-    setVal("upd.src", "https://github.com/gabara/z0-node-android");
+    setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");
     click(btn(q("#view"), "Save"));
-    await until(() => hasAction("appupdate:source:gabara/z0-node-android"), 3000);
+    await until(() => hasAction("appupdate:source:gabara88/gabara-z0-android"), 3000);
     await sleep(300);
     upv = txt("#view");
-    step("settings/updates: saving a GitHub repository configures the update source", (await hasAction("appupdate:source:gabara/z0-node-android")) && S.appUpdate && S.appUpdate.configured === true && /gabara\/z0-node-android/.test(upv) && !!anyBtn(q("#view"), "Check for Updates") && !/Update source not configured\./.test(upv));
+    step("settings/updates: saving a GitHub repository configures the update source", (await hasAction("appupdate:source:gabara88/gabara-z0-android")) && S.appUpdate && S.appUpdate.configured === true && /gabara88\/gabara-z0-android/.test(upv) && !!anyBtn(q("#view"), "Check for Updates") && !/Update source not configured\./.test(upv));
     await reset();
     click(btn(q("#view"), "Check for Updates"));
     await until(() => hasAction("appupdate:check") && /2\.2\.0-rc12/.test(txt("#view")), 4000);
@@ -1300,7 +1300,7 @@
     click(btn(q("#view"), "Run setup wizard"));
     await until(() => modal() && /Welcome/.test(mtext()), 2500);
     wv = mtext();
-    step("wizard: step 1 welcome + device compatibility (arm64 supported, RAM/storage shown)", /Step 1 of 5 · Welcome/.test(wv) && /Welcome/.test(wv) && /Device Compatibility/.test(wv) && /gabara DemoTab A11/.test(wv) && /arm64-v8a/.test(wv) && /Compatible/.test(wv) && /Get started/.test(wv) && /Skip setup/.test(wv), wv.slice(0, 240));
+    step("wizard: step 1 welcome + device compatibility (arm64 supported, RAM/storage shown)", /Step 1 of 5 · Welcome/.test(wv) && /Welcome/.test(wv) && /Device Compatibility/.test(wv) && /gabara DemoTab A11/.test(wv) && /arm64-v8a/.test(wv) && /Compatible/.test(wv) && /60 GB or more/.test(wv) && /Get started/.test(wv) && /Skip setup/.test(wv), wv.slice(0, 240));
     // rc11: background polling must not recreate the wizard overlay (flicker fix)
     const wizNode = q("#overlay .wiz-modal");
     await z.refreshStatus(true);

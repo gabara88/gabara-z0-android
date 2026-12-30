@@ -172,9 +172,11 @@ rc7):
   chart now come from the real `z0-miner` log (previously the hashrate showed "—" because of a
   parser mismatch). Nothing is shown unless the miner reports it; guards and defaults unchanged.
 - **Settings → Updates / Node → Updates:** **Gabara App Updates** (separate from official z0
-  upstream releases) — installed version, **Update source not configured.** until your GitHub
-  Releases repository is entered, Check for Updates, latest version, release notes, automatic
-  checks toggle, and inside the app **Download & verify update → Install update** (SHA-256,
+  upstream releases) — installed version, the update source (defaults to the project repository
+  `gabara88/gabara-z0-android`; enter another `owner/repo` or GitHub URL to override it, or
+  **Clear** to disable checks — the card then shows **Update source not configured.**), Check
+  for Updates, latest version, release notes, automatic checks toggle (every 12 h while the node
+  service runs), and inside the app **Download & verify update → Install update** (SHA-256,
   package name and signing identity verified before Android asks you to confirm).
 - **Settings → Backup & recovery → Full App Backup:** encrypted export/restore of wallet, voter
   key/journal, token and settings for moving devices or migrating to the release-signed build
@@ -359,6 +361,9 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/stopped` | present while the node was stopped on purpose; removed by `start`/`restart`. |
 | `run/storage.sim-mb` | **acceptance-test only**: simulated free space in MB (see below). |
 | `data/installed-releases.json` | pinned upstream versions the app was built against (shown in dashboard Updates and as "upstream z0"). |
+| `run/app-update-source.txt` | Gabara app update source. **Absent** = built-in default repository `gabara88/gabara-z0-android`; **empty** (written by **Clear**) = app update checks disabled ("Update source not configured."); non-empty = custom `OWNER/REPO`. |
+| `run/app-update-auto` | `1` or `0` — automatic app update check every 12 h while the node service runs (default on). |
+| `run/app-updates.json` | last Gabara app update check report from `z0-updater --app` (release metadata, APK and checksum asset names/URLs, release notes). |
 | `run/wallet.mode` | `full`, `external` or absent/anything else = `voting-only` (default). Written by Settings → Wallet security → Wallet Mode. |
 | `run/wallet.lock_minutes` | auto-lock idle minutes (0 = never, max 240; default 15). |
 | `data/wallet/` | wallet files (official format): `z0-wallet.json`, optional `.voter` pairing file, `export/` (backup, recovery key, view key — created on export; delete after copying). **Never exists unless you create/import a wallet.** |

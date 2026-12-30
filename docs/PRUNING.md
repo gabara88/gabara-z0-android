@@ -125,7 +125,9 @@ the dashboard. They are not multi-day measurements and can change with network a
 - **Steady-state growth after pruning:** digest records plus statements ≈ 209 MiB/day
   (0.21–0.23 GB/day).
 - **Lifespan:** about 180–190 days from ≈ 50 GB free above the 5 GiB stop reserve, versus
-  about 6–8 days unpruned.
+  about 6–8 days unpruned. The recommended free internal storage is **60 GB or more**, and
+  requirements grow as the blockchain grows; with more free space above the reserve the model's
+  lifespan grows roughly in proportion.
 - **Fixed retained window:** the latest 20,160 blocks kept as whole proofs are about
   20,160 × 2.2 MB ≈ 44.4 GB that pruning does not shrink.
 - **Dashboard model (`model_optimised`):** the dashboard's own projection has shown

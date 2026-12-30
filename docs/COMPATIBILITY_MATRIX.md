@@ -35,7 +35,7 @@ small screens (< 360 px wide) and foldables are untested.
 
 | Feature | Requirement | Notes |
 |---|---|---|
-| Full node (`z0d`) + finality voter | arm64-v8a, Android 9+ (API 28+), 4 GB RAM minimum (6 GB recommended), 30–50 GB free internal storage recommended for an unpruned node, stable network, battery-optimisation exemption | Unpruned growth ≈ 6–6.5 GB/day; the app warns at 30 / 20 / 10 / 5 GiB free and stops the node gracefully below 5 GiB; on Android 12+ allow notifications and exempt the app from battery optimisation |
+| Full node (`z0d`) + finality voter | arm64-v8a, Android 9+ (API 28+), 4 GB RAM minimum (6 GB recommended), 60 GB or more free internal storage recommended for an unpruned node (requirements grow as the blockchain grows), stable network, battery-optimisation exemption | Unpruned growth ≈ 6–6.5 GB/day; the app warns at 30 / 20 / 10 / 5 GiB free and stops the node gracefully below 5 GiB; on Android 12+ allow notifications and exempt the app from battery optimisation |
 | Dashboard (loopback WebView) | Android System WebView (Chromium) | No external fonts/scripts/images; loopback only |
 | Wallet / staking | arm64-v8a | Proving is CPU-heavy and on the main thread of the wallet processes; a mid-range device is slow but works |
 | Pool miner (optional, off by default) | arm64-v8a, CPU | Pauses at Android thermal status ≥ 3, at the battery temperature limit (30–70 °C configurable, hard ceiling 45 °C), or when charging-only is on and the device is not on USB/AC power |

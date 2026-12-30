@@ -71,6 +71,7 @@ public class NodeService extends Service {
     // An owner who really wants to pair a wallet over the LAN can put "<tablet-lan-ip>:39771"
     // (no scheme, no spaces) in files/z0/run/voter.addr; z0-voter then listens on 0.0.0.0:39771.
     private static final String VOTER_ADDR_DEFAULT = "127.0.0.1:39771";
+    private static final String APP_UPDATE_DEFAULT_SOURCE = "gabara88/gabara-z0-android";
     // Acceptance-test hook: files/z0/run/storage.sim-mb, when present and a non-negative
     // integer, replaces the real free-space reading (MB) so the storage tiers, the low-storage
     // stop and the recovery above 8 GB can be exercised without filling the device. Never
@@ -858,24 +859,28 @@ public class NodeService extends Service {
         }
 
         // --- Gabara app update check every 12 h (separate from the upstream check above) ---
-        // Only runs when an update source is configured (run/app-update-source.txt) and
-        // automatic checks are enabled (run/app-update-auto is not "0"). It only writes
+        // Uses the default project repository (APP_UPDATE_DEFAULT_SOURCE) when
+        // run/app-update-source.txt does not exist, or the repository saved in that file; an
+        // existing empty file means the owner cleared the source, so nothing is checked.
+        // Automatic checks can be turned off with run/app-update-auto = "0". It only writes
         // run/app-updates.json — nothing is downloaded or installed without the owner tapping
         // "Install update" in the dashboard.
         if (now - lastAppUpdater > 12L * 3600 * 1000 || lastAppUpdater == 0) {
             lastAppUpdater = now;
             try {
-                String src = readText(new File(run, "app-update-source.txt")).trim();
+                File srcFile = new File(run, "app-update-source.txt");
+                String src = readText(srcFile).trim();
                 String auto = readText(new File(run, "app-update-auto")).trim();
-                if (!src.isEmpty() && !auto.equals("0") && new File(bin, "z0-updater").exists()) {
+                boolean useDefault = !srcFile.exists();
+                if ((!src.isEmpty() || useDefault) && !auto.equals("0") && new File(bin, "z0-updater").exists()) {
                     rotateIfBig(new File(logs, "updater.log"), 1L * 1024 * 1024);
                     List<String> a = new ArrayList<>();
                     a.add("--app");
                     a.add("--out"); a.add(new File(run, "app-updates.json").getAbsolutePath());
-                    a.add("--source-file"); a.add(new File(run, "app-update-source.txt").getAbsolutePath());
+                    a.add("--source-file"); a.add(srcFile.getAbsolutePath());
                     a.add("--version-file"); a.add(new File(run, "app-version").getAbsolutePath());
                     spawn("z0-updater", a.toArray(new String[0]), new File(logs, "updater.log"));
-                    log("app update check started (source " + src + ")");
+                    log("app update check started (source " + (src.isEmpty() ? "default " + APP_UPDATE_DEFAULT_SOURCE : src) + ")");
                 }
             } catch (Throwable t) {
                 log("app updater: " + t);

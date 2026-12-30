@@ -135,6 +135,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Capability | v7 location |
 |---|---|
 | Updater status / last check | Node & Storage → Updates; Settings → Updates summary |
+| Gabara app updates (default source `gabara88/gabara-z0-android`, custom `owner/repo` override, Clear disables, automatic check every 12 h) | Settings → Updates and Node & Storage → Updates — installed version, source, Check for Updates, latest version, release notes, download & verify, install |
 
 ### Settings (v6) → Settings (v7)
 | Capability (v6) | v7 location (sub-tab) |

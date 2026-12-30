@@ -80,8 +80,9 @@ refusing to open. Follow section 4.
 Use this when the store cannot be opened, is believed damaged, or you deliberately want a fresh
 store (for example after heavy pruning when you need whole proofs again).
 
-Before you start: ensure **free space of at least ~45–50 GB** (the new store grows back while the
-old one is still on disk if you keep it). The voter directory is not touched.
+Before you start: ensure **60 GB or more of free space** for the new store — requirements grow as
+the blockchain grows. If you keep the old store on disk while the new one grows back, you need
+room for both (roughly twice the chain size). The voter directory is not touched.
 
 ```bash
 # 1. stop the node gracefully and confirm everything is down

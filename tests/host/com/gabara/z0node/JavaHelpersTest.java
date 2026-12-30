@@ -91,7 +91,7 @@ public class JavaHelpersTest {
         eq("safe apk name strips directories", "update.apk", AppUpdate.safeApkName("../../evil/update.apk"));
         eq("safe apk name rejects non-apk", "update.apk", AppUpdate.safeApkName("evil.sh"));
         eq("safe apk name with trailing junk falls back to update.apk", "update.apk", AppUpdate.safeApkName("GabaraZ0Node-v2.2.0-rc6.apk;rm"));
-        check("url: github release url accepted", AppUpdate.isAllowedUpdateUrl("https://github.com/gabara/z0-node-android/releases/download/v2.2.0-rc6/GabaraZ0Node-v2.2.0-rc6.apk"));
+        check("url: github release url accepted", AppUpdate.isAllowedUpdateUrl("https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.0-rc11/GabaraZ0Node-v2.2.0-rc11-release.apk"));
         check("url: api.github.com accepted", AppUpdate.isAllowedUpdateUrl("https://api.github.com/repos/o/r/releases/latest"));
         check("url: objects.githubusercontent.com accepted", AppUpdate.isAllowedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/abc"));
         check("url: foo.githubusercontent.com accepted", AppUpdate.isAllowedUpdateUrl("https://release-assets.githubusercontent.com/abc"));

@@ -17,13 +17,13 @@ Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wal
 | --- | --- |
 | Device | Android 9 or newer on a 64-bit ARM phone or tablet (`arm64-v8a`). No root required. |
 | Memory | At least 4 GB RAM. 6 GB or more recommended. |
-| Storage | 30–50 GB of free internal storage recommended for an unpruned node. The block file alone used about 46 GB in one test, and an unpruned node grows about 6–6.5 GB/day. Storage Saver, on by default on fresh installs, frees space from eligible older blocks. |
+| Storage | 60 GB or more of free internal storage recommended for an unpruned node — requirements grow as the blockchain grows. The block file alone used about 46 GB in one test, and an unpruned node grows about 6–6.5 GB/day. Storage Saver, on by default on fresh installs, frees space from eligible older blocks. |
 
 This build doesn’t support 32-bit ARM or x86 devices. It can’t store the chain on a microSD card or USB drive.
 
 ## Get started
 
-1. **Verify the APK.** Download from a trusted source and check the SHA-256 against the release checksum.
+1. **Verify the APK.** Download the release APK from the [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases) (or another trusted source) and check the SHA-256 against the release checksum.
 2. **Open the app on Wi-Fi.** Follow setup (it asks for notifications and the battery-optimisation exemption) and check the background-reliability steps for your device under **System → Device**.
 3. **Check sync.** Under **Node & Storage → Node**, look for peers and a block height approaching the [latest block](https://explorer.z0.network/).
 
@@ -170,7 +170,7 @@ assets/              project icon
 
 ```bash
 (cd dashboard && cargo test --release --locked)          # 45 tests
-(cd dashboard/updater && cargo test --release --locked)  # 3 tests
+(cd dashboard/updater && cargo test --release --locked)  # 4 tests
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 56 + 57 checks
 bash tests/host/test_update_health.sh                              # 18 checks
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt

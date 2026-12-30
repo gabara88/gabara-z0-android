@@ -107,10 +107,13 @@ screenshot. Logs redact tokens; the dashboard does not write tokens to logs or U
   sidecar only prints the computed hash); backs up the installed APK, snapshots voter key/journal hashes, optionally
   stops the node gracefully, runs `pm install -r`, checks the node comes back healthy (RPC,
   height not regressed, voter files unchanged) and rolls back to the backup APK on failure.
-- **In-app updates:** the updater only reads release metadata; the app downloads an APK only over
-  https from GitHub hosts after the release's SHA-256 matches, the package name is
-  `com.gabara.z0node`, the versionCode is strictly newer and the signing certificate matches the
-  installed app, then asks Android's PackageInstaller to install (the user confirms).
+- **In-app updates:** the update source is a GitHub Releases repository — the project repository
+  `gabara88/gabara-z0-android` by default, overridable with another `owner/repo`, and disabled
+  when cleared ("Update source not configured."). The updater only reads release metadata; the
+  app downloads an APK only over https from GitHub hosts after the release's SHA-256 matches,
+  the package name is `com.gabara.z0node`, the versionCode is strictly newer and the signing
+  certificate matches the installed app, then asks Android's PackageInstaller to install (the
+  user confirms).
 - **Encrypted app backup:** PBKDF2-HMAC-SHA256 + AES-256-GCM archive of an allowlist (wallet,
   staking keystore, voter key/journal, token, settings; 64 MB cap; chain DB/logs excluded).
   Restore is offered on a fresh installation only. Wallet recovery phrase and view-key export

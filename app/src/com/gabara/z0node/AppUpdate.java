@@ -9,9 +9,10 @@ import java.util.Locale;
 /**
  * Pure-Java helpers for Gabara application updates (no Android imports, host-testable).
  *
- * The dashboard only downloads an update from the owner's configured GitHub Releases repository;
- * AppUpdateManager additionally verifies the SHA-256 checksum, the package name
- * (com.gabara.z0node) and the signing identity before Android is asked to install it.
+ * The dashboard only downloads an update from the configured GitHub Releases repository (the
+ * project repository gabara88/gabara-z0-android by default, or a custom one); AppUpdateManager
+ * additionally verifies the SHA-256 checksum, the package name (com.gabara.z0node) and the
+ * signing identity before Android is asked to install it.
  */
 final class AppUpdate {
     private AppUpdate() {

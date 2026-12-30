@@ -120,6 +120,11 @@ What the script does:
   fresh devices and upgrades only future builds signed with the same release key. Moving an
   existing installation requires the app's encrypted backup (Export app backup → uninstall →
   install → Restore app backup).
+  For a GitHub release, upload the APK as `GabaraZ0Node-v<version>-release.apk` together with a
+  sidecar named `GabaraZ0Node-v<version>-release.apk.sha256` that lists that exact file name
+  (`sha256sum -b GabaraZ0Node-v<version>-release.apk > GabaraZ0Node-v<version>-release.apk.sha256`):
+  the in-app updater picks the `.apk` asset containing "gabara" and matches the `<apk>.sha256`
+  sidecar by name.
 - **Never commit** a keystore, `.jks`, password file or exported key. `scripts/secret_scan.sh`
   fails if credential files are tracked, sit untracked in the repository, or are packaged in an
   APK or binaries directory. A keystore or password file left in a git-ignored location must
@@ -130,7 +135,7 @@ What the script does:
 ```bash
 # dashboard + updater unit tests (Rust, no device)
 (cd dashboard && cargo test --release --locked)           # 45 tests
-(cd dashboard/updater && cargo test --release --locked)   # 3 tests
+(cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy)
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 56 + 57 checks

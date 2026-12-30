@@ -5,6 +5,14 @@ given as year-month and are the local build dates of each candidate.
 
 ## [2.2.0-rc11] — 2026-12
 
+- **GitHub release preparation.** Recommended free internal storage raised to **60 GB or more**
+  for an unpruned node — requirements grow as the blockchain grows — in the README, docs, the
+  dashboard Device page and the first-run wizard; the runtime storage-guard thresholds
+  (30 / 20 / 10 / 5 GiB warnings, graceful stop below 5 GiB, resume at 8 GiB) are unchanged. The
+  in-app update checker (**Settings → Updates**, automatic check every 12 h) now defaults to the
+  project's GitHub repository `gabara88/gabara-z0-android` when no update source has been saved:
+  a saved repository overrides it, and **Clear** disables checks until a source is entered again
+  ("Update source not configured."). Official z0 upstream releases stay separate.
 - **Automatic Gabara Storage Saver for fresh installations.** A fresh install records once that
   no data directory existed (`run/install.json`), arms automatic mode (`run/saver.auto.json`),
   shows **Waiting for initial sync**, and applies `{"prune_depth":20160,
@@ -44,10 +52,11 @@ given as year-month and are the local build dates of each candidate.
   archives, image metadata, UTF-16 text, personal-term lists and whole-project (`--all-files`)
   scanning; helpers `scan_image_meta.pl`, `utf16_extract.pl`, `find_archives.pl`.
 - Tests: dashboard Rust 45, UI self-test 300, API smoke 174, host Java helpers 56 + StoragePolicy
-  57, update-health 18, updater 3; screenshots and layout checks from fictitious fixtures.
+  57, update-health 18, updater 4; screenshots and layout checks from fictitious fixtures.
 - **Documentation, CI and licensing cleanup (final RC11 publication pass):** corrected the
-  RAM/storage requirements across the docs (4 GB minimum, 6 GB recommended; 30–50 GB free
-  recommended; ≈ 6–6.5 GB/day unpruned), recorded the measured tablet results separately from
+  RAM/storage requirements across the docs (4 GB minimum, 6 GB recommended; free-storage
+  guidance raised to 60 GB or more in the GitHub release preparation entry above; ≈ 6–6.5 GB/day
+  unpruned), recorded the measured tablet results separately from
   model projections in `docs/PRUNING.md`, replaced the README Storage Saver example with the
   rc11 screenshot (ON/OFF switch, Active), refreshed stale architecture/feature/build/
   troubleshooting statements and test counts, added the updater's Rust crate licences to

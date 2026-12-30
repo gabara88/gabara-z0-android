@@ -12,9 +12,11 @@
 //!                          `scripts/update_android.sh` rebuilds the ARM64 binaries from the new
 //!                          tag and deploys them.
 //!
-//!   --app                — Gabara Z0 Node application updates from the owner's GitHub Releases
-//!                          repository (run/app-update-source.txt = OWNER/REPO or a
-//!                          https://github.com/OWNER/REPO URL). Reads the repository's releases
+//!   --app                — Gabara Z0 Node application updates from a GitHub Releases
+//!                          repository: run/app-update-source.txt = OWNER/REPO or a
+//!                          https://github.com/OWNER/REPO URL; when the file does not exist
+//!                          the default project repository (DEFAULT_APP_REPO,
+//!                          gabara88/gabara-z0-android) is used. Reads the repository's releases
 //!                          (the newest published, non-draft release — prereleases included, so a
 //!                          future v2.2.0-rcN can be published as a prerelease), compares its
 //!                          tag with the installed version (run/app-version) and writes
@@ -22,8 +24,8 @@
 //!                          SHA-256 sidecar asset URLs. The dashboard downloads and verifies
 //!                          the APK (SHA-256, package name, signing identity) and Android asks
 //!                          the user to approve the install. Nothing is installed by this tool.
-//!                          With no source configured it writes {"configured":false,...} and
-//!                          never touches the network.
+//!                          With the source cleared (an existing but empty source file) it
+//!                          writes {"configured":false,...} and never touches the network.
 //!
 //! Usage:
 //!   z0-updater [--out run/updates.json] [--installed data/installed-releases.json]
@@ -37,6 +39,8 @@ use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REPOS: &[&str] = &["z0-Network/z0", "z0-Network/z0-Miner", "z0-Network/z0-Wallet"];
+/// Default Gabara app update repository (used when run/app-update-source.txt does not exist).
+const DEFAULT_APP_REPO: &str = "gabara88/gabara-z0-android";
 
 fn ver(s: &str) -> Vec<u64> {
     s.trim_start_matches('v')
@@ -323,12 +327,21 @@ fn write_report(path: &str, report: &Value) {
     }
 }
 
+/// Source selection for --app: an explicit --source wins; otherwise the source file; a missing
+/// file means the default project repository, while an existing empty file means "cleared".
+fn app_source_raw(source_arg: &str, source_file: &str) -> String {
+    if !source_arg.is_empty() {
+        return source_arg.to_string();
+    }
+    match fs::read_to_string(source_file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_APP_REPO.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
 fn app_mode(args: &AppArgs) -> i32 {
-    let source_raw = if !args.source.is_empty() {
-        args.source.clone()
-    } else {
-        fs::read_to_string(&args.source_file).unwrap_or_default()
-    };
+    let source_raw = app_source_raw(&args.source, &args.source_file);
     let current = if !args.current.is_empty() {
         strip_app_version(&args.current)
     } else {
@@ -336,7 +349,7 @@ fn app_mode(args: &AppArgs) -> i32 {
     };
     let report;
     if source_raw.trim().is_empty() {
-        // Not configured: no network request, no error — the dashboard shows the message.
+        // Cleared (empty source file): no network request, no error — the dashboard shows the message.
         report = json!({"configured": false, "checked_at": now_unix(), "ok": true, "error": null, "current": current});
     } else {
         match normalize_repo(&source_raw) {
@@ -532,6 +545,29 @@ mod tests {
     }
 
     #[test]
+    fn app_source_defaults_to_project_repo_when_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!("z0-updater-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing-source.txt");
+        let empty = dir.join("empty-source.txt");
+        let custom = dir.join("custom-source.txt");
+        fs::write(&empty, "").unwrap();
+        fs::write(&custom, "owner/repo\n").unwrap();
+        let m = missing.to_string_lossy().to_string();
+        let e = empty.to_string_lossy().to_string();
+        let c = custom.to_string_lossy().to_string();
+        // Missing file = default project repository; existing empty file = cleared; a saved
+        // source is used as written; an explicit --source always wins.
+        assert_eq!(app_source_raw("", &m), DEFAULT_APP_REPO);
+        assert_eq!(app_source_raw("", &e), "");
+        assert_eq!(app_source_raw("", &c), "owner/repo\n");
+        assert_eq!(app_source_raw("other/repo", &e), "other/repo");
+        assert_eq!(app_source_raw("other/repo", &m), "other/repo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn version_ordering() {
         use Ordering::*;
         let c = |a: &str, b: &str| version_cmp(a, b);
@@ -545,6 +581,7 @@ mod tests {
         assert_eq!(c("2.10.0", "2.9.9"), Some(Greater));
         assert_eq!(c("2.2.1", "2.2.0-rc9"), Some(Greater));
         assert_eq!(c("2.2.0-rc4", "2.2.0-rc3"), Some(Greater));
+        assert_eq!(c("v2.2.0-rc11", "2.2.0-rc11"), Some(Equal));
         assert_eq!(c("2.2.0-rc2", "2.2.0-rc4"), Some(Less));
         assert_eq!(c("not-a-version", "2.2.0"), None);
         assert_eq!(strip_app_version("2.2.0-rc4 (18)"), "2.2.0-rc4");

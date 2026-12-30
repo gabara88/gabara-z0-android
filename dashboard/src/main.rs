@@ -689,8 +689,11 @@ fn app_lock_save(root: &Path, body: &str) -> Result<String, String> {
 }
 
 /// Gabara app update source: a GitHub repository (https://github.com/OWNER/REPO or OWNER/REPO),
-/// stored in run/app-update-source.txt. Empty (or missing) = "Update source not configured".
+/// stored in run/app-update-source.txt. When the file does not exist the default project
+/// repository is used; an existing but empty file means the user cleared the source
+/// ("Update source not configured").
 const APP_UPDATE_SOURCE_FILE: &str = "run/app-update-source.txt";
+const DEFAULT_APP_UPDATE_SOURCE: &str = "gabara88/gabara-z0-android";
 
 fn normalize_update_repo(raw: &str) -> Option<String> {
     let s = raw.trim().trim_end_matches('/');
@@ -717,7 +720,12 @@ fn normalize_update_repo(raw: &str) -> Option<String> {
 }
 
 fn app_update_source(root: &Path) -> String {
-    fs::read_to_string(root.join(APP_UPDATE_SOURCE_FILE)).ok().and_then(|s| normalize_update_repo(&s)).unwrap_or_default()
+    // Missing file = default project repository; an existing empty (cleared) or invalid file = none.
+    match fs::read_to_string(root.join(APP_UPDATE_SOURCE_FILE)) {
+        Ok(s) => normalize_update_repo(&s).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_APP_UPDATE_SOURCE.to_string(),
+        Err(_) => String::new(),
+    }
 }
 
 fn app_update_auto(root: &Path) -> bool {
@@ -744,7 +752,11 @@ fn app_update_save_source(root: &Path, body: &str) -> Result<String, String> {
     let run = root.join("run");
     let _ = fs::create_dir_all(&run);
     if raw.is_empty() {
-        let _ = fs::remove_file(root.join(APP_UPDATE_SOURCE_FILE));
+        // Clearing writes an empty file (instead of removing it) so the default repository does
+        // not come back: the empty file means "Update source not configured".
+        let tmp = run.join("app-update-source.tmp");
+        fs::write(&tmp, "").map_err(|e| e.to_string())?;
+        fs::rename(&tmp, root.join(APP_UPDATE_SOURCE_FILE)).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(root.join("run/app-updates.json"));
         return Ok(app_update_state(root));
     }
@@ -3994,38 +4006,34 @@ mod security_tests {
     }
 
     #[test]
-    fn app_updates_are_unconfigured_until_a_github_repo_is_set() {
+    fn app_updates_default_to_the_project_repo_and_can_be_overridden_or_cleared() {
         let dir = temp_dir("appupdate");
-        // Fresh install: not configured, automatic checks on by default, no report yet.
+        // Fresh install (no source file): the default project repository is used, automatic
+        // checks are on by default and there is no report yet.
         let st = app_update_state(&dir);
         let j = parse_json(&st).unwrap();
-        assert_eq!(j.get("configured").and_then(|v| v.b()), Some(false));
-        assert_eq!(j.get("source").cloned(), Some(J::Null));
+        assert_eq!(j.get("configured").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("source").and_then(|v| v.s()), Some("gabara88/gabara-z0-android"));
         assert_eq!(j.get("auto").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("report").cloned(), Some(J::Null));
-        // A check while unconfigured is a no-op (never spawns anything, never hits the network).
-        let st2 = app_update_check(&dir).unwrap();
-        assert!(st2.contains("\"configured\":false"));
+        assert_eq!(app_update_source(&dir), DEFAULT_APP_UPDATE_SOURCE);
+        // With the default source configured a check tries to run the bundled updater; it fails
+        // loudly when the binary is missing instead of silently doing nothing.
+        let chk = app_update_check(&dir);
+        assert!(chk.unwrap_err().contains("z0-updater"));
         assert!(!dir.join("run/app-updates.json").exists());
         // Setting a source accepts a GitHub URL or OWNER/REPO and normalises it.
-        let st3 = app_update_save_source(&dir, r#"{"source":"https://github.com/Gabara/z0-node-android/releases"}"#).unwrap();
+        let st3 = app_update_save_source(&dir, r#"{"source":"https://github.com/Gabara88/gabara-z0-android/releases"}"#).unwrap();
         assert!(st3.contains("\"configured\":true"));
-        assert!(st3.contains("\"source\":\"Gabara/z0-node-android\""));
-        assert_eq!(fs::read_to_string(dir.join("run/app-update-source.txt")).unwrap().trim(), "Gabara/z0-node-android");
-        assert_eq!(app_update_save_source(&dir, r#"{"source":"gabara/z0-node-android.git"}"#).unwrap().contains("\"source\":\"gabara/z0-node-android\""), true);
+        assert!(st3.contains("\"source\":\"Gabara88/gabara-z0-android\""));
+        assert_eq!(fs::read_to_string(dir.join("run/app-update-source.txt")).unwrap().trim(), "Gabara88/gabara-z0-android");
+        assert_eq!(app_update_save_source(&dir, r#"{"source":"gabara88/gabara-z0-android.git"}"#).unwrap().contains("\"source\":\"gabara88/gabara-z0-android\""), true);
         assert_eq!(app_update_save_source(&dir, r#"{"source":"owner/repo"}"#).unwrap().contains("\"source\":\"owner/repo\""), true);
         // Rejections: other hosts, paths, spaces, missing repo.
-        for bad in ["https://evil.example/owner/repo", "owner", "owner/repo/extra", "https://github.com/owner/re po", "owner/..", ""] {
+        for bad in ["https://evil.example/owner/repo", "owner", "owner/repo/extra", "https://github.com/owner/re po", "owner/.."] {
             let r = app_update_save_source(&dir, &format!("{{\"source\":{}}}", jstr(bad)));
-            if bad.is_empty() {
-                // empty clears the source back to "not configured"
-                assert!(r.is_ok());
-                assert_eq!(app_update_source(&dir), "");
-                let _ = app_update_save_source(&dir, r#"{"source":"owner/repo"}"#);
-            } else {
-                assert!(r.is_err(), "bad source {bad:?} should be rejected");
-                assert_eq!(app_update_source(&dir), "owner/repo");
-            }
+            assert!(r.is_err(), "bad source {bad:?} should be rejected");
+            assert_eq!(app_update_source(&dir), "owner/repo");
         }
         // Auto-check toggle.
         let a = app_update_set_auto(&dir, r#"{"auto":false}"#).unwrap();
@@ -4033,12 +4041,20 @@ mod security_tests {
         assert!(!app_update_auto(&dir));
         assert!(app_update_set_auto(&dir, r#"{"auto":"yes"}"#).is_err());
         assert!(app_update_set_auto(&dir, r#"{"auto":true}"#).unwrap().contains("\"auto\":true"));
-        // Clearing removes the source and any stale report.
+        // Clearing writes an empty source file (so the default does not silently come back) and
+        // removes any stale report; a check while cleared is a no-op.
         fs::write(dir.join("run/app-updates.json"), "{}").unwrap();
         let cleared = app_update_save_source(&dir, r#"{"source":""}"#).unwrap();
         assert!(cleared.contains("\"configured\":false"));
-        assert!(!dir.join("run/app-update-source.txt").exists());
+        assert!(cleared.contains("\"source\":null"));
+        assert_eq!(fs::read_to_string(dir.join("run/app-update-source.txt")).unwrap(), "");
         assert!(!dir.join("run/app-updates.json").exists());
+        assert_eq!(app_update_source(&dir), "");
+        let noop = app_update_check(&dir).unwrap();
+        assert!(noop.contains("\"configured\":false"));
+        assert!(!dir.join("run/app-updates.json").exists());
+        // Saving the default repository explicitly restores the configured state.
+        assert!(app_update_save_source(&dir, r#"{"source":"gabara88/gabara-z0-android"}"#).unwrap().contains("\"source\":\"gabara88/gabara-z0-android\""));
         let _ = fs::remove_dir_all(&dir);
     }
 

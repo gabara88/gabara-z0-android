@@ -9,10 +9,10 @@ on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and secur
 - An **ARM64 (arm64-v8a)** device running Android 9+ (API 28+). 32-bit-only devices and x86
   emulators are not supported — the node, voter, wallet, prover and miner binaries are AArch64.
 - At least **4 GB RAM** (6 GB or more recommended; the node and verifier cache peaked around
-  2–3 GB in testing) and **30–50 GB of free internal storage** recommended for an unpruned
-  mainnet node. The chain database lives in the app's private storage and grows about
-  6–6.5 GB/day without pruning (the block file alone used about 46 GB in one test; see
-  [PRUNING.md](PRUNING.md)).
+  2–3 GB in testing) and **60 GB or more of free internal storage** recommended for an unpruned
+  mainnet node — requirements grow as the blockchain grows. The chain database lives in the
+  app's private storage and grows about 6–6.5 GB/day without pruning (the block file alone used
+  about 46 GB in one test; see [PRUNING.md](PRUNING.md)).
 - External storage (microSD card or USB drive) is not supported for the chain database.
 - A stable network connection. The node listens on the P2P port and talks to the Z0 mainnet.
 - For 24/7 operation: keep the device on power, allow notifications and exempt the app from
@@ -30,6 +30,17 @@ adb install -r dist/apk/z0node.apk
 
 or copy the APK to the device and open it (allow "install unknown apps" for the file manager when
 asked). The package name is `com.gabara.z0node`; the launcher label is **Gabara Z0**.
+
+**From a GitHub release:** download the release APK (`GabaraZ0Node-v<version>-release.apk`) and
+its SHA-256 sidecar (`GabaraZ0Node-v<version>-release.apk.sha256`) from the releases page
+(`https://github.com/gabara88/gabara-z0-android/releases`). Verify the checksum
+(`sha256sum -c GabaraZ0Node-v<version>-release.apk.sha256` on Linux; on Windows PowerShell
+`Get-FileHash -Algorithm SHA256 .\GabaraZ0Node-v<version>-release.apk` and compare), then install
+with `adb install -r GabaraZ0Node-v<version>-release.apk`. The release APK is signed with the
+project's release key, which differs from the test-signed RC builds: to migrate from a
+test-signed build, export an app backup, uninstall the test build, install the release APK and
+restore the backup. The in-app updater only installs APKs signed with the same key as the
+installed app.
 
 - Upgrades keep app data when the APK is signed with the same key and has a higher
   `versionCode`. A build signed with a different key cannot install over an existing one
@@ -109,9 +120,12 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
 
 ## Updates
 
-- **Gabara App Updates** (Settings → Updates / Node → Updates) checks a configured GitHub
-  Releases repository for a newer APK, verifies its SHA-256, package name and signer, and hands
-  it to Android's installer after your confirmation.
+- **Gabara App Updates** (Settings → Updates / Node → Updates) checks a GitHub Releases
+  repository for a newer APK, verifies its SHA-256, package name and signer, and hands it to
+  Android's installer after your confirmation. It defaults to the project repository
+  `gabara88/gabara-z0-android` and checks automatically every 12 hours while the node service
+  runs; enter another `owner/repo` or GitHub URL to override it, or **Clear** to disable checks
+  until a source is entered again.
 - **Upstream releases** (z0, z0-Miner, z0-Wallet) are shown separately; the dashboard does not
   replace upstream binaries automatically.
 - `scripts/update_android.sh --deploy [apk] [--graceful]` is a PC-side verified deployment flow

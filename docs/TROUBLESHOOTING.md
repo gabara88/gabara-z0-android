@@ -78,6 +78,7 @@ adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
 
 | Symptom | Cause / fix |
 |---|---|
+| **Update source not configured.** in Settings → Updates | The source was cleared (an empty `run/app-update-source.txt`). Enter `gabara88/gabara-z0-android` (the default) or another `owner/repo` or GitHub URL and tap **Save**. |
 | `Signature verification failed` / `INSTALL_FAILED_UPDATE_INCOMPATIBLE` on install | The APK is signed with a different key than the installed app. Use the same keystore, or back up data and uninstall first (this deletes app data — see [RECOVERY.md](RECOVERY.md)). |
 | `update_android.sh --deploy` returns 3 | Candidate was installed, failed the health checks, and the previous APK was restored automatically (`ROLLBACK OK` in the output, entry in `dist/apk/update-history.log`). The tablet runs the old version again. |
 | Returns 4 | Rollback itself failed — the node did not come up after reinstalling the backup. Inspect `service.log`/`z0d.log`; the APK backup is in `dist/apk/backups/`, install it with `adb install -r -d`. |
