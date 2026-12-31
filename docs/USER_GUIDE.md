@@ -50,6 +50,25 @@ irreversible — read **How pruning affects recovery**; turning it off or rollin
 not restore them, and independent verification requires a backup containing them or a peer that
 still has them. See [PRUNING.md](PRUNING.md).
 
+**Storage Saver labels and recovery (WP2 C3).** A measured allocated growth below 1 MB/day is
+shown as **Below 1 MB/day** and a measured lifespan under one day (including 0, when free space
+is at or below the 5 GiB stop reserve) as **Less than a day** — never rounded to 0 or shown as
+“Collecting samples”. The hole-punch probe is tri-state: **supported**, **unsupported** (only a
+definite no from the filesystem) or **unknown (checking)** while the probe has no answer (it is
+retried every 30 s and never reported as unsupported). **How pruning affects recovery** also
+explains that equivocation (slashing) evidence for blocks older than the retention depth cannot
+be built from this node's store: run an **archive node** or obtain the proofs from a peer;
+attesting, claiming, exiting and withdrawing are unaffected. Prune errors follow the latest
+prune event (a later successful pass clears an earlier error). Storage Saver never requests a
+restart while the node is replaying its stored blocks or while the running storage policy is
+unconfirmed (the card shows **Activation pending** with a “pending-unconfirmed” detail and
+never presents the saved profile as the running policy); a restart requested from the
+dashboard during a replay — or while a freshly started node has not yet confirmed its store
+is open — is deferred once and applied once the node is open and the replay ends. If the
+bounded statements cache cannot compact at startup the node continues with the unbounded
+index and the card says so (no restart loop; the one-day profile explains itself as the
+one-day profile with the unbounded cache).
+
 **What's new in v2.2.0 (dashboard, native screen, launcher):**
 
 - **Official release:** versionName `2.2.0`, versionCode 29, production release signing key. Gabara App Updates now show the available version, release notes and download size, require confirmation, refuse downgrades and incompatible builds, and stay blocked while a wallet operation is running.
@@ -332,7 +351,10 @@ signing/financial action opens a confirmation dialog first.
 ### Onboarding wizard
 
 Opens automatically on first run (and from **Settings → Run setup wizard**) when
-`run/onboarding.json` has no `done: true`. Steps: choose a profile (node only / node + voting /
+`run/onboarding.json` has no `done: true`. **Existing installations are not asked again:** on
+the first service start after an upgrade (not a fresh install) the app writes
+`run/onboarding.json` `{"done":true,"profile":"existing","seeded":true}` when the file is absent,
+so the wizard stays closed; a fresh installation still gets it. Steps: choose a profile (node only / node + voting /
 node + wallet & staking / node + mining / complete) → device & storage checks → enabled modules
 and, if the profile includes a wallet, the wallet mode (default **voting-only**; choose full or
 external only if you mean to use a wallet on this device) → finish. Finishing writes
@@ -535,7 +557,7 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600). New saves are `v2:` — sealed by an Android Keystore key bound to the device lock (usable 30 s after a device-credential confirmation) and unsealed only right after confirming the device lock in the app; legacy `v1:` saves still open and migrate. A screen-lock change invalidates and removes it (enter the passphrase and save again). |
 | `run/wallet.authguard.json` | failed passphrase-confirmation throttle counters (never a passphrase; 0600). |
 | `run/miner.json` / `run/miner.want` | optional miner config (address, pool_site, rig, cpu_workers, temp_limit_c, charging_only) and enable flag. `miner.want` absent = miner off. |
-| `run/onboarding.json` | `{"done":true,"profile":"…","at":…}` after the setup wizard. |
+| `run/onboarding.json` | `{"done":true,"profile":"…","at":…}` after the setup wizard; `{"done":true,"profile":"existing","seeded":true}` is seeded once for an existing installation that has none (so the first-run wizard is not shown after an upgrade). |
 | `run/voter-pairing-<time>.txt`, `run/voter-request-<time>.txt`, `run/voter-answer-<time>.txt`, `data/voter/new-voter-setup.txt` | temporary pairing files created by the pairing buttons (the `run/` ones are cleaned up by the dashboard). |
 
 ### Storage simulation (test hook)

@@ -109,6 +109,19 @@ public class StoragePolicyTest {
         eq("estimate: below the reserve -> 0 days", "estimate", fl.state);
         near("estimate: days clamped at 0", 0.0, fl.daysToStop, 0.0);
 
+        // WP2 C3 (F076): a fractional rate below 0.5 MiB/day is still an "estimate" and is carried
+        // as a fraction (never rounded to 0 by the policy); at/below the reserve daysToStop is 0.0.
+        StoragePolicy.Sample[] tiny = steady(6, 2912, 1060, avail);
+        StoragePolicy.Forecast ft = StoragePolicy.estimate(tiny, now);
+        eq("estimate: tiny fractional growth stays an estimate", "estimate", ft.state);
+        near("estimate: rate below 0.5 MiB/day kept as a fraction", 2912.0 * 144.0, ft.physicalBytesPerDay, 1e-6);
+        check("estimate: tiny rate is positive and below 0.5 MiB/day", ft.physicalBytesPerDay > 0.0 && ft.physicalBytesPerDay < 0.5 * MIB);
+        StoragePolicy.Sample[] tinyLow = steady(6, 2912, 1060, 4 * gib);
+        StoragePolicy.Forecast ftl = StoragePolicy.estimate(tinyLow, now);
+        eq("estimate: tiny growth at/below the reserve -> estimate", "estimate", ftl.state);
+        near("estimate: tiny growth at/below the reserve -> daysToStop 0.0", 0.0, ftl.daysToStop, 0.0);
+        near("estimate: tiny rate below the reserve still fractional", 2912.0 * 144.0, ftl.physicalBytesPerDay, 1e-6);
+
         // Stale: the newest sample is older than 20 min.
         eq("estimate: newest sample older than 20 min -> stale", "stale", StoragePolicy.estimate(rows, now + 21 * MIN).state);
         // Monotonic clock went backwards (reboot): not usable.

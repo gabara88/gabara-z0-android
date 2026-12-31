@@ -199,6 +199,70 @@ public class AssetSyncTest {
         check("summary mentions the percent while replaying", ReplayLog.parse("z0d: loading blocks 8%\n").summary().contains("8%"));
     }
 
+    /** WP2 C3 (F024/F055): persisted install origin and the onboarding seed decision. */
+    static void testFreshOriginAndOnboarding() {
+        // freshV3Origin: only persisted files prove a fresh v3 origin (never an in-memory flag).
+        // WP2 C3 review (F024): a bare fresh:true counts ONLY with a recorded 3.x app version.
+        check("freshV3Origin: install.json fresh:true + version 3.0.3 (33) -> true", AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1,\"version\":\"3.0.3 (33)\"}", null));
+        check("freshV3Origin: versionless fresh:true -> false (conservative legacy rule)", !AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1}", null));
+        check("freshV3Origin: fresh:false + origin fresh -> true", AssetSync.freshV3Origin("{\"fresh\":false,\"origin\":\"fresh\",\"at\":1}", null));
+        check("freshV3Origin: origin fresh without fresh field -> true", AssetSync.freshV3Origin("{\"origin\":\"fresh\"}", null));
+        check("freshV3Origin: origin upgrade alone -> false", !AssetSync.freshV3Origin("{\"fresh\":false,\"origin\":\"upgrade\"}", null));
+        check("freshV3Origin: explicit origin upgrade wins over a fresh marker", !AssetSync.freshV3Origin("{\"fresh\":false,\"origin\":\"upgrade\"}", "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":true}"));
+        check("freshV3Origin: fresh:false without origin + marker complete/fresh:true -> true",
+                AssetSync.freshV3Origin("{\"fresh\":false}", "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":true}"));
+        check("freshV3Origin: null + marker complete/fresh:true -> true",
+                AssetSync.freshV3Origin(null, "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":true}"));
+        check("freshV3Origin: fresh:false + marker complete/fresh:false -> false",
+                !AssetSync.freshV3Origin("{\"fresh\":false}", "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":false}"));
+        check("freshV3Origin: null/null -> false", !AssetSync.freshV3Origin(null, null));
+        check("freshV3Origin: incomplete marker fresh:true -> false",
+                !AssetSync.freshV3Origin("{\"fresh\":false}", "{\"version\":\"3.0.0\",\"complete\":false,\"fresh\":true}"));
+        check("freshV3Origin: marker without fresh:true -> false", !AssetSync.freshV3Origin(null, "{\"complete\":true}"));
+        // WP2 C3 review (F024 HIGH): a fresh 2.2.0 / rc11 install and a restored fresh 2.2.0
+        // backup are 2.2.0 origins (upgrade), never a fresh v3 origin.
+        check("freshV3Origin: fresh 2.2.0 install (fresh:true + version 2.2.0 (29)) -> false", !AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1,\"version\":\"2.2.0 (29)\"}", null));
+        check("freshV3Origin: fresh rc11 install (fresh:true + version 2.2.0 (28)) -> false", !AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1,\"version\":\"2.2.0 (28)\"}", null));
+        check("freshV3Origin: fresh 2.2.0 install with a stale fresh:false marker -> false",
+                !AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1,\"version\":\"2.2.0 (29)\"}", "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":false}"));
+        // Restore (F024 review): only the files the backup itself carried count.
+        String fresh22 = "{\"fresh\":true,\"at\":1,\"version\":\"2.2.0 (29)\"}";
+        String fresh303 = "{\"fresh\":true,\"at\":1,\"version\":\"3.0.3 (33)\"}";
+        String markerFresh = "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":true}";
+        check("restoredBackupOrigin: rc11 backup (no install.json, no marker) -> upgrade even if the target's live files look fresh",
+                !AssetSync.restoredBackupOrigin(false, "{\"fresh\":false,\"origin\":\"fresh\",\"version\":\"3.0.3 (33)\"}", false, markerFresh));
+        check("restoredBackupOrigin: fresh 2.2.0 backup (own install.json fresh:true 2.2.0 (29)) -> upgrade",
+                !AssetSync.restoredBackupOrigin(true, fresh22, false, null));
+        check("restoredBackupOrigin: fresh 3.0.3 backup (own install.json fresh:true 3.0.3 (33)) -> fresh",
+                AssetSync.restoredBackupOrigin(true, fresh303, false, null));
+        check("restoredBackupOrigin: 3.0.0-3.0.2 backup (install.json fresh:false + own fresh marker) -> fresh",
+                AssetSync.restoredBackupOrigin(true, "{\"fresh\":false}", true, markerFresh));
+        check("restoredBackupOrigin: carried marker only (no install.json) -> fresh", AssetSync.restoredBackupOrigin(false, null, true, markerFresh));
+        // configAction: a fresh v3 origin keeps a keyless z0d.json (KEEP: no z0d.json is created
+        // on a fresh v3 update); a 2.2.0 upgrade without a fresh origin still gets LEGACY_STOCK.
+        eq("configAction: fresh v3 origin, keyless z0d.json -> KEEP", AssetSync.ConfigAction.KEEP, AssetSync.configAction(true, false, false, false, false));
+        eq("configAction: 2.2.0 upgrade, keyless z0d.json -> LEGACY_STOCK (regression)", AssetSync.ConfigAction.LEGACY_STOCK, AssetSync.configAction(false, false, false, false, false));
+        eq("configAction: upgrade with a prune_depth only -> CHECKPOINT_ONLY", AssetSync.ConfigAction.CHECKPOINT_ONLY, AssetSync.configAction(false, false, false, false, true));
+        eq("configAction: archive is always KEEP", AssetSync.ConfigAction.KEEP, AssetSync.configAction(false, true, false, false, false));
+        // onboardingSeed: existing installations are not asked again; fresh ones still get the wizard.
+        eq("onboardingSeed: onboarding.json already present -> null", null, AssetSync.onboardingSeed("{\"fresh\":false}", true, true));
+        eq("onboardingSeed: fresh:true install -> null (wizard stays)", null, AssetSync.onboardingSeed("{\"fresh\":true}", false, false));
+        eq("onboardingSeed: fresh 3.x install (fresh:true + version 3.0.3 (33)) -> null (wizard stays)", null, AssetSync.onboardingSeed("{\"fresh\":true,\"version\":\"3.0.3 (33)\"}", false, false));
+        eq("onboardingSeed: fresh 2.2.0 install (fresh:true + version 2.2.0 (29)) is an existing installation -> seeded JSON",
+                "{\"done\":true,\"profile\":\"existing\",\"seeded\":true}", AssetSync.onboardingSeed("{\"fresh\":true,\"version\":\"2.2.0 (29)\"}", false, false));
+        eq("onboardingSeed: fresh rc11 install (fresh:true + version 2.2.0 (28)) -> seeded JSON",
+                "{\"done\":true,\"profile\":\"existing\",\"seeded\":true}", AssetSync.onboardingSeed("{\"fresh\":true,\"version\":\"2.2.0 (28)\"}", false, true));
+        eq("onboardingSeed: explicit origin fresh wins over a 2.x version -> null (wizard stays)", null, AssetSync.onboardingSeed("{\"fresh\":true,\"origin\":\"fresh\",\"version\":\"2.2.0 (29)\"}", false, false));
+        eq("onboardingSeed: explicit origin upgrade -> seeded JSON",
+                "{\"done\":true,\"profile\":\"existing\",\"seeded\":true}", AssetSync.onboardingSeed("{\"fresh\":true,\"origin\":\"upgrade\",\"version\":\"3.0.3 (33)\"}", false, false));
+        eq("onboardingSeed: existing install (fresh:false) without onboarding.json -> seeded JSON",
+                "{\"done\":true,\"profile\":\"existing\",\"seeded\":true}", AssetSync.onboardingSeed("{\"fresh\":false,\"origin\":\"upgrade\"}", false, false));
+        eq("onboardingSeed: install.json absent with a wallet/voter identity -> seeded JSON",
+                "{\"done\":true,\"profile\":\"existing\",\"seeded\":true}", AssetSync.onboardingSeed(null, false, true));
+        eq("onboardingSeed: install.json absent without an identity -> null", null, AssetSync.onboardingSeed(null, false, false));
+        eq("onboardingSeed: install.json without a fresh field -> null", null, AssetSync.onboardingSeed("{\"origin\":\"fresh\"}", false, true));
+    }
+
     public static void main(String[] args) {
         testManifest();
         testPlanNetwork();
@@ -206,6 +270,7 @@ public class AssetSyncTest {
         testCoreVersion();
         testReplayLog();
         testStagingSpaceAndReplayHealth();
+        testFreshOriginAndOnboarding();
         System.out.println();
         System.out.println("AssetSync/ReplayLog tests: " + pass + " passed, " + fail + " failed");
         if (fail != 0) System.exit(1);

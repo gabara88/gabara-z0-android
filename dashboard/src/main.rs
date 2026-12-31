@@ -554,6 +554,9 @@ struct Base {
     saver_lock: Mutex<()>,
     /// D1 height-progress clock (900 s): last height of the running z0d and when it last changed.
     progress: Mutex<HeightProgress>,
+    /// WP2 C3 review (F025): when the running z0d pid was first observed (banner freshness when
+    /// the process start time is unreadable).
+    first_seen: Mutex<FirstSeen>,
 }
 
 const SESSION_IDLE_SECS: u64 = 12 * 3600;
@@ -638,21 +641,34 @@ fn write_token_file(root: &Path, token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// F077: tri-state hole-punch probe cache. `known` is the last definite answer (unix time,
+/// supported); an unknown probe (the probe itself failed: None) is never stored as an answer,
+/// the last known value stays visible and the probe is asked again after PUNCH_RETRY_SECS.
+#[derive(Default)]
+struct PunchProbe {
+    known: Option<(u64, bool)>,
+    next_try: u64,
+}
+/// How long a definite hole-punch answer is kept (seconds).
+const PUNCH_ANSWER_TTL_SECS: u64 = 600;
+/// How long to wait before asking again after a probe that gave no answer (seconds).
+const PUNCH_RETRY_SECS: u64 = 30;
+
 /// In-memory cache for the storage & pruning monitoring (Phase 14.7).
 struct StorageMon {
     /// One sample per minute of (unix time, blocks.z0 logical bytes, df avail KB), 6 h kept.
     samples: Mutex<VecDeque<(u64, u64, u64)>>,
     /// Cached blocks.z0 record scan: (unix time, scan).
     scan: Mutex<Option<(u64, StoreScan)>>,
-    /// Cached hole-punch capability probe: (unix time, supported).
-    punch: Mutex<Option<(u64, bool)>>,
+    /// Hole-punch capability probe cache (tri-state, F077).
+    punch: Mutex<PunchProbe>,
     /// Whether the soak.jsonl seeding was attempted.
     seeded: Mutex<bool>,
 }
 
 impl Default for StorageMon {
     fn default() -> Self {
-        StorageMon { samples: Mutex::new(VecDeque::new()), scan: Mutex::new(None), punch: Mutex::new(None), seeded: Mutex::new(false) }
+        StorageMon { samples: Mutex::new(VecDeque::new()), scan: Mutex::new(None), punch: Mutex::new(PunchProbe::default()), seeded: Mutex::new(false) }
     }
 }
 
@@ -808,18 +824,38 @@ fn redact_wallet_status_fields(j: &mut J, secrets: &[String]) {
     }
 }
 
+/// F026: a prune-related z0d.log line that reports a failure.
+fn prune_line_is_error(l: &str) -> bool {
+    l.contains("z0d: proof pruning") || l.contains("but the file system released no space")
+}
+/// F026: a prune-related z0d.log line that reports a successful prune pass or reclaim. Only
+/// lines from proof pruning count: `dropped the proofs of N stored blocks (... MiB reclaimed)`
+/// and `z0d: gave back ...`. WP2 C3 review: the startup statements fill line
+/// (`z0d: statements index: N blocks added`) is emitted by the startup fill thread, not by
+/// proof pruning, and must never clear a standing prune error after a restart.
+fn prune_line_is_success(l: &str) -> bool {
+    (l.contains("dropped the proofs of") && l.contains("MiB reclaimed"))
+        || l.contains("z0d: gave back ")
+}
+
 /// F091/G8: select the last prune event / prune error line (and the event count) from the
 /// REDACTED z0d.log tail — never from the raw file — so `last_prune_event`, `last_prune_error`
 /// and the `storage_saver.detail` derived from it never carry raw credential text.
+/// F026: the LATEST prune-related line decides: an error line sets `last_prune_error`, a later
+/// success line (proofs dropped and reclaimed, bytes given back) clears it. Startup statements
+/// fill lines are neutral (neither error nor success).
 fn prune_log_summary(redacted_z0d_tail: &str) -> (String, String, usize) {
     let prune_events: Vec<&str> = redacted_z0d_tail.lines().filter(|l| l.contains("dropped the proofs of") || l.contains("proof pruning")).collect();
     let last_prune_event = prune_events.last().map(|s| s.trim().to_string()).unwrap_or_default();
-    let prune_errs: Vec<&str> = redacted_z0d_tail
-        .lines()
-        .filter(|l| l.contains("z0d: proof pruning") || l.contains("released no space") || l.contains("proof pruning skipped"))
-        .collect();
-    let last_prune_error = prune_errs.last().map(|s| s.trim().to_string()).unwrap_or_default();
-    (last_prune_event, last_prune_error, prune_events.len())
+    let mut last_err = "";
+    for l in redacted_z0d_tail.lines() {
+        if prune_line_is_error(l) {
+            last_err = l.trim();
+        } else if prune_line_is_success(l) {
+            last_err = "";
+        }
+    }
+    (last_prune_event, last_err.to_string(), prune_events.len())
 }
 
 /// App-lock setting (Settings → Access & security; read by the Android DashboardActivity):
@@ -986,8 +1022,20 @@ fn json_or_null(o: Option<String>) -> J {
 const BLOCKS_MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
 /// z0 3.0.0 default: proofs of the last day (2,880 blocks of 30 s; `prune::MIN_DEPTH`).
 const DEFAULT_PRUNE_DEPTH: u64 = 2_880;
-/// z0 3.0.0 compiled assume-valid checkpoint (blocks 1..=46,500).
-const MAIN_COMPILED_CHECKPOINT: u64 = 46_500;
+/// z0 3.0.1 compiled assume-valid checkpoint (blocks 1..=53,000; 46,500 in z0 3.0.0), bundled
+/// in native/z0/crates/z0-node/checkpoints/main.bin; the unit test ties the two together.
+const MAIN_COMPILED_CHECKPOINT: u64 = 53_000;
+
+/// Prune-eligible height shown by the dashboard (F050/F060): None for archive mode or before
+/// the first block; otherwise tip - depth, capped at the compiled assume-valid checkpoint for
+/// the legacy checkpoint-only rule (z0d's `prune::bounds` checkpoint-only cap).
+fn eligible_height_for(tip_h: u64, archive: bool, checkpoint_only: bool, depth: Option<u64>) -> Option<u64> {
+    if archive || tip_h == 0 {
+        return None;
+    }
+    let d = depth.unwrap_or(DEFAULT_PRUNE_DEPTH);
+    Some(if checkpoint_only { tip_h.saturating_sub(d).min(MAIN_COMPILED_CHECKPOINT) } else { tip_h.saturating_sub(d) })
+}
 /// z0 2.2.0 stock profile, kept for existing installs: two weeks of proofs (40,320 blocks),
 /// pruned only below the assume-valid checkpoint (`prune_without_finality: false`).
 const LEGACY_STOCK_DEPTH: u64 = 40_320;
@@ -1161,32 +1209,74 @@ extern "C" {
     fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
 }
 
+/// F077: pure classification of the fallocate result (host-testable). Mirror of z0d's
+/// `store::probe_punching`: a definite "unsupported" is only EOPNOTSUPP, ENOSYS or EINVAL
+/// (Linux/Android numbers); any other errno, or rc 0 with no blocks released, is not an answer
+/// (None) or a definite answer respectively. On success the answer is whether st_blocks fell.
+#[cfg_attr(not(any(target_os = "android", all(target_os = "linux", target_env = "gnu"))), allow(dead_code))]
+fn classify_punch(rc: i32, errno: i32, before: u64, after: u64) -> Option<bool> {
+    const EOPNOTSUPP: i32 = 95;
+    const ENOSYS: i32 = 38;
+    const EINVAL: i32 = 22;
+    if rc != 0 {
+        return if matches!(errno, EOPNOTSUPP | ENOSYS | EINVAL) { Some(false) } else { None };
+    }
+    Some(after < before)
+}
+
 /// Probe whether hole punching releases space on the data directory's file system: a 256 KiB
 /// temporary file is written, 192 KiB aligned are punched, st_blocks compared, and the probe
-/// file removed. Touches no node file.
-fn probe_punch(dir: &Path) -> bool {
+/// file removed. Touches no node file. Some(true)/Some(false) are definite answers (supported,
+/// or the file system says no); None means the probe itself failed (create/write/sync/stat
+/// error or another errno) and says nothing about punching: never cached as an answer.
+fn probe_punch(dir: &Path) -> Option<bool> {
     #[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::AsRawFd;
         let probe = dir.join(format!(".dash-punch-probe-{}", std::process::id()));
         let _ = fs::remove_file(&probe);
-        let r = (|| -> std::io::Result<bool> {
-            let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&probe)?;
-            f.write_all(&vec![0xA5u8; 256 * 1024])?;
-            f.sync_data()?;
-            let before = f.metadata()?.blocks();
-            let ok = unsafe { fallocate(f.as_raw_fd(), 0x02 | 0x01, 4096, 192 * 1024) } == 0;
-            let after = f.metadata()?.blocks();
-            Ok(ok && after < before)
+        let r = (|| -> Option<bool> {
+            let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&probe).ok()?;
+            f.write_all(&vec![0xA5u8; 256 * 1024]).ok()?;
+            f.sync_data().ok()?;
+            let before = f.metadata().ok()?.blocks();
+            let rc = unsafe { fallocate(f.as_raw_fd(), 0x02 | 0x01, 4096, 192 * 1024) };
+            let errno = if rc != 0 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
+            let after = f.metadata().ok()?.blocks();
+            classify_punch(rc, errno, before, after)
         })();
         let _ = fs::remove_file(&probe);
-        r.unwrap_or(false)
+        r
     }
     #[cfg(not(any(target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
     {
         let _ = dir;
-        true
+        Some(true)
+    }
+}
+
+/// F077: cache rule (pure). A definite answer is kept PUNCH_ANSWER_TTL_SECS; None is never stored
+/// as an answer, the last known value stays visible and the probe is asked again after
+/// PUNCH_RETRY_SECS.
+fn punch_cached(c: &mut PunchProbe, now: u64, probe: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    if let Some((t, v)) = c.known {
+        if now.saturating_sub(t) <= PUNCH_ANSWER_TTL_SECS {
+            return Some(v);
+        }
+    }
+    if now < c.next_try {
+        return c.known.map(|(_, v)| v);
+    }
+    match probe() {
+        Some(v) => {
+            c.known = Some((now, v));
+            Some(v)
+        }
+        None => {
+            c.next_try = now + PUNCH_RETRY_SECS;
+            c.known.map(|(_, v)| v)
+        }
     }
 }
 
@@ -1349,6 +1439,9 @@ struct RunningPruneConfig {
     without_finality: bool,
     checkpoint_only: bool,
     cache_mb: Option<u64>,
+    /// F135: the startup line says the bounded statements cache could not be compacted and the
+    /// node continues with the unbounded index (cache_mb stays None: it runs unbounded).
+    cache_failed: bool,
 }
 
 /// Parse the startup banner z0d writes right after loading its configuration. Only the block
@@ -1381,6 +1474,11 @@ fn parse_running_prune_block(block: &str) -> RunningPruneConfig {
             if let Some(mb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
                 p.cache_mb = Some(mb);
             }
+        }
+        // F135: the startup compaction failure is a confirmed fallback to the unbounded index
+        // (the background "will retry" line is a different message and does not match).
+        if l.starts_with("z0d: statements cache compaction failed (") && l.contains("continuing with the unbounded index") {
+            p.cache_failed = true;
         }
     }
     p
@@ -1420,17 +1518,84 @@ fn read_last_startup_block(path: &Path) -> Option<String> {
 }
 
 /// True when the running z0d loaded exactly the configured storage policy (so no restart is
-/// pending and no setting is only partially applied).
+/// pending and no setting is only partially applied). A startup compaction failure the node
+/// confirmed (F135: the bounded cache fell back to the stock unbounded index) matches a
+/// configured cache: restarting would only repeat the same failure.
 fn prune_policy_matches(c: &PruneConfig, r: &RunningPruneConfig) -> bool {
     if !r.known {
         return false;
     }
     let c_depth = config_depth(c);
     let r_depth = if r.archive { None } else { r.depth };
+    let cache_matches = c.cache_mb == r.cache_mb || (r.cache_failed && r.cache_mb.is_none() && c.cache_mb.is_some());
     c.archive == r.archive
         && c_depth == r_depth
         && c.checkpoint_only == r.checkpoint_only
-        && c.cache_mb == r.cache_mb
+        && cache_matches
+}
+
+/// True while the last startup state in a z0d.log tail is the store-open replay: a
+/// "z0d: loading blocks " line — or the "z0d: checkpoint not used (...); replaying the block
+/// store" line that starts a full replay before the first percent is logged — after the last
+/// "z0d: height ", "z0d: P2P identity " or "z0d: RPC on http" line of this or an earlier process.
+fn log_shows_replay(tail: &str) -> bool {
+    let mut replaying = false;
+    for l in tail.lines() {
+        let l = l.trim_end_matches('\r');
+        if l.starts_with("z0d: loading blocks ") || (l.starts_with("z0d: checkpoint not used (") && l.contains("replaying the block store")) {
+            replaying = true;
+        } else if l.starts_with("z0d: height ") || l.starts_with("z0d: P2P identity ") || l.starts_with("z0d: RPC on http") {
+            replaying = false;
+        }
+    }
+    replaying
+}
+
+/// Whether the last startup banner (written at `log_mtime`) belongs to the current z0d process.
+/// `age` is the seconds since the z0d process started — from /proc on a desktop, or from the
+/// app's pid-matched, fresh uptime sample in run/manager.state on Android, where /proc is
+/// denied to apps: the log must have been written at/after the process started (2 s tolerance).
+/// When the start time cannot be determined at all (`age` None), the banner counts only when it
+/// was written at/after `first_seen`, the epoch seconds this dashboard first observed the pid
+/// (WP2 C3 review: a banner left by the previous z0d process is never current — it used to be
+/// accepted, so a pre-existing banner counted as the new process's policy during the first 1 %
+/// of a replay). An unreadable log mtime is never current.
+fn banner_is_current(age: Option<f64>, log_mtime: Option<u64>, now: u64, first_seen: Option<u64>) -> bool {
+    match (age, log_mtime) {
+        (Some(a), Some(mt)) if a.is_finite() && a >= 0.0 => mt.saturating_add(2) >= now.saturating_sub(a as u64),
+        (Some(_), Some(_)) => false,
+        (None, Some(mt)) => first_seen.map_or(false, |fs| mt.saturating_add(2) >= fs),
+        (_, None) => false,
+    }
+}
+
+/// WP2 C3 review (F025): first time each z0d pid was observed by this dashboard process
+/// (monotonic clock + the wall-clock epoch of the observation). It bridges the seconds after a
+/// z0d spawn during which neither /proc nor a fresh pid-matched manager.state uptime exists.
+#[derive(Default)]
+struct FirstSeen {
+    pid: Option<u32>,
+    at: Option<Instant>,
+    epoch: Option<u64>,
+}
+
+impl FirstSeen {
+    /// Observe the running z0d pid; returns the epoch seconds at which this pid was first seen
+    /// (None when no z0d runs). A new pid restarts the clock.
+    fn observe(&mut self, pid: Option<u32>, now: Instant, now_epoch: u64) -> Option<u64> {
+        let Some(pid) = pid else {
+            self.pid = None;
+            self.at = None;
+            self.epoch = None;
+            return None;
+        };
+        if self.pid != Some(pid) {
+            self.pid = Some(pid);
+            self.at = Some(now);
+            self.epoch = Some(now_epoch);
+        }
+        self.epoch
+    }
 }
 
 /// Bytes the prune passes of the z0d log tail reported as reclaimed: every
@@ -1728,7 +1893,10 @@ fn config_is_legacy_stock(c: &PruneConfig) -> bool {
     !c.archive && config_depth(c) == Some(LEGACY_STOCK_DEPTH) && c.checkpoint_only && c.cache_mb.is_none()
 }
 fn running_is_profile(r: &RunningPruneConfig, depth: u64) -> bool {
-    r.known && !r.archive && r.depth == Some(depth) && !r.checkpoint_only && r.cache_mb == Some(SAVER_CACHE_MB)
+    // F135: a node that confirmed at startup that the bounded cache could not be compacted runs
+    // the stock unbounded index; it still runs this profile (no restart loop for the cache).
+    let cache_ok = r.cache_mb == Some(SAVER_CACHE_MB) || (r.cache_failed && r.cache_mb.is_none());
+    r.known && !r.archive && r.depth == Some(depth) && !r.checkpoint_only && cache_ok
 }
 fn running_is_saver(r: &RunningPruneConfig) -> bool {
     running_is_profile(r, SAVER_DEPTH)
@@ -1737,10 +1905,10 @@ fn running_is_one_day(r: &RunningPruneConfig) -> bool {
     running_is_profile(r, ONE_DAY_DEPTH)
 }
 fn running_is_legacy_stock(r: &RunningPruneConfig) -> bool {
-    r.known && !r.archive && r.depth == Some(LEGACY_STOCK_DEPTH) && r.checkpoint_only && r.cache_mb.is_none()
+    r.known && !r.archive && !r.cache_failed && r.depth == Some(LEGACY_STOCK_DEPTH) && r.checkpoint_only && r.cache_mb.is_none()
 }
 fn running_is_stock_one_day(r: &RunningPruneConfig) -> bool {
-    r.known && !r.archive && r.depth == Some(DEFAULT_PRUNE_DEPTH) && !r.checkpoint_only && r.cache_mb.is_none()
+    r.known && !r.archive && !r.cache_failed && r.depth == Some(DEFAULT_PRUNE_DEPTH) && !r.checkpoint_only && r.cache_mb.is_none()
 }
 /// Pruning is active on every non-archive node of z0 3.0.0; "on" here keeps its old meaning of
 /// a bounded profile (depth or statements cache) for the legacy status fields.
@@ -2034,6 +2202,27 @@ fn saver_caught_up(o: &SaverObs) -> bool {
     sync_state(&o.sync_inputs()) == "synced"
 }
 
+/// WP2 F076: the measured physical (allocated) growth rate is the optimised growth only in the
+/// "estimate" forecast state; a finite positive rate is kept as it is (a tiny fraction of a MiB
+/// per day is never rounded away or treated as missing).
+fn measured_physical_growth(phys_state: &str, rate_mb_day: Option<f64>) -> Option<f64> {
+    if phys_state == "estimate" {
+        rate_mb_day.filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    }
+}
+
+/// WP2 F076: the measured physical lifespan (days to the stop reserve) only in the "estimate"
+/// state; 0.0 (available at or below the reserve) is a valid value, not a missing one.
+fn measured_physical_lifespan(phys_state: &str, days: Option<f64>) -> Option<f64> {
+    if phys_state == "estimate" {
+        days.filter(|v| v.is_finite() && *v >= 0.0)
+    } else {
+        None
+    }
+}
+
 /// Server-side height-progress clock (900 s): the height last observed and when it last changed,
 /// per z0d pid. The clock survives RPC hiccups and resets only when z0d's pid changes/disappears.
 #[derive(Default)]
@@ -2248,7 +2437,10 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                     dirty = true;
                 }
                 if cfg_now_saver {
-                    if running_is_profile(&o.running, target) {
+                    // F025: the running policy is trusted only when it is known (a current
+                    // startup banner and no replay in progress); a stale banner is never the
+                    // running profile and never triggers a restart.
+                    if o.running_known && running_is_profile(&o.running, target) {
                         if a.activated_at == 0 {
                             a.activated_at = o.now;
                             dirty = true;
@@ -2263,7 +2455,7 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                             a.error_at = 0;
                             dirty = true;
                         }
-                    } else if o.node_running && !o.node_user_stopped && !o.low_storage_stop {
+                    } else if o.node_running && o.running_known && !o.node_user_stopped && !o.low_storage_stop {
                         let defer = o.wallet_busy || o.voter_voting_recent || o.replay_active;
                         let in_flight = a.attempt_last_at > 0 && o.now.saturating_sub(a.attempt_last_at) < SAVER_RESTART_CONFIRM_SECS;
                         if !defer && !in_flight {
@@ -2398,16 +2590,20 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
 
 /// Status object exposed as `storage_saver` in /api/status (five displayed states: active,
 /// waiting, pending, disabled, error) and written to run/storage-saver.json for the native screen.
-fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_supported: bool) -> J {
+fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_supported: Option<bool>) -> J {
     let caught = saver_caught_up(o);
-    let running_saver = running_is_saver(&o.running);
-    let running_one_day = running_is_one_day(&o.running);
-    let running_legacy = running_is_legacy_stock(&o.running);
-    let running_stock = running_is_stock_one_day(&o.running);
-    let running_archive = o.running.known && o.running.archive;
-    let running_prune = o.running.known && !o.running.archive;
+    // F025: a stale or absent startup banner is never the running policy: without
+    // running_known every running_* claim reads from an empty (unknown) configuration.
+    let no_run = RunningPruneConfig::default();
+    let run = if o.running_known { &o.running } else { &no_run };
+    let running_saver = running_is_saver(run);
+    let running_one_day = running_is_one_day(run);
+    let running_legacy = running_is_legacy_stock(run);
+    let running_stock = running_is_stock_one_day(run);
+    let running_archive = run.known && run.archive;
+    let running_prune = run.known && !run.archive;
     let cfg_saver = prune_is_saver(&o.configured);
-    let pending_restart = o.node_running && o.running_known && !prune_policy_matches(&o.configured, &o.running);
+    let pending_restart = o.node_running && o.running_known && !prune_policy_matches(&o.configured, run);
     let desired: Option<bool> = match a.user_on {
         Some(v) => Some(v),
         None if a.auto => Some(true),
@@ -2420,7 +2616,7 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     } else {
         ONE_DAY_DEPTH
     };
-    let running_target = running_is_profile(&o.running, target_depth);
+    let running_target = running_is_profile(run, target_depth);
     // Ownership of the storage keys in data/z0d.json (F003/F075): a configuration Storage Saver
     // did not write (archive, custom pruning keys, or a hand edit after activation) is the
     // owner's — it is never overwritten, never restarted for, and never reported as active.
@@ -2444,10 +2640,18 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         None => running_saver || running_one_day || cfg_saver || config_is_one_day(&o.configured) || (running_prune && !running_legacy && !running_stock && !pending_restart),
     };
     let has_err = a.error_at > 0 && !a.error.is_empty();
+    // F135: the node confirmed at startup that the bounded statements cache could not be
+    // compacted and it continues with the stock unbounded index (WP2 C3 review: the active
+    // detail must not say "Statements cache bounded to 256 MiB" in that case, and the node only
+    // retries the compaction at its next start — no background retry runs after the reset).
+    let cache_failed_now = o.running_known && o.running.cache_failed && o.running.cache_mb.is_none();
     let active_detail = |kind: &str| -> String {
         match kind {
             "saver" => "Full proofs are kept for the latest 20,160 blocks (seven days). Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed.".into(),
-            "one-day" => "One-day profile (upstream z0 3.0.0 default): full proofs are kept for the latest 2,880 blocks (about one day). Older proofs are removed; a reorganisation deeper than that is not followed. Statements cache bounded to 256 MiB.".into(),
+            "one-day" => format!(
+                "One-day profile (upstream z0 3.0.0 default): full proofs are kept for the latest 2,880 blocks (about one day). Older proofs are removed; a reorganisation deeper than that is not followed.{}",
+                if cache_failed_now { "" } else { " Statements cache bounded to 256 MiB." }
+            ),
             _ => "Proof pruning is active with a custom storage policy — see Effective policy.".into(),
         }
     };
@@ -2456,10 +2660,20 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     let stock_detail = "Gabara Storage Saver is off. Stock default of z0 3.0.0: one day of proofs (2,880 blocks) and an unbounded statements cache.";
     let archive_detail = "Archive mode is on: every block is kept with its proofs; nothing is pruned.";
     let pending_disable = || -> (&'static str, &'static str, String) { ("pending", "pending-restart", "Restart required to finish disabling Storage Saver.".into()) };
+    // F025: the node runs but its storage policy cannot be confirmed (replaying, or no startup
+    // banner from the current z0d): never claim Active, Disabled or that a restart is applied.
+    let unconfirmed = |o: &SaverObs| -> (&'static str, &'static str, String) {
+        let d = if o.replay_active {
+            "Activation pending — the node is replaying its saved blocks; the running storage policy is confirmed when the replay finishes. No restart is requested."
+        } else {
+            "Activation pending — the running node's storage policy cannot be confirmed yet (no startup banner from the current z0d in logs/z0d.log). No restart is requested until it is."
+        };
+        ("pending", "pending-unconfirmed", d.into())
+    };
     // A data/z0d.json read/parse/write error is reported as Error before any ownership branch
     // (a corrupt file must not be described as a kept custom configuration).
     let z0d_err = has_err && (a.error.starts_with("data/z0d.json") || a.error.starts_with("cannot read data/z0d.json") || a.error.starts_with("cannot write data/z0d.json"));
-    let (state, sub, detail): (&str, &str, String) = if z0d_err {
+    let (state, sub, mut detail): (&str, &str, String) = if z0d_err {
         ("error", "error", a.error.clone())
     } else if desired == Some(false) {
         if custom_policy && o.configured.archive {
@@ -2492,7 +2706,7 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         } else if running_target && !pending_restart {
             if !last_prune_error.is_empty() {
                 ("error", "failing", last_prune_error.to_string())
-            } else if !punch_supported {
+            } else if punch_supported == Some(false) {
                 ("error", "unsupported", unsupported.into())
             } else if o.low_storage_stop {
                 ("pending", "pending-restart", "Low-storage stop is active — the node is paused to protect your data; Storage Saver applies when it resumes.".into())
@@ -2512,6 +2726,8 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
                 "Verifying the caught-up node before activating Storage Saver (peers connected, fresh tip, blocks advancing)."
             };
             ("waiting", "waiting-sync", d.into())
+        } else if o.node_running && !o.running_known && !o.node_user_stopped && !o.low_storage_stop {
+            unconfirmed(o).into()
         } else {
             let d = if o.wallet_busy {
                 "Activation pending — deferred while a wallet operation is in progress.".into()
@@ -2537,7 +2753,7 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     } else if running_saver || running_one_day {
         if !last_prune_error.is_empty() {
             ("error", "failing", last_prune_error.to_string())
-        } else if !punch_supported {
+        } else if punch_supported == Some(false) {
             ("error", "unsupported", unsupported.into())
         } else if pending_restart {
             ("pending", "pending-restart", "Saved settings differ from the running node. Restart the node to apply the saved profile.".into())
@@ -2547,13 +2763,15 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     } else if running_prune {
         if !last_prune_error.is_empty() {
             ("error", "failing", last_prune_error.to_string())
-        } else if !punch_supported {
+        } else if punch_supported == Some(false) {
             ("error", "unsupported", unsupported.into())
         } else if pending_restart {
             ("pending", "pending-restart", "Saved settings differ from the running node. Restart the node to apply the saved profile.".into())
         } else {
             ("active", "active", active_detail("custom"))
         }
+    } else if o.node_running && !o.running_known && !o.node_user_stopped && !o.low_storage_stop && (config_pruning_on(&o.configured) || o.configured.archive) {
+        unconfirmed(o).into()
     } else if config_pruning_on(&o.configured) || o.configured.archive {
         let d = if o.node_running {
             "Saved settings differ from the running node. Restart the node to apply the saved profile."
@@ -2564,6 +2782,13 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     } else {
         ("disabled", "disabled", "Gabara Storage Saver is off.".into())
     };
+    // F135: the node confirmed at startup that the bounded statements cache could not be
+    // compacted and it continues with the stock unbounded index: say so in the active detail.
+    // The node does not retry in this process (the compaction thread runs only while a limit is
+    // active); the next node start retries the compaction.
+    if state == "active" && cache_failed_now {
+        detail.push_str(" Statements cache is unbounded: compaction failed at startup and the node continues with the stock index (it retries at the next node start).");
+    }
     let label = match state {
         "active" => "Active",
         "waiting" => "Waiting for initial sync",
@@ -2576,8 +2801,8 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         Some(false) => "off",
         None => "auto",
     };
-    let (pdepth, pwithout, pcache) = if o.running.known && !o.running.archive {
-        (o.running.depth.unwrap_or(DEFAULT_PRUNE_DEPTH), !o.running.checkpoint_only, o.running.cache_mb.unwrap_or(0))
+    let (pdepth, pwithout, pcache) = if run.known && !run.archive {
+        (run.depth.unwrap_or(DEFAULT_PRUNE_DEPTH), !run.checkpoint_only, run.cache_mb.unwrap_or(0))
     } else if let Some(d) = config_depth(&o.configured) {
         (d, !o.configured.checkpoint_only, o.configured.cache_mb.unwrap_or(0))
     } else if o.configured.archive {
@@ -2739,8 +2964,19 @@ fn status(b: &Arc<Base>) -> String {
     let mstate_updated = mnum("updated").unwrap_or(0.0);
     let now_stat = now_unix() as f64;
     let mstate_fresh = mstate_updated > 0.0 && now_stat >= mstate_updated && now_stat - mstate_updated <= MANAGER_STATE_FRESH_SECS as f64;
-    let replay_active = mstate_fresh && mbool("replay_active");
-    let replay_kind = if replay_active {
+    let mstate_replay = mstate_fresh && mbool("replay_active");
+    // F025: the log detector is independent of manager.state: a "z0d: loading blocks " line
+    // after the last startup/height/P2P/RPC line while a z0d process exists is a replay even
+    // when manager.state is missing or stale.
+    let log_path = root.join("logs/z0d.log");
+    let log_mtime = fs::metadata(&log_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let log_replaying = !z0d_pids.is_empty() && log_shows_replay(&tail_file(&log_path, 256_000));
+    let replay_active = mstate_replay || log_replaying;
+    let replay_kind = if mstate_replay {
         match mstr("replay_kind").as_str() {
             "first_after_update" | "restart" => mstr("replay_kind"),
             _ => String::new(),
@@ -2748,7 +2984,7 @@ fn status(b: &Arc<Base>) -> String {
     } else {
         String::new()
     };
-    let replay_percent = if replay_active { mnum("replay_percent") } else { None };
+    let replay_percent = if mstate_replay { mnum("replay_percent") } else { None };
     let replayed_blocks = mnum("replayed_blocks");
     let migration = json_or_null(fs::read_to_string(root.join("run/migration-v3.json")).ok());
     // WP2 C2 (D3/F108): the keeper heartbeat tri-state and pid-matched, fresh manager.state
@@ -2956,14 +3192,9 @@ fn status(b: &Arc<Base>) -> String {
         }
         g.as_ref().map(|(_, s)| *s)
     };
-    let punch_ok = {
+    let punch_supported: Option<bool> = {
         let mut g = b.storage.punch.lock().unwrap_or_else(|e| e.into_inner());
-        let nowu = now_unix();
-        if g.as_ref().map_or(true, |(t, _)| nowu.saturating_sub(*t) > 600) {
-            let ok = probe_punch(&root.join("data"));
-            *g = Some((nowu, ok));
-        }
-        g.as_ref().map(|(_, ok)| *ok).unwrap_or(false)
+        punch_cached(&mut g, now_unix(), || probe_punch(&root.join("data")))
     };
     // Storage Saver (Gabara storage feature): the configured policy comes from the z0d command
     // line + data/z0d.json; the policy actually loaded by the running node comes from its latest
@@ -2973,11 +3204,22 @@ fn status(b: &Arc<Base>) -> String {
     let running = if z0d_pids.is_empty() {
         RunningPruneConfig::default()
     } else {
-        read_last_startup_block(&root.join("logs/z0d.log"))
-            .map(|b| parse_running_prune_block(&b))
-            .unwrap_or_default()
+        read_last_startup_block(&log_path).map(|b| parse_running_prune_block(&b)).unwrap_or_default()
     };
-    let running_known = !z0d_pids.is_empty() && running.known;
+    // F025 + WP2 C3 review: the startup banner counts as the running policy only when it was
+    // written by the current z0d process: not older than its start time (2 s tolerance), using
+    // /proc on a desktop or the app's pid-matched fresh uptime sample from run/manager.state on
+    // Android (z0d_uptime, computed above); when neither is available, not older than the first
+    // time this dashboard observed the pid (a pre-existing banner from the previous process is
+    // never current). It must also not be inside the store-open replay (loading blocks / a
+    // replay that started with "checkpoint not used").
+    let z0d_first_seen = {
+        let mut g = b.first_seen.lock().unwrap_or_else(|e| e.into_inner());
+        g.observe(z0d_pids.first().copied(), Instant::now(), now_unix())
+    };
+    let banner_current = !z0d_pids.is_empty() && banner_is_current(z0d_uptime, log_mtime, now_unix(), z0d_first_seen);
+    let running_known = !z0d_pids.is_empty() && running.known && banner_current && !log_replaying;
+    let prune_running_source = if running_known { "z0d-startup-log" } else if log_replaying { "replaying" } else { "unavailable" };
     let pending_restart = !z0d_pids.is_empty() && running_known && !prune_policy_matches(&configured, &running);
     let cfg_depth: Option<u64> = config_depth(&configured);
     let applied = if running_known {
@@ -3007,18 +3249,7 @@ fn status(b: &Arc<Base>) -> String {
     // explicit depth pruned past the checkpoint.
     let prune_experimental = !archive && explicit_depth && !checkpoint_only;
     let prune_enabled = !archive;
-    let eligible = if archive || tip_h == 0 {
-        None
-    } else {
-        let d = prune_depth.unwrap_or(DEFAULT_PRUNE_DEPTH);
-        Some(if checkpoint_only {
-            // bounds() checkpoint-only: min(tip - depth, assume-valid checkpoint).
-            tip_h.saturating_sub(d).min(MAIN_COMPILED_CHECKPOINT)
-        } else {
-            // bounds() past the checkpoint: min(tip - depth, reorg base) = tip - depth.
-            tip_h.saturating_sub(d)
-        })
-    };
+    let eligible = eligible_height_for(tip_h, archive, checkpoint_only, prune_depth);
     // F091/G8: the prune scan reads the REDACTED z0d.log tail (last_prune_event /
     // last_prune_error are returned by /api/status and copied into storage_saver.detail).
     let plog = insights::redact_log(&tail_file(&root.join("logs/z0d.log"), 400_000), &secrets);
@@ -3047,8 +3278,12 @@ fn status(b: &Arc<Base>) -> String {
     let est_f = |k: &str| est.and_then(|e| e.get(k)).and_then(|v| v.f()).filter(|v| v.is_finite());
     let est_s = |k: &str| est.and_then(|e| e.get(k)).and_then(|v| v.s().map(|s| s.to_string())).unwrap_or_default();
     let phys_state = est_s("forecast_state");
-    let phys_mbd = est_f("physical_mb_per_day").filter(|v| *v > 0.0);
-    let phys_days_stop = est_f("days_to_stop_physical").filter(|v| *v > 0.0);
+    // F076: keep fractional measured values (tiny positive rates and 0.0 days included); they
+    // are used only in the "estimate" state (flat/shrinking/variable carry null).
+    let phys_mbd = est_f("physical_mb_per_day");
+    let phys_days_stop = est_f("days_to_stop_physical");
+    let g_p = measured_physical_growth(&phys_state, phys_mbd);
+    let l_p = measured_physical_lifespan(&phys_state, phys_days_stop);
     let est_days_stop = est_f("days_to_stop").filter(|v| *v > 0.0);
     let stop_threshold_mb = est_f("stop_threshold_mb").unwrap_or(5120.0);
     let avail_mb = est_f("available_mb").unwrap_or(free_mb);
@@ -3084,15 +3319,15 @@ fn status(b: &Arc<Base>) -> String {
         }
         _ => None,
     };
-    let growth_optimised: Option<(f64, &'static str)> = if prune_enabled && phys_state == "estimate" && phys_mbd.is_some() {
-        Some((phys_mbd.unwrap_or(0.0), "measured_physical"))
+    let growth_optimised: Option<(f64, &'static str)> = if prune_enabled && g_p.is_some() {
+        Some((g_p.unwrap_or(0.0), "measured_physical"))
     } else {
         optimised_model.map(|v| (v, digest_src))
     };
     let usable_mb = (avail_mb - stop_threshold_mb).max(0.0);
     let lifespan: Option<(f64, &'static str)> = if prune_enabled {
-        if phys_state == "estimate" && phys_days_stop.is_some() {
-            Some((phys_days_stop.unwrap_or(0.0), "measured_physical"))
+        if let Some(d) = l_p {
+            Some((d, "measured_physical"))
         } else {
             optimised_model.filter(|v| *v > 0.0).map(|v| (usable_mb / v, "model_optimised"))
         }
@@ -3102,7 +3337,7 @@ fn status(b: &Arc<Base>) -> String {
         growth_mbd.filter(|v| *v > 0.0).map(|g| (usable_mb / g, "measured_logical"))
     };
     let num_opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map(J::Num).unwrap_or(J::Null);
-    let growth_measured_physical = if phys_state == "estimate" { phys_mbd } else { None };
+    let growth_measured_physical = g_p;
     let mut storage_json = J::Obj(vec![
         ("chain_file".into(), J::Str("data/blocks.z0".into())),
         ("chain_logical_bytes".into(), J::Num(chain_logical as f64)),
@@ -3112,7 +3347,8 @@ fn status(b: &Arc<Base>) -> String {
         ("checkpoint_bytes".into(), J::Num(ckpt_bytes as f64)),
         ("prune_journal_bytes".into(), J::Num(prune_journal_bytes as f64)),
         ("fs_type".into(), os_s(&fs_type)),
-        ("punch_supported".into(), J::Bool(punch_ok)),
+        ("punch_supported".into(), match punch_supported { Some(v) => J::Bool(v), None => J::Null }),
+        ("punch_supported_unknown".into(), J::Bool(punch_supported.is_none())),
         ("prune_depth".into(), num_or_null(prune_depth)),
         ("archive".into(), J::Bool(archive)),
         ("past_checkpoint".into(), J::Bool(!archive && !checkpoint_only)),
@@ -3126,20 +3362,19 @@ fn status(b: &Arc<Base>) -> String {
         ("statements_cache_limit_bytes".into(), cache_mb.map(|mb| J::Num(mb as f64 * 1_048_576.0)).unwrap_or(J::Null)),
         // Running-vs-configured storage policy (derived from z0d's latest startup block).
         ("prune_running_known".into(), J::Bool(running_known)),
-        ("prune_running_source".into(), J::Str(if running_known { "z0d-startup-log".into() } else { "unavailable".into() })),
+        ("prune_running_source".into(), J::Str(prune_running_source.into())),
         ("prune_running_archive".into(), J::Bool(running_known && running.archive)),
         ("prune_running_depth".into(), num_or_null(if running_known && !running.archive { running.depth } else { None })),
         ("prune_running_explicit".into(), J::Bool(running_known && running.explicit)),
         ("prune_running_without_finality".into(), J::Bool(running_known && running.without_finality)),
         ("prune_running_checkpoint_only".into(), J::Bool(running_known && running.checkpoint_only)),
-        ("prune_running_checkpoint_only".into(), J::Bool(running_known && running.checkpoint_only)),
+        ("prune_running_cache_failed".into(), J::Bool(running_known && running.cache_failed && running.cache_mb.is_none())),
         ("statements_cache_running_mb".into(), num_or_null(if running_known { running.cache_mb } else { None })),
         ("prune_pending_restart".into(), J::Bool(pending_restart)),
         ("prune_configured_archive".into(), J::Bool(configured.archive)),
         ("prune_configured_depth".into(), num_or_null(cfg_depth)),
         ("prune_configured_explicit".into(), J::Bool(configured.explicit)),
         ("prune_configured_without_finality".into(), J::Bool(configured.without_finality)),
-        ("prune_configured_checkpoint_only".into(), J::Bool(configured.checkpoint_only)),
         ("prune_configured_checkpoint_only".into(), J::Bool(configured.checkpoint_only)),
         ("statements_cache_configured_mb".into(), num_or_null(configured.cache_mb)),
         ("reclaimed_logged_bytes".into(), J::Num(reclaimed_logged as f64)),
@@ -3259,7 +3494,7 @@ fn status(b: &Arc<Base>) -> String {
     if saver_cfg_changed {
         obs.configured = prune_config(root, &z0d_pids);
     }
-    let saver_j = saver_view(&saver_a, &obs, &last_prune_error, punch_ok);
+    let saver_j = saver_view(&saver_a, &obs, &last_prune_error, punch_supported);
     if let J::Obj(ref mut v) = storage_json {
         let sync_phase = if saver_caught_up(&obs) { "synced" } else if obs.node_running && obs.rpc_ok { "syncing" } else { "offline" };
         v.push(("sync_phase".into(), J::Str(sync_phase.into())));
@@ -4383,7 +4618,7 @@ async function tick(){
     +row('Reclaimed (punched)', st.reclaimed_bytes>0?fmtBytes(st.reclaimed_bytes/1024):(st.reclaimed_bytes!=null?'0 KB':'—'), st.reclaimed_bytes>0?'ok':'mut')
     +row('Statements index', fmtBytes((st.statements_bytes||0)/1024))
     +row('Checkpoint', fmtBytes((st.checkpoint_bytes||0)/1024))
-    +row('Filesystem', (st.fs_type?esc(st.fs_type):'—')+' · hole punch '+(st.punch_supported?'<span class="ok">supported</span>':'<span class="warn">not supported</span>'))
+    +row('Filesystem', (st.fs_type?esc(st.fs_type):'—')+' · hole punch '+(st.punch_supported===true?'<span class="ok">supported</span>':st.punch_supported===false?'<span class="warn">not supported</span>':'<span class="mut">unknown (checking)</span>'))
     +row('Prune depth', st.archive?'<span class="mut">archive (no pruning)</span>':(st.prune_depth!=null?Number(st.prune_depth).toLocaleString()+' blocks'+(st.past_checkpoint?' (past checkpoint)':' (checkpoint only)'):'—'))
     +row('Finalized height', st.finalized_height!=null?Number(st.finalized_height).toLocaleString():'—')
     +row('Prune-eligible ≤', st.eligible_height!=null?Number(st.eligible_height).toLocaleString():'—')
@@ -4501,6 +4736,7 @@ fn main() {
         wallet: Arc::new(wallet::WalletMon::new(&root)),
         saver_lock: Mutex::new(()),
         progress: Mutex::new(HeightProgress::default()),
+        first_seen: Mutex::new(FirstSeen::default()),
     });
     let _ = &base.token;
     eprintln!("z0-dashboard: listening on {listen} (base {}, token file {})", root.display(), root.join("run/dashboard-token").display());
@@ -4648,14 +4884,14 @@ mod tests {
                      z0d: mempool up to 64 MiB\n";
         assert_eq!(
             parse_running_prune_block(legacy),
-            RunningPruneConfig { known: true, archive: false, depth: Some(40320), explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None }
+            RunningPruneConfig { known: true, archive: false, depth: Some(40320), explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None, cache_failed: false }
         );
         // z0 3.0.0 stock default banner: one day of proofs past the checkpoint, no cache bound
         let stock = "z0d: P2P identity aa\n\
                      z0d: proofs of blocks 2880 below the tip are dropped (--archive keeps them)\n";
         assert_eq!(
             parse_running_prune_block(stock),
-            RunningPruneConfig { known: true, archive: false, depth: Some(2880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None }
+            RunningPruneConfig { known: true, archive: false, depth: Some(2880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None, cache_failed: false }
         );
         // the seven-day Storage Saver profile: depth 20160 past the checkpoint + 256 MiB cache
         let active = "z0d: P2P identity aa\n\
@@ -4663,13 +4899,13 @@ mod tests {
                       z0d: statements cache bounded to 256 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
         assert_eq!(
             parse_running_prune_block(active),
-            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(256) }
+            RunningPruneConfig { known: true, archive: false, depth: Some(20160), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(256), cache_failed: false }
         );
         // the v3 archive banner and the 2.2.0 wording both mean archive mode
         let archive = "z0d: archive node: no proofs are dropped\n";
         assert_eq!(
             parse_running_prune_block(archive),
-            RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None }
+            RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None, cache_failed: false }
         );
         let archive_v2 = "z0d: archive node: every block is kept with its proofs\n";
         assert_eq!(parse_running_prune_block(archive_v2), parse_running_prune_block(archive));
@@ -5338,7 +5574,12 @@ mod saver_tests {
     }
 
     fn saver_running() -> RunningPruneConfig {
-        RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) }
+        RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB), cache_failed: false }
+    }
+
+    /// The z0 3.0.0 stock default running with a current startup banner (any profile mismatch).
+    fn stock_one_day_running() -> RunningPruneConfig {
+        RunningPruneConfig { known: true, archive: false, depth: Some(DEFAULT_PRUNE_DEPTH), explicit: false, without_finality: true, checkpoint_only: false, cache_mb: None, cache_failed: false }
     }
 
     fn saver_config() -> PruneConfig {
@@ -5346,7 +5587,7 @@ mod saver_tests {
     }
 
     fn one_day_running() -> RunningPruneConfig {
-        RunningPruneConfig { known: true, archive: false, depth: Some(ONE_DAY_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) }
+        RunningPruneConfig { known: true, archive: false, depth: Some(ONE_DAY_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB), cache_failed: false }
     }
 
     fn one_day_config() -> PruneConfig {
@@ -5354,7 +5595,7 @@ mod saver_tests {
     }
 
     fn legacy_stock_running() -> RunningPruneConfig {
-        RunningPruneConfig { known: true, archive: false, depth: Some(LEGACY_STOCK_DEPTH), explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None }
+        RunningPruneConfig { known: true, archive: false, depth: Some(LEGACY_STOCK_DEPTH), explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None, cache_failed: false }
     }
 
     fn obs(now: u64) -> SaverObs {
@@ -5458,6 +5699,8 @@ mod saver_tests {
         let d = tdir("auto-one-day");
         fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
         let mut o = obs(10_000);
+        o.running_known = true;
+        o.running = stock_one_day_running();
         let mut a = SaverAuto::default();
         for i in 0..=6u64 {
             o.now = 10_000 + i * 100;
@@ -5487,7 +5730,7 @@ mod saver_tests {
         assert_eq!(a.attempts, 0);
         assert!(a.error.is_empty());
         assert!(a.activated_at > 0);
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("active"));
         let _ = fs::remove_dir_all(&d);
@@ -5509,7 +5752,7 @@ mod saver_tests {
         let a2 = tick_and_refresh(&d2, &mut o2);
         assert_eq!(a2.profile_depth, SAVER_DEPTH, "an already activated installation keeps 20,160 blocks");
         assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#);
-        let v = saver_view(&a2, &o2, "", true);
+        let v = saver_view(&a2, &o2, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("profile").and_then(|p| p.get("prune_depth")).and_then(|x| x.f()), Some(20_160.0));
         let _ = fs::remove_dir_all(&d2);
@@ -5523,7 +5766,7 @@ mod saver_tests {
         o.node_running = false;
         o.rpc_ok = false;
         let a = SaverAuto { auto: true, verified_at: 0, initialized_at: 1, ..Default::default() };
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("waiting"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Waiting for initial sync"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
@@ -5534,20 +5777,20 @@ mod saver_tests {
         o.running_known = true;
         let mut a2 = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, ..Default::default() };
         a2.profile_depth = SAVER_DEPTH;
-        let v = saver_view(&a2, &o, "", true);
+        let v = saver_view(&a2, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Activation pending"));
         // Running node loaded the profile: Active.
         o.running = saver_running();
-        let v = saver_view(&a2, &o, "", true);
+        let v = saver_view(&a2, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Active"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
         // Prune error or an unsupported filesystem: Error.
-        let v = saver_view(&a2, &o, "z0d: proof pruning failed: disk error", true);
+        let v = saver_view(&a2, &o, "z0d: proof pruning failed: disk error", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Error"));
-        let v = saver_view(&a2, &o, "", false);
+        let v = saver_view(&a2, &o, "", Some(false));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("unsupported"));
         // Existing installation with the preserved 2.2.0 stock profile: Disabled, switch off.
@@ -5556,42 +5799,42 @@ mod saver_tests {
         e.running_known = true;
         e.running = legacy_stock_running();
         let a3 = SaverAuto { auto: false, initialized_at: 1, ..Default::default() };
-        let v = saver_view(&a3, &e, "", true);
+        let v = saver_view(&a3, &e, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Disabled"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
         // Stock default of z0 3.0.0 (no keys, one day of proofs, unbounded cache): Disabled.
         let mut s = e.clone();
-        s.running = RunningPruneConfig { known: true, archive: false, depth: Some(2_880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
-        let v = saver_view(&a3, &s, "", true);
+        s.running = RunningPruneConfig { known: true, archive: false, depth: Some(2_880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None, cache_failed: false };
+        let v = saver_view(&a3, &s, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-one-day"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
         // Archive mode: Disabled, never reported as the Saver being active.
         let mut ar = e.clone();
-        ar.running = RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
-        let v = saver_view(&a3, &ar, "", true);
+        ar.running = RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None, cache_failed: false };
+        let v = saver_view(&a3, &ar, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
         // Existing installation with a custom pruning config stays intact and reads Active.
         let mut c = e.clone();
-        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
+        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512), cache_failed: false };
         c.configured = PruneConfig { depth: Some(40_320), archive: false, explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
-        let v = saver_view(&a3, &c, "", true);
+        let v = saver_view(&a3, &c, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
         // User switched OFF while the node still runs the Saver profile: restart required first.
         let mut off = c.clone();
         off.configured = saver_config();
         let a4 = SaverAuto { auto: true, user_on: Some(false), initialized_at: 1, ..Default::default() };
-        let v = saver_view(&a4, &off, "", true);
+        let v = saver_view(&a4, &off, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
         // After the restart the node runs the 2.2.0 stock profile: Disabled.
         off.running = legacy_stock_running();
         off.configured = PruneConfig { depth: Some(LEGACY_STOCK_DEPTH), archive: false, explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None };
-        let v = saver_view(&a4, &off, "", true);
+        let v = saver_view(&a4, &off, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
         let _ = fs::remove_dir_all(&d);
@@ -5630,6 +5873,8 @@ mod saver_tests {
         // Reset the state for the real verification run.
         let _ = fs::remove_file(d.join("run/saver.auto.json"));
         let mut t = obs(30_000);
+        t.running_known = true;
+        t.running = stock_one_day_running();
         let mut a = SaverAuto::default();
         for i in 0..=6u64 {
             t.now = 30_000 + i * 100;
@@ -5652,6 +5897,8 @@ mod saver_tests {
         fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
         let mut o = obs(40_000);
         o.wallet_busy = true;
+        o.running_known = true;
+        o.running = stock_one_day_running();
         let mut a = SaverAuto::default();
         for i in 0..=6u64 {
             o.now = 40_000 + i * 100;
@@ -5683,6 +5930,8 @@ mod saver_tests {
         let d = tdir("loop");
         fs::write(d.join("run/install.json"), r#"{"fresh":true,"at":1,"version":"test"}"#).unwrap();
         let mut o = obs(50_000);
+        o.running_known = true;
+        o.running = stock_one_day_running();
         // Explicit ON on a caught-up node verifies immediately and requests the first restart.
         let mut a = saver_set_enabled_for_test(&d, true);
         a = tick_and_refresh(&d, &mut o);
@@ -5691,7 +5940,7 @@ mod saver_tests {
         assert!(saver_config() == o.configured, "explicit ON = the seven-day Storage Saver profile");
         // The node runs with the stock policy forever (startup banner known).
         o.running_known = true;
-        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(2_880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(2_880), explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None, cache_failed: false };
         let _ = fs::remove_file(d.join("run/ctl"));
         // Inside the confirmation window: no new request, no error.
         o.now += 120;
@@ -5711,7 +5960,7 @@ mod saver_tests {
         assert_eq!(a.attempts, 2);
         assert!(!a.error.is_empty());
         assert!(!d.join("run/ctl").exists(), "no restart loop after the second attempt");
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
         assert_eq!(v.get("label").and_then(|x| x.s()), Some("Error"));
         // The switch resets the attempt budget so the user can retry deliberately.
@@ -5738,7 +5987,7 @@ mod saver_tests {
         assert_eq!(a.verified_at, 0);
         assert!(!d.join("data/z0d.json").exists());
         assert!(!d.join("run/ctl").exists());
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
         let _ = fs::remove_dir_all(&d);
@@ -5750,12 +5999,12 @@ mod saver_tests {
         let mut c = obs(70_000);
         c.configured = prune_config(&d2, &[]);
         c.running_known = true;
-        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
+        c.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512), cache_failed: false };
         let a = tick_and_refresh(&d2, &mut c);
         assert!(!a.auto, "auto stood down for the custom configuration");
         assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), custom);
         assert!(!d2.join("run/ctl").exists());
-        let v = saver_view(&a, &c, "", true);
+        let v = saver_view(&a, &c, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
         let _ = fs::remove_dir_all(&d2);
@@ -5791,7 +6040,7 @@ mod saver_tests {
         o.running_known = true;
         let a = tick_and_refresh(&d, &mut o);
         assert_eq!(a.attempts, 0);
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
         let _ = fs::remove_dir_all(&d);
@@ -5850,7 +6099,7 @@ mod saver_tests {
         assert!(a.claim.is_empty());
         let persisted = fs::read_to_string(d.join("run/saver.auto.json")).unwrap();
         assert!(persisted.contains("\"fingerprint\":\"d2880:finality:cache256\"") && persisted.contains("\"claim\":null"), "persisted state keeps the fingerprint and no claim: {persisted}");
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
@@ -5889,19 +6138,19 @@ mod saver_tests {
         assert!(!d.join("run/ctl").exists());
         assert_eq!(a.attempts, 0);
         assert!(a.error.is_empty());
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
         let detail = v.get("detail").and_then(|x| x.s()).unwrap_or("");
         assert!(detail.contains("not overwritten") && detail.contains("no restart is requested"), "detail: {detail}");
         // Variant: the node was restarted by hand and now runs the custom policy.
-        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(10_080), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) };
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(10_080), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB), cache_failed: false };
         let a2 = tick_and_refresh(&d, &mut o);
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), before);
         assert!(!d.join("run/ctl").exists());
         assert!(a2.error.is_empty());
-        let v2 = saver_view(&a2, &o, "", true);
+        let v2 = saver_view(&a2, &o, "", Some(true));
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("custom"));
         let _ = fs::remove_dir_all(&d);
@@ -5932,7 +6181,7 @@ mod saver_tests {
         assert!(a.claim.is_empty(), "a stale mismatched claim is cleared on stand-down");
         let persisted = fs::read_to_string(d.join("run/saver.auto.json")).unwrap();
         assert!(persisted.contains("\"claim\":null"), "persisted state has no claim: {persisted}");
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
@@ -5951,7 +6200,7 @@ mod saver_tests {
         assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), before2);
         assert!(!d2.join("run/ctl").exists());
         assert_eq!(a2.attempts, 0);
-        let v2 = saver_view(&a2, &o2, "", true);
+        let v2 = saver_view(&a2, &o2, "", Some(true));
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v2.get("switch_on").and_then(|x| x.b()), Some(false));
@@ -5962,22 +6211,22 @@ mod saver_tests {
     fn saver_view_reports_disabled_custom_for_off_on_custom_policy() {
         let now = now_unix();
         let a = SaverAuto { user_on: Some(false), initialized_at: 1, ..Default::default() };
-        let custom_running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
+        let custom_running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512), cache_failed: false };
         let mut o = obs(now);
         o.install_fresh = Some(false);
         o.running_known = true;
         o.running = custom_running.clone();
         o.configured = PruneConfig { depth: Some(40_320), archive: false, explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(512) };
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
         let d = v.get("detail").and_then(|x| x.s()).unwrap_or("");
         assert!(d.contains("kept unchanged") && d.contains("no restart is requested"), "detail: {d}");
         // Second custom variant: 10,080 no cache, running and configured.
-        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(10_080), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: None };
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(10_080), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: None, cache_failed: false };
         o.configured = PruneConfig { depth: Some(10_080), archive: false, explicit: true, without_finality: true, checkpoint_only: false, cache_mb: None };
-        let v2 = saver_view(&a, &o, "", true);
+        let v2 = saver_view(&a, &o, "", Some(true));
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("custom"));
         // The existing off-on-saver-profile case still reports pending (restart needed).
@@ -5985,7 +6234,7 @@ mod saver_tests {
         o3.configured = saver_config();
         o3.running_known = true;
         o3.running = custom_running;
-        let v3 = saver_view(&a, &o3, "", true);
+        let v3 = saver_view(&a, &o3, "", Some(true));
         assert_eq!(v3.get("state").and_then(|x| x.s()), Some("pending"));
         // Tick coverage (TEST 4 POST): OFF on a custom configuration never writes or restarts.
         let d = tdir("off-custom-tick");
@@ -5997,14 +6246,14 @@ mod saver_tests {
         t.install_fresh = Some(false);
         t.configured = prune_config(&d, &[]);
         t.running_known = true;
-        t.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(512) };
+        t.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(512), cache_failed: false };
         for _ in 0..2 {
             let ta = tick_and_refresh(&d, &mut t);
             assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), before, "OFF on a custom policy never rewrites data/z0d.json");
             assert!(!d.join("run/ctl").exists(), "OFF on a custom policy never requests a restart");
             assert_eq!(ta.attempts, 0);
             assert!(ta.error.is_empty());
-            let tv = saver_view(&ta, &t, "", true);
+            let tv = saver_view(&ta, &t, "", Some(true));
             assert_eq!(tv.get("state").and_then(|x| x.s()), Some("disabled"));
             assert_eq!(tv.get("sub").and_then(|x| x.s()), Some("custom"));
             assert_eq!(tv.get("custom_policy").and_then(|x| x.b()), Some(true));
@@ -6034,7 +6283,7 @@ mod saver_tests {
         assert_eq!(a.fingerprint, "d20160:finality:cache256");
         let persisted = fs::read_to_string(d.join("run/saver.auto.json")).unwrap();
         assert!(persisted.contains("\"fingerprint\":\"d20160:finality:cache256\""), "persisted: {persisted}");
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"));
         assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(true));
         let _ = fs::remove_dir_all(&d);
@@ -6045,14 +6294,14 @@ mod saver_tests {
         let mut o2 = obs(now);
         o2.configured = prune_config(&d2, &[]);
         o2.running_known = true;
-        o2.running = RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None };
+        o2.running = RunningPruneConfig { known: true, archive: true, depth: None, explicit: false, without_finality: false, checkpoint_only: false, cache_mb: None, cache_failed: false };
         let a2 = tick_and_refresh(&d2, &mut o2);
         assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), r#"{"archive":true}"#);
         assert!(!d2.join("run/ctl").exists());
         assert_eq!(a2.attempts, 0);
         assert!(a2.fingerprint.is_empty());
         assert!(a2.claim.is_empty());
-        let v2 = saver_view(&a2, &o2, "", true);
+        let v2 = saver_view(&a2, &o2, "", Some(true));
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("archive"));
         assert_eq!(v2.get("custom_policy").and_then(|x| x.b()), Some(true));
@@ -6064,12 +6313,12 @@ mod saver_tests {
         let mut o3 = obs(now);
         o3.configured = prune_config(&d3, &[]);
         o3.running_known = true;
-        o3.running = RunningPruneConfig { known: true, archive: false, depth: Some(10_080), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: None };
+        o3.running = RunningPruneConfig { known: true, archive: false, depth: Some(10_080), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: None, cache_failed: false };
         let a3 = tick_and_refresh(&d3, &mut o3);
         assert_eq!(fs::read_to_string(d3.join("data/z0d.json")).unwrap(), r#"{"prune_depth":10080,"prune_without_finality":true}"#);
         assert!(!d3.join("run/ctl").exists());
         assert!(a3.fingerprint.is_empty());
-        let v3 = saver_view(&a3, &o3, "", true);
+        let v3 = saver_view(&a3, &o3, "", Some(true));
         assert_eq!(v3.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v3.get("sub").and_then(|x| x.s()), Some("custom"));
         let _ = fs::remove_dir_all(&d3);
@@ -6086,7 +6335,7 @@ mod saver_tests {
         let a4 = tick_and_refresh(&d4, &mut o4);
         assert_eq!(fs::read_to_string(d4.join("data/z0d.json")).unwrap(), stock, "2.2.0 stock retention preserved");
         assert!(!d4.join("run/ctl").exists());
-        let v4 = saver_view(&a4, &o4, "", true);
+        let v4 = saver_view(&a4, &o4, "", Some(true));
         assert_eq!(v4.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v4.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v4.get("custom_policy").and_then(|x| x.b()), Some(true), "legacy stock under auto is an owner-managed stand-down");
@@ -6133,11 +6382,14 @@ mod saver_tests {
             assert!(!d.join("run/ctl").exists(), "no ctl during replay");
         }
         let a_now = tick_and_refresh(&d, &mut o);
-        let v = saver_view(&a_now, &o, "", true);
+        let v = saver_view(&a_now, &o, "", Some(true));
         let detail = v.get("detail").and_then(|x| x.s()).unwrap_or("");
         assert!(detail.contains("replay"), "pending detail mentions the replay: {detail}");
-        // Replay finished: the next tick requests one graceful restart as before.
+        // Replay finished and the startup banner is current: the next tick requests one
+        // graceful restart as before.
         o.replay_active = false;
+        o.running_known = true;
+        o.running = stock_one_day_running();
         o.now += 60;
         let a2 = tick_and_refresh(&d, &mut o);
         assert_eq!(a2.attempts, 1);
@@ -6218,7 +6470,7 @@ mod saver_tests {
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), r#"{"archive":true,"p2p_port":9931}"#);
         assert!(!d.join("run/ctl").exists());
         assert_eq!(a3.attempts, 0);
-        let v = saver_view(&a3, &o, "", true);
+        let v = saver_view(&a3, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
         let _ = fs::remove_dir_all(&d);
@@ -6311,7 +6563,7 @@ mod saver_tests {
         o9.running_known = true;
         o9.running = saver_running();
         let a_hs = SaverAuto { auto: false, user_on: Some(true), verified_at: 900, profile_depth: SAVER_DEPTH, fingerprint: "d20160:finality:cache256".into(), ..Default::default() };
-        let v9 = saver_view(&a_hs, &o9, "", true);
+        let v9 = saver_view(&a_hs, &o9, "", Some(true));
         assert_eq!(v9.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v9.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v9.get("custom_policy").and_then(|x| x.b()), Some(true));
@@ -6324,7 +6576,7 @@ mod saver_tests {
         o10.running_known = true;
         o10.running = legacy_stock_running();
         let a_auto = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, ..Default::default() };
-        let v10 = saver_view(&a_auto, &o10, "", true);
+        let v10 = saver_view(&a_auto, &o10, "", Some(true));
         assert_eq!(v10.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v10.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v10.get("custom_policy").and_then(|x| x.b()), Some(true));
@@ -6354,7 +6606,7 @@ mod saver_tests {
         assert!(!d.join("run/ctl").exists(), "no restart for a corrupt file");
         assert_eq!(a.attempts, 0);
         assert_eq!(a.error, "data/z0d.json is not valid JSON");
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("error"));
         assert_eq!(v.get("detail").and_then(|x| x.s()), Some("data/z0d.json is not valid JSON"));
@@ -6376,7 +6628,7 @@ mod saver_tests {
         let b = tick_and_refresh(&d2, &mut o2);
         assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), "{not json");
         assert!(!d2.join("run/ctl").exists());
-        let v2 = saver_view(&b, &o2, "", true);
+        let v2 = saver_view(&b, &o2, "", Some(true));
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("error"));
         assert_eq!(v2.get("detail").and_then(|x| x.s()), Some("data/z0d.json is not valid JSON"));
         let _ = fs::remove_dir_all(&d2);
@@ -6440,7 +6692,7 @@ mod saver_tests {
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), edited, "a fingerprint-mismatched hand edit is never rewritten under OFF");
         assert!(!d.join("run/ctl").exists(), "no restart to revert a hand edit under OFF");
         assert_eq!(a.attempts, 0);
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("custom"));
         assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(true));
@@ -6463,7 +6715,7 @@ mod saver_tests {
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), file, "already the stock retention policy: nothing to write");
         assert!(!d.join("run/ctl").exists());
         assert_eq!(a.attempts, 0);
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
         assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(false));
@@ -6485,18 +6737,18 @@ mod saver_tests {
         assert!(!d.join("data/z0d.json").exists(), "the keyless default is not written by OFF");
         assert_eq!(a.attempts, 1, "one graceful restart drops the running node to the default");
         assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
-        let v = saver_view(&a, &o, "", true);
+        let v = saver_view(&a, &o, "", Some(true));
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-restart"));
         assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(false));
         // After the restart the node runs the z0 3.0.0 default: Disabled (stock default), no loop.
         let _ = fs::remove_file(d.join("run/ctl"));
         o.now += 400;
-        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(DEFAULT_PRUNE_DEPTH), explicit: false, without_finality: true, checkpoint_only: false, cache_mb: None };
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(DEFAULT_PRUNE_DEPTH), explicit: false, without_finality: true, checkpoint_only: false, cache_mb: None, cache_failed: false };
         let a2 = tick_and_refresh(&d, &mut o);
         assert_eq!(a2.attempts, 0);
         assert!(!d.join("run/ctl").exists());
-        let v2 = saver_view(&a2, &o, "", true);
+        let v2 = saver_view(&a2, &o, "", Some(true));
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("stock-one-day"));
         let _ = fs::remove_dir_all(&d);
@@ -6553,7 +6805,10 @@ mod saver_tests {
         let (ev, err, count) = prune_log_summary(&redacted);
         assert_eq!(count, 2, "proof-pruning lines: {ev} | {err}");
         assert_eq!(ev, "z0d: dropped the proofs of 2880 stored blocks: z0v1:[redacted] end", "{ev}");
-        assert_eq!(err, "z0d: released no space: z0dash=[redacted]", "{err}");
+        // F026: the latest prune-related line is classified. The synthetic "dropped ...: ..." line
+        // is not the success form ("(M MiB reclaimed)") and "released no space:" is not the error
+        // form, so the skipped-prune line remains the selected error (masked).
+        assert_eq!(err, "z0d: proof pruning skipped: rpc error: Authorization: Bearer [redacted] (token=[redacted]) end", "{err}");
         // The storage_saver view of a running Storage Saver profile copies last_prune_error into
         // its `detail` (state error / sub failing): the detail must carry the masked line only.
         let nowu = now_unix();
@@ -6579,17 +6834,17 @@ mod saver_tests {
             node_user_stopped: false,
             low_storage_stop: false,
             running_known: true,
-            running: RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) },
+            running: RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB), cache_failed: false },
             configured: PruneConfig { depth: Some(SAVER_DEPTH), archive: false, explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) },
             replay_active: false,
             progress_stalled: false,
         };
-        let sv = saver_view(&saver_a, &saver_o, &err, true);
+        let sv = saver_view(&saver_a, &saver_o, &err, Some(true));
         assert_eq!(sv.get("state").and_then(|v| v.s()), Some("error"), "{}", sv.to_json());
         assert_eq!(sv.get("sub").and_then(|v| v.s()), Some("failing"), "{}", sv.to_json());
         let detail = sv.get("detail").and_then(|v| v.s()).unwrap_or("").to_string();
         assert_eq!(detail, err, "storage_saver.detail carries the redacted last_prune_error: {detail}");
-        assert_eq!(detail, "z0d: released no space: z0dash=[redacted]");
+        assert_eq!(detail, "z0d: proof pruning skipped: rpc error: Authorization: Bearer [redacted] (token=[redacted]) end");
         let blob = format!("{ev}\n{err}\n{}", sv.to_json());
         for s in [token, bearer, cookie, fp, secret.as_str()] {
             assert!(!blob.contains(s), "raw credential reached status/saver text: {s}: {blob}");
@@ -6605,6 +6860,368 @@ mod saver_tests {
         assert_eq!(prune_log_summary("z0d: boot\nz0d: peer connected\n"), (String::new(), String::new(), 0));
         // The raw log file content itself is never passed here: status() redacts before summary.
         assert!(raw.contains(bearer) && !redacted.contains(bearer));
+    }
+
+    #[test]
+    fn log_shows_replay_tracks_the_last_startup_state() {
+        assert!(!log_shows_replay(""));
+        assert!(!log_shows_replay("z0d: loading blocks 50%\nz0d: height 100 (replayed 100 blocks)\nz0d: P2P identity aa (p)\n"));
+        assert!(log_shows_replay("z0d: height 100 (replayed 100 blocks)\nz0d: loading blocks 12%\n"));
+        assert!(!log_shows_replay("z0d: loading blocks 12%\nz0d: RPC on http://127.0.0.1:9930 (token in x)\n"));
+        assert!(!log_shows_replay("z0d: loading blocks 12%\nz0d: P2P identity aa (p)\n"));
+        assert!(log_shows_replay("z0d: P2P identity aa (p)\r\nz0d: loading blocks 3%\r\n"));
+        assert!(log_shows_replay("z0d: RPC on http://x\nz0d: loading blocks 99%\n"));
+        assert!(log_shows_replay("z0d: loading blocks 1%\nz0d: loading blocks 2%\n"));
+    }
+
+    #[test]
+    fn banner_is_current_requires_a_banner_after_the_process_start() {
+        let now = 10_000u64;
+        assert!(banner_is_current(Some(30.0), Some(now - 10), now, None), "banner written after the process started");
+        assert!(!banner_is_current(Some(300.0), Some(now - 400), now, None), "banner older than the process start");
+        assert!(banner_is_current(Some(30.0), Some(now - 32), now, None), "2 s tolerance");
+        assert!(!banner_is_current(Some(30.0), Some(now - 33), now, None));
+        assert!(!banner_is_current(Some(1.0), None, now, Some(now)), "unreadable log mtime is never current");
+        assert!(!banner_is_current(None, None, now, None));
+        assert!(!banner_is_current(Some(f64::NAN), Some(now), now, None));
+        // WP2 C3 review: with the process start time unreadable (Android without an app uptime
+        // sample), a banner left by the PREVIOUS process (written before this pid was first
+        // seen) is not current; a banner written at/after first-seen is (2 s tolerance).
+        assert!(!banner_is_current(None, Some(now - 9_999), now, Some(now)), "pre-existing banner is never current");
+        assert!(banner_is_current(None, Some(now - 1), now, Some(now)), "banner after first-seen");
+        assert!(banner_is_current(None, Some(now - 2), now, Some(now)), "2 s tolerance");
+        assert!(!banner_is_current(None, Some(now - 3), now, Some(now)));
+        assert!(!banner_is_current(None, Some(now), now, None), "no start time and no first-seen: unconfirmed");
+        // The app's pid-matched uptime sample (Android) feeds `age` like /proc does.
+        assert!(!banner_is_current(Some(5.0), Some(now - 60), now, Some(now - 4)), "old banner vs app uptime");
+        assert!(banner_is_current(Some(600.0), Some(now - 500), now, Some(now)), "app uptime: banner after start");
+    }
+
+    #[test]
+    fn log_shows_replay_treats_a_checkpoint_not_used_line_as_the_start_of_a_replay() {
+        // z0d prints the checkpoint refusal at the start of a full replay, before any percent:
+        // it must count as a replay until this process's own height/P2P/RPC line follows.
+        let old = "z0d: P2P identity aa (p)\nz0d: proofs of blocks 2880 kept\n";
+        assert!(log_shows_replay(&format!("{old}z0d: checkpoint not used (stale); replaying the block store\n")));
+        assert!(!log_shows_replay(&format!("{old}z0d: checkpoint not used (stale); replaying the block store\nz0d: loading blocks 1%\nz0d: height 52000 (replayed 52000 blocks)\n")));
+        assert!(!log_shows_replay(&format!("{old}z0d: checkpoint not used (stale); replaying the block store\nz0d: P2P identity bb (p)\n")));
+        assert!(!log_shows_replay(&format!("{old}something else about checkpoint not used\n")), "only z0d's own line counts");
+    }
+
+    #[test]
+    fn first_seen_tracks_each_z0d_pid_once() {
+        let mut f = FirstSeen::default();
+        let t0 = Instant::now();
+        assert_eq!(f.observe(None, t0, 1_000), None);
+        assert_eq!(f.observe(Some(7), t0, 1_000), Some(1_000));
+        assert_eq!(f.observe(Some(7), t0 + Duration::from_secs(30), 1_030), Some(1_000), "same pid keeps its first-seen time");
+        assert_eq!(f.observe(Some(8), t0 + Duration::from_secs(40), 1_040), Some(1_040), "a new pid restarts the clock");
+        assert_eq!(f.observe(None, t0 + Duration::from_secs(50), 1_050), None);
+        assert_eq!(f.observe(Some(8), t0 + Duration::from_secs(60), 1_060), Some(1_060), "absent then seen again is a new observation");
+    }
+
+    #[test]
+    fn saver_tick_never_restarts_while_running_policy_is_unconfirmed() {
+        let d = tdir("unconfirmed");
+        let now = now_unix();
+        let seven = r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        fs::write(d.join("data/z0d.json"), seven).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":true,"user":null,"verified_at":{},"initialized_at":{},"profile_depth":20160,"fingerprint":"d20160:finality:cache256"}}"#, now - 500, now - 600)).unwrap();
+        let mut o = obs(now);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = false; // no current startup banner (stale log / replayed log / no banner)
+        o.running = RunningPruneConfig::default();
+        for i in 0..4u64 {
+            o.now = now + i * 200; // beyond the confirmation window too
+            o.height += 1;
+            let a = tick_and_refresh(&d, &mut o);
+            assert_eq!(a.attempts, 0, "no restart while the running policy is unconfirmed");
+            assert!(a.error.is_empty());
+            assert!(!d.join("run/ctl").exists(), "no ctl while the running policy is unconfirmed");
+        }
+        // The running policy is confirmed and differs: one graceful restart is requested.
+        o.running_known = true;
+        o.running = one_day_running();
+        o.now += 60;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_does_not_restart_a_known_node_while_a_replay_is_active() {
+        // A8: the replay gate is tested independently of the banner gate: the running policy is
+        // known (current banner) and differs, but the node is replaying its stored blocks.
+        let d = tdir("replay-known");
+        let now = now_unix();
+        let seven = r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        fs::write(d.join("data/z0d.json"), seven).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"on","verified_at":{},"activated_at":{},"initialized_at":{},"profile_depth":20160,"fingerprint":"d20160:finality:cache256"}}"#, now - 500, now - 400, now - 600)).unwrap();
+        let mut o = obs(now);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = legacy_stock_running(); // differs from the saved profile
+        o.replay_active = true; // e.g. logs/z0d.log shows "z0d: loading blocks "
+        for i in 0..4u64 {
+            o.now = now + i * 200;
+            o.height += 1;
+            let a = tick_and_refresh(&d, &mut o);
+            assert_eq!(a.attempts, 0, "no restart while the node replays (running policy known)");
+            assert!(a.error.is_empty());
+            assert!(!d.join("run/ctl").exists(), "no ctl during the replay");
+        }
+        o.replay_active = false;
+        o.now += 60;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.attempts, 1);
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_does_not_adopt_a_stale_banner_as_the_running_profile() {
+        let d = tdir("stale-banner");
+        let now = now_unix();
+        let seven = r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        fs::write(d.join("data/z0d.json"), seven).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":true,"user":null,"verified_at":{},"initialized_at":{},"profile_depth":20160}}"#, now - 500, now - 600)).unwrap();
+        let mut o = obs(now);
+        o.install_fresh = Some(true);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = false; // the banner in the log belongs to an older z0d
+        o.running = saver_running(); // would confirm the target profile if trusted
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.activated_at, 0, "a stale banner does not confirm the running profile");
+        assert_eq!(a.attempts, 0, "and never triggers a restart");
+        assert!(!d.join("run/ctl").exists());
+        let v = saver_view(&a, &o, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"), "{}", v.to_json());
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-unconfirmed"), "{}", v.to_json());
+        // With the startup banner current the running profile is adopted as active.
+        o.running_known = true;
+        let a = tick_and_refresh(&d, &mut o);
+        assert!(a.activated_at > 0);
+        let v = saver_view(&a, &o, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"), "{}", v.to_json());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_view_reports_unconfirmed_running_policy_instead_of_pending_or_active() {
+        let mut o = obs(1_000);
+        o.configured = saver_config();
+        o.running_known = false;
+        o.running = saver_running(); // would be "active" if the stale banner were trusted
+        let a = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, profile_depth: SAVER_DEPTH, ..Default::default() };
+        let v = saver_view(&a, &o, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"), "{}", v.to_json());
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-unconfirmed"), "{}", v.to_json());
+        let d = v.get("detail").and_then(|x| x.s()).unwrap_or("").to_string();
+        assert!(d.contains("No restart is requested until it is") && !d.contains("replay"), "detail: {d}");
+        assert!(!d.contains("one graceful node restart"), "detail: {d}");
+        assert_ne!(v.get("label").and_then(|x| x.s()), Some("Active"));
+        // While replaying the detail says so.
+        o.replay_active = true;
+        let v = saver_view(&a, &o, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-unconfirmed"));
+        let d = v.get("detail").and_then(|x| x.s()).unwrap_or("").to_string();
+        assert!(d.contains("replaying its saved blocks") && d.contains("No restart is requested"), "detail: {d}");
+        // desired None (automatic off): an unconfirmed running node with configured pruning.
+        let mut o2 = obs(1_000);
+        o2.install_fresh = Some(false);
+        o2.node_running = true;
+        o2.running_known = false;
+        o2.running = legacy_stock_running();
+        o2.configured = PruneConfig { depth: Some(LEGACY_STOCK_DEPTH), archive: false, explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None };
+        let a2 = SaverAuto { auto: false, initialized_at: 1, ..Default::default() };
+        let v = saver_view(&a2, &o2, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"), "{}", v.to_json());
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-unconfirmed"), "{}", v.to_json());
+        // running_known with the same running policy reads Disabled (stock-legacy) as before.
+        o2.running_known = true;
+        let v = saver_view(&a2, &o2, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
+        // The node stopped: the saved profile applies when it starts (pending-activate as before).
+        let mut o3 = obs(1_000);
+        o3.node_running = false;
+        o3.rpc_ok = false;
+        o3.configured = saver_config();
+        o3.running_known = false;
+        o3.running = saver_running();
+        let v = saver_view(&a, &o3, "", Some(true));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-activate"), "{}", v.to_json());
+    }
+
+    #[test]
+    fn prune_log_summary_latest_event_decides_error() {
+        let err = "z0d: proof pruning: disk error";
+        let ok = "z0d: dropped the proofs of 10 stored blocks (5 MiB reclaimed)";
+        let (ev, e, n) = prune_log_summary(&format!("{err}\n{ok}\n"));
+        assert_eq!((ev.as_str(), e.as_str(), n), (ok, "", 2));
+        let (ev, e, n) = prune_log_summary(&format!("{ok}\n{err}\n"));
+        assert_eq!((ev.as_str(), e.as_str(), n), (err, err, 2));
+        // Success lines clear an earlier error; last_prune_event stays the last event line.
+        for line in ["z0d: gave back 4 MiB left by dropped proofs"] {
+            let (ev, e, _) = prune_log_summary(&format!("z0d: proof pruning skipped: rpc error\n{line}\n"));
+            assert_eq!(e, "", "success line clears the error: {line}");
+            assert_eq!(ev, "z0d: proof pruning skipped: rpc error", "last_prune_event unchanged: {line}");
+        }
+        // WP2 C3 review: the startup statements fill line is NOT a prune success and must not
+        // clear a standing prune error after a restart.
+        let fill = "z0d: statements index: 3 blocks added";
+        assert!(!prune_line_is_success(fill), "the startup statements fill line is not a prune success");
+        let (ev, e, _) = prune_log_summary(&format!("z0d: proof pruning skipped: rpc error\n{fill}\n"));
+        assert_eq!(e, "z0d: proof pruning skipped: rpc error", "the statements fill line leaves the prune error standing");
+        assert_eq!(ev, "z0d: proof pruning skipped: rpc error");
+        let (ev, e, _) = prune_log_summary(&format!("z0d: proof pruning skipped: rpc error\n{ok}\n"));
+        assert_eq!((ev.as_str(), e.as_str()), (ok, ""), "a reclaimed-proofs success line clears the error and is the last event");
+        // A "released no space" error is the latest event until a success line follows.
+        let nospace = "z0d: dropped the proofs of 5 stored blocks but the file system released no space";
+        let (ev, e, n) = prune_log_summary(&format!("z0d: proof pruning: disk error\n{nospace}\n"));
+        assert_eq!((ev.as_str(), e.as_str(), n), (nospace, nospace, 2));
+        let (_, e, n) = prune_log_summary(&format!("{nospace}\n{ok}\n"));
+        assert_eq!((e.as_str(), n), ("", 2));
+        // A "statements index" line that is not a "blocks added" success does not clear.
+        let boom = "z0d: statements index: boom";
+        let (ev, e, n) = prune_log_summary(&format!("{err}\n{boom}\n"));
+        assert_eq!((ev.as_str(), e.as_str(), n), (err, err, 1));
+        // A "skipped this pass" probe failure is an error until a success line.
+        let skip = "z0d: proof pruning skipped this pass: hole punching could not be probed in /x: EIO";
+        let (_, e, n) = prune_log_summary(&format!("{skip}\n"));
+        assert_eq!((e.as_str(), n), (skip, 1));
+        let (_, e, _) = prune_log_summary(&format!("{skip}\n{ok}\n"));
+        assert_eq!(e, "");
+    }
+
+    #[test]
+    fn classify_punch_definite_unsupported_is_only_eopnotsupp_enosys_einval() {
+        assert_eq!(classify_punch(-1, 95, 100, 100), Some(false));
+        assert_eq!(classify_punch(-1, 38, 100, 100), Some(false));
+        assert_eq!(classify_punch(-1, 22, 100, 100), Some(false));
+        assert_eq!(classify_punch(-1, 5, 100, 100), None, "EIO says nothing about punching");
+        assert_eq!(classify_punch(-1, 0, 100, 100), None);
+        assert_eq!(classify_punch(0, 0, 100, 50), Some(true));
+        assert_eq!(classify_punch(0, 0, 100, 100), Some(false), "no blocks released: a definite no");
+        assert_eq!(classify_punch(0, 0, 100, 120), Some(false));
+    }
+
+    #[test]
+    fn punch_cache_never_stores_unknown_and_keeps_last_known() {
+        let mut c = PunchProbe::default();
+        assert_eq!(punch_cached(&mut c, 1_000, || None), None, "unknown is not an answer");
+        assert_eq!(c.known, None);
+        assert_eq!(c.next_try, 1_030);
+        assert_eq!(punch_cached(&mut c, 1_010, || panic!("no probe within the retry window")), None);
+        assert_eq!(punch_cached(&mut c, 1_030, || Some(true)), Some(true));
+        assert_eq!(c.known.map(|(_, v)| v), Some(true));
+        // A definite answer is kept PUNCH_ANSWER_TTL_SECS (recorded at 1_030).
+        assert_eq!(punch_cached(&mut c, 1_630, || panic!("cached answer used")), Some(true));
+        // After the TTL a failed probe keeps the last known value and schedules a retry.
+        assert_eq!(punch_cached(&mut c, 1_631, || None), Some(true));
+        assert_eq!(c.known.map(|(_, v)| v), Some(true), "last known kept");
+        assert_eq!(c.next_try, 1_661);
+        assert_eq!(punch_cached(&mut c, 1_650, || panic!("retry window")), Some(true));
+        // After the retry window a definite answer replaces the cached one.
+        assert_eq!(punch_cached(&mut c, 1_661, || Some(false)), Some(false));
+        assert_eq!(c.known.map(|(_, v)| v), Some(false));
+        // A fresh cache with an unknown probe stays unknown.
+        let mut fresh = PunchProbe { known: None, next_try: 50 };
+        assert_eq!(punch_cached(&mut fresh, 10, || panic!("not yet")), None);
+        assert_eq!(punch_cached(&mut fresh, 50, || None), None);
+        assert_eq!(fresh.known, None);
+    }
+
+    #[test]
+    fn measured_physical_growth_and_lifespan_only_for_estimate() {
+        assert_eq!(measured_physical_growth("estimate", Some(0.001)), Some(0.001));
+        assert_eq!(measured_physical_growth("estimate", Some(0.0)), None);
+        assert_eq!(measured_physical_growth("estimate", Some(-1.0)), None);
+        assert_eq!(measured_physical_growth("estimate", None), None);
+        assert_eq!(measured_physical_growth("flat or shrinking", Some(0.5)), None);
+        assert_eq!(measured_physical_growth("flat or shrinking", Some(-1.0)), None);
+        assert_eq!(measured_physical_growth("variable", Some(12.0)), None);
+        assert_eq!(measured_physical_lifespan("estimate", Some(0.0)), Some(0.0));
+        assert_eq!(measured_physical_lifespan("estimate", Some(0.4)), Some(0.4));
+        assert_eq!(measured_physical_lifespan("estimate", Some(-1.0)), None);
+        assert_eq!(measured_physical_lifespan("estimate", None), None);
+        assert_eq!(measured_physical_lifespan("flat or shrinking", Some(400.0)), None);
+        assert_eq!(measured_physical_lifespan("variable", Some(5.0)), None);
+        assert_eq!(measured_physical_growth("estimate", Some(f64::NAN)), None);
+        assert_eq!(measured_physical_lifespan("estimate", Some(f64::INFINITY)), None);
+    }
+
+    #[test]
+    fn compiled_checkpoint_matches_the_bundled_core_checkpoint_file() {
+        let bin = include_bytes!("../../native/z0/crates/z0-node/checkpoints/main.bin");
+        assert_eq!(bin.len() % 32, 0, "compiled assume-valid checkpoint ids are 32 bytes each");
+        assert_eq!(MAIN_COMPILED_CHECKPOINT as usize, bin.len() / 32, "MAIN_COMPILED_CHECKPOINT must match the bundled z0 core's checkpoint file");
+        assert_eq!(MAIN_COMPILED_CHECKPOINT, 53_000);
+    }
+
+    #[test]
+    fn eligible_height_uses_the_compiled_checkpoint_for_checkpoint_only_profiles() {
+        assert_eq!(eligible_height_for(54_600, false, true, Some(2_880)), Some(51_720));
+        assert_eq!(eligible_height_for(100_000, false, true, Some(40_320)), Some(53_000), "capped at the compiled checkpoint");
+        assert_eq!(eligible_height_for(54_600, false, false, Some(2_880)), Some(51_720));
+        assert_eq!(eligible_height_for(54_600, false, false, None), Some(51_720));
+        assert_eq!(eligible_height_for(100_000, false, false, Some(40_320)), Some(59_680));
+        assert_eq!(eligible_height_for(1_000, false, true, Some(2_880)), Some(0));
+        assert_eq!(eligible_height_for(54_600, true, false, Some(2_880)), None);
+        assert_eq!(eligible_height_for(0, false, false, Some(2_880)), None);
+    }
+
+    #[test]
+    fn parse_running_prune_block_reads_the_cache_failure_and_prune_policy_matches_ignores_only_that() {
+        let banner = "z0d: P2P identity aa (p)\n\
+                      z0d: proofs of blocks 2880 below the tip are dropped (--archive keeps them)\n\
+                      z0d: statements cache compaction failed (No space left on device (os error 28)); continuing with the unbounded index\n";
+        let r = parse_running_prune_block(banner);
+        assert!(r.known && r.cache_failed && r.cache_mb.is_none(), "{r:?}");
+        let c = PruneConfig { depth: Some(2_880), archive: false, explicit: false, without_finality: true, checkpoint_only: false, cache_mb: Some(256) };
+        assert!(prune_policy_matches(&c, &r), "a confirmed startup fallback to the unbounded index matches the configured cache");
+        // The background retry line is not the startup fallback; a vanished "bounded" line mismatches.
+        let retry = "z0d: proofs of blocks 2880 below the tip are dropped (--archive keeps them)\nz0d: statements cache compaction failed (busy); will retry\n";
+        let r2 = parse_running_prune_block(retry);
+        assert!(r2.known && !r2.cache_failed && r2.cache_mb.is_none(), "{r2:?}");
+        assert!(!prune_policy_matches(&c, &r2), "a plain missing cache line still mismatches");
+        // A bounded node matches the configured cache as before.
+        let bounded = "z0d: proofs of blocks 2880 below the tip are dropped (--archive keeps them)\nz0d: statements cache bounded to 256 MiB (oldest entries dropped first; misses are rebuilt from the block store)\n";
+        let r3 = parse_running_prune_block(bounded);
+        assert!(!r3.cache_failed && prune_policy_matches(&c, &r3));
+        // The fallback never lets a different depth or archive mode match.
+        let c_wrong = PruneConfig { depth: Some(20_160), ..c.clone() };
+        assert!(!prune_policy_matches(&c_wrong, &r));
+        let mut r_arch = r.clone();
+        r_arch.archive = true;
+        r_arch.depth = None;
+        assert!(!prune_policy_matches(&c, &r_arch));
+        // No restart loop: the tick adopts the profile (activated_at set, no ctl), and the view
+        // is Active with the unbounded-cache note (not Error, not activation pending).
+        let d = tdir("cache-failed");
+        let now = now_unix();
+        let one = r#"{"prune_depth":2880,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        fs::write(d.join("data/z0d.json"), one).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":true,"user":null,"verified_at":{},"initialized_at":{},"profile_depth":2880}}"#, now - 500, now - 600)).unwrap();
+        let mut o = obs(now);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = r.clone();
+        let a = tick_and_refresh(&d, &mut o);
+        assert!(a.activated_at > 0, "the confirmed fallback does not look like an unapplied profile");
+        assert_eq!(a.attempts, 0);
+        assert!(!d.join("run/ctl").exists(), "no restart loop for the cache fallback");
+        assert!(a.error.is_empty());
+        let v = saver_view(&a, &o, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("active"), "{}", v.to_json());
+        let detail = v.get("detail").and_then(|x| x.s()).unwrap_or("").to_string();
+        assert!(detail.contains("Statements cache is unbounded: compaction failed at startup and the node continues with the stock index (it retries at the next node start)."), "detail: {detail}");
+        assert!(!detail.contains("Statements cache bounded to 256 MiB"), "the one-day detail must not claim a bounded cache while the fallback is active: {detail}");
+        assert!(!detail.contains("it retries later"), "no background retry runs after the reset: {detail}");
+        assert!(detail.starts_with("One-day profile (upstream z0 3.0.0 default)"), "detail: {detail}");
+        let _ = fs::remove_dir_all(&d);
     }
 }
 

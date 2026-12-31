@@ -67,23 +67,53 @@ final class BackupPolicy {
      * The run/install.json content NodeService writes at start, or null when the existing file
      * must be left unchanged.
      *
-     * First start (existing == null): {"fresh":<!dirExistedBefore>,"at":nowSecs,"version":appVersion}.
+     * First start (existing == null):
+     * {"fresh":<!dirExistedBefore>,"origin":"<fresh|upgrade>","at":nowSecs,"version":appVersion}.
+     * WP2 C3 (F024): "origin" records the persisted install origin (AssetSync.freshV3Origin)
+     * so a fresh 3.0.x install that receives an update is not treated as a 2.2.0 upgrade.
      * Later starts: an existing entry that says fresh:true for a DIFFERENT app version is an
-     * in-place update — it is rewritten as {"fresh":false,"at":<old at or nowSecs>,"version":appVersion}
-     * (an installation first created by an older app version is never fresh). Everything else
-     * (fresh:false, absent/corrupt fresh, or fresh:true with the same version) returns null
-     * (leave unchanged).
+     * in-place update — it is rewritten as
+     * {"fresh":false,"origin":"<fresh|upgrade>","at":<old at or nowSecs>,"version":appVersion}.
+     * The origin is "fresh" only when the existing record proves a fresh v3 (3.0.x) origin: an
+     * explicit "origin":"fresh", or a bare fresh:true whose recorded version is 3.x (3.0.0-3.0.3
+     * and v2.2.0 wrote fresh:true without an origin). A fresh 2.2.0/rc11 install recorded
+     * fresh:true with version "2.2.0 (29)" / "2.2.0 (28)": updating it to v3 is an upgrade of an
+     * existing 2.2.0 installation, so the origin is "upgrade" (the 2.2.0 legacy stock rule for a
+     * keyless z0d.json still applies). A versionless entry is never proven fresh. Everything
+     * else (fresh:false, absent/corrupt fresh, or fresh:true with the same version) returns
+     * null (leave unchanged).
      */
     static String installJsonForStart(String existing, boolean dirExistedBefore, String appVersion, long nowSecs) {
         String ver = appVersion == null ? "" : appVersion;
         if (existing == null) {
-            return "{\"fresh\":" + (!dirExistedBefore) + ",\"at\":" + nowSecs + ",\"version\":" + jsonQuote(ver) + "}";
+            return "{\"fresh\":" + (!dirExistedBefore) + ",\"origin\":\"" + (dirExistedBefore ? "upgrade" : "fresh") + "\",\"at\":" + nowSecs + ",\"version\":" + jsonQuote(ver) + "}";
         }
         if (!Boolean.TRUE.equals(BackupZip.jsonBool(existing, "fresh"))) return null;
         String oldVer = BackupZip.jsonString(existing, "version");
         if (ver.equals(oldVer)) return null;
         long at = jsonNumber(existing, "at", nowSecs);
-        return "{\"fresh\":false,\"at\":" + at + ",\"version\":" + jsonQuote(ver) + "}";
+        String origin = "upgrade";
+        String oldOrigin = BackupZip.jsonString(existing, "origin");
+        if ("fresh".equals(oldOrigin)) origin = "fresh";
+        else if (oldOrigin == null && appMajor(oldVer) == 3) origin = "fresh";
+        return "{\"fresh\":false,\"origin\":\"" + origin + "\",\"at\":" + at + ",\"version\":" + jsonQuote(ver) + "}";
+    }
+
+    /**
+     * Major app version of a recorded version string ("3.0.3 (33)" -> 3, "2.2.0 (29)" -> 2), or
+     * 0 when it is absent or does not start with a dotted major number.
+     */
+    static int appMajor(String version) {
+        if (version == null) return 0;
+        String v = version.trim();
+        int i = 0;
+        while (i < v.length() && i < 4 && v.charAt(i) >= '0' && v.charAt(i) <= '9') i++;
+        if (i == 0 || i >= v.length() || v.charAt(i) != '.') return 0;
+        try {
+            return Integer.parseInt(v.substring(0, i));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static String jsonQuote(String s) {

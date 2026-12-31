@@ -174,6 +174,12 @@ final class BackupManager {
         if (q != null) throw new IOException(q);
         try {
             if (!BackupZip.isFreshInstall(b)) throw new IOException(CHANGED);
+            // WP2 C3 (F024 review): the install origin is proven only from files the backup
+            // itself carried. A pre-release (rc11) backup has no run/install.json or
+            // run/migration-v3.json; the target device's own live run/ files (written by
+            // NodeService.onCreate on this fresh device) must never be read as the backup's.
+            boolean carriedInstall = plan.has("run/install.json");
+            boolean carriedMarker = plan.has("run/migration-v3.json");
             String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
             BackupZip.RestoreResult rr = BackupZip.applyRestore(b, plan, stamp);
             int n = rr.total();
@@ -182,19 +188,31 @@ final class BackupManager {
             // as non-fresh and, when the backup had no Storage Saver decision, write the neutral
             // "restored" state so automatic Storage Saver never arms itself (the owner keeps
             // the OFF default until they switch it on). A backup that carries the decision keeps it.
+            boolean v3Origin = false;
             try {
                 File runDir = new File(b, "run");
                 if (!runDir.isDirectory()) runDir.mkdirs();
-                writeAtomic(new File(runDir, "install.json"), "{\"fresh\":false}\n");
+                // WP2 C3 (F024): the restored backup's own install/migration records (run/
+                // install.json and run/migration-v3.json are part of a 3.0.3+ backup) say whether
+                // it came from a fresh v3 install; capture them BEFORE install.json is rewritten
+                // and carry the origin across the restore. Records the backup did not carry are
+                // never read from the target's own live directory: a backup without them is an
+                // upgrade (a fresh 2.2.0 backup's own install.json, fresh:true with version
+                // "2.2.0 (29)", is also classified as an upgrade by freshV3Origin).
+                String oldInstall = carriedInstall ? readIfExists(new File(runDir, "install.json")) : null;
+                String oldMigration = carriedMarker ? readIfExists(new File(runDir, "migration-v3.json")) : null;
+                v3Origin = AssetSync.restoredBackupOrigin(carriedInstall, oldInstall, carriedMarker, oldMigration);
+                writeAtomic(new File(runDir, "install.json"), "{\"fresh\":false,\"origin\":\"" + (v3Origin ? "fresh" : "upgrade") + "\"}\n");
                 if (!rr.has("run/saver.auto.json")) {
                     writeAtomic(new File(runDir, "saver.auto.json"), "{\"v\":1,\"auto\":false,\"user\":\"auto\",\"restored\":true}\n");
                 }
             } catch (Throwable ignored) {
             }
             // A restored z0d.json (2.2.0 keys, or another device's settings) goes through the
-            // same upgrade rules as an in-place upgrade.
+            // same upgrade rules as an in-place upgrade; a restored fresh v3 install keeps a
+            // keyless z0d.json untouched (F024).
             try {
-                applyLegacyConfigRules(b);
+                applyLegacyConfigRules(b, v3Origin);
             } catch (Throwable ignored) {
             }
             try {
@@ -215,8 +233,23 @@ final class BackupManager {
         }
     }
 
-    /** Apply AssetSync.configAction to a restored data/z0d.json (other settings untouched). */
-    private static void applyLegacyConfigRules(File b) throws Exception {
+    /** WP2 C3 (F024): text of a small file, or null when absent/unreadable/empty. */
+    private static String readIfExists(File f) {
+        try {
+            if (f != null && f.isFile() && f.length() > 0 && f.length() <= 64 * 1024) {
+                return new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * Apply AssetSync.configAction to a restored data/z0d.json (other settings untouched).
+     * WP2 C3 (F024): v3Origin comes from the restored backup's persisted files; a restored
+     * fresh v3 install keeps a keyless z0d.json untouched (KEEP).
+     */
+    private static void applyLegacyConfigRules(File b, boolean v3Origin) throws Exception {
         File cfg = new File(b, "data/z0d.json");
         if (!cfg.isFile()) return;
         int max = 1024 * 1024;
@@ -232,7 +265,7 @@ final class BackupManager {
         boolean wfTrue = o.has("prune_without_finality") && o.opt("prune_without_finality") instanceof Boolean && o.optBoolean("prune_without_finality", false);
         boolean wfFalse = o.has("prune_without_finality") && o.opt("prune_without_finality") instanceof Boolean && !o.optBoolean("prune_without_finality", true);
         boolean hasDepth = o.has("prune_depth") && o.opt("prune_depth") instanceof Number;
-        AssetSync.ConfigAction action = AssetSync.configAction(false, archiveTrue, wfTrue, wfFalse, hasDepth);
+        AssetSync.ConfigAction action = AssetSync.configAction(v3Origin, archiveTrue, wfTrue, wfFalse, hasDepth);
         boolean applied = action == AssetSync.ConfigAction.KEEP
                 || (action == AssetSync.ConfigAction.CHECKPOINT_ONLY && wfFalse)
                 || (action == AssetSync.ConfigAction.LEGACY_STOCK && wfFalse && o.opt("prune_depth") instanceof Number && ((Number) o.opt("prune_depth")).longValue() == AssetSync.LEGACY_STOCK_DEPTH);

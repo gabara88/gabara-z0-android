@@ -18,18 +18,24 @@
 # are compiled out and the cross-platform tests run. The test binaries are host programs;
 # nothing is flashed or installed.
 #
-# Usage: bash tests/host/run_native_tests.sh [--all] [--keep]
+# Usage: bash tests/host/run_native_tests.sh [--all] [--keep] [--node-tests]
 #   --keep   keep the patched temporary copy and print its path (for debugging)
+#   --node-tests  also run the z0-node statements-cache, pruning and pruning_staking targets
+#            (`--lib statements::`, `--test statements_cache`, `--test prune`, `--test
+#            pruning_staking`, and the produce_final pruned-block test of `--test epoch_roots`;
+#            pruning_staking --ignored is NOT run: it mines about 66k blocks)
 # Needs: git, tar, cargo (rustup toolchain 1.96.0, or CARGO / Z0_RUST_TOOLCHAIN overrides).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ALL=0
 KEEP=0
+NODE_TESTS=0
 for a in "$@"; do
   case "$a" in
     --all) ALL=1 ;;
+    --node-tests) NODE_TESTS=1 ;;
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "run_native_tests.sh: unknown option $a (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -94,4 +100,14 @@ fi
 echo "== cargo test --locked -p z0-node --bin z0d -- --test-threads=1"
 cargo_ test --locked -p z0-node --bin z0d -- --test-threads=1
 echo "z0-node z0d bin tests: ok"
+if [ "$NODE_TESTS" = "1" ]; then
+  echo "== cargo test --locked -p z0-node --lib statements:: --test statements_cache (--node-tests)"
+  cargo_ test --locked -p z0-node --lib statements:: -- --test-threads=1
+  cargo_ test --locked -p z0-node --test statements_cache -- --test-threads=1
+  echo "== cargo test --locked -p z0-node --test prune --test pruning_staking (--node-tests)"
+  cargo_ test --locked -p z0-node --test prune -- --test-threads=1
+  cargo_ test --locked -p z0-node --test pruning_staking -- --test-threads=1
+  echo "== cargo test --locked -p z0-node --test epoch_roots produce_final_names_a_pruned_block (--node-tests)"
+  cargo_ test --locked -p z0-node --test epoch_roots produce_final_names_a_pruned_block -- --test-threads=1
+fi
 echo "native tests: OK (${PATCHES[0]} .. ${PATCHES[${#PATCHES[@]}-1]}, ${#PATCHES[@]} patches)"

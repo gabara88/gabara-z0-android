@@ -457,6 +457,39 @@ code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"stop-al
 check "stop-all" "$(tr -d '\r\n' < "$BASE/run/ctl" 2>/dev/null)" "stop-all action written to run/ctl"
 rm -f "$BASE/run/ctl"
 
+# 11c. WP2 C3 (F025/F026/F077/F135/F050/F060): latest prune line decides the error, tri-state
+# hole-punch probe (bool or null, never a string), running policy unknown without a z0d, saver
+# state shape and the cache-failure flag.
+mkdir -p "$BASE/logs"
+printf 'z0d: boot\nz0d: proof pruning: disk error\nz0d: dropped the proofs of 10 stored blocks (5 MiB reclaimed)\n' > "$BASE/logs/z0d.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_c3a.json"
+contains "$(cat "$BASE/status_c3a.json")" '"last_prune_error":null' "C3: prune error followed by a successful pass clears last_prune_error"
+contains "$(cat "$BASE/status_c3a.json")" '"last_prune_event":"z0d: dropped the proofs of 10 stored blocks (5 MiB reclaimed)"' "C3: last_prune_event is the success line"
+printf 'z0d: boot\nz0d: dropped the proofs of 10 stored blocks (5 MiB reclaimed)\nz0d: proof pruning: disk error\n' > "$BASE/logs/z0d.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_c3b.json"
+contains "$(cat "$BASE/status_c3b.json")" '"last_prune_error":"z0d: proof pruning: disk error"' "C3: a later prune error is reported as last_prune_error"
+contains "$(cat "$BASE/status_c3b.json")" '"prune_events_in_log":2' "C3: both prune lines are counted"
+printf 'z0d: boot\nz0d: dropped the proofs of 5 stored blocks but the file system released no space\n' > "$BASE/logs/z0d.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_c3c.json"
+contains "$(cat "$BASE/status_c3c.json")" '"last_prune_error":"z0d: dropped the proofs of 5 stored blocks but the file system released no space"' "C3: 'released no space' is the latest prune error"
+# WP2 C3 fix (F026 review): the startup statements fill line is not a proof-pruning success and
+# must not clear a standing prune error after a restart.
+printf 'z0d: boot\nz0d: proof pruning: disk error\nz0d: statements index: 3 blocks added\n' > "$BASE/logs/z0d.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_c3f.json"
+contains "$(cat "$BASE/status_c3f.json")" '"last_prune_error":"z0d: proof pruning: disk error"' "C3 fix: the startup statements fill line does not clear a standing prune error"
+rm -f "$BASE/logs/z0d.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_c3d.json"
+ST3="$(cat "$BASE/status_c3d.json")"
+if printf '%s' "$ST3" | grep -qE '"punch_supported":(true|false|null)'; then ok "C3: storage.punch_supported is a boolean or null (never a string)"; else bad "C3 punch tri-state" "$(printf '%s' "$ST3" | grep -o '"punch_supported":[^,]*')"; fi
+contains "$ST3" '"punch_supported_unknown":' "C3: storage.punch_supported_unknown flag present"
+contains "$ST3" '"prune_running_known":false' "C3: prune_running_known false without a running z0d"
+contains "$ST3" '"prune_running_source":"unavailable"' "C3: prune_running_source unavailable without a running z0d"
+contains "$ST3" '"prune_running_cache_failed":false' "C3: prune_running_cache_failed false by default"
+contains "$ST3" '"eligible_height":null' "C3: eligible_height null while the tip is unknown (no z0d)"
+contains "$ST3" '"core_replay_active":false' "C3: core_replay_active false without a z0d (the log replay detector needs a z0d pid)"
+contains "$ST3" '"last_prune_error":null' "C3: no prune lines -> last_prune_error null"
+if printf '%s' "$ST3" | grep -qE '"storage_saver":\{"state":"(active|waiting|pending|disabled|error)"'; then ok "C3: storage_saver.state is one of the five displayed states"; else bad "C3 storage_saver state" "$(printf '%s' "$ST3" | grep -o '"storage_saver":{"state":"[^"]*"')"; fi
+
 # 12. logout invalidates the session (the device token cookie keeps working — WebView bridge)
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/logout"); check 303 "$code" "logout redirects"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/api/status"); check 401 "$code" "session invalid after logout"

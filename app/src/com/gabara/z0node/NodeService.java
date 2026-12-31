@@ -155,6 +155,9 @@ public class NodeService extends Service {
     private static final long REPLAY_PROGRESS_TIMEOUT_MS = 60L * 60 * 1000;
     private static final long REPLAY_LOG_FRESH_MS = 30L * 60 * 1000;
     private boolean freshInstall = false;
+    // WP2 C3 (F024): the install origin proven by persisted files (run/install.json, run/migration-v3.json)
+    // for the migration in progress; never the in-memory freshInstall flag.
+    private boolean migrationFreshOrigin = false;
     private volatile String coreVersion = "";
     private volatile String coreRunningVersion = "";
     private volatile boolean migrationBlocked = false;
@@ -169,8 +172,32 @@ public class NodeService extends Service {
     private long migrationRetryAt = 0;
     // Throttle for refreshMigrationProgress() (heartbeat + pending state during staging/verify).
     private long lastMigrationRefresh = 0;
+    // WP2 C3 (F146): leftover wallet/prover processes are signalled once per pid (bounded wait 15 s).
+    // WP2 C3 review: per attempt only — stopForMigration() resets these three at the start of
+    // every attempt, so each attempt gives newly seen pids the full 15 s and signals a reused
+    // pid again (walletStopPids is keyed by pid within one attempt only).
+    private boolean walletStopSignalled = false;
+    private long walletStopSignalledAt = 0;
+    private final java.util.Set<Integer> walletStopPids = new java.util.HashSet<>();
+    // WP2 C3 (F025): a ctl restart asked for during a healthy z0d replay is deferred once and
+    // applied when the replay ends.
+    private boolean pendingCtlRestart = false;
     private volatile boolean replayActive = false;
     private volatile int replayPercent = -1;
+    // WP2 C3 review (F025): the z0d process whose own log output is watched for the replay/open
+    // state. logs/z0d.log is appended across restarts, so the previous process's "height" and
+    // "RPC on" lines must not count as this process's store-open confirmation: replayLogFrom is
+    // the byte offset where the current process's output starts (-1 = unknown start, an adopted
+    // z0d: the whole log tail decides, the legacy rule). z0dSpawnLogFrom is the log length
+    // recorded just before z0d was spawned, handed to the next pid seen. z0dOpenConfirmed turns
+    // true once this process wrote its own "height H (replayed R blocks)" / "RPC on http" line
+    // or answered getinfo: until then a freshly spawned z0d is treated as not yet open (it may
+    // be in the first ~1% of a replay, which prints no loading line), so a ctl restart waits
+    // instead of SIGTERMing a replaying node.
+    private int replayLogPid = 0;
+    private long replayLogFrom = -1;
+    private long z0dSpawnLogFrom = -1;
+    private boolean z0dOpenConfirmed = false;
     // WP2 C1 (F107): run/replay-pending.json is written by the migration that replaces z0d /
     // run/core-version with a NEW core (never on a fresh install) and deleted when that first
     // replay completes. replayKind is "first_after_update" when the replay started with the
@@ -197,6 +224,8 @@ public class NodeService extends Service {
     private StorageScan.Snapshot allocSnap = null;
     private String allocError = "";
     private String allocErrorLogged = "";
+    // WP2 C3 (A4): storageEstimate() logs an internal error once instead of returning an empty object silently.
+    private boolean storageEstErrorLogged = false;
     private long lastAllocScanAt = 0;
     // last computed telemetry, persisted across ticks: the RPC check (every 5th tick), the
     // thermal/battery/storage check (every 15th) and the state writer (every 15th) run on
@@ -796,6 +825,14 @@ public class NodeService extends Service {
     }
 
     private boolean runMigrationV3(File marker, int code) {
+        // WP2 C3 (F024): the install origin is proven from persisted files, never the in-memory
+        // freshInstall flag (false on every start after an update): install.json
+        // "origin":"fresh" (or "origin":"upgrade" -> false), a bare "fresh":true only with a
+        // recorded 3.x version (a fresh 2.2.0/rc11 install wrote fresh:true + "2.2.0 (29)"), or
+        // a migration marker that recorded complete:true with fresh:true. A fresh 3.0.x install
+        // that receives an update is therefore not treated as a 2.2.0 upgrade, while a direct
+        // 2.2.0 -> v3 update still gets the 2.2.0 legacy stock rule for a keyless z0d.json.
+        migrationFreshOrigin = AssetSync.freshV3Origin(readOptional(new File(run, "install.json")), readOptional(marker));
         Map<String, String> bundle = AssetSync.parseManifest(readAssetText("network-manifest.txt"));
         Map<String, String> legacy = AssetSync.parseManifest(readAssetText("network-legacy.txt"));
         Map<String, String> binMan = AssetSync.parseManifest(readAssetText("bin/SHA256SUMS"));
@@ -868,7 +905,9 @@ public class NodeService extends Service {
         boolean wfTrue = cfgObj != null && cfgObj.has("prune_without_finality") && cfgObj.opt("prune_without_finality") instanceof Boolean && cfgObj.optBoolean("prune_without_finality", false);
         boolean wfFalse = cfgObj != null && cfgObj.has("prune_without_finality") && cfgObj.opt("prune_without_finality") instanceof Boolean && !cfgObj.optBoolean("prune_without_finality", true);
         boolean hasDepth = cfgObj != null && cfgObj.has("prune_depth") && cfgObj.opt("prune_depth") instanceof Number;
-        AssetSync.ConfigAction action = AssetSync.configAction(freshInstall, archiveTrue, wfTrue, wfFalse, hasDepth);
+        // WP2 C3 (F024): a persisted fresh v3 origin keeps a keyless z0d.json untouched (KEEP);
+        // a 2.2.0 upgrade still gets the 2.2.0 stock rule (40,320 / false).
+        AssetSync.ConfigAction action = AssetSync.configAction(migrationFreshOrigin, archiveTrue, wfTrue, wfFalse, hasDepth);
         boolean cfgOk = action == AssetSync.ConfigAction.KEEP || (cfgObj != null && cfgActionApplied(cfgObj, action));
         if (binsOk && irOk && netOk && coreOk && cfgOk) {
             finalizeMigration(marker, code, bundledCore, action, plan);
@@ -876,7 +915,14 @@ public class NodeService extends Service {
         }
         // --- something must change: stop the node and its helpers gracefully first. A wallet
         // operation in progress is never interrupted; the migration waits for it.
-        if (!stopForMigration()) return deferMigration(marker, "waiting for the running services / wallet operation to finish before the v3.0.0 update");
+        if (!stopForMigration()) {
+            // WP2 C3 (F146): a leftover wallet/prover process that did not stop within 15 s of
+            // SIGTERM blocks the migration with a visible reason + recovery action (already
+            // recorded by blockMigration inside stopForMigration); never overwrite it with a
+            // silent deferral here.
+            if (migrationBlocked) return false;
+            return deferMigration(marker, "waiting for the running services / wallet operation to finish before the v3.0.0 update");
+        }
         // --- stage and verify EVERY file before renaming anything into place
         List<File[]> renames = new ArrayList<>();
         List<File> staged = new ArrayList<>();
@@ -924,6 +970,10 @@ public class NodeService extends Service {
         // WP2 C1 (F107): replacing the bundled core (bin/z0d or run/core-version) on an existing
         // installation records run/replay-pending.json, so the next replay is reported as the
         // first replay after the core update; it is deleted when that replay completes.
+        // WP2 C3 review: "existing installation" is the in-memory !freshInstall flag (the app
+        // data directory existed before this start), NOT the persisted origin: a fresh 3.0.x
+        // install that later receives a core update is an existing installation too and must
+        // record the marker, while the very first start (freshInstall) never does.
         String prevCore = readText(new File(run, "core-version")).trim();
         boolean coreApplied = false;
         for (File[] r : renames) {
@@ -986,29 +1036,113 @@ public class NodeService extends Service {
         return true;
     }
 
-    /** Stop the node, voter, dashboard, miner and updater gracefully; never a wallet operation. */
-    private boolean stopForMigration() {
+    /** WP2 C3 (F146): any leftover wallet/prover process (z0-wallet-rpc, z0-wallet, pa2/sa2-prover). */
+    private boolean walletLeftoversAlive() {
         for (String w : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"}) {
-            if (!pidsOf(w).isEmpty()) return false;
+            if (!pidsOf(w).isEmpty()) return true;
         }
+        return false;
+    }
+
+    /**
+     * Stop the node, voter, dashboard, miner and updater gracefully. WP2 C3 (F146): a wallet or
+     * staking-daemon/prover process left behind by the app update is stopped explicitly instead
+     * of deferring forever: one SIGTERM per pid (the wallet file and the staking journal are
+     * crash-safe), a bounded wait of at most 15 s (refreshMigrationProgress keeps the heartbeat
+     * and the pending state fresh), and then a visible block with a recovery action.
+     *
+     * WP2 C3 review (F146):
+     *  - the supervisors are stopped FIRST, the old z0-dashboard before the wallet/prover pass:
+     *    a still-running dashboard respawns z0-wallet-rpc from its wallet CLI job finalizer when
+     *    a CLI child is SIGTERMed, so the order matters;
+     *  - the wallet/prover leftovers are re-scanned inside the bounded wait (and while the
+     *    services shut down) and every pid that appears is SIGTERMed once per attempt;
+     *  - the per-attempt state (walletStopPids / walletStopSignalled / walletStopSignalledAt) is
+     *    reset at the start of every attempt, so a retry gives newly seen pids the full 15 s wait
+     *    and signals a reused pid number again.
+     */
+    private boolean stopForMigration() {
+        walletStopPids.clear();
+        walletStopSignalled = false;
+        walletStopSignalledAt = 0;
+        // 1. Supervisors first: updater, old dashboard, miner, z0d (which stops z0-voter itself),
+        //    then z0-voter when no z0d is running.
         List<Integer> z = new ArrayList<>(pidsOf("z0d"));
         List<Integer> v = new ArrayList<>(pidsOf("z0-voter"));
         List<Integer> m = new ArrayList<>(pidsOf("z0-miner"));
         List<Integer> d = new ArrayList<>(pidsOf("z0-dashboard"));
         List<Integer> u = new ArrayList<>(pidsOf("z0-updater"));
-        if (z.isEmpty() && v.isEmpty() && m.isEmpty() && d.isEmpty() && u.isEmpty()) return true;
-        log("migration: stopping running services before replacing app-managed files (z0d " + z + ", voter " + v + ", dashboard " + d + ", miner " + m + ")");
-        for (int p : u) kill(p);
-        for (int p : d) kill(p);
-        for (int p : m) killMinerExpected(p); // WP2 C2 review (G3): expected miner exit, not a crash
-        for (int p : z) kill(p); // SIGTERM = z0d's graceful stop; it stops z0-voter itself
-        for (int p : v) if (z.isEmpty()) kill(p);
+        boolean services = !(z.isEmpty() && v.isEmpty() && m.isEmpty() && d.isEmpty() && u.isEmpty());
+        if (services) {
+            log("migration: stopping running services before replacing app-managed files (z0d " + z + ", voter " + v + ", dashboard " + d + ", miner " + m + ")");
+            for (int p : u) kill(p);
+            for (int p : d) kill(p);
+            for (int p : m) killMinerExpected(p); // WP2 C2 review (G3): expected miner exit, not a crash
+            for (int p : z) kill(p); // SIGTERM = z0d's graceful stop; it stops z0-voter itself
+            for (int p : v) if (z.isEmpty()) kill(p);
+        }
+        // 2. Leftover wallet/prover processes: one SIGTERM per pid seen in this attempt, re-scanned
+        //    while waiting so a process that appears meanwhile is signalled once too; the wait is
+        //    bounded to 15 s from the first signal of this attempt.
+        List<String> names = new ArrayList<>();
+        while (true) {
+            boolean anyLeft = false;
+            long nowLoop = SystemClock.elapsedRealtime();
+            for (String w : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"}) {
+                for (int p : pidsOf(w)) {
+                    anyLeft = true;
+                    if (walletStopPids.add(p)) {
+                        if (!walletStopSignalled) {
+                            walletStopSignalled = true;
+                            walletStopSignalledAt = nowLoop;
+                        }
+                        names.add(w + " pid " + p);
+                        log("migration: stopping leftover " + p + " (SIGTERM; wallet file and staking journal are crash-safe)");
+                        kill(p); // SIGTERM once per pid in this attempt (AppUpdate.install already required an idle wallet)
+                    }
+                }
+            }
+            if (!anyLeft) break;
+            if (SystemClock.elapsedRealtime() >= walletStopSignalledAt + 15_000L) break;
+            refreshMigrationProgress();
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                break;
+            }
+            if (stopped) break;
+        }
+        if (walletLeftoversAlive()) {
+            blockMigration(new File(run, MIGRATION_FILE),
+                    "leftover wallet/prover process still running after the update (" + String.join(", ", names)
+                            + ") — it did not stop within 15 s of SIGTERM. The storage migration is waiting and the node was not started. "
+                            + "Recovery: tap Stop all services in the Gabara Z0 Node app (web dashboard: System -> Services -> Stop all services), or restart the device, then open the app again; nothing was changed.");
+            return false; // visible reason, 60 s retry (migrationBlocked), nothing changed
+        }
+        if (!names.isEmpty()) log("migration: leftover wallet/prover processes stopped");
+        walletStopSignalled = false;
+        walletStopSignalledAt = 0;
+        walletStopPids.clear();
+        if (!services) return true;
+        // 3. Wait (up to 45 s) for the services to stop gracefully; keep the heartbeat and the
+        //    pending migration state fresh meanwhile (WP2 C2 review F032), and catch a wallet /
+        //    prover process that appears while the old services shut down (signalled once).
         long deadline = SystemClock.elapsedRealtime() + 45_000L;
         long lastRefresh = 0;
         while (SystemClock.elapsedRealtime() < deadline && !stopped) {
+            for (String w : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"}) {
+                for (int p : pidsOf(w)) {
+                    if (walletStopPids.add(p)) {
+                        names.add(w + " pid " + p);
+                        log("migration: stopping leftover " + p + " (SIGTERM; wallet file and staking journal are crash-safe)");
+                        kill(p);
+                    }
+                }
+            }
             if (pidsOf("z0d").isEmpty() && pidsOf("z0-voter").isEmpty() && pidsOf("z0-miner").isEmpty()
-                    && pidsOf("z0-dashboard").isEmpty() && pidsOf("z0-updater").isEmpty()) {
+                    && pidsOf("z0-dashboard").isEmpty() && pidsOf("z0-updater").isEmpty() && !walletLeftoversAlive()) {
                 log("migration: services stopped");
+                walletStopPids.clear();
                 return true;
             }
             // WP2 C2 review (F032): keep the keeper heartbeat and the pending migration state
@@ -1074,7 +1208,7 @@ public class NodeService extends Service {
             o.put("version", "3.0.0");
             o.put("code", code);
             o.put("complete", true);
-            o.put("fresh", freshInstall);
+            o.put("fresh", migrationFreshOrigin);
             o.put("core", bundledCore);
             o.put("config_action", action.name());
             o.put("network_installed", plan.install.size());
@@ -1141,7 +1275,7 @@ public class NodeService extends Service {
             o.put("version", "3.0.0");
             o.put("code", appVersionCode());
             o.put("complete", complete);
-            o.put("fresh", freshInstall);
+            o.put("fresh", migrationFreshOrigin);
             o.put("core", AssetSync.bundledCoreVersion());
             if (note != null && !note.isEmpty()) o.put("note", note);
             o.put("at", System.currentTimeMillis() / 1000);
@@ -1734,8 +1868,22 @@ public class NodeService extends Service {
         } else if (cmd.equals("restart")) {
             new File(run, "stopped").delete();
             watchdog.onManualRestart();
-            log("ctl: restart");
-            if (z0d != 0) gracefulStopZ0d(z0d, z0dTicks, "ctl restart");
+            if (z0d != 0 && (replayActive || !z0dOpenConfirmed)) {
+                // WP2 C3 (F025): never SIGTERM a node that is replaying its saved blocks, or a
+                // freshly started z0d that has not yet confirmed its store is open (the
+                // "loading blocks N%" line only appears after ~1% of the store, so the replay is
+                // invisible before that; tick() refreshed the state just before this call). The
+                // restart is deferred once and applied when the node is confirmed open and not
+                // replaying (tick() consumes it).
+                pendingCtlRestart = true;
+                log(replayActive
+                        ? "ctl: restart deferred — z0d is replaying saved blocks" + (replayPercent >= 0 ? " (" + replayPercent + "%)" : "") + "; restarting when the replay finishes"
+                        : "ctl: restart deferred — z0d has not confirmed that its block store is open yet (starting or replaying); restarting when it is open");
+            } else {
+                pendingCtlRestart = false;
+                log("ctl: restart");
+                if (z0d != 0) gracefulStopZ0d(z0d, z0dTicks, "ctl restart");
+            }
         } else if (cmd.equals("miner-start")) {
             writeText(new File(run, "miner.want"), "1");
             minerGuard.onManualStart(now);
@@ -1880,6 +2028,10 @@ public class NodeService extends Service {
                 }
             }
         }
+        // WP2 C3 (F055): after the ABI check and before the migration / node start, seed
+        // run/onboarding.json for an existing installation so the first-run wizard stays closed.
+        if (stopped) return;
+        ensureOnboardingSeed();
         boolean migrated = false;
         while (!stopped) {
             synchronized (loopLock) {
@@ -1946,6 +2098,8 @@ public class NodeService extends Service {
                 o.put("height", -1);
                 o.put("migration_pending", true);
                 o.put("migration_blocked", migrationBlocked);
+                // WP2 C3 (F146): the recovery action the native screen and the dashboard show.
+                o.put("migration_action", migrationBlocked ? "stop-all-or-reboot" : "wait");
                 // WP2 C2 review (G6/#31): a blocked migration carries its reason only; a deferred
                 // one carries its note only (never a stale reason from an earlier block).
                 if (migrationBlocked && !migrationBlockedReason.isEmpty()) o.put("migration_reason", migrationBlockedReason);
@@ -2062,6 +2216,24 @@ public class NodeService extends Service {
             log("z0d pid " + z0d + " still stopping " + ((now - watchdog.stopSentAtMs()) / 1000) + " s after SIGTERM (" + watchdog.stopReason() + ") — waiting, no second signal");
         }
 
+        // WP2 C3 review (F025): refresh the replay / store-open state from what the CURRENT z0d
+        // wrote to logs/z0d.log BEFORE run/ctl is handled. It used to be sampled only every 5th
+        // tick, after handleCtl, so a restart requested in the first <= 10 s of a replay reached
+        // gracefulStopZ0d and SIGTERMed the replaying z0d.
+        boolean replayHealthyNow = false;
+        if (z0d != 0) {
+            if (z0d != replayLogPid) {
+                // First sight of this z0d process: its own log output starts where logs/z0d.log
+                // ended when we spawned it. For an adopted process (service restart) the start
+                // offset is unknown and the whole log tail decides (legacy rule).
+                replayLogPid = z0d;
+                replayLogFrom = z0dSpawnLogFrom;
+                z0dSpawnLogFrom = -1;
+                z0dOpenConfirmed = replayLogFrom < 0;
+            }
+            replayHealthyNow = updateReplay(readReplayState(), now);
+        }
+
         // --- dashboard control actions (run/ctl), same protocol the shell supervisor used ---
         if (handleCtl(z0d, zTicks, now)) return;
 
@@ -2130,6 +2302,12 @@ public class NodeService extends Service {
             lastReplayWarnAt = 0;
             replaySawActive = false;
             replayKind = "";
+            pendingCtlRestart = false; // WP2 C3 (F025): a deferred restart dies with the z0d process
+            // WP2 C3 review (F025): the replay/open state belongs to the z0d process that wrote it.
+            replayLogPid = 0;
+            replayLogFrom = -1;
+            z0dOpenConfirmed = false;
+            z0dSpawnLogFrom = -1;
             if (new File(run, "stopped").exists()) {
                 // stopped on purpose from the dashboard: leave the node down until "start"
             } else if (!data.isDirectory()) {
@@ -2184,10 +2362,15 @@ public class NodeService extends Service {
                 a.add("127.0.0.1:9930");
                 a.add("0.0.0.0:9931");
                 if (stopped) return; // WP2 C2 review (G2): never spawn after a stop landed mid-tick
+                // WP2 C3 review (F025): remember where logs/z0d.log ends before z0d starts, so
+                // the replay/open state of the new process is read from its own lines only.
+                long spawnLogFrom = new File(logs, "z0d.log").length();
                 try {
                     spawn("z0d", a.toArray(new String[0]), new File(logs, "z0d.log"));
+                    z0dSpawnLogFrom = spawnLogFrom;
                     log("started z0d (" + kind + ")");
                 } catch (Throwable t) {
+                    z0dSpawnLogFrom = -1;
                     log("start z0d failed: " + t);
                 }
                 }
@@ -2260,7 +2443,20 @@ public class NodeService extends Service {
             // z0 3.0.0 replays the stored block store when it opens ("z0d: loading blocks N%"),
             // once after the update, or after an unclean stop: RPC is not listening yet. A
             // healthy replay must never be restarted for the missing RPC answer or a still tip.
-            boolean replayHealthy = updateReplay(readReplayState(), now);
+            // WP2 C3 review (F025): the replay / store-open state was refreshed from the current
+            // z0d's own log output at the top of this tick (before handleCtl); the RPC block uses
+            // that same sample instead of reading the log a second time.
+            boolean replayHealthy = replayHealthyNow;
+            // WP2 C3 (F025): a ctl restart deferred while z0d was replaying its saved blocks (or
+            // before it confirmed its store is open) is applied once updateReplay() has cleared
+            // replayActive and the store is confirmed open (single-SIGTERM path).
+            if (!replayActive && z0dOpenConfirmed && pendingCtlRestart) {
+                pendingCtlRestart = false;
+                if (!watchdog.isStopping(z0d, zTicks)) {
+                    log("ctl: restart (deferred during the replay)");
+                    gracefulStopZ0d(z0d, zTicks, "ctl restart");
+                }
+            }
             if (watchdog.isStopping(z0d, zTicks)) {
                 // WP2 C2 (F031): a stopping z0d is expected to stop answering — no RPC or stall
                 // trigger while it shuts down (the stop record is per pid + starttime).
@@ -2281,7 +2477,9 @@ public class NodeService extends Service {
                 statePeers = info.peersCount != null ? info.peersCount.intValue() : -1;
                 statePeersOut = info.peersOutbound != null ? info.peersOutbound.intValue() : -1;
                 // The node answers RPC, so its store is open: any pending first-replay marker
-                // is consumed (covers replays shorter than one 10 s sample).
+                // is consumed (covers replays shorter than one 10 s sample). WP2 C3 review
+                // (F025): a getinfo answer is also this process's store-open confirmation.
+                z0dOpenConfirmed = true;
                 consumeReplayPendingIfOpen();
                 String sr = rpc("getstallreport");
                 NodeRpcJson.Stall st = sr == null ? null : NodeRpcJson.parseStall(sr);
@@ -2557,16 +2755,38 @@ public class NodeService extends Service {
         return 0;
     }
 
-    /** Parse the last "z0d: loading blocks N%" / "z0d: height ..." lines of z0d.log. */
+    /**
+     * Parse the last "z0d: loading blocks N%" / "z0d: height ..." lines of z0d.log.
+     *
+     * WP2 C3 review (F025): logs/z0d.log is appended across restarts, so the previous process's
+     * "height H (replayed R blocks)" / "RPC on http" lines must not be read as the current
+     * process's store-open confirmation. When the current z0d was spawned by this service
+     * (replayLogPid set, replayLogFrom >= 0), only the bytes from replayLogFrom on are parsed:
+     * before the new process writes anything — or while it is in the first ~1% of a replay,
+     * where node.rs prints no "loading blocks" line yet — the state is "starting" (replaying,
+     * opened and ready all false). An adopted z0d (replayLogFrom < 0) keeps the legacy
+     * whole-tail rule. A log shorter than replayLogFrom (rotated/removed) yields "starting"
+     * until the process answers RPC (z0dOpenConfirmed).
+     */
     private ReplayLog.State readReplayState() {
         try {
             File f = new File(logs, "z0d.log");
             if (!f.isFile()) return new ReplayLog.State();
             long len = f.length();
-            int take = (int) Math.min(len, 64L * 1024);
+            long from = Math.max(0L, len - 64L * 1024);
+            if (replayLogPid != 0) {
+                if (replayLogFrom < 0) {
+                    from = Math.max(0L, len - 64L * 1024);
+                } else {
+                    if (replayLogFrom > len) return new ReplayLog.State();
+                    from = Math.max(from, replayLogFrom);
+                }
+            }
+            int take = (int) Math.min(len - from, 64L * 1024);
+            if (take <= 0) return new ReplayLog.State();
             byte[] buf = new byte[take];
             try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
-                raf.seek(len - take);
+                raf.seek(from);
                 raf.readFully(buf);
             }
             return ReplayLog.parse(new String(buf, StandardCharsets.UTF_8));
@@ -2580,8 +2800,11 @@ public class NodeService extends Service {
      * healthy: z0d is replaying its block store and either the log was written recently or the
      * logged share advanced within the progress timeout. A healthy replay suppresses the
      * RPC-unreachable and stall restarts (never restart a node that is making progress).
+     * WP2 C3 review (F025): the current process's own "height H (replayed R blocks)" or
+     * "RPC on http" line marks its store as confirmed open (z0dOpenConfirmed).
      */
     private boolean updateReplay(ReplayLog.State rp, long now) {
+        if (rp.opened || rp.ready) z0dOpenConfirmed = true;
         if (rp.replaying) {
             if (rp.percent != lastReplayPercent) {
                 lastReplayPercent = rp.percent;
@@ -2987,10 +3210,14 @@ public class NodeService extends Service {
                 s.put("forecast_state", fc.state);
                 s.put("physical_samples", fc.samples);
                 s.put("physical_window_min", fc.windowMin);
-                if (fc.physicalBytesPerDay != null) s.put("physical_mb_per_day", Math.round(fc.physicalBytesPerDay / 1048576.0));
+                // WP2 C3 (F076): fractional measured values are kept as they are (never rounded to
+                // 0 MiB/day or 0.0 days); only the "estimate" state carries them — every other
+                // state (flat/shrinking, variable, insufficient, stale, ...) emits null.
+                boolean estState = StoragePolicy.STATE_ESTIMATE.equals(fc.state);
+                if (estState && fc.physicalBytesPerDay != null && fc.physicalBytesPerDay > 0) s.put("physical_mb_per_day", fc.physicalBytesPerDay / 1048576.0);
                 else s.put("physical_mb_per_day", JSONObject.NULL);
-                if (fc.daysToStop != null) {
-                    s.put("days_to_stop_physical", Math.round(fc.daysToStop * 10.0) / 10.0);
+                if (estState && fc.daysToStop != null) {
+                    s.put("days_to_stop_physical", fc.daysToStop);
                     s.put("physical_stop_at", System.currentTimeMillis() / 1000 + Math.round(fc.daysToStop * 86400.0));
                 } else {
                     s.put("days_to_stop_physical", JSONObject.NULL);
@@ -3008,7 +3235,13 @@ public class NodeService extends Service {
                 s.put("physical_stop_at", JSONObject.NULL);
                 if (!allocError.isEmpty()) s.put("alloc_error", allocError);
             }
-        } catch (Throwable ignored) {
+            storageEstErrorLogged = false;
+        } catch (Throwable t) {
+            // WP2 C3 (A4): an internal error no longer yields a silently empty storage object.
+            if (!storageEstErrorLogged) {
+                storageEstErrorLogged = true;
+                log("storage estimate error: " + t);
+            }
         }
         return s;
     }
@@ -3227,6 +3460,36 @@ public class NodeService extends Service {
             return new String(b, StandardCharsets.UTF_8);
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    /** WP2 C3 (F024): whole text of a small file, or null when absent/unreadable/empty. */
+    private static String readOptional(File f) {
+        try {
+            if (f != null && f.isFile() && f.length() > 0 && f.length() <= 64 * 1024) {
+                return new String(readAllBytes(f), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * WP2 C3 (F055): seed run/onboarding.json {done:true,profile:"existing",seeded:true} for an
+     * existing installation that has none, so the first-run wizard is not shown after an upgrade
+     * ("Existing installations are not asked again"). Only creates run/onboarding.json when it
+     * is absent; never touches wallet, voter, bonds or settings; a fresh install (install.json
+     * fresh:true) still gets the wizard, and the wizard can still be opened from Settings.
+     */
+    private void ensureOnboardingSeed() {
+        try {
+            File inst = new File(run, "install.json"), onb = new File(run, "onboarding.json");
+            if (onb.exists()) return;
+            boolean id = new File(data, "wallet/wallet.json").isFile() || new File(data, "wallet/z0-wallet.json").isFile()
+                    || new File(data, "voter/voter.key").isFile() || new File(data, "voter/voter.json").isFile();
+            String seed = AssetSync.onboardingSeed(inst.isFile() ? readText(inst) : null, false, id);
+            if (seed != null && writeTextAtomic(onb, seed + "\n")) log("onboarding: existing installation seeded (wizard stays closed for run/onboarding.json)");
+        } catch (Throwable ignored) {
         }
     }
 

@@ -36,7 +36,7 @@ updater. Everything runs as the app's own Linux user (uid of
 
 | Component | Source | Role |
 |---|---|---|
-| `z0d` | `native/z0` + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | official node (z0 v2.0.0, patched): P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
+| `z0d` | `native/z0` (Z0 v3.0.1, commit `db20455`) + `patches/android-lock-fallbacks.patch` + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` + `patches/android-v3-storage-tests.patch` + `patches/android-log-privacy.patch` | official node (z0 v3.0.1, patched): Android hole-punch pruning with probe gate and released-byte counting, legacy config keys, epoch-roots archive-only refusal, bounded statements cache with background compaction (non-fatal startup); P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
 | `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file) bound to this installation's `run/machine-id` via `Z0_MACHINE_ID`, `voter.json` with the never-aged `ever_issued` marker, watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
 | `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` + `patches/android-journal-safety.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite; the staking journal (`z0-wallet.json.stakesign`) is created with its restore barrier in one fsynced write and a barrier-less journal gets a barrier on reopen |
@@ -189,6 +189,33 @@ keys are preserved. `run/storage.sim-mb` is an acceptance-test-only hook (see
   "Dashboard not reachable yet" panel with Retry / Open node screen, only a successful load
   resets the retry budget). `stopForMigration()` still blocks the loop up to 45 s while already-running
   processes exit (documented limitation; the heartbeat/state stay fresh during it).
+  **WP2 C3 (F146):** `stopForMigration()` no longer defers silently for a leftover
+  wallet/prover process: it stops the supervisors first (updater, old `z0-dashboard` — whose
+  wallet CLI finalizer can respawn `z0-wallet-rpc` — miner, z0d, z0-voter), then sends each
+  `z0-wallet-rpc`, `z0-wallet`, `pa2-prover` and `sa2-prover` pid one SIGTERM per attempt (the
+  wallet file and the staking journal are crash-safe), re-scans for newly appeared wallet/prover
+  pids inside the bounded 15 s wait and the service shutdown wait, resets its per-attempt state
+  on every retry (a retry gives new pids the full 15 s and signals a reused pid again) and keeps
+  the heartbeat and pending state fresh through `refreshMigrationProgress()`. If one is still
+  alive the migration is blocked (`blockMigration`) with a visible reason naming the processes
+  and the recovery action ("tap Stop all services in the Gabara Z0 Node app (web dashboard:
+  System -> Services -> Stop all services), or restart the device, then open the app again;
+  nothing was changed"), `manager.state.migration_action` is `stop-all-or-reboot` (else `wait`),
+  the native sync card shows "Update migration waiting: <reason>" and the dashboard shows the
+  update-migration banner with the same note. **WP2 C3 (F024/F055):** the migration
+  fresh-install decision comes from persisted files (`AssetSync.freshV3Origin` over
+  `run/install.json` `origin:"fresh"`/`origin:"upgrade"`, a bare `fresh:true` only with a 3.x
+  version, and `run/migration-v3.json` `complete:true`+`fresh:true`; a fresh 2.2.0/rc11 install
+  is an upgrade, a versionless `fresh:true` is not proven fresh), the marker records that origin
+  (`fresh`), `BackupManager` derives a restored backup's origin only from the files the backup
+  carried (`AssetSync.restoredBackupOrigin`), `run/replay-pending.json` is written for a core
+  update on any pre-existing installation (`!freshInstall`), and `ensureOnboardingSeed()` writes `run/onboarding.json`
+  `{done:true,profile:"existing",seeded:true}` once for an existing installation that lacks it
+  (after the ABI check, before the migration; never for a fresh install), so the first-run
+  wizard is not shown after an upgrade. A `run/ctl` restart is deferred once during a replay (also in its first ~1 % before any
+  loading line: the service refreshes the replay state before handling `run/ctl` and waits
+  until the current z0d confirms its store is open) and applied when the node is open and the
+  replay ends.
 - **Optional miner guard (WP2 C2, F034/F090)**: `MinerGuard` (pure Java) owns the miner state
   machine. No battery/thermal sample yet → wait only (an adopted miner is left running, never
   stopped; nothing starts). Guards: thermal status ≥ 3, battery temperature ≥ limit (hard
@@ -440,7 +467,7 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 
 ## Build and patches
 
-- `native/` holds pristine upstream snapshots: z0 `v2.0.0` (`20fab19`), z0-Miner `v1.0.0`
+- `native/` holds pristine upstream snapshots: z0 `v3.0.1` (`db20455`; v3.0.0 `0647314` in app 3.0.0-3.0.2), z0-Miner `v1.0.0`
   (`f8e739e`), z0-Wallet `v2.1.0` (`722c0cb`), z0-Voter (`40889d7`).
 - `patches/android-lock-fallbacks.patch` adds file-lock fallbacks for Android to the z0-wallet
   crate (used by `z0-voter`, `z0-wallet` and `z0-wallet-rpc`): `os_lock` calls `flock(2)` on the
@@ -448,15 +475,28 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   `aarch64-linux-android`) and the std file lock elsewhere; the kernel releases the lock on
   close, crash or SIGTERM and no sidecar files are written (`lib.rs` lint `forbid` → `deny`
   with one audited `#[allow(unsafe_code)]` module).
-- `patches/android-prune-punch.patch` adds the Android hole-punch branch, the runtime capability
-  probe, truthful reclaimed-byte accounting and tests to `z0-node` (see
+- `patches/android-v3-storage.patch` (rebased on z0 v3.0.1; replaces the retired
+  `android-prune-punch` / `android-prune-hardening` patches, whose journal recovery and
+  digest-form replay are upstream) adds the Android hole-punch branch (`fallocate` on whole
+  file-system blocks), the runtime capability probe gate, truthful reclaimed-byte accounting,
+  legacy `z0d.json` keys (`prune_without_finality`, `statements_cache_mb`),
+  `--prune-checkpoint-only`, the refusal of `--epoch-roots` unless the effective policy is
+  archive mode, and the `epochs::produce_final` pruned-block skip reason (see
   [PRUNING.md](PRUNING.md)).
-- `patches/android-prune-hardening.patch` finishes a pending prune journal at the start of every
-  pass, retries transient hole-punch probe errors, restores pruned losing-branch bodies from
-  stored digests on reorg replay and adds the default-off `--prune-without-finality` option
-  (`z0-node`, `z0-ledger`).
-- `patches/android-statements-cache.patch` adds the bounded statements cache
-  (`--statements-cache-mb N` / `statements_cache_mb`; off by default) to `z0-node` (`z0d`).
+- `patches/android-statements-cache.patch` (companion
+  [`patches/android-statements-cache.md`](../patches/android-statements-cache.md)) adds the
+  bounded statements cache (`--statements-cache-mb N` / `statements_cache_mb`; off by default)
+  to `z0-node` (`z0d`): `put` only appends, a background `statements-compact` thread compacts
+  every 10 s off the node lock (new file built and its bulk synced without the file mutex,
+  appends made meanwhile merged and synced under it, atomic rename; a stale compaction temp file
+  is removed on open), and a startup compaction failure is not fatal (the limit is reset and
+  z0d continues with the unbounded index; the next start retries).
+- `patches/android-v3-storage-tests.patch` adds the punching-gate regression test to
+  `crates/z0-node/tests/prune.rs`, `crates/z0-node/tests/pruning_staking.rs` (pruning with
+  staking and the witness RPCs, replay of the pruned store, bounded statements cache, the
+  bond exit at epoch 46 as an `#[ignore]`d test, and z0d refusing `--epoch-roots` without
+  archive mode) and `crates/z0-node/tests/epoch_roots.rs` (`produce_final` names a pruned
+  block and still produces the next final epoch's root).
 - `patches/android-journal-safety.patch` (applied after the storage/wallet stack and before
   `android-log-privacy`; companion
   [`patches/android-journal-safety.md`](../patches/android-journal-safety.md)) adds to the
@@ -569,7 +609,7 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   name, or from `backup/<live>.old` when a backup was taken from a restored device; never
   overwriting an existing live journal or `.old`) so the new journals import the previous vote
   history (R3); `recovery.json` records the `.old` files actually present after activation.
-  Backups include `data/voter/votes.old` when present (kept quarantined on restore like the
+  Backups also carry `run/migration-v3.json` (the install origin record; no secrets); a restore captures the restored backup's install/migration records before rewriting `run/install.json` (`{"fresh":false,"origin":"fresh"|"upgrade"}`) and applies the legacy config rules only when the backup does not prove a fresh v3 origin (`BackupManager.applyLegacyConfigRules(b, v3Origin)`). Backups include `data/voter/votes.old` when present (kept quarantined on restore like the
   wallet `.old`), and exporting a backup is refused while a restore is pending (the restored
   vote journals are still quarantined). While the marker exists `NodeService` starts `z0d`
   without `--voter`, stops any `z0-voter`, and the dashboard (`wallet.rs`) reports

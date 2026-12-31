@@ -42,6 +42,18 @@
     const e = typeof s === "string" ? q(s) : s;
     return e ? e.textContent.replace(/\s+/g, " ").trim() : "";
   };
+  // WP2 C3 review: scope assertions to one card / one key-value row so a matching line in another
+  // card (e.g. the Storage Saver details row) can never satisfy a Database & Filesystem check.
+  const cardEl = (title) => qa("#view .card").find((c) => { const h = c.querySelector("h2"); return h && txt(h).indexOf(title) >= 0; }) || null;
+  const cardText = (title) => txt(cardEl(title));
+  const rowIn = (scope, key) => {
+    const root = typeof scope === "string" ? q(scope) : scope && (scope.querySelectorAll ? scope : cardEl(String(scope)));
+    if (!root) return "";
+    const row = Array.from(root.querySelectorAll(".krow")).find((r) => { const kk = r.querySelector(".kk"); return kk && txt(kk).indexOf(key) === 0; });
+    const kv = row && row.querySelector(".kv");
+    return kv ? txt(kv) : "";
+  };
+  const cardRow = (title, key) => rowIn(cardEl(title), key);
   const modal = () => q("#overlay .modal");
   const mtext = () => txt(modal());
   const click = (el) => {
@@ -1308,7 +1320,7 @@
     step("storage: forecast panel lists available storage, physical size, reclaimed, measured growth, lifespan and saver status", /Storage Forecast & Safe-Stop/.test(stv) && /Available storage/.test(stv) && /Physical blockchain size/.test(stv) && /Actual space reclaimed/.test(stv) && /Measured daily growth/.test(stv) && /Estimated remaining storage lifespan/.test(stv) && /Storage Saver status/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /~5\.2 days/.test(stv) && /Physical forecast samples/.test(stv) && /measured allocated trend/.test(stv) && /lstat/.test(stv) && /Data dir allocated \/ logical/.test(stv) && /Logical growth \(blocks\.z0, secondary\)/.test(stv) && !/Projected full/.test(stv) && !/6\.5 GB/.test(stv));
     await until(() => canvasDrawn("canvas[data-chart='nsGrowth']"), 4000);
     step("storage: data growth history chart drawn (physical + logical series)", canvasDrawn("canvas[data-chart='nsGrowth']"));
-    step("storage: filesystem compatibility (f2fs + punch supported)", /f2fs/.test(stv) && /hole punch supported/.test(stv));
+    step("storage: filesystem compatibility (f2fs + punch supported)", /f2fs · hole punch supported/.test(cardRow("Database & Filesystem", "Filesystem")) && /f2fs/.test(stv) && /hole punch supported/.test(stv));
     step("storage: external storage identified as not implemented", /External Storage/.test(stv) && /Not implemented in this build/.test(stv));
     step("storage: logical size, physical allocation, reclaimed/punched and prune journal kept separately", /Logical size/.test(stv) && /Physical allocated/.test(stv) && /Reclaimed \(punched\)/.test(stv) && /Prune journal/.test(stv) && /Logical growth \(blocks\.z0\)/.test(stv) && /Actual space reclaimed/.test(stv) && /Prune passes reported/.test(stv) && /Optimised growth \(projection\)/.test(stv));
     // rc11: Gabara Storage Saver — five displayed states, ON/OFF switch, automatic activation states and estimates
@@ -1809,6 +1821,114 @@
     click(nav("Overview"));
     await sleep(250);
     step("migration: normal state shows no migration banner on Overview", !q("#view [data-migration]"));
+    // ---------------------------------------------------------------- WP2 C3: Storage Saver reliability, punch tri-state, migration note
+    // C3 (F076): tiny fractional measured growth and a lifespan under a day are shown in words.
+    await setState("full", "&phys=tiny&saver=active");
+    z.stopPolling();
+    click(nav("Node & Storage"));
+    await sleep(300);
+    sub("Storage");
+    await sleep(200);
+    let c3g = txt("#view [data-saver-growth]");
+    const c3gm = txt(q("#view [data-saver-growth]").closest(".saver-metric"));
+    let c3l = txt("#view [data-saver-lifespan]");
+    const c3fg = txt("#view [data-forecast-growth]");
+    const c3fl = txt("#view [data-forecast-life]");
+    step("phys=tiny: measured growth shows 'Below 1 MB/day' (not 0 MB/day, never Collecting samples)", /Below 1 MB\/day/.test(c3g) && /measured physical \(allocated\) growth/.test(c3gm) && /Below 1 MB\/day/.test(c3fg) && !/Collecting samples/.test(c3gm) && !/0(\.0+)? (MB|GB)\/day/.test(c3gm), c3g + " | " + c3fg);
+    step("phys=tiny: measured lifespan under a day shows 'Less than a day' (never Collecting samples)", /Less than a day/.test(c3l) && /Less than a day/.test(c3fl) && !/Collecting samples/.test(c3l) && !/~0\.0 days/.test(c3l), c3l + " | " + c3fl);
+    await setState("full", "&phys=flat&saver=active");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    c3g = txt("#view [data-saver-growth]");
+    c3l = txt("#view [data-saver-lifespan]");
+    step("phys=flat: flat forecast shows 'Not growing' for growth and lifespan (no Collecting samples) and stays Active", /Not growing/.test(c3g) && /Not growing/.test(c3l) && !/Collecting samples/.test(c3g + c3l) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active", c3g + " | " + c3l);
+    // C3 (F077): tri-state hole-punch probe: unknown is shown as "unknown (checking)", never unsupported.
+    await setState("full", "&punch=unknown&saver=active");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const c3sv = q("#view [data-storage-saver]");
+    const c3sd = txt("#view .saver-details");
+    step("punch=unknown: saver details row says 'hole punch unknown (checking)' and the saver stays Active (no Error)", /f2fs · hole punch unknown \(checking\)/.test(c3sd) && !!c3sv && c3sv.getAttribute("data-saver-state") === "active" && !/hole punch unsupported/.test(c3sd) && !q("#view [data-saver-error]"), c3sd.slice(0, 260));
+    step("punch=unknown: Database & Filesystem row says 'hole punch unknown (checking)'", /f2fs · hole punch unknown \(checking\)/.test(cardRow("Database & Filesystem", "Filesystem")) && !/hole punch supported/.test(txt("#view")) && !/hole punch unsupported/.test(txt("#view")));
+    await setState("full", "&punch=false&saver=error");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("punch=false: the Database & Filesystem row says 'hole punch unsupported'", /f2fs · hole punch unsupported/.test(cardRow("Database & Filesystem", "Filesystem")) && /hole punch unsupported/.test(txt("#view")));
+    // Function-level tri-state rules (pure helpers).
+    step("punchText: true/false/null/undefined -> supported / unsupported / unknown (checking)", punchText(true) === "supported" && punchText(false) === "unsupported" && punchText(null) === "unknown (checking)" && punchText(undefined) === "unknown (checking)");
+    const c3lg = saverGrowthPhysical({ growth_measured_physical_state: "estimate", growth_measured_physical_mb_per_day: 0.05 }, {}, "synced");
+    const c3ll = saverLifespan({}, { forecast_state: "estimate", days_to_stop_physical: 0 }, "synced");
+    const c3ll2 = saverLifespan({}, { forecast_state: "estimate", days_to_stop_physical: 0.4 }, "synced");
+    step("saverGrowthPhysical/saverLifespan: estimate 0.05 MiB/day -> Below 1 MB/day; days 0 and 0.4 -> Less than a day", c3lg.text === "Below 1 MB/day" && c3ll.text === "Less than a day" && c3ll2.text === "Less than a day", c3lg.text + " | " + c3ll.text + " | " + c3ll2.text);
+    const c3sFalse = JSON.parse(JSON.stringify(S.status));
+    delete c3sFalse.storage_saver;
+    c3sFalse.storage.punch_supported = false;
+    const c3iFalse = saverInfo(c3sFalse.storage, c3sFalse);
+    const c3sNull = JSON.parse(JSON.stringify(c3sFalse));
+    c3sNull.storage.punch_supported = null;
+    const c3iNull = saverInfo(c3sNull.storage, c3sNull);
+    step("saverInfo: punch_supported false -> Error unsupported; null (unknown) -> never unsupported", c3iFalse.state === "error" && c3iFalse.sub === "unsupported" && c3iNull.state !== "error" && c3iNull.sub !== "unsupported", c3iFalse.state + "/" + c3iFalse.sub + " | " + c3iNull.state + "/" + c3iNull.sub);
+    // C3 (F131): the recovery details explain that slashing evidence for pruned blocks needs an archive node or a peer.
+    step("saver details: How pruning affects recovery explains equivocation evidence for pruned blocks", /Equivocation evidence:/.test(txt("#view details.saver-details")) && /cannot be built from this node's store/.test(txt("#view details.saver-details")) && /run an archive node or obtain the proofs from a peer/.test(txt("#view details.saver-details")) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt("#view details.saver-details")));
+    // C3 fix (F135/F025 review): Active one-day profile whose startup statements-cache compaction
+    // failed: the node runs the unbounded index (statements_cache_running_mb null) and the
+    // configured 256 MiB cache still matches. The card stays Active, the details row says the
+    // running node matches the saved profile (never "different — restart required"), and the
+    // explanation is the one-day profile with the unbounded-cache note (never "Storage Saver is off").
+    await setState("full", "&saver=cachefail");
+    z.stopPolling();
+    click(nav("Node & Storage"));
+    await sleep(200);
+    sub("Storage");
+    await sleep(200);
+    const c3cf = q("#view [data-storage-saver]");
+    const c3cfExpl = txt("#view [data-saver-explain]");
+    const c3cfVs = rowIn("#view .saver-details", "Configured vs running");
+    const c3cfInfo = saverInfo(S.status.storage, S.status);
+    step("saver cache-failed: Active one-day profile with the confirmed unbounded-cache fallback explains itself as the one-day profile (not 'Storage Saver is off')", !!c3cf && c3cf.getAttribute("data-saver-state") === "active" && /One-day profile \(upstream z0 3\.0\.0 default\): one day of proofs \(2,880 blocks\)/.test(c3cfExpl) && /statements cache could not be compacted at startup, so the node runs the unbounded statements index until the next node start/.test(c3cfExpl) && !/Gabara Storage Saver is off/.test(c3cfExpl) && !/Statements cache bounded to 256 MiB/.test(c3cfExpl), c3cfExpl);
+    step("saver cache-failed: configured 256 MiB cache matches the confirmed fallback (details row 'running node matches the saved profile', no 'different — restart required')", /running node matches the saved profile/.test(c3cfVs) && !/different/.test(c3cfVs) && c3cfInfo.known === true && c3cfInfo.pending === false && c3cfInfo.run.cacheFailed === true && c3cfInfo.run.cacheMb === null && c3cfInfo.state === "active" && c3cfInfo.sub === "active", c3cfVs + " | " + JSON.stringify({ pending: c3cfInfo.pending, cacheMb: c3cfInfo.run.cacheMb, cacheFailed: c3cfInfo.run.cacheFailed }));
+    // C3 fix (F025 review): a pending card whose running policy is unconfirmed (prune_running_known
+    // false) shows "not confirmed yet" for the running node, never the saved profile echoed as running.
+    await setState("full", "&saver=pending-unconfirmed");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const c3pu = q("#view [data-storage-saver]");
+    const c3puRun = rowIn("#view .saver-details", "Running node");
+    const c3puSaved = rowIn("#view .saver-details", "Saved profile");
+    step("saver pending-unconfirmed: Running node row is 'not confirmed yet' (never the saved profile presented as the running policy)", !!c3pu && c3pu.getAttribute("data-saver-state") === "pending" && c3pu.getAttribute("data-saver-sub") === "pending-unconfirmed" && c3puRun === "not confirmed yet (no current startup banner / replaying)" && !/depth/.test(c3puRun) && /depth 20,160 blocks/.test(c3puSaved) && /not yet loaded by the node/.test(c3puSaved), c3puSaved + " | " + c3puRun);
+    // C3 fix (F076 review): the Device Detection → Storage Sizing row formats 1-5 MB/day with the
+    // byte formatter too (2 MiB/day must never render as "0.00 GB/day").
+    await setState("full", "&phys=small");
+    z.stopPolling();
+    click(nav("System"));
+    await sleep(300);
+    sub("Device");
+    await sleep(250);
+    const c3dsGrow = cardRow("Storage Sizing", "Measured daily growth");
+    step("device sizing: 2 MiB/day measured physical growth renders '2.10 MB/day (measured physical)' (never '0.00 GB/day')", c3dsGrow === "2.10 MB/day (measured physical)" && !/0\.00 GB\/day/.test(cardText("Storage Sizing")), c3dsGrow);
+    // Leave the System tab on its default subtab (the later system section expects Resources).
+    sub("Resources");
+    await sleep(150);
+    // C3 (F146): a persisted migration marker that is not complete and carries a note shows the
+    // update-migration banner with the recovery action on Overview and Node & Storage.
+    await setState("full", "&migration=note");
+    z.stopPolling();
+    click(nav("Overview"));
+    await sleep(300);
+    const c3mn = q("#view [data-migration-note]");
+    const c3mnTxt = c3mn ? txt(c3mn) : "";
+    step("migration note: Overview shows the note with its native + web recovery wording (no duplicated 'Recovery: System → Services' tail)", !!c3mn && /Update migration:/.test(c3mnTxt) && /leftover wallet\/prover process still running/.test(c3mnTxt) && /did not stop within 15 s of SIGTERM/.test(c3mnTxt) && /Recovery: tap Stop all services in the Gabara Z0 Node app \(web dashboard: System -> Services -> Stop all services\), or restart the device, then open the app again; nothing was changed\./.test(c3mnTxt) && !/Stop all services, then reopen the app\./.test(c3mnTxt) && !/open Gabara Z0 Node -> System/.test(c3mnTxt), c3mnTxt.slice(0, 300));
+    click(nav("Node & Storage"));
+    await sleep(300);
+    sub("Node");
+    await sleep(150);
+    step("migration note: Node & Storage shows the same update-migration banner", !!q("#view [data-migration-note]") && /Update migration:/.test(txt(q("#view [data-migration-note]"))) && /Recovery: tap Stop all services in the Gabara Z0 Node app/.test(txt(q("#view [data-migration-note]"))));
+    await setState("full", "&saver=base&phys=&punch=&migration=");
+    z.stopPolling();
     await setState("full", "&sync=base");
     z.stopPolling();
     click(nav("Node & Storage"));
@@ -1836,7 +1956,7 @@
     click(nav("System"));
     await sleep(800);
     let syv = txt("#view");
-    step("system: resources stats (CPU/RAM/battery/uptime/network)", qa("#view .stats .stat").length === 6 && /CPU Usage/.test(syv) && /RAM Available/.test(syv) && /Battery Temperature/.test(syv) && /Battery Charge/.test(syv));
+    step("system: resources stats (CPU/RAM/battery/uptime/network)", qa("#view .stats .stat").length === 6 && /CPU Usage/.test(syv) && /RAM Available/.test(syv) && /Battery Temperature/.test(syv) && /Battery Charge/.test(syv), "sub=" + S.sub.system + " n=" + qa("#view .stats .stat").length + " | " + syv.slice(0, 160));
     await sleep(400);
     step("system: CPU history chart drawn", canvasDrawn("canvas[data-chart='syCpu']"));
     step("system: memory/temp/battery/storage charts rendered", ["syMem", "syTemp", "syBat", "syStor"].every((id) => !!q("canvas[data-chart='" + id + "']") || !!q("#view .chart-empty")));

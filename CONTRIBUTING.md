@@ -34,11 +34,12 @@ consensus rules, block format and network protocol live upstream in
 
 ```bash
 # 1. host-side tests (no device needed)
-(cd dashboard && cargo test --release --locked)            # 102 unit tests (107 on unix)
+(cd dashboard && cargo test --release --locked)            # 117 unit tests on Windows (122 on unix expected; unix not run here)
 (cd dashboard/updater && cargo test --release --locked)    # 4 tests
-Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 + 204 checks
-bash tests/host/test_android_hardening.sh                   # 777 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 checks
+bash tests/host/test_android_hardening.sh                   # 958 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
+bash tests/host/run_native_tests.sh --node-tests               # also the z0-node statements, statements_cache, prune, pruning_staking and epoch_roots produce_final suites (the ~66k-block bond-exit test is #[ignore]d)
 bash tests/host/test_update_health.sh                       # 20 checks
 
 # 2. UI self-test and API smoke (fictitious fixtures; see tests/ui/README.md)
@@ -57,8 +58,11 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 
 See [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) for toolchain versions and environment variables.
 If your change touches `patches/`, run the z0-node tests it enables (`cargo test -p z0-node --lib`,
-`--test prune`, `--test prune_finality`, `--test prune_reorg`, `--test statements_cache`) on a
-Linux host with the patch applied.
+`--test prune`, `--test prune_finality`, `--test prune_reorg`, `--test statements_cache`,
+`--test pruning_staking` — the ~66k-block `bond_exit_after_pruning_replays` is `#[ignore]`d and
+only runs with `--ignored` — and `--test epoch_roots produce_final_names_a_pruned_block`) on a
+Linux host with the patch applied; `bash tests/host/run_native_tests.sh --node-tests` runs the
+statements, pruning_staking and epoch_roots produce_final targets in CI.
 
 ## Pull requests
 

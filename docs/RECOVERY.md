@@ -29,8 +29,23 @@ provide them: they must come from a backup that still contains them or an availa
 node that still stores them, and the local store rebuilt from scratch (section 4).
 
 Upstream's own sync rule: a new node takes blocks **at or below the assume-valid checkpoint
-(28,700 on main)** in digest form where peers offer them. So even a full resync does not
-guarantee whole proofs for that early range — keep an archive node if you need them.
+(53,000 on main with the bundled z0 3.0.1 core; 46,500 in 3.0.0, 28,700 in 2.2.0)** in digest
+form where peers offer them. So even a full resync does not guarantee whole proofs for that
+early range — keep an archive node if you need them.
+
+**Slashing evidence and watchtowers.** An attestation or session-key registration is a stake
+proof inside the block that included it; pruning drops the stake proofs of blocks older than the
+retention depth (2,880 blocks one day, 20,160 blocks seven days), while equivocation evidence
+must carry the original proofs. `submitvoteevidence` (a session-key double or surround vote) is
+accepted only through the 7th epoch after the offence period's epoch (`EVIDENCE_EPOCHS = 7` in
+`finality.rs`), i.e. from the start of the offence period to the end of that epoch: 20,520 to
+23,040 blocks on main (7 epochs + 360 blocks at the shortest, 8 epochs at the longest; 2,880
+blocks per epoch, 360-block key periods). `submitevidence` (a double attestation) has no epoch
+limit in the ledger. A bond holder or watchtower therefore cannot
+build `submitevidence` / `submitvoteevidence` for those pruned blocks from this node's own
+store: run an archive node (`archive: true`) or obtain the proofs from an archive node or a
+peer that still holds the whole block. Attesting, claiming, exiting, withdrawing and routine
+sync are unaffected (see `docs/PRUNING.md`, “Slashing evidence and watchtowers”).
 
 ## 2. Backing up the voter key and journal
 

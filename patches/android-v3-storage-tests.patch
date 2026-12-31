@@ -1,3 +1,56 @@
+diff --git a/crates/z0-node/tests/epoch_roots.rs b/crates/z0-node/tests/epoch_roots.rs
+index 8e38cc8..4524f71 100644
+--- a/crates/z0-node/tests/epoch_roots.rs
++++ b/crates/z0-node/tests/epoch_roots.rs
+@@ -17,7 +17,7 @@ use z0_node::epochs::{self, DevRoot, Package, DEV_LENGTH};
+ use z0_node::node::set_test_checkpoints;
+ use z0_node::p2p::{Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL, EPOCH_SIGNAL};
+ use z0_node::transport::Identity;
+-use z0_node::{rpc, store, NetworkParams, Node};
++use z0_node::{prune, rpc, store, NetworkParams, Node};
+ use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
+ 
+ const T0: u64 = 1_900_000_000;
+@@ -387,3 +387,39 @@ fn a_block_that_keeps_proofs_the_root_attests_is_taken_and_the_root_stays() {
+     assert_eq!(net_b.peers().len(), 1);
+     set_test_checkpoints(vec![]);
+ }
++
++/// GABARA-ANDROID (F134): `epochs::produce_final` skips an epoch that holds a block whose
++/// proofs were pruned (a digest-form record has no payment proofs for the root), naming the
++/// first pruned payment height, and still makes the roots of the epochs after it.
++#[test]
++fn produce_final_names_a_pruned_block_and_keeps_going() {
++    let _serial = serial();
++    let d = dir("pruned-root");
++    let a = open(&d);
++    {
++        let mut n = a.lock().unwrap();
++        n.set_prune_depth(None);
++        n.record_epochs(true);
++    }
++    chain(&a, 1..=45); // epochs 0..20, 20..40 and 40..60; 0 and 20 are final (depth 5 below 45)
++    // Prune the store below height 5 (inside epoch 0): blocks 1..=5 drop their payment proofs.
++    {
++        let mut n = a.lock().unwrap();
++        n.set_prune_depth(Some(2));
++        n.set_prune_past_checkpoint(true);
++    }
++    let done = prune::with_floor(5, || prune::run(&a)).unwrap();
++    assert!(done.records >= 1, "records rewritten to digest form: {}", done.records);
++    assert!(a.lock().unwrap().best_block_whole(1).is_none(), "block 1 is held in digest form");
++    assert!(a.lock().unwrap().best_block_whole(21).is_some(), "block 21 is still whole");
++
++    let (next, made) = epochs::produce_final(&a, &DevRoot, 0);
++    assert_eq!(next, 2 * DEV_LENGTH, "both final epochs were looked at");
++    assert_eq!(made.len(), 2, "{made:?}");
++    let err = made[0].as_ref().expect_err("epoch 0 holds pruned blocks and makes no root").clone();
++    assert!(err.starts_with("epoch 0: block 1 is held without its proofs (pruned)"), "{err}");
++    assert!(err.contains("an epoch root needs an archive node"), "{err}");
++    assert_eq!(made[1], Ok(DEV_LENGTH), "the next epoch is still produced: {made:?}");
++    assert_eq!(a.lock().unwrap().epochs().held(), [DEV_LENGTH], "only epoch 20 is held");
++    let _ = std::fs::remove_dir_all(&d);
++}
 diff --git a/crates/z0-node/tests/prune.rs b/crates/z0-node/tests/prune.rs
 index 2ec3771..c900d9c 100644
 --- a/crates/z0-node/tests/prune.rs
@@ -30,4 +83,539 @@ index 2ec3771..c900d9c 100644
 +    assert!(done.freed > 0, "the rewritten records report the bytes the file system released: {}", done.freed);
 +    assert_eq!(store_state(&d).0, 12);
 +    let _ = std::fs::remove_dir_all(&d);
++}
+diff --git a/crates/z0-node/tests/pruning_staking.rs b/crates/z0-node/tests/pruning_staking.rs
+new file mode 100644
+index 0000000..0c652b9
+--- /dev/null
++++ b/crates/z0-node/tests/pruning_staking.rs
+@@ -0,0 +1,529 @@
++//! Pruning with staking (dev-native stake verifier, NOT private; fake PoW at the easiest SHA256d
++//! target): a bond attests and claims, the store is pruned below its attestation block, a second
++//! bond attests late for the pruned epoch, and every wallet witness path (getanchors, getnotepath,
++//! getspendwitness, getoriginpath) is checked against an independent root rebuild on the pruned
++//! store. The node is then reopened from its checkpoint and again by a full replay of the pruned
++//! store (the stripped stake records go through the REPLAYING bypass), and a bounded statements
++//! cache is exercised on the reopened node.
++//!
++//! The second test continues to the bond's exit at epoch 46 (about 66k blocks, the same as
++//! tests/staking.rs), prunes the exit block and replays the store; it is `#[ignore]`d so the
++//! default test run stays short: run it with `--ignored`.
++
++#[path = "../../z0-ledger/tests/stake_fixtures/mod.rs"]
++mod stake_fixtures;
++
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++use serde_json::{json, Value};
++use stake_fixtures::*;
++use z0_ledger::StakeTx;
++use z0_mining::miner::mine_with;
++use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
++use z0_mining::treasury::TreasuryParams;
++use z0_mining::{Seal, Submitted, U320};
++use z0_node::node::TemplateInfo;
++use z0_node::{prune, rpc, statements, store, NetworkParams, Node};
++use z0_relation::{Digest64, MerklePath};
++use z0_stake::TransportAttestationContext;
++
++const T0: u64 = 1_900_000_000;
++const L: u64 = 1440;
++
++fn params() -> NetworkParams {
++    let mut p = NetworkParams::dev(T0);
++    p.sha256d_target_bits = 255;
++    p.dev_stake_native = true;
++    p
++}
++
++fn net(n: &Node) -> Net {
++    let c = n.params().chain();
++    Net { chain: c.chain_id, protocol: c.protocol_version, tag: c.validation_tag }
++}
++
++fn dir(tag: &str) -> PathBuf {
++    let base = if Path::new("/dev/shm").is_dir() { PathBuf::from("/dev/shm") } else { std::env::temp_dir() };
++    let d = base.join(format!("z0node-prunestake-{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    d
++}
++
++fn rewards(p: &NetworkParams) -> Box<MintRewards> {
++    Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version })
++}
++
++/// A fresh node on `d`: replays the whole store (removes any checkpoint first).
++fn open_node(d: &Path) -> (Node, z0_node::node::OpenReport) {
++    let p = params();
++    Node::open_test_fixture(d, p.clone(), p.chain(), rewards(&p)).unwrap()
++}
++
++/// Opens `d` from its checkpoint (and replays the blocks stored after it).
++fn resume_node(d: &Path) -> (Node, z0_node::node::OpenReport) {
++    let p = params();
++    Node::resume_test_fixture(d, p.clone(), p.chain(), rewards(&p)).unwrap()
++}
++
++fn seal_for(t: &TemplateInfo) -> Seal {
++    let target = U320::from_le_bytes(&t.header.target);
++    let script = TreasuryParams::dev().sha256d_script.clone();
++    Seal::AuxPow(mine_with(t.commitment, 0x7A30, &target, None, 1, move |root, size, nonce| {
++        build_coinbase(&ECASH, 1, root, size, nonce, &[(100, script.clone())], b"").unwrap()
++    }))
++}
++
++/// Mine one block (pool stake transactions included) with `coins` as its reward notes.
++/// Blocks are 600 s apart so the SHA256d target stays at the easiest value.
++fn mine(node: &Mutex<Node>, coins: &[&Coin]) -> TemplateInfo {
++    let mut n = node.lock().unwrap();
++    let time = T0 + 600 * (n.height() + 1);
++    let c = net(&n);
++    let outs = coins.iter().map(|x| x.commitment(c.chain, c.protocol)).collect();
++    let opens = coins.iter().map(|x| x.opening.to_bytes()).collect();
++    let t = n.template_with_rewards(ProofFamily::Sha256dAuxPow, outs, opens, time).unwrap();
++    let seal = seal_for(&t);
++    assert_eq!(n.submit(&t.header.to_bytes(), &seal.to_bytes(), &t.body_bytes(), time).unwrap(), Submitted::Extended);
++    t
++}
++
++fn mine_to(node: &Mutex<Node>, height: u64) {
++    while node.lock().unwrap().height() < height {
++        mine(node, &[]);
++    }
++}
++
++fn call(node: &Mutex<Node>, method: &str, params: Value) -> Result<Value, String> {
++    let r = rpc::handle(node, &json!({"method": method, "params": params}));
++    match r.get("error") {
++        Some(e) => Err(e.as_str().unwrap_or_default().to_string()),
++        None => Ok(r["result"].clone()),
++    }
++}
++
++fn submit(node: &Mutex<Node>, method: &str, tx: &StakeTx) -> Result<Value, String> {
++    let mut p = json!({"statement_hex": hex::encode(&tx.statement), "proof_hex": hex::encode(&tx.proof)});
++    if method == "submitbond" || method == "submitexit" {
++        p["reference_height"] = json!(tx.reference_height);
++    }
++    call(node, method, p)
++}
++
++fn note_path(n: &Node, c: &Digest64, anchor_height: u64) -> (u64, Vec<Digest64>) {
++    let p = n.leaves().unwrap().note_path(n.chain().ledger(), c, anchor_height).unwrap();
++    (p.leaf_index, p.siblings)
++}
++
++fn create(node: &Mutex<Node>, bond: &Bond, coin: &Coin) -> StakeTx {
++    let n = node.lock().unwrap();
++    let c = net(&n);
++    let l = n.chain().ledger();
++    let r = n.height();
++    let a = l.branch_final_height(r).min(r);
++    let commitment = coin.commitment(c.chain, c.protocol);
++    let (leaf_index, siblings) = note_path(&n, &commitment, a);
++    let o = n.leaves().unwrap().origin_path(l, &commitment, r).unwrap();
++    let context = l.bond_create_context(l.note_root_at(a).unwrap(), r).unwrap();
++    let input = Input { coin, leaf_index, siblings, origin_height: o.leaf.height, origin_index: o.index, origin_siblings: o.siblings };
++    bond_create(&c, bond, &[input], &context, FEE)
++}
++
++fn exit(node: &Mutex<Node>, bond: &Bond) -> StakeTx {
++    let n = node.lock().unwrap();
++    let c = net(&n);
++    let l = n.chain().ledger();
++    let r = n.height();
++    let a = l.branch_final_height(r).min(r);
++    let (leaf_index, siblings) = note_path(&n, &bond.commitment(&c), a);
++    let context = l.bond_exit_context(l.note_root_at(a).unwrap(), r).unwrap();
++    bond_exit(&c, bond, leaf_index, siblings, &context, FEE).0
++}
++
++/// The attestation context from `getstakinginfo` (as a staker would read it).
++fn rpc_context(node: &Mutex<Node>) -> TransportAttestationContext {
++    let info = call(node, "getstakinginfo", json!({})).unwrap();
++    let c = &info["attestation_context"];
++    let h64 = |v: &Value| -> [u8; 64] { hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap() };
++    let h32 = |v: &Value| -> [u8; 32] { hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap() };
++    TransportAttestationContext {
++        chain_id: h32(&c["chain_id"]),
++        protocol_version: c["protocol_version"].as_u64().unwrap() as u32,
++        validation_tag: h32(&c["validation_tag"]),
++        snapshot_anchor: h64(&c["snapshot_anchor"]),
++        epoch: c["epoch"].as_u64().unwrap(),
++        checkpoint_id: h64(&c["checkpoint_id"]),
++        reward_budget: z0_core::Amount::from_atomic(c["reward_budget"].as_u64().unwrap()),
++        eligible_weight: z0_core::Amount::from_atomic(c["eligible_weight"].as_u64().unwrap()),
++    }
++}
++
++fn attest_tx(node: &Mutex<Node>, bond: &Bond, ctx: &TransportAttestationContext, fresh: u8) -> (StakeTx, z0_stake::AttestationStatement) {
++    let n = node.lock().unwrap();
++    let c = net(&n);
++    let (leaf_index, siblings) = note_path(&n, &bond.commitment(&c), ctx.epoch * L);
++    attest(&c, bond, leaf_index, siblings, ctx, fresh)
++}
++
++fn h64(v: &Value) -> Digest64 {
++    hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
++}
++
++fn siblings(v: &Value) -> Vec<Digest64> {
++    v["siblings"].as_array().unwrap().iter().map(h64).collect()
++}
++
++/// Records rewritten in digest form in the block store.
++fn stripped_count(d: &Path) -> usize {
++    let mut stripped = 0;
++    store::scan(&d.join("blocks.z0"), |_, _, o| {
++        stripped += usize::from(o.stripped);
++        Ok(())
++    })
++    .unwrap();
++    stripped
++}
++
++/// The witness answers checked across reopens and the bounded cache.
++fn witnesses(node: &Mutex<Node>, anchor_height: u64, a: &Digest64, claim: &Digest64) -> Value {
++    let note_a = call(node, "getnotepath", json!({"commitment": hex::encode(a), "anchor_height": anchor_height})).unwrap();
++    let note_claim = call(node, "getnotepath", json!({"commitment": hex::encode(claim), "anchor_height": anchor_height})).unwrap();
++    let spend_a = call(node, "getspendwitness", json!({"commitments": [hex::encode(a)], "anchor_height": anchor_height})).unwrap();
++    let origin_claim = call(node, "getoriginpath", json!({"commitment": hex::encode(claim)})).unwrap();
++    json!({"note_a": note_a, "note_claim": note_claim, "spend_a": spend_a, "origin_claim": origin_claim})
++}
++
++/// Chain and staking state that must survive every reopen (checkpoint resume and full replay).
++fn state_snapshot(node: &Mutex<Node>, c: &Net, a: &Bond, b: &Bond) -> Value {
++    let (tip_id, state_digest) = {
++        let n = node.lock().unwrap();
++        let l = n.chain().ledger();
++        (l.tip_id(), l.state_digest())
++    };
++    json!({
++        "tip_id": hex::encode(tip_id),
++        "state_digest": hex::encode(state_digest),
++        "bond_a": call(node, "getbond", json!({"commitment": hex::encode(a.commitment(c))})).unwrap(),
++        "bond_b": call(node, "getbond", json!({"commitment": hex::encode(b.commitment(c))})).unwrap(),
++        "staking": call(node, "getstakinginfo", json!({})).unwrap(),
++    })
++}
++
++/// Steps 1-7: bond, attest+claim, prune below the attestation height, a late attestation from a
++/// second bond, witness RPCs on the pruned store, replay from checkpoint and by full replay,
++/// and a bounded statements cache on the reopened node.
++#[test]
++fn pruning_bond_attestation_witness_replay() {
++    let d = dir("witness");
++    let node = Mutex::new(open_node(&d).0);
++    let c = net(&node.lock().unwrap());
++    let (ca, cb) = (Coin::new(c.chain, 0x20, D1000 + FEE), Coin::new(c.chain, 0x21, D1000 + FEE));
++    let a = Bond { seed: 0x40, denomination: D1000, creation_epoch: 7, term: 30 };
++    let b = Bond { seed: 0x50, denomination: D1000, creation_epoch: 7, term: 30 };
++    let a_commit = a.commitment(&c);
++    let b_commit = b.commitment(&c);
++
++    // 1. Two bonds once the minted coins are mature (reward origin at height 1).
++    mine(&node, &[&ca, &cb]);
++    mine_to(&node, 10_080);
++    let r = submit(&node, "submitbond", &create(&node, &a, &ca)).unwrap();
++    assert_eq!(r["kind"], json!("bond_create"));
++    submit(&node, "submitbond", &create(&node, &b, &cb)).unwrap();
++    let create_h = mine(&node, &[]).height;
++    assert_eq!(node.lock().unwrap().height(), create_h);
++    let bond = call(&node, "getbond", json!({"commitment": hex::encode(a_commit)})).unwrap();
++    assert_eq!((bond["activation_epoch"].as_u64(), bond["unlock_epoch"].as_u64(), bond["status"].as_str()), (Some(9), Some(39), Some("pending")));
++
++    // 2. Epoch 9's window opens at 9*L + 60: A attests and claims; B does not attest yet.
++    mine_to(&node, 9 * L + 58);
++    mine(&node, &[]);
++    let ctx9 = rpc_context(&node);
++    assert_eq!(ctx9.epoch, 9);
++    let (ta, sa) = attest_tx(&node, &a, &ctx9, 0x80);
++    let r = submit(&node, "submitattestation", &ta).unwrap();
++    assert!(r["claim_amount"].as_u64().unwrap() > 0, "{r}");
++    let t = mine(&node, &[]);
++    assert_eq!(t.stake.len(), 1);
++    let ha = t.height;
++    let block = call(&node, "getblockinfo", json!({"height": ha})).unwrap();
++    assert_eq!(block["stake"][0]["kind"], json!("attestation"));
++    assert_eq!(block["proofs_dropped"], json!(false));
++
++    // 3. Prune two blocks below the tip, floor at HA: the attestation + claim block HA loses its
++    //    proofs (and so do the earlier stake records); statements stay as they were.
++    mine_to(&node, 9 * L + 65);
++    let statements_before = call(&node, "getblocks", json!({"from": 9 * L + 50, "count": 30, "statements": true})).unwrap();
++    {
++        let mut n = node.lock().unwrap();
++        n.set_prune_depth(Some(2));
++        n.set_prune_past_checkpoint(true);
++    }
++    let done = prune::with_floor(ha, || prune::run(&node)).unwrap();
++    assert!(done.records >= 1, "records rewritten to digest form: {}", done.records);
++    assert!(stripped_count(&d) >= 1);
++    let block = call(&node, "getblockinfo", json!({"height": ha})).unwrap();
++    assert_eq!(block["proofs_dropped"], json!(true), "the attestation block is held in digest form");
++    assert_eq!(block["stake"][0]["kind"], json!("attestation"));
++    assert_eq!(block["stake"][0]["proof_bytes"], json!(0), "its stake proof was dropped");
++    assert_eq!(call(&node, "getblocks", json!({"from": 9 * L + 50, "count": 30, "statements": true})).unwrap(), statements_before);
++    let second = prune::with_floor(ha, || prune::run(&node)).unwrap();
++    assert_eq!(second.records, 0, "nothing below the same limits is left to prune");
++
++    // 4. A late attestation for the pruned epoch (still inside the window): B's proof is accepted
++    //    and mined, although the store holding the attestation block was pruned.
++    let (tb, _) = attest_tx(&node, &b, &ctx9, 0x88);
++    submit(&node, "submitattestation", &tb).unwrap();
++    let t = mine(&node, &[]);
++    assert_eq!(t.stake.len(), 1);
++    let hl = t.height;
++    let block = call(&node, "getblockinfo", json!({"height": hl})).unwrap();
++    assert_eq!(block["stake"][0]["kind"], json!("attestation"));
++    let info = call(&node, "getstakinginfo", json!({})).unwrap();
++    assert_eq!(info["tallies"][0], json!({"epoch": 9, "count": 2, "weight": 2 * D1000, "eligible_weight": 2 * D1000}));
++
++    // 5. Witness RPCs on the pruned store. Mine past the finality depth so the newest eligible
++    //    anchor lies above HA and HL (the claim and late-attestation blocks).
++    mine_to(&node, hl + 25);
++    let tip = node.lock().unwrap().height();
++    let anchors = call(&node, "getanchors", json!({"count": 4})).unwrap();
++    let list = anchors["anchors"].as_array().unwrap();
++    let ap = list[0]["height"].as_u64().unwrap();
++    assert_eq!(ap, tip - 20, "newest eligible anchor = branch final height (finality depth 20)");
++    assert!(ap >= hl && ap >= ha);
++    let anchor_root = h64(&list[0]["root"]);
++    assert_eq!(h64(&list[0]["root"]), node.lock().unwrap().chain().ledger().note_root_at(ap).unwrap());
++    let claim = claim_commitment(&sa);
++    let note_under = |commitment: &Digest64| -> Value {
++        let p = call(&node, "getnotepath", json!({"commitment": hex::encode(commitment), "anchor_height": ap})).unwrap();
++        assert_eq!(h64(&p["anchor"]), anchor_root, "anchor root");
++        let path = MerklePath::new(p["leaf_index"].as_u64().unwrap(), siblings(&p)).unwrap();
++        assert_eq!(path.root(&c.chain, commitment), anchor_root, "path of {} folds to the anchor root independently", hex::encode(&commitment[..8]));
++        p
++    };
++    let note_a = note_under(&a_commit);
++    let note_b = note_under(&b_commit);
++    let note_claim = note_under(&claim);
++    assert_ne!(note_a["leaf_index"], note_b["leaf_index"]);
++    assert_ne!(note_a["leaf_index"], note_claim["leaf_index"]);
++
++    let w = call(&node, "getspendwitness", json!({"commitments": [hex::encode(a_commit)], "anchor_height": ap})).unwrap();
++    assert_eq!((w["anchor_height"].as_u64(), w["reference_height"].as_u64()), (Some(ap), Some(tip)));
++    let item = &w["inputs"][0];
++    assert_eq!(uint_json(&item["note_path"]), uint_json(&note_a), "getspendwitness note_path matches getnotepath");
++    assert_eq!(item["origin"]["kind"], json!("ordinary"), "a bond note has an ordinary origin record");
++    assert_eq!(item["origin"]["height"].as_u64(), Some(create_h), "origin height is the bond-create block");
++    let path = MerklePath::new(item["note_path"]["leaf_index"].as_u64().unwrap(), siblings(&item["note_path"])).unwrap();
++    assert_eq!(path.root(&c.chain, &a_commit), anchor_root);
++
++    let origin = call(&node, "getoriginpath", json!({"commitment": hex::encode(&claim)})).unwrap();
++    assert_eq!((origin["kind"].as_str(), origin["height"].as_u64()), (Some("reward"), Some(ha)));
++    assert_eq!(origin["origin_root"], hex::encode(node.lock().unwrap().chain().ledger().origin_snapshot_at(tip).unwrap().1));
++
++    // 6. Replay: from the checkpoint, and (checkpoint gone) by a full replay of the pruned store:
++    //    the same chain state, the same witnesses.
++    let snap = state_snapshot(&node, &c, &a, &b);
++    let wit = witnesses(&node, ap, &a_commit, &claim);
++    drop(node);
++    let (n, report) = resume_node(&d);
++    let ckpt = tip / z0_node::checkpoint::CHECKPOINT_EVERY * z0_node::checkpoint::CHECKPOINT_EVERY;
++    assert_eq!(report.replayed as u64, tip - ckpt, "resumed from the checkpoint at {ckpt}");
++    let node = Mutex::new(n);
++    assert_eq!(state_snapshot(&node, &c, &a, &b), snap, "checkpoint resume gives the same state");
++    assert_eq!(witnesses(&node, ap, &a_commit, &claim), wit, "checkpoint resume gives the same witnesses");
++    drop(node);
++    let (n, report) = open_node(&d);
++    assert_eq!(report.replayed as u64, tip, "full replay of every stored block");
++    let node = Mutex::new(n);
++    assert_eq!(state_snapshot(&node, &c, &a, &b), snap, "full replay of the pruned store gives the same state");
++    assert_eq!(witnesses(&node, ap, &a_commit, &claim), wit, "full replay gives the same witnesses");
++
++    // 7. Bounded statements cache on the reopened node: every answer stays the same.
++    let range_hi = call(&node, "getblocks", json!({"from": tip - 9, "count": 10, "statements": true})).unwrap();
++    let range_lo = call(&node, "getblocks", json!({"from": 1, "count": 50, "statements": true})).unwrap();
++    {
++        let n = node.lock().unwrap();
++        n.set_statements_cache_limit(Some(statements::MIN_CACHE_BYTES)).unwrap();
++        assert_eq!(n.statements_cache_limit(), Some(statements::MIN_CACHE_BYTES));
++        assert!(n.statements_index().size() <= statements::MIN_CACHE_BYTES);
++    }
++    assert_eq!(call(&node, "getblocks", json!({"from": tip - 9, "count": 10, "statements": true})).unwrap(), range_hi);
++    assert_eq!(call(&node, "getblocks", json!({"from": 1, "count": 50, "statements": true})).unwrap(), range_lo);
++    assert_eq!(witnesses(&node, ap, &a_commit, &claim), wit);
++    {
++        // put() only appends: the read-through rebuilt evicted entries; compact_now keeps the cap.
++        let n = node.lock().unwrap();
++        let index = n.statements_index();
++        index.compact_now().unwrap();
++        assert!(index.size() <= statements::MIN_CACHE_BYTES, "bounded cache is {} bytes", index.size());
++    }
++    assert_eq!(call(&node, "getblocks", json!({"from": tip - 9, "count": 10, "statements": true})).unwrap(), range_hi);
++    assert_eq!(call(&node, "getblocks", json!({"from": 1, "count": 50, "statements": true})).unwrap(), range_lo);
++    assert_eq!(witnesses(&node, ap, &a_commit, &claim), wit);
++    drop(node);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// Field-by-field copy of a getnotepath answer without the anchor_height echo (so the
++/// getspendwitness note_path can be compared with it).
++fn uint_json(p: &Value) -> Value {
++    json!({"leaf_index": p["leaf_index"], "anchor_height": p["anchor_height"], "anchor": p["anchor"], "note_count": p["note_count"], "siblings": p["siblings"]})
++}
++
++/// Step 8: the bond's exit after the unlock epoch (46 * L blocks, as in tests/staking.rs); the
++/// exit block is pruned and a full replay of the stripped exit block reproduces the state.
++#[test]
++#[ignore = "mines ~66k blocks to the bond's exit epoch 46 (like tests/staking.rs); run with --ignored"]
++fn bond_exit_after_pruning_replays() {
++    let d = dir("exit");
++    let node = Mutex::new(open_node(&d).0);
++    let c = net(&node.lock().unwrap());
++    let (ca, cb) = (Coin::new(c.chain, 0x30, D1000 + FEE), Coin::new(c.chain, 0x31, D1000 + FEE));
++    let a = Bond { seed: 0x60, denomination: D1000, creation_epoch: 7, term: 30 };
++    let b = Bond { seed: 0x70, denomination: D1000, creation_epoch: 7, term: 30 };
++    mine(&node, &[&ca, &cb]);
++    mine_to(&node, 10_080);
++    submit(&node, "submitbond", &create(&node, &a, &ca)).unwrap();
++    submit(&node, "submitbond", &create(&node, &b, &cb)).unwrap();
++    mine(&node, &[]);
++    mine_to(&node, 9 * L + 58);
++    mine(&node, &[]);
++    let ctx9 = rpc_context(&node);
++    let (ta, _) = attest_tx(&node, &a, &ctx9, 0x80);
++    submit(&node, "submitattestation", &ta).unwrap();
++    mine(&node, &[]);
++    // A late attestation by B in epoch 9 lands in the store as well.
++    let (tb, _) = attest_tx(&node, &b, &ctx9, 0x84);
++    submit(&node, "submitattestation", &tb).unwrap();
++    mine(&node, &[]);
++
++    mine_to(&node, 46 * L - 1);
++    let bond = call(&node, "getbond", json!({"commitment": hex::encode(a.commitment(&c))})).unwrap();
++    assert_eq!(bond["status"], json!("exitable"));
++    submit(&node, "submitexit", &exit(&node, &a)).unwrap();
++    let t = mine(&node, &[]);
++    assert_eq!(t.stake.len(), 1);
++    let hx = t.height;
++    let block = call(&node, "getblockinfo", json!({"height": hx})).unwrap();
++    assert_eq!(block["stake"][0]["kind"], json!("bond_exit"));
++    // The exit spent the bond's nullifier: a second exit is refused.
++    assert!(submit(&node, "submitexit", &exit(&node, &a)).unwrap_err().contains("NullifierSpent"));
++
++    // Prune two blocks below the tip, floor at HX: the exit block and every stake record below
++    // it (bond creates, both attestations) are stripped.
++    mine_to(&node, hx + 2);
++    {
++        let mut n = node.lock().unwrap();
++        n.set_prune_depth(Some(2));
++        n.set_prune_past_checkpoint(true);
++    }
++    let done = prune::with_floor(hx, || prune::run(&node)).unwrap();
++    assert!(done.records >= 1, "records rewritten to digest form: {}", done.records);
++    let block = call(&node, "getblockinfo", json!({"height": hx})).unwrap();
++    assert_eq!(block["proofs_dropped"], json!(true), "the exit block is held in digest form");
++    assert_eq!(block["stake"][0]["kind"], json!("bond_exit"));
++    assert_eq!(block["stake"][0]["proof_bytes"], json!(0), "its stake proof was dropped");
++    assert!(stripped_count(&d) >= 2, "exit and attestation records are stripped");
++
++    let snap = state_snapshot(&node, &c, &a, &b);
++    let tip = node.lock().unwrap().height();
++    drop(node);
++    let (n, report) = open_node(&d);
++    assert_eq!(report.replayed as u64, tip, "full replay of the store including the stripped exit block");
++    let node = Mutex::new(n);
++    assert_eq!(state_snapshot(&node, &c, &a, &b), snap, "full replay of the stripped exit block gives the same state");
++    drop(node);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// F134: z0d refuses `--epoch-roots` unless the effective storage policy is archive mode (a
++/// root producer needs the payment proofs every non-archive policy prunes). With `--archive`
++/// the same check passes and the node goes on to start (then is stopped here).
++#[test]
++fn z0d_refuses_epoch_roots_without_archive() {
++    let exe = env!("CARGO_BIN_EXE_z0d");
++    let refused = |tag: &str, cfg: Option<&str>, extra: &[&str]| {
++        let d = dir(tag);
++        std::fs::create_dir_all(&d).unwrap();
++        if let Some(c) = cfg {
++            std::fs::write(d.join("z0d.json"), c).unwrap();
++        }
++        let out = std::process::Command::new(exe).args(["--network", "dev"]).args(extra).arg("--epoch-roots").arg(&d).output().expect("spawn z0d");
++        let err = String::from_utf8_lossy(&out.stderr).into_owned();
++        let _ = std::fs::remove_dir_all(&d);
++        assert!(!out.status.success(), "{tag}: z0d must refuse --epoch-roots on a non-archive node ({err})");
++        assert!(err.contains("--epoch-roots requires archive mode"), "{tag}: {err}");
++    };
++    refused("er-default", None, &[]);
++    refused("er-depth", None, &["--prune-depth", "2880"]);
++    refused("er-flag", None, &["--prune-without-finality", "--prune-depth", "2880"]);
++    refused("er-config", Some(r#"{"prune_without_finality": false}"#), &[]);
++
++    // With --archive the check passes: the node starts — its archive policy line AND the mempool
++    // banner after the store and RPC/P2P are up are printed, and the process is still alive at
++    // that point — then it is stopped at once.
++    use std::io::{BufRead, BufReader};
++    use std::process::Stdio;
++    let d = dir("er-archive");
++    std::fs::create_dir_all(&d).unwrap();
++    let mut child = std::process::Command::new(exe)
++        .args(["--network", "dev", "--archive", "--epoch-roots"])
++        .arg(&d)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::piped())
++        .spawn()
++        .expect("spawn z0d --archive --epoch-roots");
++    let stderr = child.stderr.take().unwrap();
++    let (tx, rx) = std::sync::mpsc::channel();
++    let reader = std::thread::spawn(move || {
++        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
++            if tx.send(line).is_err() {
++                break;
++            }
++        }
++    });
++    let mut seen = String::new();
++    let mut archive_line = false;
++    let mut ready = false;
++    let mut disconnected = false;
++    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
++    loop {
++        let left = deadline.saturating_duration_since(std::time::Instant::now());
++        if left.is_zero() {
++            break;
++        }
++        match rx.recv_timeout(left) {
++            Ok(line) => {
++                seen.push_str(&line);
++                seen.push('\n');
++                if line.contains("--epoch-roots requires archive mode") {
++                    break;
++                }
++                if line.contains("z0d: archive node: no proofs are dropped") {
++                    archive_line = true;
++                }
++                if line.contains("z0d: mempool up to") {
++                    ready = true;
++                    break;
++                }
++            }
++            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
++            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
++                // z0d exited before printing the mempool banner: a crash or bind failure after
++                // the archive line must not pass as "started".
++                disconnected = true;
++                break;
++            }
++        }
++    }
++    let alive = !disconnected && child.try_wait().expect("z0d status").is_none();
++    let _ = child.kill();
++    let _ = child.wait();
++    drop(rx);
++    let _ = reader.join();
++    let _ = std::fs::remove_dir_all(&d);
++    assert!(!seen.contains("--epoch-roots requires archive mode"), "an archive node is not refused: {seen}");
++    assert!(archive_line, "the archive node prints its archive policy line: {seen}");
++    assert!(ready && !disconnected, "the archive node finishes starting and prints the mempool banner: {seen}");
++    assert!(alive, "z0d --archive --epoch-roots is still running once its mempool banner is printed: {seen}");
 +}

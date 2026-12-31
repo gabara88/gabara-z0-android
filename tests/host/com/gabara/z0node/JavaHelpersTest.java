@@ -441,7 +441,7 @@ public class JavaHelpersTest {
         String rewritten = BackupPolicy.installJsonForStart(read(new File(upgraded, "run/install.json")), false, "3.1.0 (34)", 1700000000L);
         write(new File(upgraded, "run/install.json"), rewritten + "\n");
         check("TEST 15: upgraded install (old version) is rewritten fresh:false and is NOT restorable", !BackupZip.isFreshInstall(upgraded) && Boolean.FALSE.equals(BackupZip.jsonBool(rewritten, "fresh")) && "3.1.0 (34)".equals(BackupZip.jsonString(rewritten, "version")));
-        eq("TEST 15: rewritten install.json keeps the original at and the new version", "{\"fresh\":false,\"at\":1,\"version\":\"3.1.0 (34)\"}", rewritten);
+        eq("TEST 15: rewritten install.json keeps the original at and the new version", "{\"fresh\":false,\"origin\":\"fresh\",\"at\":1,\"version\":\"3.1.0 (34)\"}", rewritten);
 
         // A real backup restores over it.
         File real = tmp("real-install");
@@ -674,21 +674,45 @@ public class JavaHelpersTest {
     }
 
     /** TEST 16: BackupPolicy.installJsonForStart (run/install.json on first start and in-place updates). */
-    static void testInstallJsonForStart() {
+    static void testInstallJsonForStart() throws Exception {
         String first = BackupPolicy.installJsonForStart(null, false, "3.0.3 (33)", 100L);
-        eq("TEST 16: first start (dir absent) -> fresh true, now, version", "{\"fresh\":true,\"at\":100,\"version\":\"3.0.3 (33)\"}", first);
-        eq("TEST 16: first start (dir already existed) -> fresh false", "{\"fresh\":false,\"at\":100,\"version\":\"3.0.3 (33)\"}", BackupPolicy.installJsonForStart(null, true, "3.0.3 (33)", 100L));
+        eq("TEST 16: first start (dir absent) -> fresh true, now, version", "{\"fresh\":true,\"origin\":\"fresh\",\"at\":100,\"version\":\"3.0.3 (33)\"}", first);
+        eq("TEST 16: first start (dir already existed) -> fresh false", "{\"fresh\":false,\"origin\":\"upgrade\",\"at\":100,\"version\":\"3.0.3 (33)\"}", BackupPolicy.installJsonForStart(null, true, "3.0.3 (33)", 100L));
         String up = BackupPolicy.installJsonForStart("{\"fresh\":true,\"at\":1,\"version\":\"3.0.3 (33)\"}", false, "3.1.0 (34)", 999L);
-        eq("TEST 16: upgrade (fresh true, older version) -> fresh false, old at kept, new version", "{\"fresh\":false,\"at\":1,\"version\":\"3.1.0 (34)\"}", up);
+        eq("TEST 16: upgrade (fresh true, older version) -> fresh false, old at kept, new version", "{\"fresh\":false,\"origin\":\"fresh\",\"at\":1,\"version\":\"3.1.0 (34)\"}", up);
         check("TEST 16: upgrade output parses back as fresh false with the new version", Boolean.FALSE.equals(BackupZip.jsonBool(up, "fresh")) && "3.1.0 (34)".equals(BackupZip.jsonString(up, "version")) && BackupZip.jsonString(up, "at") == null);
         eq("TEST 16: same version stays fresh:true and is left unchanged (null)", null, BackupPolicy.installJsonForStart("{\"fresh\":true,\"at\":1,\"version\":\"3.0.3 (33)\"}", false, "3.0.3 (33)", 999L));
         eq("TEST 16: existing fresh:false with another version is left unchanged (null)", null, BackupPolicy.installJsonForStart("{\"fresh\":false,\"at\":1,\"version\":\"3.0.2\"}", false, "3.1.0 (34)", 999L));
         eq("TEST 16: corrupt text is left unchanged (null)", null, BackupPolicy.installJsonForStart("not json", false, "3.1.0 (34)", 999L));
         eq("TEST 16: empty text is left unchanged (null)", null, BackupPolicy.installJsonForStart("", false, "3.1.0 (34)", 999L));
-        eq("TEST 16: fresh:true without a version -> rewritten fresh:false (never fresh on upgrade)", "{\"fresh\":false,\"at\":5,\"version\":\"3.1.0 (34)\"}", BackupPolicy.installJsonForStart("{\"fresh\":true,\"at\":5}", false, "3.1.0 (34)", 999L));
-        eq("TEST 16: fresh:true with a null version -> rewritten fresh:false", "{\"fresh\":false,\"at\":999,\"version\":\"3.1.0 (34)\"}", BackupPolicy.installJsonForStart("{\"fresh\":true,\"version\":null}", false, "3.1.0 (34)", 999L));
-        eq("TEST 16: upgrade without an at uses now", "{\"fresh\":false,\"at\":999,\"version\":\"3.1.0 (34)\"}", BackupPolicy.installJsonForStart("{\"fresh\":true,\"version\":\"3.0.3 (33)\"}", false, "3.1.0 (34)", 999L));
+        eq("TEST 16: fresh:true without a version -> rewritten fresh:false, origin upgrade (never proven fresh)", "{\"fresh\":false,\"origin\":\"upgrade\",\"at\":5,\"version\":\"3.1.0 (34)\"}", BackupPolicy.installJsonForStart("{\"fresh\":true,\"at\":5}", false, "3.1.0 (34)", 999L));
+        eq("TEST 16: fresh:true with a null version -> rewritten fresh:false, origin upgrade", "{\"fresh\":false,\"origin\":\"upgrade\",\"at\":999,\"version\":\"3.1.0 (34)\"}", BackupPolicy.installJsonForStart("{\"fresh\":true,\"version\":null}", false, "3.1.0 (34)", 999L));
+        eq("TEST 16: upgrade without an at uses now", "{\"fresh\":false,\"origin\":\"fresh\",\"at\":999,\"version\":\"3.1.0 (34)\"}", BackupPolicy.installJsonForStart("{\"fresh\":true,\"version\":\"3.0.3 (33)\"}", false, "3.1.0 (34)", 999L));
         eq("TEST 16: fresh:false without a version is left unchanged (null)", null, BackupPolicy.installJsonForStart("{\"fresh\":false}", false, "3.1.0 (34)", 999L));
+        // WP2 C3 (F024): install.json carries the persisted origin (first start and across an
+        // in-place update); run/migration-v3.json is a backup entry, never a device credential.
+        eq("TEST 16: first start dir absent -> origin fresh", "fresh", BackupZip.jsonString(first, "origin"));
+        eq("TEST 16: first start dir existed -> origin upgrade", "upgrade", BackupZip.jsonString(BackupPolicy.installJsonForStart(null, true, "3.0.3 (33)", 100L), "origin"));
+        check("TEST 16: in-place update carries origin fresh (a fresh v3 origin, F024)", "fresh".equals(BackupZip.jsonString(up, "origin")) && AssetSync.freshV3Origin(up, null));
+        // WP2 C3 review (F024): a fresh 2.2.0/rc11 install recorded fresh:true with version
+        // "2.2.0 (29)"; the update that ships v3 must keep it an UPGRADE (the 2.2.0 legacy stock
+        // rule for a keyless z0d.json still applies) and freshV3Origin must reject it.
+        String up22 = BackupPolicy.installJsonForStart("{\"fresh\":true,\"at\":2,\"version\":\"2.2.0 (29)\"}", false, "3.0.3 (33)", 999L);
+        eq("TEST 16: fresh 2.2.0 install update -> fresh:false, origin upgrade", "{\"fresh\":false,\"origin\":\"upgrade\",\"at\":2,\"version\":\"3.0.3 (33)\"}", up22);
+        check("TEST 16: the rewritten 2.2.0 origin is not a fresh v3 origin -> keyless z0d.json gets the 2.2.0 stock rule", !AssetSync.freshV3Origin(up22, null) && AssetSync.configAction(AssetSync.freshV3Origin(up22, null), false, false, false, false) == AssetSync.ConfigAction.LEGACY_STOCK);
+        String upRc11 = BackupPolicy.installJsonForStart("{\"fresh\":true,\"at\":3,\"version\":\"2.2.0 (28)\"}", false, "3.0.3 (33)", 999L);
+        eq("TEST 16: fresh rc11 (2.2.0 (28)) install update -> origin upgrade", "upgrade", BackupZip.jsonString(upRc11, "origin"));
+        check("TEST 16: a fresh 2.2.0 record is never a fresh v3 origin (bare fresh:true + 2.x version)", !AssetSync.freshV3Origin("{\"fresh\":true,\"at\":2,\"version\":\"2.2.0 (29)\"}", null));
+        check("TEST 16: a fresh 3.0.x record (bare fresh:true + 3.x version) is a fresh v3 origin", AssetSync.freshV3Origin("{\"fresh\":true,\"at\":2,\"version\":\"3.0.3 (33)\"}", null) && AssetSync.freshV3Origin("{\"fresh\":false,\"origin\":\"fresh\",\"at\":2,\"version\":\"3.0.3 (33)\"}", null));
+        check("TEST 16: a versionless fresh:true record is not a fresh v3 origin (conservative legacy rule)", !AssetSync.freshV3Origin("{\"fresh\":true,\"at\":2}", null));
+        check("TEST 16: an explicit origin upgrade wins over fresh:true/3.x", !AssetSync.freshV3Origin("{\"fresh\":true,\"origin\":\"upgrade\",\"version\":\"3.0.3 (33)\"}", "{\"complete\":true,\"fresh\":true}"));
+        eq("TEST 16: fresh:true 3.x + explicit origin upgrade -> rewrite keeps origin upgrade", "upgrade", BackupZip.jsonString(BackupPolicy.installJsonForStart("{\"fresh\":true,\"origin\":\"upgrade\",\"version\":\"3.0.3 (33)\"}", false, "3.1.0 (34)", 999L), "origin"));
+        eq("TEST 16: fresh:true without origin but 3.x version -> rewrite keeps origin fresh", "fresh", BackupZip.jsonString(BackupPolicy.installJsonForStart("{\"fresh\":true,\"version\":\"3.0.2 (32)\"}", false, "3.1.0 (34)", 999L), "origin"));
+        eq("TEST 16: appMajor parses 3.0.3 (33) -> 3, 2.2.0 (29) -> 2, absent/garbage -> 0", "3/2/0/0/0", BackupPolicy.appMajor("3.0.3 (33)") + "/" + BackupPolicy.appMajor("2.2.0 (29)") + "/" + BackupPolicy.appMajor(null) + "/" + BackupPolicy.appMajor("") + "/" + BackupPolicy.appMajor("v3"));
+        File migBase = tmp("backup-migration-marker");
+        write(new File(migBase, "run/migration-v3.json"), "{\"version\":\"3.0.0\",\"complete\":true,\"fresh\":true,\"note\":\"x\"}");
+        check("TEST 16: run/migration-v3.json is an allowed backup entry and is collected", BackupZip.allowedEntry("run/migration-v3.json") && BackupZip.collect(migBase).contains("run/migration-v3.json"));
+        check("TEST 16: run/migration-v3.json is not a device credential", !BackupPolicy.isDeviceCredential("run/migration-v3.json"));
         check("TEST 16: jsonBool/jsonString on an install.json written by the old JSONObject shape", Boolean.TRUE.equals(BackupZip.jsonBool("{\"fresh\":true,\"at\":1,\"version\":\"3.0.3 (33)\"}", "fresh")) && "3.0.3 (33)".equals(BackupZip.jsonString("{\"fresh\":true,\"at\":1,\"version\":\"3.0.3 (33)\"}", "version")));
 
         // jsonString helper (F1/F3): plain JSON strings with escapes; null when absent or not a string.

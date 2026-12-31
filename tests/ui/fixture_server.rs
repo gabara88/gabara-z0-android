@@ -240,6 +240,10 @@ struct St {
     // WP2 C2 (F032) migration fixture ("&migration=pending|blocked"): the status reports a
     // pending (amber) or blocked (red) v3 migration with a note/reason.
     migration: Option<&'static str>,
+    // WP2 C3 fixtures (F076/F077): fractional physical forecast (&phys=tiny|flat) and a
+    // tri-state hole-punch probe (&punch=unknown|false).
+    phys: &'static str,
+    punch: u8,
     // WP1: an unfinished stake queue in the wallet (`&stakequeue=1`): `bonds` lists it, a new
     // stake without `resume` is refused, and a real resume job clears it.
     stake_queue: bool,
@@ -319,6 +323,8 @@ impl St {
             keeper_hist: "",
             hist_cpu: None,
             migration: None,
+            phys: "",
+            punch: 0,
             stake_queue: false,
             stake_ambig: false,
             restore_pending: false,
@@ -344,6 +350,8 @@ impl St {
         self.keeper_hist = "";
         self.hist_cpu = None;
         self.migration = None;
+        self.phys = "";
+        self.punch = 0;
         self.stake_queue = false;
         self.stake_ambig = false;
         self.restore_pending = false;
@@ -437,6 +445,12 @@ fn saver_fixture_json(name: &str) -> String {
         "active" => ("active", "Active", "active", true, true, "auto", true, true, 0, "Full proofs are kept for the latest 20,160 blocks (seven days). Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed."),
         "waiting" => ("waiting", "Waiting for initial sync", "waiting-sync", true, true, "auto", false, false, 0, "Waiting for initial sync — the node has not caught up with the network yet."),
         "pending" => ("pending", "Activation pending", "pending-activate", true, true, "auto", true, true, 1, "Activation pending — one graceful node restart applies the saved Storage Saver profile."),
+        // WP2 C3 review (F025): the node is running but its policy cannot be confirmed (no current
+        // startup banner / replaying): pending-unconfirmed.
+        "pending-unconfirmed" => ("pending", "Activation pending", "pending-unconfirmed", true, true, "auto", true, true, 0, "Activation pending — the running node's storage policy cannot be confirmed yet (no startup banner from the current z0d in logs/z0d.log). No restart is requested until it is."),
+        // WP2 C3 review (F135): Active one-day profile whose startup cache compaction failed (the
+        // node confirms the fallback to the unbounded index; statements_cache_running_mb is null).
+        "cachefail" => ("active", "Active", "active", true, true, "auto", true, true, 0, "One-day profile (upstream z0 3.0.0 default): full proofs are kept for the latest 2,880 blocks (about one day). Older proofs are removed; a reorganisation deeper than that is not followed. Statements cache is unbounded: compaction failed at startup and the node continues with the stock index (it retries at the next node start)."),
         "error" => ("error", "Error", "error", true, true, "auto", true, true, 2, "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log"),
         "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
         "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
@@ -447,6 +461,8 @@ fn saver_fixture_json(name: &str) -> String {
     let err = if state == "error" { jstr(detail) } else { "null".into() };
     let profile = match name {
         "active" | "waiting" | "pending" | "error" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
+        "pending-unconfirmed" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
+        "cachefail" => "{\"prune_depth\":2880,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "custom" | "custom-diff" => "{\"prune_depth\":10080,\"prune_without_finality\":true,\"statements_cache_mb\":0}",
         _ => "{\"prune_depth\":40320,\"prune_without_finality\":false,\"statements_cache_mb\":0}",
     };
@@ -514,8 +530,34 @@ fn status_json(st: &St) -> String {
                 rep(&mut s, "\"migration_blocked\":false", "\"migration_blocked\":true");
                 rep(&mut s, "\"migration_reason\":null", "\"migration_reason\":\"unknown modification of required network file(s) data/genesis.json - left untouched, update stopped\"");
             }
+            "note" => {
+                // WP2 C3 (F146): a persisted run/migration-v3.json marker that is not complete and
+                // carries a recovery note (no live manager.state pending/blocked flag). The note is
+                // the exact text NodeService.blockMigration writes (native button label + web
+                // dashboard path).
+                rep(&mut s, "\"migration_note\":null,", "\"migration_note\":null,\"migration\":{\"version\":\"3.0.0\",\"complete\":false,\"fresh\":false,\"note\":\"leftover wallet/prover process still running after the update (z0-wallet pid 4321) — it did not stop within 15 s of SIGTERM. The storage migration is waiting and the node was not started. Recovery: tap Stop all services in the Gabara Z0 Node app (web dashboard: System -> Services -> Stop all services), or restart the device, then open the app again; nothing was changed.\"},");
+            }
             _ => {}
         }
+    }
+    // WP2 C3 (F076): fractional measured physical values (&phys=tiny) and a flat forecast (&phys=flat).
+    if st.phys == "tiny" {
+        rep(&mut s, "\"growth_measured_physical_mb_per_day\":7680.0,\"growth_measured_physical_state\":\"estimate\",\"lifespan_days\":5.2", "\"growth_measured_physical_mb_per_day\":0.05,\"growth_measured_physical_state\":\"estimate\",\"lifespan_days\":0.4");
+        rep(&mut s, "\"forecast_state\":\"estimate\",\"physical_samples\":7,\"physical_window_min\":60,\"physical_mb_per_day\":7680,\"days_to_stop_physical\":5.2,\"physical_stop_at\":1798910026", "\"forecast_state\":\"estimate\",\"physical_samples\":7,\"physical_window_min\":60,\"physical_mb_per_day\":0.05,\"days_to_stop_physical\":0.4,\"physical_stop_at\":1798913482");
+    } else if st.phys == "flat" {
+        rep(&mut s, "\"growth_measured_physical_mb_per_day\":7680.0,\"growth_measured_physical_state\":\"estimate\",\"lifespan_days\":5.2", "\"growth_measured_physical_mb_per_day\":null,\"growth_measured_physical_state\":\"flat or shrinking\",\"lifespan_days\":null");
+        rep(&mut s, "\"forecast_state\":\"estimate\",\"physical_samples\":7,\"physical_window_min\":60,\"physical_mb_per_day\":7680,\"days_to_stop_physical\":5.2,\"physical_stop_at\":1798910026", "\"forecast_state\":\"flat or shrinking\",\"physical_samples\":7,\"physical_window_min\":60,\"physical_mb_per_day\":null,\"days_to_stop_physical\":null,\"physical_stop_at\":null");
+    } else if st.phys == "small" {
+        // WP2 C3 review (F076): 2 MiB/day measured growth sits in the 1-5 MB/day band that used to
+        // round to "0.00 GB/day (measured physical)" in the Storage Sizing row.
+        rep(&mut s, "\"growth_measured_physical_mb_per_day\":7680.0,\"growth_measured_physical_state\":\"estimate\",\"lifespan_days\":5.2", "\"growth_measured_physical_mb_per_day\":2.0,\"growth_measured_physical_state\":\"estimate\",\"lifespan_days\":5.2");
+        rep(&mut s, "\"forecast_state\":\"estimate\",\"physical_samples\":7,\"physical_window_min\":60,\"physical_mb_per_day\":7680,\"days_to_stop_physical\":5.2,\"physical_stop_at\":1798910026", "\"forecast_state\":\"estimate\",\"physical_samples\":7,\"physical_window_min\":60,\"physical_mb_per_day\":2,\"days_to_stop_physical\":5.2,\"physical_stop_at\":1798910026");
+    }
+    // WP2 C3 (F077): tri-state hole-punch probe (&punch=unknown -> null, &punch=false -> false).
+    match st.punch {
+        1 => rep(&mut s, "\"fs_type\":\"f2fs\",\"punch_supported\":true,", "\"fs_type\":\"f2fs\",\"punch_supported\":null,"),
+        2 => rep(&mut s, "\"fs_type\":\"f2fs\",\"punch_supported\":true,", "\"fs_type\":\"f2fs\",\"punch_supported\":false,"),
+        _ => {}
     }
     if let Some(mp) = st.miner_paused {
         let (reason, detail, rl) = match mp {
@@ -671,6 +713,47 @@ fn status_json(st: &St) -> String {
             ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
             ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
             ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
+        ] {
+            s = s.replacen(a, b, 1);
+        }
+    } else if ss_state == "pending-unconfirmed" {
+        // WP2 C3 review (F025): saved seven-day profile, node running but the running policy is
+        // unconfirmed (prune_running_known false; the dashboard emits the configured values in
+        // the running_* fields, which ui.js must not present as the running policy).
+        for (a, b) in [
+            ("\"prune_running_known\":true", "\"prune_running_known\":false"),
+            ("\"prune_running_source\":\"z0d-startup-log\"", "\"prune_running_source\":\"replaying\""),
+            ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":20160"),
+            ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
+            ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
+            ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
+        ] {
+            s = s.replacen(a, b, 1);
+        }
+    } else if ss_state == "cachefail" {
+        // WP2 C3 review (F135): Active one-day profile (2,880 blocks) with the confirmed startup
+        // cache-compaction failure: the node runs the unbounded statements index
+        // (statements_cache_running_mb stays null, prune_running_cache_failed true) while the
+        // configured policy (2,880 + 256 MiB) matches it.
+        for (a, b) in [
+            ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
+            ("\"prune_checkpoint_only\":true", "\"prune_checkpoint_only\":false"),
+            ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
+            ("\"prune_experimental\":false", "\"prune_experimental\":true"),
+            ("\"prune_mode\":\"checkpoint-only\"", "\"prune_mode\":\"depth\""),
+            ("\"statements_cache_enabled\":false", "\"statements_cache_enabled\":true"),
+            ("\"statements_cache_limit_mb\":null", "\"statements_cache_limit_mb\":256"),
+            ("\"prune_running_explicit\":false", "\"prune_running_explicit\":true"),
+            ("\"prune_running_depth\":40320", "\"prune_running_depth\":2880"),
+            ("\"prune_running_checkpoint_only\":true", "\"prune_running_checkpoint_only\":false"),
+            ("\"prune_running_without_finality\":false", "\"prune_running_without_finality\":true"),
+            ("\"statements_cache_running_mb\":null", "\"statements_cache_running_mb\":null,\"prune_running_cache_failed\":true"),
+            ("\"prune_configured_explicit\":false", "\"prune_configured_explicit\":true"),
+            ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":2880"),
+            ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
+            ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
+            ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
+            ("\"prune_depth\":40320", "\"prune_depth\":2880"),
         ] {
             s = s.replacen(a, b, 1);
         }
@@ -1968,8 +2051,15 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 g.migration = match mg.as_str() {
                     "pending" => Some("pending"),
                     "blocked" => Some("blocked"),
+                    "note" => Some("note"),
                     _ => None,
                 };
+            }
+            if let Some(p) = q.get("phys") {
+                g.phys = match p.as_str() { "tiny" => "tiny", "flat" => "flat", "small" => "small", _ => "" };
+            }
+            if let Some(p) = q.get("punch") {
+                g.punch = match p.as_str() { "unknown" => 1, "false" => 2, _ => 0 };
             }
             if let Some(v) = q.get("stakequeue") {
                 g.stake_queue = v == "1";

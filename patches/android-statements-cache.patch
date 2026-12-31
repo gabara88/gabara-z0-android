@@ -1,28 +1,26 @@
 diff --git a/crates/z0-node/src/bin/z0d.rs b/crates/z0-node/src/bin/z0d.rs
-index 5b17129..44a1b7d 100644
+index dd8dd75..91bcbe6 100644
 --- a/crates/z0-node/src/bin/z0d.rs
 +++ b/crates/z0-node/src/bin/z0d.rs
-@@ -44,6 +44,19 @@
- //! whole, as seeds do: only archive nodes serve the blocks a new node needs whole. It does not
- //! bring back proofs dropped before: an archive node starts on a new data directory.
+@@ -61,6 +61,17 @@
+ //! made of. On main a root takes hours of CPU and about 24 GiB of memory; below that z0d makes
+ //! none unless `--epoch-force`. It reads the key package's dummy proofs from its directory.
  //!
-+//! GABARA-ANDROID legacy options (Gabara Z0 Android 2.2.0 and earlier): `z0d.json`
-+//! `prune_without_finality` and `statements_cache_mb` are accepted explicitly.
-+//! `--prune-without-finality` / `prune_without_finality: true` is the v3 default (proofs at
-+//! `prune_depth` past the checkpoint) and needs `prune_depth`; `--prune-checkpoint-only` /
-+//! `prune_without_finality: false` keeps the 2.2.0 stock rule (proofs only below the compiled
-+//! checkpoint, two-week default depth). `--statements-cache-mb N` / `statements_cache_mb`
-+//! bounds the statements index `blocks.z0.statements` to N MiB (from
-+//! [`z0_node::statements::MIN_CACHE_BYTES`], 8 KiB, up): past the cap the oldest entries are
-+//! dropped first by rewriting the file to its newest entries (temp file, sync, atomic
-+//! rename); a miss is rebuilt from the block store on the read that needs it and the startup
-+//! fill goes newest-first. Off by default (the stock unbounded index); the block store itself
-+//! is never changed.
++//! GABARA-ANDROID bounded statements cache: `--statements-cache-mb N` / `z0d.json`
++//! `statements_cache_mb` bounds the statements index `blocks.z0.statements` to N MiB (from
++//! [`z0_node::statements::MIN_CACHE_BYTES`], 8 KiB, up). `put` only appends; a background
++//! `statements-compact` thread checks the size every 10 s and, past the cap, rewrites the file
++//! to its newest entries (oldest dropped first; temp file, sync, atomic rename, built without
++//! the node lock and merged with appends made meanwhile). A compaction failure at startup is
++//! not fatal: the limit is reset and z0d continues with the stock unbounded index, logging
++//! "statements cache compaction failed (...); continuing with the unbounded index". A miss is
++//! rebuilt from the block store on the read that needs it and the startup fill goes
++//! newest-first. Off by default; the block store itself is never changed.
 +//!
- //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
- //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
- //! the epochs that become final while it runs, on `--epoch-threads` low-priority threads
-@@ -405,6 +418,9 @@ fn main() {
+ //! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
+ //! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
+ //! one (`z0_node::snapshot`). With `--digest-form` the blocks go without their proofs, for
+@@ -415,6 +426,9 @@ fn main() {
              net_args.prune_without_finality = true;
          } else if a == "--prune-checkpoint-only" {
              net_args.prune_checkpoint_only = true;
@@ -32,16 +30,21 @@ index 5b17129..44a1b7d 100644
          } else if a == "--epoch-roots" {
              net_args.epoch_roots = true;
          } else if a == "--epoch-force" {
-@@ -570,6 +586,16 @@ fn main() {
-     if legacy_without_finality && net_args.epoch_roots {
-         fail("--prune-without-finality does not combine with --epoch-roots: a root producer needs the proofs it prunes".into());
+@@ -584,6 +598,21 @@ fn main() {
+     if net_args.epoch_roots && !archive_mode {
+         fail("--epoch-roots requires archive mode: an epoch-root producer needs the proofs it would prune (set \"archive\": true in z0d.json or pass --archive)".into());
      }
 +    if let Some(mb) = net_args.statements_cache_mb.or(config.statements_cache_mb) {
 +        if mb > 0 {
-+            if let Err(e) = node.set_statements_cache_limit(Some(mb.saturating_mul(1 << 20))) {
-+                fail(format!("statements cache limit: {e}"));
++            match node.set_statements_cache_limit(Some(mb.saturating_mul(1 << 20))) {
++                Ok(()) => eprintln!("z0d: statements cache bounded to {mb} MiB (oldest entries dropped first; misses are rebuilt from the block store)"),
++                Err(e) => {
++                    // F135: never fatal. set_limit stored the cap before compacting; reset it to
++                    // the stock unbounded index so the node starts and serves RPCs normally.
++                    let _ = node.set_statements_cache_limit(None);
++                    eprintln!("z0d: statements cache compaction failed ({e}); continuing with the unbounded index");
++                }
 +            }
-+            eprintln!("z0d: statements cache bounded to {mb} MiB (oldest entries dropped first; misses are rebuilt from the block store)");
 +        } else {
 +            let _ = node.set_statements_cache_limit(None);
 +        }
@@ -49,7 +52,33 @@ index 5b17129..44a1b7d 100644
      let epoch_prover = net_args.epoch_roots.then(|| epoch_prover(&node, &dir, net_args.epoch_threads.unwrap_or(2), net_args.epoch_force)).flatten();
      if epoch_prover.is_some() {
          node.record_epochs(true);
-@@ -824,6 +850,7 @@ struct NetArgs {
+@@ -604,6 +633,25 @@ fn main() {
+             Err(e) => eprintln!("z0d: statements index: {e}"),
+         });
+     }
++    // F078: a bounded statements cache is compacted here, NOT in put(): a block submit only
++    // appends to the index, and this thread rebuilds the file to its newest entries every 10 s
++    // when it is over the cap. The rewrite runs without the node lock (put keeps appending on
++    // the old file while the new one is built) and merges those appends before the rename.
++    if lock_node(&node).statements_cache_limit().is_some() {
++        let index = lock_node(&node).statements_index();
++        let _ = std::thread::Builder::new().name("statements-compact".into()).spawn(move || loop {
++            std::thread::sleep(std::time::Duration::from_secs(10));
++            let Some(cap) = index.limit() else { continue };
++            if index.size() <= cap {
++                continue;
++            }
++            match index.compact_now() {
++                Ok(n) if n > 0 => eprintln!("z0d: statements cache compacted to {n} entries"),
++                Ok(_) => {}
++                Err(e) => eprintln!("z0d: statements cache compaction failed ({e}); will retry"),
++            }
++        });
++    }
+     if lock_node(&node).prune_depth().is_none() {
+         let node = node.clone();
+         std::thread::spawn(move || match z0_node::prune::highest_dropped(&node) {
+@@ -838,6 +886,7 @@ struct NetArgs {
      prune_depth: Option<u64>,
      prune_without_finality: bool,
      prune_checkpoint_only: bool,
@@ -109,10 +138,10 @@ index 2a0be9a..0bb528e 100644
      }
  }
 diff --git a/crates/z0-node/src/node.rs b/crates/z0-node/src/node.rs
-index 7a85050..d8117c6 100644
+index 3671d43..76bfb1e 100644
 --- a/crates/z0-node/src/node.rs
 +++ b/crates/z0-node/src/node.rs
-@@ -2660,6 +2660,18 @@ impl Node {
+@@ -2684,6 +2684,18 @@ impl Node {
          self.statements.clone()
      }
  
@@ -132,22 +161,40 @@ index 7a85050..d8117c6 100644
          self.dir.join("blocks.z0")
      }
 diff --git a/crates/z0-node/src/statements.rs b/crates/z0-node/src/statements.rs
-index 3832b5b..4097f5d 100644
+index 3832b5b..e503e14 100644
 --- a/crates/z0-node/src/statements.rs
 +++ b/crates/z0-node/src/statements.rs
-@@ -12,11 +12,20 @@
+@@ -12,11 +12,38 @@
  //!
  //! File: `MAGIC | entry ...`.
  //! Entry: `offset u64 | id [64] | len u32 | header and body [len] | SHA3-256 of the rest`.
 +//!
 +//! Bounded cache (Gabara patch, `--statements-cache-mb`, off by default): with a byte cap the
-+//! file never grows past the cap. When an append would pass it, the entries of the newest
-+//! blocks (largest store offsets) are rewritten to `blocks.z0.statements.tmp`, synced and
-+//! renamed over the index, leaving room for further appends ([`StatementsIndex::set_limit`]);
-+//! the oldest entries go first. A read that misses (an entry evicted, or not yet added) is
-+//! rebuilt from the block store by the existing read-through in `rpc::statements_of`; `fill`
-+//! fills from the tip down in bounded mode so the newest entries are the ones kept. The cache
-+//! stays a cache: the block store is never changed.
++//! index is kept near the cap. [`StatementsIndex::put`] only appends; compaction is explicit
++//! ([`StatementsIndex::compact_now`], called at startup by [`StatementsIndex::set_limit`] and
++//! every 10 s by z0d's background `statements-compact` thread when the file is over the cap):
++//! the entries of the newest blocks (largest store offsets) are rewritten to
++//! `blocks.z0.statements.tmp`, the built file is synced, and any entry appended while it was
++//! built is merged in and synced before the atomic rename over the index; the oldest entries go
++//! first. A read that misses (an entry evicted, or not yet added) is rebuilt from the block
++//! store by the existing read-through in `rpc::statements_of`; `fill` fills from the tip down in
++//! bounded mode so the newest entries are the ones kept. The cache stays a cache: the block
++//! store is never changed. A compaction temp file left behind by a killed process is removed
++//! when the index is opened (it is never authoritative: the index is only replaced by rename).
++//!
++//! Lock order (never inverted): `file` -> `at` -> `read`. `put` appends to `file` and inserts
++//! into `at` under the file lock; `digest_form` holds `at.read` across its read of `read`; a
++//! compaction swap holds `file`, then takes `at.write`, then `read.write`. The build of the
++//! new file AND the sync of its bulk hold no lock (they read through a descriptor of the old
++//! file cloned up front); the `file` lock is taken only for the delta merge (the entries
++//! appended since the snapshot: copied to the end of the new file, then synced — only those
++//! delta pages are dirty) and the rename/reopen/swap that follow it. Invariants: (1) every
++//! entry in `at` has its bytes fully written in the file it describes and a valid check;
++//! (2) `put` appends only at the end of the current file inode and inserts into `at` under the
++//! file lock; (3) compaction builds a complete new file, then atomically renames and swaps the
++//! handles and `at` while holding `file`; (4) readers hold `at.read` across the read so they
++//! never pair an old position with the new file; (5) a failed compaction changes nothing in
++//! memory; (6) no node lock is held during the rewrite.
  
  use std::collections::HashMap;
  use std::fs::{File, OpenOptions};
@@ -157,7 +204,7 @@ index 3832b5b..4097f5d 100644
  use std::sync::{Mutex, RwLock};
  
  use sha3::{Digest, Sha3_256};
-@@ -27,6 +36,10 @@ use crate::node::{lock_node, Node};
+@@ -27,16 +54,48 @@ use crate::node::{lock_node, Node};
  use crate::store::{BlockReader, BlockRef};
  
  pub const INDEX_FILE: &str = "blocks.z0.statements";
@@ -168,17 +215,21 @@ index 3832b5b..4097f5d 100644
  pub const MAGIC: &[u8; 16] = b"z0.statements.v3";
  const FIXED: usize = 8 + 64 + 4;
  const CHECK: usize = 32;
-@@ -34,9 +47,33 @@ const MAX_ENTRY: u32 = 64 << 20;
+ const MAX_ENTRY: u32 = 64 << 20;
  
  pub struct StatementsIndex {
++    /// The write handle and the end of the file it describes; also orders appends and swaps.
      file: Mutex<(File, u64)>,
 -    read: File,
++    /// Independent read handle for readers (swapped under `file`, after `at`).
 +    read: RwLock<File>,
      /// Record offset -> where its entry starts and its length.
      at: RwLock<HashMap<u64, (u64, u32)>>,
 +    path: PathBuf,
 +    /// Byte cap of the bounded cache; `None`: unbounded, the stock behaviour.
 +    limit: RwLock<Option<u64>>,
++    /// Serialises compactions (startup set_limit and the background thread never build at once).
++    compacting: Mutex<()>,
 +}
 +
 +/// A bounded cache compacts when it passes its cap and keeps the newest entries within
@@ -203,7 +254,7 @@ index 3832b5b..4097f5d 100644
  }
  
  fn check(fixed: &[u8], data: &[u8]) -> [u8; CHECK] {
-@@ -48,8 +85,15 @@ fn check(fixed: &[u8], data: &[u8]) -> [u8; CHECK] {
+@@ -48,9 +107,20 @@ fn check(fixed: &[u8], data: &[u8]) -> [u8; CHECK] {
  }
  
  impl StatementsIndex {
@@ -218,33 +269,42 @@ index 3832b5b..4097f5d 100644
 +    /// An index larger than the cap is compacted to its newest entries at once.
 +    pub fn open_bounded(dir: &Path, limit: Option<u64>) -> io::Result<Self> {
          let path = dir.join(INDEX_FILE);
++        // A compaction killed before its rename leaves the partial replacement behind (up to
++        // the compaction target); it is never authoritative, so drop it here. The index itself
++        // is only ever replaced by an atomic rename.
++        let _ = std::fs::remove_file(dir.join(COMPACT_TMP));
          let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
          let mut magic = [0u8; MAGIC.len()];
-@@ -65,7 +109,110 @@ impl StatementsIndex {
+         if file.read_exact(&mut magic).is_err() || magic != *MAGIC {
+@@ -65,7 +135,173 @@ impl StatementsIndex {
          }
          file.seek(SeekFrom::Start(end))?;
          let read = File::open(&path)?;
 -        Ok(Self { file: Mutex::new((file, end)), read, at: RwLock::new(at) })
-+        let limit = limit.map(clamp_limit);
-+        let index = Self { file: Mutex::new((file, end)), read: RwLock::new(read), at: RwLock::new(at), path, limit: RwLock::new(limit) };
++        let index = Self {
++            file: Mutex::new((file, end)),
++            read: RwLock::new(read),
++            at: RwLock::new(at),
++            path,
++            limit: RwLock::new(None),
++            compacting: Mutex::new(()),
++        };
 +        if let Some(cap) = limit {
-+            if end > cap {
-+                let mut f = index.file.lock().unwrap_or_else(|e| e.into_inner());
-+                index.compact(&mut f, cap)?;
-+            }
++            index.set_limit(Some(cap))?;
 +        }
 +        Ok(index)
 +    }
 +
-+    /// Bound the cache to `limit` bytes (`None`: unbounded, the stock behaviour). An index
-+    /// larger than the new cap is compacted at once.
++    /// Bound the cache to `limit` bytes (`None`: unbounded, the stock behaviour). The limit is
++    /// stored first; an index larger than the new cap is compacted at once. On a compaction
++    /// error the limit stays stored (z0d resets it to `None` and continues with the unbounded
++    /// index, F135).
 +    pub fn set_limit(&self, limit: Option<u64>) -> io::Result<()> {
 +        let limit = limit.map(clamp_limit);
 +        *self.limit.write().unwrap_or_else(|e| e.into_inner()) = limit;
 +        if let Some(cap) = limit {
-+            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
-+            if f.1 > cap {
-+                self.compact(&mut f, cap)?;
++            if self.size() > cap {
++                self.compact_now()?;
 +            }
 +        }
 +        Ok(())
@@ -265,98 +325,165 @@ index 3832b5b..4097f5d 100644
 +        self.at.read().unwrap_or_else(|e| e.into_inner()).len()
 +    }
 +
++    /// Compact the index to its newest entries when a limit is set ([`set_limit`]); returns
++    /// how many entries are kept, or 0 when the cache is unbounded. One compaction runs at a
++    /// time.
++    pub fn compact_now(&self) -> io::Result<usize> {
++        let _one = self.compacting.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(cap) = self.limit() else {
++            return Ok(0);
++        };
++        self.compact(cap)
++    }
++
 +    /// Rewrite the file to its newest entries (largest block offsets first) within
 +    /// `cap - slack(cap)` bytes. Written to [`COMPACT_TMP`], synced and renamed over the index:
-+    /// a crash leaves the old index or the new one, never a mix. The caller holds the file lock.
-+    fn compact(&self, f: &mut (File, u64), cap: u64) -> io::Result<()> {
++    /// a crash leaves the old index or the new one, never a mix. The new file is built and its
++    /// bulk synced with no lock held (on a descriptor of the old file), so `put` keeps
++    /// appending meanwhile; the file lock is held only for the delta merge of the entries
++    /// appended since the snapshot, the sync of those delta pages, and the rename/reopen/swap.
++    fn compact(&self, cap: u64) -> io::Result<usize> {
 +        let target = cap.saturating_sub(slack(cap));
++        let tmp_path = self.path.with_file_name(COMPACT_TMP);
++        // 1. Snapshot: where the current file ends and the entries written before that point.
++        let snapshot_end = self.file.lock().unwrap_or_else(|e| e.into_inner()).1;
 +        let mut entries: Vec<(u64, u64, u32)> = {
 +            let at = self.at.read().unwrap_or_else(|e| e.into_inner());
-+            at.iter().map(|(offset, (pos, len))| (*offset, *pos, *len)).collect()
++            at.iter().filter(|(_, (pos, _))| *pos < snapshot_end).map(|(offset, (pos, len))| (*offset, *pos, *len)).collect()
 +        };
 +        entries.sort_by(|a, b| b.0.cmp(&a.0));
-+        let tmp_path = self.path.with_file_name(COMPACT_TMP);
++        // 2. A descriptor of the old file for the build: no lock is held while it runs.
++        let old = self.read.read().unwrap_or_else(|e| e.into_inner()).try_clone()?;
++        let mut tmp = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp_path)?;
 +        let built = (|| -> io::Result<(HashMap<u64, (u64, u32)>, u64)> {
-+            let mut tmp = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp_path)?;
 +            tmp.write_all(MAGIC)?;
 +            let mut new_at = HashMap::new();
 +            let mut written = MAGIC.len() as u64;
 +            let mut buf = Vec::new();
-+            {
-+                let read = self.read.read().unwrap_or_else(|e| e.into_inner());
-+                for (offset, pos, len) in entries {
-+                    let ent_len = (FIXED + len as usize + CHECK) as u64;
-+                    if ent_len > cap {
-+                        continue; // an entry larger than the whole cap is never kept
-+                    }
-+                    if written + ent_len > target && !new_at.is_empty() {
-+                        break;
-+                    }
-+                    buf.resize(ent_len as usize, 0);
-+                    if crate::store::read_at(&read, &mut buf, pos).is_err() {
-+                        continue;
-+                    }
-+                    let (fixed, rest) = buf.split_at(FIXED);
-+                    let (data, c) = rest.split_at(len as usize);
-+                    if c != check(fixed, data) {
-+                        continue;
-+                    }
-+                    tmp.write_all(&buf)?;
-+                    new_at.insert(offset, (written, len));
-+                    written += ent_len;
++            for (offset, pos, len) in entries {
++                let ent_len = (FIXED + len as usize + CHECK) as u64;
++                if ent_len > cap {
++                    continue; // an entry larger than the whole cap is never kept
 +                }
++                if written + ent_len > target && !new_at.is_empty() {
++                    break;
++                }
++                buf.resize(ent_len as usize, 0);
++                if crate::store::read_at(&old, &mut buf, pos).is_err() {
++                    continue;
++                }
++                let (fixed, rest) = buf.split_at(FIXED);
++                let (data, c) = rest.split_at(len as usize);
++                if c != check(fixed, data) {
++                    continue;
++                }
++                tmp.write_all(&buf)?;
++                new_at.insert(offset, (written, len));
++                written += ent_len;
 +            }
-+            tmp.sync_data()?;
 +            Ok((new_at, written))
 +        })();
-+        let (new_at, written) = match built {
++        let (mut new_at, mut written) = match built {
 +            Ok(v) => v,
 +            Err(e) => {
 +                let _ = std::fs::remove_file(&tmp_path);
 +                return Err(e);
 +            }
 +        };
++        // 2b. Sync the freshly built file (up to the target size) BEFORE taking the file lock:
++        //     only the delta appended in step 3 is dirtied under the lock and synced there, so
++        //     `put` never waits for the bulk sync of the rewrite.
++        if let Err(e) = tmp.sync_data() {
++            let _ = std::fs::remove_file(&tmp_path);
++            return Err(e);
++        }
++        // 3. Delta merge under the file lock (put waits): everything appended to the old file
++        //    since the snapshot is copied to the end of the new file in file order and only
++        //    those pages are synced (the bulk of the file was synced in step 2b); a newer entry
++        //    for the same block offset replaces the snapshot one in `at`.
++        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
++        let now_end = f.1;
++        let mut delta: Vec<(u64, u64, u32)> = {
++            let at = self.at.read().unwrap_or_else(|e| e.into_inner());
++            at.iter().filter(|(_, (pos, _))| *pos >= snapshot_end && *pos < now_end).map(|(offset, (pos, len))| (*pos, *offset, *len)).collect()
++        };
++        delta.sort_by_key(|x| x.0);
++        let append = (|| -> io::Result<()> {
++            let mut buf = Vec::new();
++            for (pos, offset, len) in delta {
++                let ent_len = (FIXED + len as usize + CHECK) as u64;
++                if pos + ent_len > now_end {
++                    continue;
++                }
++                buf.resize(ent_len as usize, 0);
++                if crate::store::read_at(&old, &mut buf, pos).is_err() {
++                    continue;
++                }
++                tmp.write_all(&buf)?;
++                new_at.insert(offset, (written, len));
++                written += ent_len;
++            }
++            tmp.sync_data()
++        })();
++        if let Err(e) = append {
++            let _ = std::fs::remove_file(&tmp_path);
++            return Err(e);
++        }
++        drop(tmp);
++        // 4. Publish: rename the new file over the index, then swap the handles and `at`
++        //    (lock order file -> at -> read). On a reopen failure nothing is swapped: the
++        //    handles still describe the old (unlinked) file and the next compact_now rebuilds
++        //    from it and renames again.
 +        if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
 +            let _ = std::fs::remove_file(&tmp_path);
 +            return Err(e);
 +        }
 +        sync_dir(&self.path);
-+        // New handles: the read handle sees the renamed file, the write handle continues at its end.
 +        let new_read = File::open(&self.path)?;
 +        let mut new_file = OpenOptions::new().read(true).write(true).open(&self.path)?;
 +        new_file.seek(SeekFrom::Start(written))?;
++        let kept = new_at.len();
++        let mut at = self.at.write().unwrap_or_else(|e| e.into_inner());
 +        *self.read.write().unwrap_or_else(|e| e.into_inner()) = new_read;
-+        *self.at.write().unwrap_or_else(|e| e.into_inner()) = new_at;
++        *at = new_at;
 +        *f = (new_file, written);
-+        Ok(())
++        Ok(kept)
      }
  
      /// Bytes of the entry for the record at `offset`, if there is one.
-@@ -85,7 +232,8 @@ impl StatementsIndex {
+@@ -83,9 +319,16 @@ impl StatementsIndex {
+ 
+     /// The header and digest-form body of block `id`, stored at `offset`.
      pub fn digest_form(&self, offset: u64, id: &BlockId) -> Option<(Vec<u8>, Vec<u8>)> {
-         let (pos, len) = *self.at.read().unwrap_or_else(|e| e.into_inner()).get(&offset)?;
+-        let (pos, len) = *self.at.read().unwrap_or_else(|e| e.into_inner()).get(&offset)?;
++        // Hold `at` and `read` across the read (lock order at -> read): a compaction swap
++        // takes `at.write` then `read.write`, so it waits for in-flight readers and they never
++        // pair an old position with the new file.
++        let at = self.at.read().unwrap_or_else(|e| e.into_inner());
++        let (pos, len) = *at.get(&offset)?;
          let mut buf = vec![0u8; FIXED + len as usize + CHECK];
 -        crate::store::read_at(&self.read, &mut buf, pos).ok()?;
 +        let read = self.read.read().unwrap_or_else(|e| e.into_inner());
 +        crate::store::read_at(&read, &mut buf, pos).ok()?;
++        drop(read);
++        drop(at);
          let (fixed, rest) = buf.split_at(FIXED);
          let (data, c) = rest.split_at(len as usize);
          if fixed[8..72] != id[..] || c != check(fixed, data) || data.len() < HEADER_BYTES {
-@@ -117,6 +265,13 @@ impl StatementsIndex {
-         }
-         f.1 += entry.len() as u64;
-         self.at.write().unwrap_or_else(|e| e.into_inner()).insert(offset, (pos, len as u32));
-+        if let Some(cap) = self.limit() {
-+            if f.1 > cap {
-+                if let Err(e) = self.compact(&mut f, cap) {
-+                    eprintln!("z0d: statements cache compaction failed: {e}");
-+                }
-+            }
-+        }
-         Ok(())
+@@ -94,7 +337,11 @@ impl StatementsIndex {
+         Some((data[..HEADER_BYTES].to_vec(), data[HEADER_BYTES..].to_vec()))
      }
- }
-@@ -154,12 +309,16 @@ fn scan(file: &File, size: u64) -> io::Result<(HashMap<u64, (u64, u32)>, u64)> {
+ 
+-    /// Add the entry of block `id` stored at `offset`, `body` in digest form.
++    /// Add the entry of block `id` stored at `offset`, `body` in digest form. Only appends:
++    /// a bounded cache is compacted by [`StatementsIndex::compact_now`] (z0d's background
++    /// `statements-compact` thread), never here, so a block submit waits only for the small
++    /// delta append, its sync and the atomic rename of a compaction, never for the rewrite
++    /// (build and bulk sync) of the whole index.
+     pub fn put(&self, offset: u64, id: &BlockId, header: &[u8], body: &[u8]) -> io::Result<()> {
+         let len = header.len() + body.len();
+         if header.len() != HEADER_BYTES || len > MAX_ENTRY as usize || crate::stripped::split(body).is_none() {
+@@ -154,12 +401,16 @@ fn scan(file: &File, size: u64) -> io::Result<(HashMap<u64, (u64, u32)>, u64)> {
  }
  
  /// Add the missing entries of the best chain's blocks, reading the blocks without the node lock.
@@ -374,7 +501,7 @@ index 3832b5b..4097f5d 100644
      let (mut from, mut added) = (1u64, 0usize);
      loop {
          let refs: Vec<_> = {
-@@ -181,6 +340,39 @@ pub fn fill(node: &Mutex<Node>) -> io::Result<usize> {
+@@ -181,6 +432,39 @@ pub fn fill(node: &Mutex<Node>) -> io::Result<usize> {
      }
  }
  
@@ -414,7 +541,7 @@ index 3832b5b..4097f5d 100644
  /// The header and digest-form body of the block stored at `r`, read from the store.
  pub fn entry(reader: &BlockReader, r: BlockRef) -> io::Result<(Vec<u8>, Vec<u8>)> {
      let o = reader.read_opened(r)?;
-@@ -190,6 +382,7 @@ pub fn entry(reader: &BlockReader, r: BlockRef) -> io::Result<(Vec<u8>, Vec<u8>)
+@@ -190,6 +474,7 @@ pub fn entry(reader: &BlockReader, r: BlockRef) -> io::Result<(Vec<u8>, Vec<u8>)
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -422,7 +549,7 @@ index 3832b5b..4097f5d 100644
  
      #[test]
      fn entries_are_found_by_offset_and_id_and_a_torn_tail_is_cut() {
-@@ -221,4 +414,159 @@ mod tests {
+@@ -221,4 +506,272 @@ mod tests {
          assert_eq!(index.get(900, &[2; 64]).map(|(_, b)| b), Some(b"again".to_vec()));
          std::fs::remove_dir_all(&dir).unwrap();
      }
@@ -438,12 +565,25 @@ index 3832b5b..4097f5d 100644
 +        (i * 1000, id, [&[0u8; 8][..], &payload[..]].concat())
 +    }
 +
++    /// Sequential puts, each followed by the explicit compaction z0d's background thread runs
++    /// when the file is over the cap: put() itself only appends.
 +    fn put_n(index: &StatementsIndex, from: u64, to: u64) {
 +        let header = [3u8; HEADER_BYTES];
 +        for i in from..to {
 +            let (offset, id, body) = entry_ref(i);
 +            index.put(offset, &id, &header, &body).unwrap();
++            if index.size() > CAP {
++                index.compact_now().unwrap();
++            }
 +            assert!(index.size() <= CAP, "after put {i}: {} bytes over the cap {CAP}", index.size());
++        }
++    }
++
++    fn put_n_unbounded(index: &StatementsIndex, from: u64, to: u64) {
++        let header = [3u8; HEADER_BYTES];
++        for i in from..to {
++            let (offset, id, body) = entry_ref(i);
++            index.put(offset, &id, &header, &body).unwrap();
 +        }
 +    }
 +
@@ -471,12 +611,16 @@ index 3832b5b..4097f5d 100644
 +        for i in first_kept..60 {
 +            assert!(cap(i), "entry {i} of the newest run is present");
 +        }
-+        // A miss for an evicted block is rebuilt by the read-through path (put again): an old
-+        // entry added back is the first to go at the next compaction (oldest offset).
++        // A miss for an evicted block is rebuilt by the read-through path (put again): the
++        // append passes the cap until the next compaction, which drops the old block first.
 +        let (off, id, body) = entry_ref(0);
 +        assert!(index.digest_form(off, &id).is_none());
++        let before = index.size();
 +        index.put(off, &id, &header, &body).unwrap();
-+        assert!(index.size() <= CAP);
++        assert!(index.size() > before, "put appends without compacting");
++        let kept = index.compact_now().unwrap();
++        assert!(kept > 0);
++        assert!(index.size() <= CAP, "compact_now brings the file back under the cap");
 +        put_n(&index, 60, 90);
 +        assert!(index.get(0, &entry_ref(0).1).is_none(), "a read-through entry of an old block is evicted first");
 +        // Reopening with the same cap keeps the newest entries and stays within the cap.
@@ -509,7 +653,7 @@ index 3832b5b..4097f5d 100644
 +        index.set_limit(Some(1)).unwrap();
 +        assert_eq!(index.limit(), Some(MIN_CACHE_BYTES));
 +        assert!(index.size() <= MIN_CACHE_BYTES);
-+        // Off again: appends are no longer bounded.
++        // Off again: nothing is compacted and appends are no longer bounded.
 +        index.set_limit(None).unwrap();
 +        assert_eq!(index.limit(), None);
 +        let header = [3u8; HEADER_BYTES];
@@ -518,80 +662,177 @@ index 3832b5b..4097f5d 100644
 +            index.put(offset, &id, &header, &body).unwrap();
 +        }
 +        assert!(index.size() > MIN_CACHE_BYTES);
++        assert_eq!(index.compact_now().unwrap(), 0, "no limit: compact_now does nothing");
++        assert!(index.size() > MIN_CACHE_BYTES);
++        // Explicit compaction with the limit back on keeps the newest entries.
++        index.set_limit(Some(CAP)).unwrap();
++        assert!(index.size() <= CAP);
++        assert!(index.get(139 * 1000, &entry_ref(139).1).is_some());
 +        std::fs::remove_dir_all(&dir).unwrap();
 +    }
 +
-+    fn put_n_unbounded(index: &StatementsIndex, from: u64, to: u64) {
-+        let header = [3u8; HEADER_BYTES];
-+        for i in from..to {
-+            let (offset, id, body) = entry_ref(i);
-+            index.put(offset, &id, &header, &body).unwrap();
-+        }
++    #[test]
++    fn a_failed_set_limit_keeps_the_stored_limit_and_reset_to_none_restores_the_unbounded_index() {
++        let dir = std::env::temp_dir().join(format!("z0-statements-limfail-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let index = StatementsIndex::open(&dir).unwrap();
++        put_n_unbounded(&index, 0, 30);
++        assert!(index.size() > CAP);
++        let tmp = dir.join(COMPACT_TMP);
++        std::fs::create_dir_all(&tmp).unwrap();
++        assert!(index.set_limit(Some(CAP)).is_err(), "the temporary path is a directory: compaction fails");
++        // set_limit stored the cap before compacting; z0d (F135) resets it to None on error.
++        assert_eq!(index.limit(), Some(CAP));
++        assert!(index.size() > CAP, "a failed compaction leaves the file untouched");
++        assert!(index.get(0, &entry_ref(0).1).is_some() && index.get(29 * 1000, &entry_ref(29).1).is_some());
++        index.set_limit(None).unwrap();
++        assert_eq!(index.limit(), None);
++        put_n_unbounded(&index, 100, 110);
++        assert!(index.size() > CAP);
++        assert_eq!(index.compact_now().unwrap(), 0, "no limit: compact_now does nothing");
++        // Once the temporary path is free a limit compacts again.
++        std::fs::remove_dir_all(&tmp).unwrap();
++        index.set_limit(Some(CAP)).unwrap();
++        assert!(index.size() <= CAP);
++        assert!(index.get(109 * 1000, &entry_ref(109).1).is_some(), "the newest entries are kept");
++        std::fs::remove_dir_all(&dir).unwrap();
 +    }
 +
 +    #[test]
-+    fn readers_see_valid_entries_while_the_cache_compacts_and_a_failed_compaction_keeps_the_index_working() {
++    fn a_stale_compaction_temp_file_is_removed_when_the_index_is_opened() {
++        let dir = std::env::temp_dir().join(format!("z0-statements-staletmp-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        {
++            let index = StatementsIndex::open_bounded(&dir, Some(CAP)).unwrap();
++            put_n(&index, 0, 10);
++        }
++        // A process killed during compaction leaves the partial replacement (up to the target
++        // size) next to the index; opening the index drops it.
++        let tmp = dir.join(COMPACT_TMP);
++        std::fs::write(&tmp, vec![9u8; 64 * 1024]).unwrap();
++        assert!(tmp.exists());
++        let index = StatementsIndex::open(&dir).unwrap();
++        assert!(!tmp.exists(), "a stale compaction temp file is removed on open");
++        assert_eq!(index.get(9 * 1000, &entry_ref(9).1).map(|(_, b)| b), Some(entry_ref(9).2[8..].to_vec()), "the index itself is intact");
++        drop(index);
++        std::fs::write(&tmp, vec![9u8; 1024]).unwrap();
++        let index = StatementsIndex::open_bounded(&dir, Some(CAP)).unwrap();
++        assert!(!tmp.exists(), "a stale compaction temp file is removed on a bounded open too");
++        assert!(index.get(9 * 1000, &entry_ref(9).1).is_some());
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn readers_see_valid_entries_while_writers_append_and_the_background_compacts() {
 +        let dir = std::env::temp_dir().join(format!("z0-statements-conc-{}", std::process::id()));
 +        let _ = std::fs::remove_dir_all(&dir);
 +        std::fs::create_dir_all(&dir).unwrap();
 +        let index = Arc::new(StatementsIndex::open_bounded(&dir, Some(CAP)).unwrap());
 +        let header = [3u8; HEADER_BYTES];
 +        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-+        let readers: Vec<_> = (0..4)
++        put_n(&index, 0, 40);
++        // Readers hold valid entries; a miss is rebuilt with put() like the read-through in
++        // rpc::statements_of.
++        let readers: Vec<_> = (0..2)
 +            .map(|t| {
 +                let (index, stop) = (index.clone(), stop.clone());
 +                std::thread::spawn(move || {
-+                    let mut seen = 0usize;
++                    let (mut seen, mut rebuilt) = (0usize, 0usize);
 +                    let mut i = t as u64;
 +                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-+                        let (offset, id, body) = entry_ref(i % 400);
++                        let (offset, id, body) = entry_ref(i % 200);
 +                        if let Some((h, b)) = index.get(offset, &id) {
 +                            assert_eq!(h, header.to_vec(), "a reader saw a torn header");
-+                            assert_eq!(b, body[8..].to_vec(), "a reader saw a wrong body for entry {}", i % 400);
++                            assert_eq!(b, body[8..].to_vec(), "a reader saw a wrong body for entry {}", i % 200);
 +                            seen += 1;
++                        } else if index.put(offset, &id, &header, &body).is_ok() {
++                            rebuilt += 1;
++                            let (h, b) = index.get(offset, &id).expect("a rebuilt entry is readable");
++                            assert_eq!(h, header.to_vec());
++                            assert_eq!(b, body[8..].to_vec());
 +                        }
 +                        i += 1;
 +                    }
-+                    seen
++                    (seen, rebuilt)
 +                })
 +            })
 +            .collect();
-+        put_n(&index, 0, 400);
++        // A writer appends new blocks while a compaction thread compacts like z0d's
++        // background statements-compact thread (never under the file lock for the rewrite).
++        let writer = {
++            let index = index.clone();
++            std::thread::spawn(move || {
++                let header = [3u8; HEADER_BYTES];
++                for i in 40..200u64 {
++                    let (offset, id, body) = entry_ref(i);
++                    index.put(offset, &id, &header, &body).unwrap();
++                    if index.size() > CAP {
++                        index.compact_now().unwrap();
++                    }
++                }
++            })
++        };
++        let compactor = {
++            let (index, stop) = (index.clone(), stop.clone());
++            std::thread::spawn(move || {
++                let mut n = 0usize;
++                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
++                    if index.compact_now().unwrap() > 0 {
++                        n += 1;
++                    }
++                    std::thread::sleep(std::time::Duration::from_millis(2));
++                }
++                n
++            })
++        };
++        writer.join().unwrap();
 +        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-+        let seen: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
++        let compactions = compactor.join().unwrap();
++        let (seen, rebuilt) = readers.into_iter().map(|h| h.join().unwrap()).fold((0usize, 0usize), |a, b| (a.0 + b.0, a.1 + b.1));
 +        assert!(seen > 0, "readers read entries during compaction");
-+        assert!(index.size() <= CAP);
-+        // A compaction that cannot write its temporary file leaves the index readable and valid.
++        assert!(rebuilt > 0, "readers rebuilt evicted entries during compaction");
++        assert!(compactions > 0, "the compaction thread compacted during the run");
++        // Readers check `stop` only at the top of their loop, so one may have appended an entry
++        // after the writer's last size check (the compactor thread may also be in its sleep).
++        // Normalise with the explicit compaction z0d's background thread performs, then assert.
++        index.compact_now().unwrap();
++        assert!(index.size() <= CAP, "{} bytes after the explicit compaction over the cap {CAP}", index.size());
++        assert!(index.get(199 * 1000, &entry_ref(199).1).is_some(), "the newest entry survived");
++        // A compaction that cannot write its temporary file returns Err and leaves the index
++        // readable and valid; it resumes once the temporary path is free.
 +        let tmp = dir.join(COMPACT_TMP);
 +        std::fs::create_dir_all(&tmp).unwrap();
-+        for i in 400..440u64 {
-+            let (offset, id, body) = entry_ref(i);
-+            index.put(offset, &id, &header, &body).unwrap();
-+            assert!(index.get(offset, &id).is_some());
-+        }
-+        assert!(index.size() > CAP, "without its temporary path the file is not compacted");
-+        assert!(index.get(439 * 1000, &entry_ref(439).1).is_some());
++        put_n_unbounded(&index, 200, 220);
++        assert!(index.size() > CAP, "put only appends: the file passes the cap until a compaction");
++        assert!(index.compact_now().is_err(), "the temporary path is a directory");
++        assert!(index.size() > CAP, "a failed compaction changes nothing");
++        assert!(index.get(219 * 1000, &entry_ref(219).1).is_some());
++        assert!(index.get(199 * 1000, &entry_ref(199).1).is_some(), "the index stays readable and valid");
 +        std::fs::remove_dir_all(&tmp).unwrap();
-+        put_n(&index, 440, 445);
++        assert!(index.compact_now().unwrap() > 0);
 +        assert!(index.size() <= CAP, "compaction resumes once the temporary path is free");
++        assert!(index.get(219 * 1000, &entry_ref(219).1).is_some());
 +        drop(index);
 +        // The index written around the failed compaction still opens cleanly.
 +        let index = StatementsIndex::open_bounded(&dir, Some(CAP)).unwrap();
 +        assert!(index.size() <= CAP);
-+        assert!(index.get(444 * 1000, &entry_ref(444).1).is_some());
++        assert!(index.get(219 * 1000, &entry_ref(219).1).is_some());
 +        std::fs::remove_dir_all(&dir).unwrap();
 +    }
  }
 diff --git a/crates/z0-node/tests/statements_cache.rs b/crates/z0-node/tests/statements_cache.rs
 new file mode 100644
-index 0000000..e800e52
+index 0000000..4a25d51
 --- /dev/null
 +++ b/crates/z0-node/tests/statements_cache.rs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,239 @@
 +//! The bounded statements cache (Gabara patch, `--statements-cache-mb`): with a byte cap the
-+//! index file stays within the cap, the oldest entries are dropped first, the newest stay, and
-+//! every reader (`getblocks`, `getstatements`, fill, witness updates) returns the same answers
-+//! as the stock unbounded index. The block store is never changed.
++//! index is compacted to its newest entries (oldest dropped first; `put` only appends and the
++//! compaction is explicit, as z0d's background `statements-compact` thread runs it), and every
++//! reader (`getblocks`, `getstatements`, fill, witness updates) returns the same answers as the
++//! stock unbounded index. The block store is never changed.
 +use std::path::{Path, PathBuf};
 +use std::sync::{Arc, Mutex, OnceLock};
 +
@@ -753,12 +994,19 @@ index 0000000..e800e52
 +    {
 +        let n = b.lock().unwrap();
 +        let index = n.statements_index();
-+        assert!(index.size() <= CAP, "bounded cache is {} bytes after read-through, cap {CAP}", index.size());
-+        // Bounded fill leaves a full cache of newest entries as it is.
++        // put() only appends: the read-through rebuilt evicted entries, so the file passes the
++        // cap until the explicit compaction z0d's background thread runs (compact_now here).
++        index.compact_now().unwrap();
++        assert!(index.size() <= CAP, "bounded cache is {} bytes after read-through and compact_now, cap {CAP}", index.size());
 +        drop(n);
-+        assert_eq!(statements::fill(&b).unwrap(), 0);
++        let _ = statements::fill(&b).unwrap();
++        index.compact_now().unwrap();
 +        assert!(index.size() <= CAP);
 +    }
++    // The answers stay identical after the compaction.
++    assert_eq!(blocks(&b), want_blocks);
++    assert_eq!(call(&b, "getstatements", json!({"from": 1, "to": BLOCKS})), want_statements);
++    assert_eq!(rpc::get_statements_limited(&b, &json!({"from": 3, "to": BLOCKS}), 1).unwrap().0, want_proof);
 +    assert_eq!(digest(&db.join("blocks.z0")), store_hash, "the bounded cache does not change the block store");
 +    drop(b);
 +    // Reopen with the same cap: the newest entries survived, the answers stay the same.
@@ -800,11 +1048,16 @@ index 0000000..e800e52
 +    }
 +    assert_eq!(statements::fill(&node).unwrap(), 0, "a second bounded fill has nothing to add");
 +    assert_eq!(blocks(&node), before, "reads of evicted blocks are rebuilt and answer the same");
-+    let kept = node.lock().unwrap().statements_index().entries();
-+    {
++    let kept = {
++        // The reads rebuilt evicted entries by appending (put only appends); compact_now keeps
++        // the newest ones again, so the stock index below refills what the cap dropped.
 +        let n = node.lock().unwrap();
-+        assert!(n.statements_index().size() <= CAP);
-+    }
++        let index = n.statements_index();
++        index.compact_now().unwrap();
++        assert!(index.size() <= CAP);
++        index.entries()
++    };
++    assert!(kept < BLOCKS as usize, "the cap still evicted entries after the compaction");
 +    drop(node);
 +    // The stock index opens the bounded file (same format) and refills what the cap dropped.
 +    let node = open(&d, None);

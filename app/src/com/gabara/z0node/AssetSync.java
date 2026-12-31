@@ -178,6 +178,75 @@ final class AssetSync {
         return ConfigAction.LEGACY_STOCK;
     }
 
+    /**
+     * WP2 C3 (F024): true when persisted files prove a fresh v3 (3.0.x) install origin — never
+     * an in-memory flag. The decision reads install.json first and then, when that proves
+     * nothing, run/migration-v3.json:
+     *  - install.json "origin":"fresh" -> true; "origin":"upgrade" -> false (authoritative);
+     *  - otherwise a bare "fresh":true is a fresh v3 origin only when its recorded version is
+     *    3.x (3.0.0-3.0.3 and v2.2.0 wrote fresh:true without an origin). A fresh 2.2.0/rc11
+     *    install recorded fresh:true with version "2.2.0 (29)" / "2.2.0 (28)": that is a real
+     *    2.2.0 origin (upgrade), so the 2.2.0 legacy stock rule applies. A versionless entry
+     *    is treated the same way (conservative legacy rule);
+     *  - run/migration-v3.json complete:true with "fresh":true (recorded by
+     *    NodeService.finalizeMigration for a migration of a directory that did not exist before,
+     *    or restored from a backup).
+     * Installs already hit by F024 (a fresh 3.0.x whose marker was rewritten with fresh:false by
+     * 3.0.1-3.0.3 and no origin in install.json) cannot be proven fresh from disk; they keep the
+     * legacy treatment until the owner picks a profile.
+     */
+    static boolean freshV3Origin(String installJson, String migrationJson) {
+        if (installJson != null) {
+            String origin = BackupZip.jsonString(installJson, "origin");
+            if ("fresh".equals(origin)) return true;
+            if ("upgrade".equals(origin)) return false;
+            if (Boolean.TRUE.equals(BackupZip.jsonBool(installJson, "fresh"))
+                    && BackupPolicy.appMajor(BackupZip.jsonString(installJson, "version")) == 3) return true;
+        }
+        if (migrationJson != null && Boolean.TRUE.equals(BackupZip.jsonBool(migrationJson, "complete"))
+                && Boolean.TRUE.equals(BackupZip.jsonBool(migrationJson, "fresh"))) return true;
+        return false;
+    }
+
+    /**
+     * WP2 C3 (F024 review): install origin of a restored backup. Only the files the backup itself
+     * carried count: {@code installJson} / {@code migrationJson} must be null when the archive
+     * did not contain run/install.json / run/migration-v3.json. A pre-release (rc11) backup
+     * carries neither, so its restored installation is always an upgrade — the target device's
+     * own live run/ files (written by NodeService.onCreate on the fresh device) are never read
+     * as the backup's. A fresh 2.2.0 backup carries its own install.json (fresh:true, version
+     * "2.2.0 (29)"), which freshV3Origin classifies as an upgrade too.
+     */
+    static boolean restoredBackupOrigin(boolean carriedInstall, String installJson, boolean carriedMarker, String migrationJson) {
+        return freshV3Origin(carriedInstall ? installJson : null, carriedMarker ? migrationJson : null);
+    }
+
+    /**
+     * WP2 C3 (F055): run/onboarding.json content to seed for an existing installation missing
+     * it, or null. Absent onboarding.json &amp;&amp; an existing installation — install.json
+     * fresh:false or "origin":"upgrade"; a bare fresh:true whose recorded version is not 3.x
+     * (a fresh 2.2.0/rc11 install, "version":"2.2.0 (29)", is an existing pre-v3 installation
+     * and is not asked again); or install.json absent with a wallet or voter identity present —
+     * gives {"done":true,"profile":"existing","seeded":true}. A fresh v3 install (origin:"fresh",
+     * or a bare fresh:true with a 3.x version) and an install.json with an absent/unknown
+     * version or no fresh field still gets the first-run wizard.
+     */
+    static String onboardingSeed(String installJson, boolean onboardingExists, boolean identityPresent) {
+        if (onboardingExists) return null;
+        String seed = "{\"done\":true,\"profile\":\"existing\",\"seeded\":true}";
+        if (installJson == null) return identityPresent ? seed : null;
+        String origin = BackupZip.jsonString(installJson, "origin");
+        if ("fresh".equals(origin)) return null;
+        if ("upgrade".equals(origin)) return seed;
+        Boolean fresh = BackupZip.jsonBool(installJson, "fresh");
+        if (Boolean.FALSE.equals(fresh)) return seed;
+        if (Boolean.TRUE.equals(fresh)) {
+            int major = BackupPolicy.appMajor(BackupZip.jsonString(installJson, "version"));
+            return (major != 0 && major != 3) ? seed : null;
+        }
+        return null;
+    }
+
     /** The z0d.json legacy keys this migration manages; everything else is kept untouched. */
     static final String[] LEGACY_KEYS = {"prune_depth", "prune_without_finality", "statements_cache_mb"};
 

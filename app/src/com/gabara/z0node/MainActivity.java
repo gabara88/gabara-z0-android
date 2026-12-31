@@ -601,6 +601,8 @@ public class MainActivity extends Activity {
 
     private static String fmtRate(double mbPerDay) {
         if (mbPerDay >= 1024) return String.format("%.2f GB/day", mbPerDay / 1024.0);
+        // WP2 C3 (F076): a tiny measured rate is never rounded to "0 MB/day".
+        if (mbPerDay > 0 && mbPerDay < 1.0) return "Below 1 MB/day";
         return Math.round(mbPerDay) + " MB/day";
     }
 
@@ -814,7 +816,12 @@ public class MainActivity extends Activity {
             // WP2 C2 (F032): the sync card reports the update, never a stale offline node
             syncValue.setText(migBlocked ? "Update blocked" : "Updating…");
             syncValue.setTextColor(migBlocked ? RED : AMBER);
-            syncSub.setText(migBlocked
+            // WP2 C3 (F146): a pending or blocked migration with a recorded reason (e.g. a
+            // leftover wallet/prover process that did not stop within 15 s of SIGTERM) shows it
+            // here with the recovery action, instead of a generic sentence.
+            String why = st.optString("migration_reason", st.optString("migration_note", ""));
+            syncSub.setText(!why.isEmpty() ? "Update migration waiting: " + why
+                    : migBlocked
                     ? "The update did not run and nothing was changed. The node stays stopped until this is resolved (see the Node card and docs/MIGRATION_V3.md)."
                     : "Updating app files — the node starts automatically when this finishes.");
         }
@@ -866,8 +873,10 @@ public class MainActivity extends Activity {
             growthTxt = "Waiting for node";
             lifeTxt = "Waiting for node";
         } else if ("estimate".equals(fstate) && physRate >= 0) {
-            growthTxt = fmtRate(physRate) + " (measured)";
-            lifeTxt = physDaysStop > 0 ? "~" + Math.round(physDaysStop) + " days (to 5 GiB reserve)" : "—";
+            // WP2 C3 (F076): fractional measured values from the service are shown honestly:
+            // under 1 MB/day and under one day (0 = at/below the reserve) are labelled in words.
+            growthTxt = (physRate < 1.0 ? "Below 1 MB/day" : fmtRate(physRate)) + " (measured)";
+            lifeTxt = physDaysStop < 0 ? "—" : physDaysStop < 1.0 ? "Less than a day (to 5 GiB reserve)" : "~" + Math.round(physDaysStop) + " days (to 5 GiB reserve)";
         } else if ("variable".equals(fstate)) {
             growthTxt = "Growth varies";
             lifeTxt = "Collecting samples";

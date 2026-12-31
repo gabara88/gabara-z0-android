@@ -485,6 +485,119 @@ history; dates are the year-month of the local build.
       hardening contract's `method_body`/`body_has` and the `stop-all` line-order check ignore
       Java comment text. Android runtime behaviour is compile-checked (aapt2/javac) and
       source-contracted only; device acceptance is WP5.
+  - WP2 cluster C3 — Storage Saver reliability, database integrity and recovery (F025, F026,
+    F076, F077, F078, F135, F134, F131, F133, F024, F146, F055, F050, F060; F132 text):
+    - F025: the dashboard detects a store-open replay from `logs/z0d.log` (`z0d: loading blocks `
+      after the last startup/height/P2P/RPC line, or the `checkpoint not used (...); replaying
+      the block store` line that starts a full replay before the first percent, while a z0d pid
+      exists) in addition to the fresh (≤ 90 s) `run/manager.state` `replay_active`; a startup
+      banner counts as the running policy only when the log was written at/after the current z0d
+      process started (2 s tolerance) — start time from `/proc`, or the app's pid-matched uptime
+      sample in `run/manager.state` on Android, and when neither is readable only a banner
+      written at/after the first time the dashboard observed the pid (a banner left by the
+      previous process is never current). `running_known` requires a current banner and no
+      replay, gates every `running_is_*` claim and is required by the ON restart branch;
+      `prune_running_source` reports `replaying`; for a running but unconfirmed node
+      `saver_view` returns **Activation pending** with the `pending-unconfirmed` detail (never
+      Active/Disabled, no restart requested) and the UI shows the running policy as “not
+      confirmed yet” instead of echoing the saved profile. `NodeService` refreshes the replay
+      state from the current process's own log output (byte offset recorded at spawn) before it
+      handles `run/ctl`, defers a restart while z0d replays or has not yet confirmed its store
+      is open (its own `height H (replayed R blocks)` / `RPC on http` line or a getinfo answer;
+      the first ~1% of a replay prints no loading line) and applies it through `gracefulStopZ0d`
+      once the node is confirmed open and not replaying; it is cleared when z0d is gone.
+    - F026: `last_prune_error` follows the latest proof-pruning log line: a later success
+      (`dropped the proofs of N stored blocks (M MiB reclaimed)`, `gave back N MiB`) clears an
+      earlier error; the `released no space` error and `proof pruning` errors set it. The
+      startup statements fill line (`statements index: N blocks added`) is not a prune success
+      and never clears a standing error. `last_prune_event` / `prune_events_in_log` unchanged.
+    - F076: `NodeService.storageEstimate()` keeps the fractional physical rate and days and emits
+      them only in the `estimate` state (null otherwise); the dashboard filters on the state
+      (tiny positive rates and 0.0 days kept); `ui.js` and `MainActivity` render
+      **Below 1 MB/day** and **Less than a day** (and `Not growing` for a flat forecast).
+    - F077: the hole-punch probe is tri-state (`classify_punch` mirrors z0d: EOPNOTSUPP/ENOSYS/
+      EINVAL => definite unsupported; other errno/probe failure => unknown): unknown is never
+      cached, the last known value stays visible, retry after 30 s; `storage.punch_supported` is
+      bool|null plus `punch_supported_unknown`; `saver_view` errors only on a definite false; the
+      UI rows show **hole punch unknown (checking)**.
+    - F078/F135: `android-statements-cache.patch` restructured (new companion
+      `patches/android-statements-cache.md`): `put` only appends; a `statements-compact` thread
+      compacts every 10 s off the node lock (rewrite built and its bulk synced without the file
+      mutex, then the entries appended meanwhile merged and synced under it, atomic rename, lock
+      order `file` -> `at` -> `read`; a block submit waits only for that small delta and the
+      rename, never for the whole-index rewrite; a stale `blocks.z0.statements.tmp` is removed
+      when the index is opened); a startup compaction failure resets the limit to `None` and z0d
+      logs `statements cache compaction failed (...); continuing with the unbounded index` (the
+      compaction is retried at the next node start, not in the background). The dashboard parses
+      that line (`cache_failed`), accepts it in `prune_policy_matches`/`running_is_profile` (no
+      restart loop) and notes the unbounded cache in the Active detail (“… it retries at the
+      next node start.”), replacing the bounded-cache sentence of the one-day profile; the UI
+      keeps a JSON-null running cache as null, so an Active one-day node with the fallback
+      still shows “running node matches the saved profile” and explains itself as the one-day
+      profile (never “Storage Saver is off”).
+    - F134: `android-v3-storage.patch` refuses `--epoch-roots` unless the effective policy is
+      archive mode and `epochs::produce_final` names the first pruned payment height; no
+      default-policy change.
+    - F131 (docs/UI honesty only): PRUNING.md “Slashing evidence and watchtowers”, the dashboard
+      “How pruning affects recovery” details, RECOVERY.md and ARCHITECTURE.md state that
+      equivocation evidence for pruned blocks cannot be built from this node's store (use an
+      archive node or a peer; routine staking unaffected).
+    - F133: `android-v3-storage-tests.patch` adds `crates/z0-node/tests/pruning_staking.rs`
+      (bond, attest + claim, prune below the attestation block, late attestation for the pruned
+      epoch, `getanchors`/`getnotepath`/`getspendwitness`/`getoriginpath`, resume from checkpoint
+      and full replay of the pruned store, bounded statements cache; the ~66k-block bond-exit
+      test is `#[ignore]`d; z0d's `--epoch-roots` refusal is tested, and its accepted branch now
+      asserts the mempool banner, a live process and a clean disconnect check) and
+      `crates/z0-node/tests/epoch_roots.rs` `produce_final_names_a_pruned_block_and_keeps_going`
+      (F134: a pruned block in a final epoch is named and the next epoch's root is still made).
+    - F024: install origin from persisted files (`AssetSync.freshV3Origin`: `run/install.json`
+      `origin:"fresh"`/`origin:"upgrade"` (authoritative), a bare `fresh:true` only with a
+      recorded 3.x version, or `run/migration-v3.json` `complete:true`+`fresh:true`);
+      `BackupPolicy.installJsonForStart` writes `origin` on first start and on an in-place
+      update keeps `fresh` only for a proven fresh v3 origin (a fresh 2.2.0/rc11 install —
+      `fresh:true` with version “2.2.0 (29)”/“2.2.0 (28)” — is an upgrade and keeps the 2.2.0
+      legacy stock rule for a keyless `z0d.json`; a versionless entry is not proven fresh);
+      `AssetSync.restoredBackupOrigin` makes `BackupManager.importFrom` decide the restored
+      origin only from `run/install.json` / `run/migration-v3.json` files the backup itself
+      carried (rc11 backups carry neither → upgrade), then `applyLegacyConfigRules(b, v3Origin)`;
+      the migration marker records the origin; `run/replay-pending.json` is still written when a
+      core update replaces the core on any pre-existing installation (`!freshInstall`, not the
+      persisted origin); `BackupZip` includes `run/migration-v3.json`; F055 onboarding seeds
+      an existing fresh 2.2.0 install too (`onboardingSeed` is version-aware).
+    - F146: `NodeService.stopForMigration()` stops the supervisors first (updater, old
+      `z0-dashboard` — whose wallet CLI finalizer could respawn `z0-wallet-rpc` — miner, z0d,
+      z0-voter), then SIGTERMs leftover `z0-wallet-rpc`/`z0-wallet`/`pa2-prover`/`sa2-prover`
+      processes once per attempt, re-scans for newly appeared wallet/prover pids inside the
+      bounded 15 s wait and the service shutdown wait, resets its per-attempt state on every
+      attempt, then blocks the migration with a visible reason + recovery action valid in both
+      UIs (“tap Stop all services in the Gabara Z0 Node app (web dashboard: System -> Services
+      -> Stop all services), or restart the device, then open the app again”; `migration_action`
+      `stop-all-or-reboot`); MainActivity shows “Update migration waiting: …”, the dashboard a
+      migration-marker banner (no duplicated recovery tail).
+    - F055: `AssetSync.onboardingSeed` + `NodeService.ensureOnboardingSeed` seed
+      `run/onboarding.json` `{done:true,profile:"existing",seeded:true}` for existing installs.
+    - F050/F060: `MAIN_COMPILED_CHECKPOINT = 53_000` (tied to the bundled
+      `checkpoints/main.bin` by a unit test), pure `eligible_height_for` helper; docs updated.
+    - F076/F077/F131/F132 details: the Device Detection → Storage Sizing “Measured daily growth”
+      row formats 1-5 MB/day with the byte formatter (never “0.00 GB/day”); the selftest scopes
+      its Database & Filesystem hole-punch assertions to that card's own row; PRUNING.md and
+      RECOVERY.md give the exact evidence windows (`submitvoteevidence` 7 epochs after the
+      offence period's epoch: 20,520-23,040 blocks on main; `submitevidence` has no epoch limit);
+      PRUNING.md keeps 46,500 only as history of v3.0.0.
+    - CI: the `wallet-lock-tests` job runs `run_native_tests.sh --node-tests` (timeout 60 min),
+      which also runs `--lib statements::`, `--test statements_cache`, `--test prune`,
+      `--test pruning_staking` (its ~66k-block bond-exit test stays `#[ignore]`d) and the
+      `epoch_roots` produce_final pruned-block test; `--help` prints the whole header.
+    - Tests: dashboard Rust 102 → **117** on Windows (122 unix expected; not run on the Windows
+      host; 15 new tests); updater 4; Java `JavaHelpersTest` 352 → **367**, `StoragePolicyTest`
+      57 → **63**, `AssetSyncTest` 71 → **106** (others unchanged 102 + 97 + 204); Android
+      hardening contract 777 → **958**; API smoke 313 → **328**; UI self-test 457 → **473**
+      (+16 C3 steps); native: `z0-node` statements unit tests (6), `statements_cache` (2),
+      `pruning_staking` (2 default + 1 `#[ignore]`d ~66k-block bond-exit test) and the
+      `epoch_roots` produce_final pruned-block test ran on Windows; the nine-patch stack
+      applies in CI order and in build order; `run_native_tests.sh` 9-patch stack OK (the
+      `--node-tests` path itself was not run end to end on the Windows host). No device was
+      touched.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

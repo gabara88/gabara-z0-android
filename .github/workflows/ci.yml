@@ -83,7 +83,7 @@ jobs:
   # the host-tests budget is not affected (cargo test builds the wallet's dev-dependencies).
   wallet-lock-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       Z0D_GIT_DESCRIBE: gdb20455
     steps:
@@ -99,5 +99,10 @@ jobs:
         # nine patches in CI order and runs the z0-wallet suites: the lib unit tests (os_lock::lock,
         # prover_slot, vote_duty, stake_daemon, wallet_rpc, voter ...) and the os_lock /
         # stake_journal / stake_signer / stake_history / vote_duty test binaries and the z0-node z0d
-        # bin tests (--test-threads=1).
-        run: bash tests/host/run_native_tests.sh
+        # bin tests (--test-threads=1). --node-tests also runs the z0-node storage suites added by
+        # the v3-storage / statements-cache patches: `--lib statements::`, `--test statements_cache`,
+        # `--test prune`, `--test pruning_staking` (its ~66k-block bond_exit_after_pruning_replays
+        # is #[ignore]d and is NOT run here; run it with --ignored) and the produce_final
+        # pruned-block test in `--test epoch_roots` (that file's other tests stay manual: they bind
+        # loopback ports and wait on peers).
+        run: bash tests/host/run_native_tests.sh --node-tests

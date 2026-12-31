@@ -23,9 +23,9 @@ Android changes stay in reviewed patches under `patches/` (the upstream snapshot
 - `upstream-wallet-rpc-owner-binder.patch` — attach the d2 owner binder when `z0-wallet-rpc` serves a hot wallet.
 - `upstream-wallet-dry-run-safety.patch` — true read-only previews for every wallet dry run (`stake --denomination/--amount/--resume`, send/send_many, consolidate, unstake: nothing written to the wallet file, staking keystore, claim keys, address book or stake queue, nothing submitted; v3's open-bond unstake dry run is upstream, the fixed-term unstake dry run is added by the patch; opening a pre-v3 legacy wallet file still runs upstream's one-time v1→v2 format upgrade before the preview), `stake --resume` with `--reconcile-existing`/`--resume-existing`, a refusal of a new `--amount` or single `--denomination` over an unfinished stake queue unless `--resume`, a refusal of an ambiguous resume whose queued entry matches a live bond already in the wallet unless a resolution flag is given, the pending queue line in `bonds`/`stake`, and reconciliation of leftover queued bonds with bonds recovered from the registry (and, with `recover-bonds --reconcile-existing`, with bonds already in the wallet).
 - `upstream-wallet-rpc-flush-save.patch` — an explicit `refresh` RPC saves the wallet file unconditionally (background sync keeps the 300 s save throttle) and adds `crates/z0-wallet/tests/rpc_refresh_save.rs`.
-- `android-v3-storage.patch` — new on v3.0.0: Android `fallocate` hole punching on whole file-system blocks, the hole-punch probe gate (a store whose file system releases nothing is left whole), freed-byte counting from the bytes actually released, legacy `data/z0d.json` keys (`prune_without_finality`, `statements_cache_mb`) and `--prune-checkpoint-only`.
-- `android-statements-cache.patch` — bounded statements cache (`--statements-cache-mb N`, 256 MiB in the Storage Saver profiles).
-- `android-v3-storage-tests.patch` — punching-gate regression test.
+- `android-v3-storage.patch` — new on v3.0.0: Android `fallocate` hole punching on whole file-system blocks, the hole-punch probe gate (a store whose file system releases nothing is left whole), freed-byte counting from the bytes actually released, legacy `data/z0d.json` keys (`prune_without_finality`, `statements_cache_mb`) and `--prune-checkpoint-only`; `--epoch-roots` is refused unless the effective policy is archive mode (an epoch-root producer needs the proofs every non-archive policy prunes), and `epochs::produce_final` names the first pruned payment height in its skip reason.
+- `android-statements-cache.patch` (companion `patches/android-statements-cache.md`) — bounded statements cache (`--statements-cache-mb N`, 256 MiB in the Storage Saver profiles): `put` only appends, a background `statements-compact` thread compacts every 10 s off the node lock (the new file is built and its bulk synced without the file mutex, then the entries appended meanwhile are merged and synced under it before the atomic rename), a stale compaction temp file is removed when the index is opened, and a startup compaction failure is not fatal (the limit is reset and z0d continues with the unbounded index, logging `statements cache compaction failed (...); continuing with the unbounded index`; the compaction is retried at the next node start).
+- `android-v3-storage-tests.patch` — punching-gate regression test and `crates/z0-node/tests/pruning_staking.rs` (pruning with staking and the witness RPCs, replay of the pruned store, bounded statements cache on the reopened node, the bond exit at epoch 46 as an `#[ignore]`d test, z0d's `--epoch-roots` refusal without archive mode, and in `crates/z0-node/tests/epoch_roots.rs` `produce_final_names_a_pruned_block_and_keeps_going`, which checks that `epochs::produce_final` names the first pruned payment height and still produces the next final epoch's root).
 - `android-journal-safety.patch` — applied after the stack above (followed by `android-log-privacy`): `Z0_MACHINE_ID` host binding for the vote journal (Android per-install `run/machine-id`; only the hash is written), the never-aged `ever_issued` marker in `voter.json` (`Option<bool>`: absent = legacy unknown, kept absent on save; `false` = identity created by this build; `true` = used, seeded from a legacy file's non-empty `issued`/`counted` lists), `StakeHistory::create_new_with_barrier` (staking journal HEADER + restore barrier in one fsynced write, plus a barrier added when reopening a barrier-less journal; both staking-journal paths honour the third-party node limit/admits refusal), and the moved-aside vote-journal carry-over: when a new installation starts (the old journal moved aside to `votes.old` / `z0-wallet.votes.old`), the new journal keeps the old journal's records and floor with a new installation id and host, so double/surround-vote protection survives a device switch across registration periods for the records that carry the bond tag (written by current versions; legacy untagged records contribute only their floor across installations); a damaged, oversized or wrong-chain `.old` is refused (fail closed) and never modified. Companion: `patches/android-journal-safety.md`. No consensus/network change.
 - `android-log-privacy.patch` — applied last (after `android-journal-safety`; `z0-node` crate only, `crates/z0-node/src/bin/z0d.rs`): with `Z0_NO_PAIRING_CODE_LOG` set to a non-empty value (the app sets `Z0_NO_PAIRING_CODE_LOG=1`), z0d's `--voter` start line never contains the pairing code (the `z0v1:...` code and its 80-hex pairing secret) — only the voter fingerprint and a pointer to the full-wallet dashboard flow (Staking & Voting -> Voting -> Show pairing code) — so the secret does not reach `logs/z0d.log`; without the variable the output is unchanged. The pairing code remains available through the fresh-auth-gated dashboard flow (Voting tools → Show pairing code) and the pairing file `data/wallet/z0-wallet.voter`. Companion: `patches/android-log-privacy.md`. No consensus/network change.
 
@@ -55,8 +55,12 @@ resumable and never replaces the data directory:
 2. **Space check.** Less than 256 MB free defers the migration (nothing is changed; the service
    retries).
 3. **Graceful stop.** A running node, voter, dashboard, updater or miner is stopped with
-   SIGTERM (z0d's graceful stop; the voter exits with it). A running wallet operation
-   (`z0-wallet-rpc`, `z0-wallet`, a prover process) is never interrupted — the migration waits.
+   SIGTERM (z0d's graceful stop; the voter exits with it). A leftover wallet or prover process
+   (`z0-wallet-rpc`, `z0-wallet`, `pa2-prover`, `sa2-prover`) that survived the app update is
+   stopped explicitly: one SIGTERM per pid (the wallet file and the staking journal are
+   crash-safe) and a bounded wait of at most 15 s. If it is still running after 15 s the
+   migration is **blocked** with a visible reason and a recovery action (see below) instead of
+   deferring forever; the node is not started and nothing was changed.
 4. **Stage and verify.** Every binary (`bin/SHA256SUMS`: the nine binaries,
    `installed-releases.json`, `core-version.txt`) and every file to install is written to a
    `*.v3tmp` file next to its target, fsynced and checked against its SHA-256. Only after
@@ -77,9 +81,14 @@ removed.
 **When the update is deferred or blocked.** The service stays responsive while the migration
 waits: it still answers `run/ctl`, keeps writing `run/keeper.heartbeat` every 2 s and
 `run/manager.state` (`migration_pending`, `migration_blocked`, `migration_reason` only when
-blocked, `migration_note` only when deferred, `migration_retry_in_secs`, `restarts_z0d`,
-pids 0) and updates the notification ("Updating app files…" / "Update blocked - open the app
-for details"). The same pending state and heartbeat are written before the slow part starts
+blocked, `migration_note` only when deferred, `migration_action` = `stop-all-or-reboot` when
+blocked or `wait` while deferred, `migration_retry_in_secs`, `restarts_z0d`, pids 0) and
+updates the notification ("Updating app files…" / "Update blocked - open the app for details").
+A **leftover wallet/prover process that did not stop within 15 s of SIGTERM** blocks the
+migration with a visible reason that names the processes and the recovery action: the native
+Node/sync card shows "Update migration waiting: <reason>", the dashboard shows the update
+migration banner with the same note, whose recovery wording is valid in both UIs ("Recovery: tap Stop all services in the Gabara Z0 Node app (web dashboard: System -> Services -> Stop all services), or restart the device, then open the app again; nothing was changed."). The migration stops the old z0-dashboard before signalling wallet/prover processes (its CLI job finalizer can respawn `z0-wallet-rpc`), re-scans for new wallet/prover pids while it waits, and resets its per-attempt state on every retry.
+and `run/migration-v3.json` carries the same note. The same pending state and heartbeat are written before the slow part starts
 and refreshed through the slow path that follows — every 2 s while the services are given
 time to stop (up to 45 s), between staged files, and (throttled to every 2 s) through the
 rename phase, inside a single large file copy and during the post-update verification
@@ -127,6 +136,27 @@ All unrelated keys (`proxy`, `peers`, `dandelion`, `seeds`, `discovery`, `outbou
 migration; it is left untouched. Custom depths, archive mode and an explicit opt-out are never
 changed automatically.
 
+**The legacy rules apply only to a real 2.2.0 origin.** The migration decides with the install
+origin recorded in persisted files — never with an in-memory flag: `run/install.json`
+`"origin":"fresh"` (or `"origin":"upgrade"`, which is authoritative), a bare `"fresh":true`
+only when its recorded `version` is 3.x (`"3.0.3 (33)"`), or a `run/migration-v3.json` marker
+with `complete:true` and `fresh:true`. The first start writes `"origin":"fresh"` or
+`"origin":"upgrade"`; an in-place update keeps `"origin":"fresh"` only for a proven fresh v3
+origin (explicit `"origin":"fresh"`, or `fresh:true` with an old 3.x version) and writes
+`"origin":"upgrade"` otherwise. A fresh 2.2.0 or rc11 installation recorded `fresh:true` with
+version `"2.2.0 (29)"` / `"2.2.0 (28)"`: updating it to v3 is an upgrade of a 2.2.0
+installation, so its keyless `data/z0d.json` gets the 2.2.0 stock retention (and a versionless
+`fresh:true` is never proven fresh). A fresh 3.0.x installation that receives a later update
+therefore keeps a keyless `data/z0d.json` untouched (no 2.2.0 stock keys are created and
+automatic Storage Saver stays armed). A restored backup carries its origin the same way, decided
+only from `run/install.json` / `run/migration-v3.json` entries the backup itself contained
+(`run/migration-v3.json` is now part of a backup): a pre-release rc11 backup carries neither, so
+its restored installation is an upgrade and never reads the target device's own live run files
+(a fresh 2.2.0 backup's own `fresh:true` record is an upgrade too). Installs already hit by the
+older behaviour (a fresh 3.0.x whose marker was rewritten with `fresh:false` before the origin
+was recorded and without `"origin"` in `install.json`) cannot be proven fresh from disk; they
+keep the legacy-stock config until the owner chooses a profile in the app.
+
 ## The first replay after the upgrade
 
 z0 3.0.0 opens its block store by replaying it (`z0d: loading blocks N%` in `logs/z0d.log`)
@@ -144,7 +174,14 @@ long time on a tablet** — it is the replay phase described below, not a hang.
   the core update — N%…"** for the first-after-update replay). A first replay that finishes
   before the first 10 s RPC sample is not shown; `logs/service.log` records it.
 - The watchdog **does not restart** a node that is replaying with progress: the RPC-unreachable
-  and chain-stall restarts are suppressed while the replay logs progress.
+  and chain-stall restarts are suppressed while the replay logs progress. A `run/ctl` restart asked for during a replay — or while a freshly started z0d has not
+  yet confirmed that its store is open (the first ~1% of a replay prints no loading line; the
+  service refreshes the replay state from the current process's own log output before it
+  handles `run/ctl`) — is deferred once and applied once the node is confirmed open and not
+  replaying, and
+  Storage Saver never requests a restart while the replay is running (detected from the fresh
+  `run/manager.state` `replay_active` or from a `z0d: loading blocks ` line after the last
+  startup/height line in `logs/z0d.log`) or while the running storage policy is unconfirmed.
 - A graceful stop writes a fresh checkpoint; later starts open from it. Do not force-stop the
   app during the replay; if Android stops it, the replay simply starts again.
 - **Back up before updating** (wallet recovery phrase / wallet file backup, voter key and vote

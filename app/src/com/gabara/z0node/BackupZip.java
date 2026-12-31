@@ -67,7 +67,7 @@ final class BackupZip {
     private static final Set<String> RUN_FILES = new HashSet<>(Arrays.asList(
             "run/wallet.mode", "run/wallet.lock_minutes", "run/miner.json", "run/addressbook.json",
             "run/onboarding.json", "run/perf.json", "run/app-update-auto",
-            "run/app-update-source.txt", "run/install.json", "run/saver.auto.json"));
+            "run/app-update-source.txt", "run/install.json", "run/saver.auto.json", "run/migration-v3.json"));
 
     /** The exact serde_json serialization of the native vote journal header (z0-vote-journal v1). */
     private static final Pattern JOURNAL_HEADER = Pattern.compile(
@@ -313,7 +313,7 @@ final class BackupZip {
                 if (f.isFile() && f.length() <= MAX_TOTAL_BYTES && validWalletName(n)) out.add("data/wallet/" + n);
             }
         }
-        String[] runList = {"wallet.mode", "wallet.lock_minutes", "miner.json", "addressbook.json", "onboarding.json", "perf.json", "app-update-auto", "app-update-source.txt", "install.json", "saver.auto.json"};
+        String[] runList = {"wallet.mode", "wallet.lock_minutes", "miner.json", "addressbook.json", "onboarding.json", "perf.json", "app-update-auto", "app-update-source.txt", "install.json", "saver.auto.json", "migration-v3.json"};
         for (String r : runList) {
             if (new File(z0Base, "run/" + r).isFile()) out.add("run/" + r);
         }
