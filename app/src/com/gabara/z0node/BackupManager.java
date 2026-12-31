@@ -193,7 +193,7 @@ final class BackupManager {
                 File runDir = new File(b, "run");
                 if (!runDir.isDirectory()) runDir.mkdirs();
                 // WP2 C3 (F024): the restored backup's own install/migration records (run/
-                // install.json and run/migration-v3.json are part of a 3.0.3+ backup) say whether
+                // install.json in every v3 backup; run/migration-v3.json in 3.1.0+ backups) say whether
                 // it came from a fresh v3 install; capture them BEFORE install.json is rewritten
                 // and carry the origin across the restore. Records the backup did not carry are
                 // never read from the target's own live directory: a backup without them is an

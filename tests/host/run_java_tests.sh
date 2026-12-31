@@ -3,7 +3,8 @@
 # KeeperHeartbeat, LogScrub, MinerActive, MinerGuard, NodeRpcJson, RelockPolicy, ReplayLog,
 # StoragePolicy, SyncPolicy, VaultPolicy, WatchdogPolicy):
 # JavaHelpersTest (367 checks), StoragePolicyTest (63 checks),
-# AssetSyncTest/ReplayLog (121 checks, incl. the Phase 1 F024 reassessment cases),
+# AssetSyncTest/ReplayLog (126 checks, incl. the Phase 1 F024 reassessment cases and the
+# 2027-01-01 F024 re-assessment checks: later-3.0.x KEEP marker, restore nuances, carried backup),
 # SyncPolicyTest (102 checks, WP2 D1), NodeRpcJsonTest (97 checks, WP2 D2),
 # C2HelpersTest (204 checks, WP2 C2: KeeperHeartbeat, WatchdogPolicy, MinerGuard),
 # WP3HelpersTest (30 checks, WP3: MinerActive — running-argv snapshot and the CPU-workers cap /

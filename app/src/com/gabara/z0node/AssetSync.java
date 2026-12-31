@@ -191,9 +191,12 @@ final class AssetSync {
      *  - run/migration-v3.json complete:true with "fresh":true (recorded by
      *    NodeService.finalizeMigration for a migration of a directory that did not exist before,
      *    or restored from a backup).
-     * Installs already hit by F024 (a fresh 3.0.x whose marker was rewritten with fresh:false by
-     * 3.0.1-3.0.3 and no origin in install.json) cannot be proven fresh from disk; they keep the
-     * legacy treatment until the owner picks a profile.
+     * Installs already hit by F024 still prove their origin: 3.0.0-3.0.3 wrote install.json once
+     * (fresh:true with the 3.x version) and never rewrote it on an in-place update, so a hit
+     * fresh 3.0.x install classifies as fresh here (origin "fresh", configAction KEEP). The
+     * legacy-stock data/z0d.json written by the 3.0.x migration is left untouched until the
+     * owner picks a profile in Storage Saver (its contents cannot be told apart from an owner
+     * hand-edit of the same keys).
      */
     static boolean freshV3Origin(String installJson, String migrationJson) {
         if (installJson != null) {

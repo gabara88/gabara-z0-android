@@ -316,7 +316,7 @@ scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
-tests/host/          pure-Java helper tests (367) + StoragePolicy (63) + AssetSync/ReplayLog (121)
+tests/host/          pure-Java helper tests (367) + StoragePolicy (63) + AssetSync/ReplayLog (126)
                      + SyncPolicy (102) + NodeRpcJson (97) + C2Helpers (204: KeeperHeartbeat, WatchdogPolicy, MinerGuard) + WP3Helpers (30: MinerActive) + WP4Helpers (41: AppUpdate busy/outcome/verified helpers) + WP4InstallGuard (45: AppUpdateManager.install() against Android stubs and a loopback mock);
                      Android hardening source contract (1472); update-health (20); update_android.sh
                      host tests (217: replay, stopped node, wallet-busy guard, offline check); published v2.2.0
@@ -346,9 +346,9 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 130 tests on Windows (134 on unix expected; unix not run here)
+(cd dashboard && cargo test --release --locked)          # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)  # 13 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks (= 1070)
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks (= 1075)
 bash tests/host/test_android_hardening.sh                          # 1472 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests)

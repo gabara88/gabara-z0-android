@@ -167,7 +167,9 @@ so on the 3.1.0 update the origin is still proven fresh, `installJsonForStart` r
 (`auto:false`, `user:"auto"`, `profile_depth:0`) stay until the owner chooses a profile in the
 app; 3.1.0 does not auto-replace them because the same file contents and v1 saver state can
 also come from an owner hand-edit on a fresh 3.0.x installation (no fingerprint or claim was
-recorded in 3.0.x) and no persisted evidence distinguishes the two. A `{"fresh":false}`
+recorded in 3.0.x) and no complete or durable persisted evidence distinguishes the two (only
+the transient `config_action:"LEGACY_STOCK"` of the hit update itself, which a later 3.0.x
+update and the 3.1.0 migration overwrite). A `{"fresh":false}`
 `run/install.json` with a 3.0.x version (a 2.2.0-rc10-or-earlier upgrade, or a first start
 interrupted before `install.json` was written) is indistinguishable from a 2.2.0 origin and
 keeps the conservative legacy rule. `run/saver.auto.json` v1 is not a v3-only file (2.2.0-rc11

@@ -11,6 +11,38 @@ mentioned in older entries below was superseded by the v3.0.0 release.
 
 ## [Unreleased]
 
+- **F024 re-assessment and Linux runtime verification of F119–F126 (evidence, tests and wording;
+  no behaviour change):**
+  - **F024 stays Partially fixed** (`wp2/F024_REASSESSMENT_2027-01-01.md`): shipped 3.0.0–3.0.3
+    wrote `run/install.json` once (`fresh:true` + the 3.x version) and never rewrote it on update,
+    so a hit fresh install is proven fresh at 3.1.0 and keeps its config (`KEEP`); the
+    legacy-stock `data/z0d.json` + `run/saver.auto.json` v1 stay until the owner explicitly picks
+    a profile. No complete or durable discriminator exists in data 3.0.x wrote (the only trace,
+    `migration-v3.json` `config_action:"LEGACY_STOCK"` at the hit update itself, is overwritten by
+    a later 3.0.x update and by the 3.1.0 migration), so F024 cannot become Fixed without
+    overriding an existing setting or adding a new behaviour. Corrected stale wording only:
+    `AssetSync.java` Javadoc, `BackupManager.java` comment, `docs/PRUNING.md`,
+    `docs/MIGRATION_V3.md` ("no complete or durable persisted evidence", transient marker note).
+    New regression tests: dashboard
+    `saver_tests::f024_hit_install_v1_saver_state_keeps_legacy_stock_until_owner_chooses_profile`
+    (the exact 3.0.x hit files: `data/z0d.json` byte-identical, no restart, v1 saver record not
+    rewritten, view Disabled (stock-legacy); the owner's one-day choice applies with one restart)
+    and `AssetSyncTest` +5 checks (later-3.0.x marker `KEEP`, restore nuances, carried hit
+    backup) → 126 checks. Dashboard Rust 131 on Windows / 135 on Linux.
+  - **Linux runtime verification of F119–F126** (`wp2/LINUX_F119_F126_VERIFICATION.md`): the
+    ten-patch native stack was built and tested on Linux (WSL2 Ubuntu → Docker `rust:1.96`,
+    x86_64 Debian bookworm, clean LF copy of the source): `run_native_tests.sh` **272 passed, 0
+    failed** (z0-wallet lib 207, os_lock 13 (all, incl. the `cfg(unix)`
+    `locking_does_not_need_a_writable_directory`), rpc_refresh_save 2, stake_history 14,
+    stake_journal 9, stake_signer 12, vote_duty 8, z0d 7) — real-process concurrent locking and
+    journal protection verified. The dashboard Rust suite also passed on Linux (135, incl. the 4
+    `cfg(unix)` wallet tests). F119–F126 reclassified Fixed (register: Fixed 147 · Partially
+    fixed 1 (F024) · Unverified 0 · Deferred 0 · Remaining 0). The GitHub CI
+    `wallet-lock-tests` job itself has still not run on a runner; Android arm64 runtime remains
+    an acceptance-plan item.
+  - Counts updated: Java 1075 (AssetSync 126), dashboard Rust 131 Windows / 135 Linux, hardening
+    1472.
+
 - **Eclipse wallet eye (visual refinement; replacement of the circular wallet eye only):**
   - `dashboard/src/gabara-wallet-eye.js` now draws the supplied **Eclipse eye** locally on a
     2D Canvas (`makeEye`, procedural pigment/lashes cached across navigation) inside the same
@@ -50,9 +82,11 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     the full document index, build/contribute, the unchanged donation address
     (`z01zrpa7…ld2cfc`, byte-identical to `DONATION_ADDR` in `dashboard/src/ui.js`) and
     "Made by Gabara". Valuable WP5 details are kept: verification/test summary, privacy-scan
-    counts, repository layout and the full disclaimer. Counts reconciled: Java 367 + 63 + 121 +
-    102 + 97 + 204 + 30 + 41 + 45 = 1070 checks, hardening 1454, dashboard Rust 130 Windows
-    (134 unix expected; unix not run here), updater 13, API smoke 392, update-simulation 97, UI
+    counts, repository layout and the full disclaimer. Counts reconciled (final, including the
+    eye and F024 re-assessment additions below): Java 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41
+    + 45 = 1075 checks, hardening 1472, dashboard Rust 131 Windows (135 on Linux incl. the 4
+    unix-only tests; Linux run verified 2027-01-01), updater 13, API smoke 392,
+    update-simulation 97, UI
     self-test 547/547, update_android 217, update-health 20, v2.2.0 compatibility 44, native
     10-patch stack + miner parent-watch patch, privacy scan 93/0 default and 108/0 with the
     term list.

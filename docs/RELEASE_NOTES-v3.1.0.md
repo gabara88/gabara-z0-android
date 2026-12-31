@@ -288,14 +288,15 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
 
 ## Validation status
 
-Executed on the Windows build host (fictitious fixtures, synthetic wallets, no device):
+Executed on the Windows build host and, for the Unix-only tests, on Linux (Docker `rust:1.96`,
+x86_64; fictitious fixtures, synthetic wallets, no device):
 
-- Dashboard Rust tests 130 passed (134 on unix expected: 4 `cfg(unix)` wallet tests — the
-  shell-stub daemon cancellation and CLI argv tests — are not compiled/run on Windows);
-  updater Rust 13. The `stop_rpc_waits_for_refresh_answer_before_sigterm` test (F130) and the
+- Dashboard Rust tests 131 passed on Windows; 135 passed on Linux (Docker `rust:1.96`, x86_64,
+  2027-01-01) — the 4 `cfg(unix)` wallet tests (the shell-stub daemon cancellation and CLI argv
+  tests) compiled and ran there. Updater Rust 13. The `stop_rpc_waits_for_refresh_answer_before_sigterm` test (F130) and the
   `daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child` busy-window test (F073/F128)
   now run on Windows.
-- Host Java helper tests 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 (WP1–WP4 helpers, the
+- Host Java helper tests 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 (WP1–WP4 helpers, the
   install-guard test and the F024 reassessment cases), all passing.
 - Phase 1 miner patch (F090): the patched `native/z0-Miner` copy builds and tests on the host
   (CPU-only: 32 lib tests, 7 of them new `parent_watch` unit tests incl. the Windows
@@ -309,8 +310,14 @@ Executed on the Windows build host (fictitious fixtures, synthetic wallets, no d
   simulation 97; `test_update_android.sh` 217; update-health 20; v2.2.0 updater compatibility 44;
   `bash -n` over the shell scripts.
 - Native tests on a clean copy of `native/z0` with the ten patches (`run_native_tests.sh`):
-  z0-wallet and z0d bin tests plus the `rpc_refresh_save` target on the Windows host (the
-  `cfg(unix)` flock and CLI tests run on Linux/CI, not here).
+  z0-wallet and z0d bin tests plus the `rpc_refresh_save` target on the Windows host (232 passed);
+  on Linux (Docker `rust:1.96`, x86_64, 2027-01-01) the same script ran the `cfg(unix)` flock and
+  CLI tests: **272 passed, 0 failed** (z0-wallet lib 207, os_lock 13, rpc_refresh_save 2,
+  stake_history 14, stake_journal 9, stake_signer 12, vote_duty 8, z0d 7) — the Linux runtime
+  verification that closes F119–F126.
+- F024 re-assessment (2027-01-01): F024 stays Partially fixed; new regression tests pin the exact
+  3.0.x hit-install files and the later-3.0.x/restore nuances (dashboard Rust 131 Windows / 135
+  Linux; `AssetSyncTest` 126 checks).
 - Privacy scan: default scan 93 checks / 0 hits; full scan with the private terms file, binaries
   and APK 108 checks / 1 known git-ignored local build-artefact hit (debug-symbol paths in the
   local `fixture_server.exe`/`.pdb`), 0 hits on tracked files, history, binaries or APK; the

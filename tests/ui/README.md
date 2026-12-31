@@ -73,7 +73,7 @@ never prints them).
   sizes with no horizontal overflow and with synthetic data shapes modelled on real responses
   (34 transfers, 5 bonds, 188 history points, a fictitious 2873-character address, staking/finality/votekeys RPC payloads).
 - They prove the backend auth/session/token/app-update/app-lock behaviour against the real host
-  binary (370 API checks, including the Storage Saver stand-down and OFF-on-custom checks added by the v3.1.0 safety patch, the security hardening log-redaction — incl. bracketed IPv6 pairing codes and prune-keyword lines with secrets — and body-cap checks, the WP2 C1 D1 status/replay-freshness fields and the WP2 C3 Storage Saver/punch/cache checks), and the pure-Java verification/backup logic, StoragePolicy forecast, D1 SyncPolicy rule and D2 NodeRpcJson reader on the JDK (367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks; `WP3HelpersTest` covers `MinerActive`).
+  binary (370 API checks, including the Storage Saver stand-down and OFF-on-custom checks added by the v3.1.0 safety patch, the security hardening log-redaction — incl. bracketed IPv6 pairing codes and prune-keyword lines with secrets — and body-cap checks, the WP2 C1 D1 status/replay-freshness fields and the WP2 C3 Storage Saver/punch/cache checks), and the pure-Java verification/backup logic, StoragePolicy forecast, D1 SyncPolicy rule and D2 NodeRpcJson reader on the JDK (367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks; `WP3HelpersTest` covers `MinerActive`).
   rc11 adds 22 API checks (`storage_saver` status object, `sync_phase`, `POST /api/storage/saver`
   400/enable/disable), the rewritten 300-step self-test (five-state saver + switch flows, wizard
   DOM identity/progress cookies, mobile Settings nav) and `capture_rc11.ps1` (33 fixture
@@ -138,9 +138,11 @@ never prints them).
   activation, pairing-address quarantine, voter identity signing state, decompressed cap,
   settings-only restore cases and the F024 `installJsonForStart` origin expectations (incl. the
   fresh 2.2.0/rc11 update -> `origin:"upgrade"`, `LEGACY_STOCK`) in `JavaHelpersTest`.
-  `AssetSyncTest` (121 checks: AssetSync/ReplayLog including the F024 `freshV3Origin`,
-  `restoredBackupOrigin`, F055 `onboardingSeed` and the Phase 1 F024 hit-install reassessment
-  cases — the real 3.0.x disk state, 2.2.0-origin negatives, owner-selected settings kept) and
+  `AssetSyncTest` (126 checks: AssetSync/ReplayLog including the F024 `freshV3Origin`,
+  `restoredBackupOrigin`, F055 `onboardingSeed`, the Phase 1 F024 hit-install reassessment
+  cases — the real 3.0.x disk state, 2.2.0-origin negatives, owner-selected settings kept —
+  and the 2027-01-01 F024 re-assessment cases: hit after a later 3.0.x update whose marker
+  reads `config_action:"KEEP"`, pre-3.1.0-restore nuances and the carried hit backup record) and
   `StoragePolicyTest` (63 checks,
   incl. the F076 fractional forecast cases) are separate binaries.
 - **Native (TEST 16–19, `patches/android-journal-safety.patch`):** `stake_journal` F143 tests,

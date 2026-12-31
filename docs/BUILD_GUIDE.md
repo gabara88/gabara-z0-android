@@ -329,11 +329,11 @@ not in the repository.
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 130 tests on Windows (134 on unix expected; unix not run here)
+(cd dashboard && cargo test --release --locked)           # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
 bash tests/host/test_android_hardening.sh                          # 1472 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
@@ -408,9 +408,9 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.1.0)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 130 tests on Windows (134 on unix expected; unix not run here)
+(cd dashboard && cargo test --locked)                           # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
 bash tests/host/test_android_hardening.sh                       # 1472 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets

@@ -6711,6 +6711,66 @@ mod saver_tests {
     }
 
     #[test]
+    fn f024_hit_install_v1_saver_state_keeps_legacy_stock_until_owner_chooses_profile() {
+        // F024 re-assessment (2027-01-01): exact on-disk state of a fresh 3.0.x install that was
+        // updated to a later 3.0.x before Storage Saver first wrote data/z0d.json, as first seen
+        // by 3.1.0: run/install.json is still fresh:true "3.0.0 (30)", run/saver.auto.json is the
+        // 3.0.x v1 record (14 fields; auto:false, user:"auto", profile_depth:0, no fingerprint or
+        // claim) and data/z0d.json holds the legacy stock keys written by the 3.0.x migration.
+        // 3.1.0 keeps the configuration byte-identical and requests no restart; only the owner's
+        // explicit profile choice re-targets it (no automatic override of the existing setting).
+        let d = tdir("f024-hit");
+        let now = now_unix();
+        let t1 = now - 3600;
+        let install = r#"{"fresh":true,"at":100,"version":"3.0.0 (30)"}"#;
+        let stock = r#"{"prune_depth":40320,"prune_without_finality":false}"#;
+        let v1 = format!(r#"{{"v":1,"auto":false,"user":"auto","verify_since":0,"verify_height":0,"verify_last_at":{t1},"verified_at":0,"attempts":0,"attempt_last_at":0,"activated_at":0,"profile_depth":0,"error":null,"error_at":0,"initialized_at":{t1}}}"#);
+        fs::write(d.join("run/install.json"), install).unwrap();
+        fs::write(d.join("data/z0d.json"), stock).unwrap();
+        fs::write(d.join("run/saver.auto.json"), &v1).unwrap();
+        let mut o = obs(now);
+        o.install_fresh = Some(true);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = legacy_stock_running();
+        // Tick 1: nothing changes - same z0d.json bytes, no ctl restart, the v1 saver record is
+        // not rewritten, and the view reports Disabled (stock-legacy), not a Saver profile.
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), stock, "the hit install keeps its legacy-stock config");
+        assert!(!d.join("run/ctl").exists(), "no restart is requested for an existing legacy-stock config");
+        assert_eq!(fs::read_to_string(d.join("run/saver.auto.json")).unwrap(), v1, "the 3.0.x v1 saver record is not rewritten");
+        assert!(a.fingerprint.is_empty());
+        assert_eq!(a.attempts, 0);
+        let v = saver_view(&a, &o, "", Some(true));
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
+        assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(true));
+        assert_eq!(v.get("saver_managed").and_then(|x| x.b()), Some(true));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        // A later caught-up tick still leaves it untouched: automatic activation never resumes
+        // on its own for a hit install.
+        o.now += 1000;
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), stock);
+        assert!(!d.join("run/ctl").exists());
+        assert_eq!(a.attempts, 0);
+        // The owner's explicit one-day choice (what the Storage retention profiles card /
+        // POST /api/storage/profile persists: explicit user ON, depth 2,880, verified) is applied
+        // on the next tick: one-day profile with the 256 MiB cache, one restart requested.
+        let a_on = SaverAuto { auto: a.auto, user_on: Some(true), profile_depth: ONE_DAY_DEPTH, verified_at: o.now, initialized_at: t1, ..Default::default() };
+        assert!(saver_auto_save(&d, &a_on));
+        let a2 = tick_and_refresh(&d, &mut o);
+        assert_eq!(a2.profile_depth, ONE_DAY_DEPTH);
+        assert_eq!(a2.attempts, 1, "one restart to apply the chosen one-day profile");
+        assert!(one_day_config() == o.configured, "one-day profile written: {:?}", o.configured);
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(2_880.0));
+        assert_eq!(j.get("prune_without_finality").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("statements_cache_mb").and_then(|v| v.f()), Some(256.0));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn saver_tick_stands_down_when_owner_edits_to_archive_after_auto_activation() {
         let d = tdir("standdown-archive-auto");
         let now = now_unix();

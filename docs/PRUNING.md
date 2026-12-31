@@ -59,18 +59,23 @@ kept whole define the reorganisation window a node can follow.
   created `data/z0d.json` with the legacy stock keys (`prune_depth 40320`,
   `prune_without_finality false`) and the 3.0.x dashboard recorded `run/saver.auto.json`
   (`auto:false`, `user:"auto"`, `profile_depth:0`), so Storage Saver shows Disabled
-  (stock-legacy) until the owner chooses a profile explicitly (the one-shot claim applies it).
+  (stock-legacy) until the owner chooses a profile explicitly (an explicit, confirmed choice on
+  the Storage retention profiles card applies it).
   Storage Saver does not replace that configuration on its own: the same `data/z0d.json` keys
   and `run/saver.auto.json` state can also result from an owner hand-edit of `data/z0d.json` on
-  a fresh 3.0.x installation (3.0.x recorded no fingerprint or claim) and no persisted evidence
-  tells the two apart, so an automatic rewrite could override a user-selected retention. A
+  a fresh 3.0.x installation (3.0.x recorded no fingerprint or claim) and no complete or durable
+  persisted evidence tells the two apart, so an automatic rewrite could override a
+  user-selected retention. A
   `{"fresh":false}` `run/install.json` that carries a 3.0.x version (a 2.2.0-rc10-or-earlier
   upgrade, or a first start interrupted before `install.json` was written) stays
   indistinguishable from a 2.2.0 origin and keeps the conservative legacy rule. The origin
   proof needs no other state file: `run/saver.auto.json` v1 is written by 2.2.0-rc11 and 2.2.0
   too (`profile_depth` is the only field 3.0.x added), and `run/migration-v3.json` is rewritten
   `fresh:false` / `config_action:"LEGACY_STOCK"` by the same 3.0.y update in both a hit fresh
-  3.0.x install and a 2.2.0 upgrade.
+  3.0.x install and a 2.2.0 upgrade — at the hit update itself only: a later 3.0.x update sees
+  the `{40320,false}` keys and rewrites the marker with `config_action:"KEEP"`, and the 3.1.0
+  migration overwrites it again, so that `LEGACY_STOCK` trace is transient (and a post-hit
+  owner re-save is indistinguishable), not durable evidence.
 - **Disabling Storage Saver writes the stock retention profile** instead of removing the keys,
   because on z0 v3.0.0 removing them would select the one-day default. The switch therefore never
   selects a more aggressive policy. Choosing the one-day profile is an explicit, confirmed

@@ -310,6 +310,21 @@ public class AssetSyncTest {
         // interrupted first start of a fresh 3.0.x install): never proven fresh.
         check("F024 reassessment: fresh:false + version 3.0.0 (30) is ambiguous -> not proven fresh", !AssetSync.freshV3Origin("{\"fresh\":false,\"at\":1,\"version\":\"3.0.0 (30)\"}", hitMarker301));
         eq("F024 reassessment: installJsonForStart leaves a fresh:false record without origin unchanged", null, BackupPolicy.installJsonForStart("{\"fresh\":false,\"at\":1,\"version\":\"3.0.0 (30)\"}", true, "3.1.0 (34)", 500));
+        // A later 3.0.x update after the hit rewrites the marker with config_action KEEP (it
+        // sees the legacy-stock keys), while install.json is still fresh:true 3.0.0 (30): the
+        // origin is still proven fresh and configAction still KEEP (the LEGACY_STOCK trace is
+        // transient; the classification does not depend on config_action).
+        String hitMarkerLater = "{\"version\":\"3.0.0\",\"code\":33,\"complete\":true,\"fresh\":false,\"core\":\"3.0.1 (gdb20455)\",\"config_action\":\"KEEP\",\"network_installed\":0,\"network_kept\":114}";
+        check("F024 reassessment: hit after a later 3.0.x update (marker config_action KEEP) still proves fresh", AssetSync.freshV3Origin(hitInstall300, hitMarkerLater));
+        eq("F024 reassessment: hit after a later 3.0.x update -> configAction KEEP", AssetSync.ConfigAction.KEEP, AssetSync.configAction(true, false, false, true, true));
+        // Restore nuances (reassessment): a 3.0.x-era restore that leaves install.json
+        // {"fresh":false} on a target whose own marker is complete fresh:true is still proven
+        // fresh; without such a marker it stays ambiguous (negative). A carried hit backup
+        // record (fresh:true 3.0.0 (30), no carried marker) is proven fresh from the backup's
+        // own files.
+        check("F024 reassessment: fresh:false restore on a target with its own complete fresh:true marker proves fresh", AssetSync.freshV3Origin("{\"fresh\":false}", "{\"version\":\"3.0.0\",\"code\":33,\"complete\":true,\"fresh\":true}"));
+        check("F024 reassessment: fresh:false restore without a fresh:true marker is not proven fresh (negative)", !AssetSync.freshV3Origin("{\"fresh\":false}", null));
+        check("F024 reassessment: carried hit backup install.json proves fresh (origin from the backup's own files)", AssetSync.restoredBackupOrigin(true, hitInstall300, false, null));
     }
 
     public static void main(String[] args) {
