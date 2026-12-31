@@ -339,6 +339,7 @@ bash tests/host/run_native_tests.sh                                # 10-patch na
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests: replay/stopped/wallet guard/offline check)
+bash tests/host/check_docs_links.sh                                # README/docs relative links, images and #anchors
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
@@ -346,9 +347,10 @@ tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures 
 bash tests/ui/api_smoke.sh               # 392 checks against the real host dashboard binary
 bash tests/ui/update_sim_test.sh         # 97 checks: isolated update flow + simulated newer releases (incl. 4b version selection and 6 concurrent runs / source change)
 # self-test (547 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
-# capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
-# a git-ignored local folder — the full capture set is not published; only the small curated set
-# of screens on the README main page is)
+# capture_v310.ps1 (screenshots\v3.1.0; -PublishDir docs\images\gabara refreshes the curated
+# README set), capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; git-ignored local
+# folders — the full capture set is not published; only the small curated set of screens on the
+# README main page is)
 ```
 
 The z0 patch tests (`prune`, `prune_finality`, `prune_reorg`, `statements_cache`, `stripped_sync`,

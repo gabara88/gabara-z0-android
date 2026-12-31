@@ -11,6 +11,47 @@ mentioned in older entries below was superseded by the v3.0.0 release.
 
 ## [Unreleased]
 
+- **GitHub presentation refresh (README, banner, screenshots):**
+  - **README.md** merged with the supplied front-page redesign: banner
+    `docs/images/gabara/gabara-android.png`, the latest published release (v3.0.3) as the
+    download and the accurate unpublished **v3.1.0 · Release candidate** block (versionCode 34,
+    branch `fix/wp1-safety`, test-signed, embedded core Z0 v3.0.1 `db20455` + ten client-side
+    patches + `miner-parent-watch`, expected asset `GabaraZ0Node-v3.1.0-release.apk`), sections
+    for the full node, wallet management, staking and automatic attestations, voting and
+    rewards, restricted signing while spending is locked, CPU pool mining, Gabara Storage Saver
+    (projected 96–97 % labelled as a projection plus the measured note, anchor
+    `docs/PRUNING.md#measured-results-and-projections`), background services and watchdog,
+    in-app updates, security and privacy protections, backup and recovery, known limitations,
+    the full document index, build/contribute, the unchanged donation address
+    (`z01zrpa7…ld2cfc`, byte-identical to `DONATION_ADDR` in `dashboard/src/ui.js`) and
+    "Made by Gabara". Valuable WP5 details are kept: verification/test summary, privacy-scan
+    counts, repository layout and the full disclaimer. Counts reconciled: Java 367 + 63 + 121 +
+    102 + 97 + 204 + 30 + 41 + 45 = 1070 checks, hardening 1454, dashboard Rust 130 Windows
+    (134 unix expected; unix not run here), updater 13, API smoke 392, update-simulation 97, UI
+    self-test 547/547, update_android 217, update-health 20, v2.2.0 compatibility 44, native
+    10-patch stack + miner parent-watch patch, privacy scan 93/0 default and 108/0 with the
+    term list.
+  - **Screenshots:** new `tests/ui/capture_v310.ps1` (CDP + headless Chrome, rc11 pattern,
+    `state/saver/extra query/tab/sub/theme/wait/prep` fields, full-page and element clips)
+    regenerates 33 v3.1.0 fixture screens into the git-ignored `screenshots\v3.1.0\` (Overview,
+    Wallet, Staking & Voting, Rewards, Mining, Node & Storage, Storage Saver, System Resources,
+    Services, Device, Settings, security controls, Updates, phone/tablet layouts, dark and light
+    themes). `-PublishDir docs\images\gabara` refreshes the curated published set: new
+    `overview.png`, `wallet.png`, `rewards.png`, `mining.png`, `node-storage.png`, `security.png`,
+    `updates.png`; regenerated `staking-voting.png`, `phone-storage.png`,
+    `settings-appearance.png`, `storage-saver.png`, `system-resources.png`,
+    `system-services.png`, `tablet-device.png` and `attestations.webp` (canvas
+    `toDataURL('image/webp')`); the supplied banner is kept with its Inkscape `tEXt` chunk
+    stripped and `wallet-eye.gif` is kept unchanged. The regenerated captures use synthetic
+    fixture data only and the PNG/WebP files carry no descriptive metadata. README image tables
+    updated (Wallet, Rewards, Mining, Node &
+    Storage, Storage Saver, Services, Security, Updates, phone/tablet, light theme); README
+    candidate "App screens" note, `tests/ui/README.md` and `docs/BUILD_GUIDE.md` updated.
+  - **Docs link checker:** new `tests/host/check_docs_links.sh` (Perl core) checks every
+    relative link, image and `#anchor` in README.md and docs/*.md (plus optional extra files)
+    against the files and GitHub heading slugs; current run: 22 files, 200 relative
+    targets, 14 anchors, **0 broken**.
+
 ## [3.1.0] — 2027-01-01
 
 - **v3.1.0 remediation (branch `fix/wp1-safety`; release candidate, not yet published or signed for production):**
