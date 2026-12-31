@@ -5694,7 +5694,7 @@ function saverSwitchHtml(st, s) {
         <div class="lr-t">${STORAGE_SAVER_NAME}</div>
         <div class="lr-s"><span class="chip ${chipCls}" data-saver-status><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span></div>
         <div class="lr-s mt8" data-saver-switch-detail>${esc(info.explanation)}</div>
-        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Enabling keeps the latest 20,160 blocks of full proofs (seven days) and limits the statements cache to 256 MiB. In z0 3.0.0 proofs are pruned past the assume-valid checkpoint; disabling switches to the stock retention profile (40,320 blocks, pruned only below the checkpoint). A change is applied with one graceful node restart when safe — never during a wallet operation or voting duty.</div>
+        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Enabling keeps the latest 20,160 blocks of full proofs (seven days) and limits the statements cache to 256 MiB. In z0 3.0.0 proofs are pruned past the assume-valid checkpoint; disabling switches to the stock retention profile (40,320 blocks, pruned only below the checkpoint). A change is applied with one graceful node restart when safe — never during a wallet operation or voting duty.${info.customPolicy ? " Your data/z0d.json storage configuration is a custom or archive policy: Storage Saver never overwrites it and does not restart the node for it; an explicit, confirmed Storage Saver profile replaces it once." : ""}</div>
       </div>
       <div class="lr-right">
         <button class="switch ${on ? "on" : ""}" id="saverSwitch" role="switch" aria-checked="${on}" aria-label="${STORAGE_SAVER_NAME} on or off" data-saver-switch data-on="${on}" onclick="toggleStorageSaver()"></button>
@@ -5722,7 +5722,7 @@ async function toggleStorageSaver() {
               ? (info.cfg && info.cfg.archive
                   ? "<br><br><b>Archive mode is on in data/z0d.json.</b> Enabling Storage Saver switches archive mode off and replaces those storage keys with the Storage Saver profile."
                   : info.saverManaged
-                    ? "<br><br><b>The storage keys in data/z0d.json were changed outside Storage Saver.</b> Enabling writes the Storage Saver profile in their place."
+                    ? "<br><br><b>The storage keys in data/z0d.json are not Storage Saver's current profile</b> (a different or older profile, or a hand edit). Enabling writes the Storage Saver profile in their place."
                     : "<br><br><b>A custom storage configuration is in data/z0d.json.</b> Enabling Storage Saver replaces those storage keys with the Storage Saver profile.")
               : ""),
           confirmText: "Enable Storage Saver",
@@ -5731,8 +5731,13 @@ async function toggleStorageSaver() {
           title: "Disable Gabara Storage Saver?",
           icon: "filter",
           danger: true,
-          body:
-            "Future proof pruning uses the <b>stock retention profile</b> (z0 2.2.0): full proofs for the latest <b>40,320 blocks</b> (two weeks), pruned only below the assume-valid checkpoint, with an unbounded statements cache. This keeps more proofs than the z0 3.0.0 factory default (one day, 2,880 blocks).<br><br><b>Proofs that were already removed cannot be restored</b> by disabling Storage Saver or rolling back the app. Your saved decision is remembered and automatic activation will not turn it back on.",
+          body: info.customPolicy
+            ? (info.cfg && info.cfg.archive
+                ? "Storage Saver will be turned off. <b>Archive mode is on in data/z0d.json</b> and is kept unchanged — Storage Saver does not modify data/z0d.json and does not restart the node.<br><br>Your saved decision is remembered and automatic activation will not turn it back on."
+                : info.saverManaged
+                  ? "<b>Your storage configuration in data/z0d.json is kept unchanged</b> — Storage Saver does not modify it when it is turned off and does not restart the node. <b>Proofs that were already removed cannot be restored.</b><br><br>Your saved decision is remembered and automatic activation will not turn it back on."
+                  : "<b>Your custom storage configuration is kept unchanged</b> — Storage Saver does not modify data/z0d.json when it is turned off and does not restart the node. <b>Proofs that were already removed cannot be restored.</b><br><br>Your saved decision is remembered and automatic activation will not turn it back on.")
+            : "Future proof pruning uses the <b>stock retention profile</b> (z0 2.2.0): full proofs for the latest <b>40,320 blocks</b> (two weeks), pruned only below the assume-valid checkpoint, with an unbounded statements cache. This keeps more proofs than the z0 3.0.0 factory default (one day, 2,880 blocks).<br><br><b>Proofs that were already removed cannot be restored</b> by disabling Storage Saver or rolling back the app. Your saved decision is remembered and automatic activation will not turn it back on.",
           confirmText: "Disable Storage Saver",
         }
   );
@@ -5740,7 +5745,7 @@ async function toggleStorageSaver() {
   saverToggleBusy = true;
   try {
     await postJ("/api/storage/saver", { enabled: want });
-    toast(want ? "Storage Saver enabled — activation is pending" : "Storage Saver disabled — a graceful restart applies it", "ok", 3400);
+    toast(want ? "Storage Saver enabled — activation is pending" : info.customPolicy ? "Storage Saver disabled — your storage configuration is unchanged" : "Storage Saver disabled — a graceful restart applies it", "ok", 3400);
   } catch (e) {
     toast(e && e.message ? e.message : "Could not change Storage Saver", "bad", 4200);
   } finally {
@@ -5812,7 +5817,7 @@ async function setStorageProfile(profile) {
         : (info.cfg && info.cfg.archive
             ? "<br><br><b>Archive mode is on in data/z0d.json.</b> This profile switches archive mode off and replaces those storage keys."
             : info.saverManaged
-              ? ""
+              ? "<br><br><b>The storage keys in data/z0d.json are not Storage Saver's current profile</b> (a different or older profile, or a hand edit). This profile replaces those storage keys."
               : "<br><br><b>A custom storage configuration is in data/z0d.json.</b> This profile replaces those storage keys."))
     : "";
   if (note) m.body += note;

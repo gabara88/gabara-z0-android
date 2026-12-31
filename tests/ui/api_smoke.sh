@@ -142,6 +142,29 @@ if [ -e "$BASE/run/ctl" ]; then bad "OFF on custom writes no restart request" "$
 contains "$(cat "$BASE/status7.json")" '"state":"disabled"' "OFF on a custom policy reports Disabled (never pending-restart)"
 contains "$(cat "$BASE/status7.json")" '"sub":"custom"' "OFF on a custom policy reports sub custom"
 contains "$(cat "$BASE/status7.json")" '"detail":"Gabara Storage Saver is off. The storage policy in data/z0d.json is a custom configuration' "OFF on a custom policy explains that the custom configuration is kept unchanged"
+# 6d. An explicit, confirmed choice replaces an owner-managed configuration once and records the new fingerprint.
+printf '{"v":2,"auto":false,"user":"off","verified_at":%s,"initialized_at":%s,"fingerprint":"d40320:checkpoint:nocache"}' "$A2" "$A2" > "$BASE/run/saver.auto.json"
+printf '{"prune_depth":40320,"prune_without_finality":true,"statements_cache_mb":512,"p2p_port":9931}' > "$BASE/data/z0d.json"; rm -f "$BASE/run/ctl"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"enabled":true}' -o "$BASE/saverclaim.json" -w '%{http_code}' "$URL/api/storage/saver"); check 200 "$code" "explicit ON over a custom configuration returns 200"
+# The POST handler runs the status evaluation in the same request: the claim recorded from the
+# confirmed custom configuration is consumed by the one write at once.
+if grep -q '"claim":"' "$BASE/run/saver.auto.json"; then bad "explicit ON claim consumed" "$(cat "$BASE/run/saver.auto.json")"; else ok "explicit ON runs the confirmed replacement and consumes the one-shot claim"; fi
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status8.json"
+contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":20160' "the confirmed ON replaces the claimed custom configuration once"
+contains "$(cat "$BASE/data/z0d.json")" '"statements_cache_mb":256' "the confirmed ON writes the seven-day profile cache bound"
+if grep -q '"statements_cache_mb":512' "$BASE/data/z0d.json"; then bad "claimed custom cache value replaced" "$(cat "$BASE/data/z0d.json")"; else ok "the claimed custom cache value was replaced"; fi
+contains "$(cat "$BASE/data/z0d.json")" '"p2p_port":9931' "the confirmed ON keeps unrelated z0d.json keys"
+contains "$(cat "$BASE/run/saver.auto.json")" '"fingerprint":"d20160:finality:cache256"' "the confirmed ON records the new fingerprint"
+if grep -q '"claim":"' "$BASE/run/saver.auto.json"; then bad "claim consumed" "$(cat "$BASE/run/saver.auto.json")"; else ok "the one-shot claim is consumed by the write"; fi
+# Explicit confirmed one-day profile over an owner archive configuration replaces it once.
+printf '{"v":2,"auto":false,"user":"on","verified_at":%s,"initialized_at":%s,"profile_depth":2880,"fingerprint":"d20160:finality:cache256"}' "$A2" "$A2" > "$BASE/run/saver.auto.json"
+printf '{"archive":true,"p2p_port":9931}' > "$BASE/data/z0d.json"; rm -f "$BASE/run/ctl"
+code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"profile":"one-day"}' -o "$BASE/profclaim.json" -w '%{http_code}' "$URL/api/storage/profile"); check 200 "$code" "explicit one-day profile over archive returns 200"
+if grep -q '"claim":"' "$BASE/run/saver.auto.json"; then bad "explicit one-day claim consumed" "$(cat "$BASE/run/saver.auto.json")"; else ok "explicit one-day profile runs the confirmed replacement and consumes the one-shot claim"; fi
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status9.json"
+contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":2880' "the confirmed one-day profile replaced the claimed archive configuration"
+if grep -q '"archive"' "$BASE/data/z0d.json"; then bad "archive removed by confirmed profile choice" "$(cat "$BASE/data/z0d.json")"; else ok "archive mode was switched off by the confirmed profile choice"; fi
+contains "$(cat "$BASE/run/saver.auto.json")" '"fingerprint":"d2880:finality:cache256"' "the confirmed one-day profile records its fingerprint"
 
 # 7. new endpoints
 curl -s -H "Cookie: $COOKIE" "$URL/api/history?hours=24" -o "$BASE/hist.json"

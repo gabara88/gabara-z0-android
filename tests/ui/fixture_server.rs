@@ -370,16 +370,16 @@ fn saver_fixture_json(name: &str) -> String {
         "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
         "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
         // Owner-managed custom policy (F003/F075): Storage Saver stood down, no rewrite, no restart.
-        "custom" => ("disabled", "Disabled", "custom", false, true, "on", true, true, 0, "Storage Saver stood down: the storage policy in data/z0d.json is not a profile Storage Saver wrote (custom pruning keys, archive mode or a hand edit). The configured policy is kept and is not overwritten; no restart is requested. Edit data/z0d.json by hand, or explicitly choose a Storage Saver profile, to let Storage Saver manage storage again."),
+        "custom" | "custom-diff" => ("disabled", "Disabled", "custom", false, true, "on", true, true, 0, "Storage Saver stood down: the storage policy in data/z0d.json is not the profile Storage Saver last wrote (custom pruning keys, a hand edit, or a command-line prune flag). The configured policy is kept and is not overwritten; no restart is requested. Edit data/z0d.json by hand, or explicitly choose a Storage Saver profile, to let Storage Saver manage storage again."),
         _ => ("disabled", "Disabled", "stock-legacy", false, false, "auto", false, true, 0, "Gabara Storage Saver is off. Stock retention (z0 2.2.0): full proofs are kept for the latest 40,320 blocks (two weeks) and are only pruned below the assume-valid checkpoint; statements cache unbounded."),
     };
     let err = if state == "error" { jstr(detail) } else { "null".into() };
     let profile = match name {
         "active" | "waiting" | "pending" | "error" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
-        "custom" => "{\"prune_depth\":10080,\"prune_without_finality\":true,\"statements_cache_mb\":0}",
+        "custom" | "custom-diff" => "{\"prune_depth\":10080,\"prune_without_finality\":true,\"statements_cache_mb\":0}",
         _ => "{\"prune_depth\":40320,\"prune_without_finality\":false,\"statements_cache_mb\":0}",
     };
-    let custom = name == "custom";
+    let custom = name == "custom" || name == "custom-diff";
     format!(
         "{{\"state\":\"{state}\",\"label\":\"{label}\",\"sub\":\"{sub}\",\"detail\":{},\"switch_on\":{sw},\"auto\":{auto},\"user\":\"{user}\",\"verified\":{ver},\"attempts\":{att},\"error\":{err},\"caught_up\":{caught},\"profile\":{profile},\"custom_policy\":{custom},\"saver_managed\":{}}}",
         jstr(detail),
@@ -483,6 +483,31 @@ fn status_json(st: &St) -> String {
     }
     // rc11: Storage Saver state override (same state machine shapes as z0-dashboard).
     let ss_state = st.saver.clone().unwrap_or_else(|| "disabled".into());
+    // Replace the `storage_saver` object first: the field replacements below then hit the real
+    // `storage` object (whose `prune_depth`/`prune_without_finality` are the first remaining
+    // occurrences) instead of the old saver object's `profile`.
+    if let Some(start) = s.find("\"storage_saver\":{") {
+        let obj_start = start + "\"storage_saver\":".len();
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, &c) in bytes.iter().enumerate().skip(obj_start) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = end {
+            s.replace_range(obj_start..e, &saver_fixture_json(&ss_state));
+        }
+    }
     if ss_state == "active" || ss_state == "error" {
         for (a, b) in [
             ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
@@ -520,47 +545,32 @@ fn status_json(st: &St) -> String {
         ] {
             s = s.replacen(a, b, 1);
         }
-    } else if ss_state == "custom" {
+    } else if ss_state == "custom" || ss_state == "custom-diff" {
         // Owner-managed custom policy: 10,080 blocks, pruned before finality, no cache bound.
-        for (a, b) in [
+        // "custom": the node already runs the custom policy. "custom-diff": the node still runs
+        // the legacy stock policy (running != configured, so the pending row is exercised).
+        let mut pairs: Vec<(&str, &str)> = vec![
             ("\"prune_checkpoint_only\":true", "\"prune_checkpoint_only\":false"),
             ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
-            ("\"prune_running_depth\":40320", "\"prune_running_depth\":10080"),
-            ("\"prune_running_checkpoint_only\":true", "\"prune_running_checkpoint_only\":false"),
-            ("\"prune_running_without_finality\":false", "\"prune_running_without_finality\":true"),
             ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":10080"),
             ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
             ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
             ("\"prune_depth\":40320", "\"prune_depth\":10080"),
-        ] {
+        ];
+        if ss_state == "custom" {
+            pairs.extend([
+                ("\"prune_running_depth\":40320", "\"prune_running_depth\":10080"),
+                ("\"prune_running_checkpoint_only\":true", "\"prune_running_checkpoint_only\":false"),
+                ("\"prune_running_without_finality\":false", "\"prune_running_without_finality\":true"),
+            ]);
+        }
+        for (a, b) in pairs {
             s = s.replacen(a, b, 1);
         }
     }
     if let Some(p) = st.replay {
         s = s.replacen("\"core_replay_active\":false", "\"core_replay_active\":true", 1);
         s = s.replacen("\"core_replay_percent\":null", &format!("\"core_replay_percent\":{p}"), 1);
-    }
-    if let Some(start) = s.find("\"storage_saver\":{") {
-        let obj_start = start + "\"storage_saver\":".len();
-        let bytes = s.as_bytes();
-        let mut depth = 0i32;
-        let mut end = None;
-        for (i, &c) in bytes.iter().enumerate().skip(obj_start) {
-            match c {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(e) = end {
-            s.replace_range(obj_start..e, &saver_fixture_json(&ss_state));
-        }
     }
     if ss_state == "waiting" {
         s = s.replacen("\"sync_phase\":\"synced\"", "\"sync_phase\":\"syncing\"", 1);

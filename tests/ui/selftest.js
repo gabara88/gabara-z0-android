@@ -1208,6 +1208,13 @@
     step("storage profiles: Stock over a custom policy says the custom configuration is kept unchanged", /Use the stock retention profile\?/.test(mtext()) && /kept unchanged/.test(mtext()) && /without modifying data\/z0d\.json/.test(mtext()) && !(await hasAction("storage_profile:stock")));
     click(btn(modal(), "Cancel"));
     await sleep(200);
+    // Running node differs from the hand-edited custom policy: the row says so without promising a restart.
+    await setState("full", "&saver=custom-diff");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const customDiffTxt = txt(q("#view details.saver-details"));
+    step("saver: a running node that differs from a custom policy is reported honestly (no automatic restart)", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && /Configured vs running/.test(customDiffTxt) && /different — Storage Saver does not restart the node; restart it yourself to apply the hand-edited policy/.test(customDiffTxt) && /no restart is requested/.test(txt(q("#view [data-saver-explain]"))), customDiffTxt.slice(0, 260));
     await setState("full", "&saver=base");
     z.stopPolling();
     sub("Storage");

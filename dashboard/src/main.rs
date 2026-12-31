@@ -1559,7 +1559,9 @@ fn config_is_stock_one_day(c: &PruneConfig) -> bool {
 /// The z0 2.2.0 stock profile, kept for existing installs and used by Storage Saver OFF: two
 /// weeks of proofs (40,320 blocks), only below the assume-valid checkpoint, unbounded cache.
 fn config_is_legacy_stock(c: &PruneConfig) -> bool {
-    !c.archive && c.depth == Some(LEGACY_STOCK_DEPTH) && c.checkpoint_only && c.cache_mb.is_none()
+    // The depth resolves exactly like config_depth: a 2.2.0-style file with
+    // prune_without_finality:false and no explicit prune_depth is the 40,320-block stock rule too.
+    !c.archive && config_depth(c) == Some(LEGACY_STOCK_DEPTH) && c.checkpoint_only && c.cache_mb.is_none()
 }
 fn running_is_profile(r: &RunningPruneConfig, depth: u64) -> bool {
     r.known && !r.archive && r.depth == Some(depth) && !r.checkpoint_only && r.cache_mb == Some(SAVER_CACHE_MB)
@@ -1677,6 +1679,24 @@ fn saver_record_claim(root: &Path, a: &mut SaverAuto) {
     a.claim = if saver_config_owner(a, &c) == SaverConfigOwner::Owner { storage_fingerprint(&c) } else { String::new() };
 }
 
+/// Under Storage Saver OFF, the configurations Storage Saver itself manages: its own profiles
+/// and legacy stock — but only while the recorded fingerprint (if any) still matches. A
+/// fingerprinted state whose data/z0d.json was edited to something else is the owner's and is
+/// left untouched (F003).
+fn saver_off_managed(a: &SaverAuto, c: &PruneConfig) -> bool {
+    if a.fingerprint.is_empty() {
+        saver_managed_profile(c)
+    } else {
+        storage_fingerprint(c) == a.fingerprint
+    }
+}
+
+/// Under Storage Saver OFF: a configuration Storage Saver does not manage and that is not the
+/// keyless z0 3.0.0 stock default (which OFF simply leaves absent/unwritten, F075).
+fn saver_off_custom(a: &SaverAuto, c: &PruneConfig) -> bool {
+    !saver_off_managed(a, c) && !(a.fingerprint.is_empty() && config_is_stock_one_day(c))
+}
+
 fn saver_z0d_read(root: &Path) -> Result<Option<Vec<(String, J)>>, String> {
     let p = root.join("data/z0d.json");
     if !p.exists() {
@@ -1686,7 +1706,7 @@ fn saver_z0d_read(root: &Path) -> Result<Option<Vec<(String, J)>>, String> {
     if raw.trim().is_empty() {
         return Ok(Some(Vec::new()));
     }
-    match parse_json(&raw)? {
+    match parse_json(&raw).map_err(|_| "data/z0d.json is not valid JSON".to_string())? {
         J::Obj(v) => Ok(Some(v)),
         _ => Err("data/z0d.json is not a JSON object".into()),
     }
@@ -1890,9 +1910,24 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                     dirty = true;
                 }
                 let target = a.profile_depth;
+                // An unreadable or non-JSON data/z0d.json is never overwritten, restarted for or
+                // reclassified as an owner configuration: report the parse error instead.
+                if let Err(e) = saver_z0d_read(root) {
+                    if a.error != e {
+                        a.error = e;
+                        a.error_at = o.now;
+                        dirty = true;
+                    }
+                } else {
+                // The claim was recorded from the file contents (file-only fingerprint); the
+                // tick compares the configured policy, which may include command-line prune flags.
+                // Accept either spelling for the one-shot claim, but when the two differ the
+                // claimed file is still written once (the explicit, confirmed replacement).
+                let file_fp = storage_fingerprint(&prune_config(root, &[]));
                 let cfg_fp = storage_fingerprint(&o.configured);
                 let owner = saver_config_owner(&a, &o.configured);
-                let claimed = owner == SaverConfigOwner::Owner && !a.claim.is_empty() && a.claim == cfg_fp;
+                let claimed = owner == SaverConfigOwner::Owner && !a.claim.is_empty() && (a.claim == cfg_fp || a.claim == file_fp);
+                let claimed_file = claimed && a.claim != cfg_fp;
                 if owner == SaverConfigOwner::Owner && !claimed {
                     // Owner-managed storage configuration (archive, custom depth/cache, or an
                     // edit that differs from what Storage Saver wrote): never overwrite it and
@@ -1901,7 +1936,7 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                         dirty = true;
                     }
                 } else {
-                let mut cfg_now_saver = config_is_profile(&o.configured, target);
+                let mut cfg_now_saver = config_is_profile(&o.configured, target) && !claimed_file;
                 if !a.claim.is_empty() && owner != SaverConfigOwner::Owner {
                     a.claim.clear();
                     dirty = true;
@@ -1967,22 +2002,31 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                     }
                 }
                 }
+                }
             }
         }
         Some(false) => {
             // Storage Saver OFF = the z0 2.2.0 stock retention (two weeks of proofs, only below
             // the assume-valid checkpoint, unbounded statements cache). In z0 3.0.0 removing
             // the prune keys would select the MORE aggressive one-day default, so the explicit
-            // stock profile is written instead. Only one of Storage Saver's own profiles is
-            // converted; any other configuration (archive, custom depth/cache, or a hand edit
-            // after OFF) is the owner's and is left untouched — no write, no restart, no error.
-            if saver_managed_profile(&o.configured) {
+            // stock profile is written instead. Only configurations Storage Saver itself manages
+            // (saver_off_managed: its profiles / the stock default while the recorded fingerprint
+            // matches, or a legacy state without fingerprint) are converted; any other
+            // configuration (archive, custom depth/cache, or a hand edit that differs from the
+            // recorded fingerprint) is the owner's and is left untouched — no write, no restart.
+            if let Err(e) = saver_z0d_read(root) {
+                if a.error != e {
+                    a.error = e;
+                    a.error_at = o.now;
+                    dirty = true;
+                }
+            } else if saver_off_managed(&a, &o.configured) {
                 let cfg_fp = storage_fingerprint(&o.configured);
                 if a.fingerprint != cfg_fp {
                     a.fingerprint = cfg_fp.clone();
                     dirty = true;
                 }
-                if !o.configured.archive && (config_is_profile(&o.configured, SAVER_DEPTH) || config_is_profile(&o.configured, ONE_DAY_DEPTH)) {
+                if !o.configured.archive && !config_is_legacy_stock(&o.configured) {
                     match saver_z0d_set_legacy_stock(root) {
                         Ok(Some(fp)) => {
                             a.fingerprint = fp;
@@ -2015,6 +2059,35 @@ fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
                         }
                     }
                 } else if (matches || cfg_changed) && (a.attempts != 0 || a.attempt_last_at != 0) {
+                    a.attempts = 0;
+                    a.attempt_last_at = 0;
+                    dirty = true;
+                }
+            } else if a.fingerprint.is_empty() && config_is_stock_one_day(&o.configured) {
+                // No storage keys and no recorded fingerprint: OFF leaves data/z0d.json absent
+                // (no file is written). If the running node still loads another known policy,
+                // one graceful restart drops it to the z0 3.0.0 default (F075: never a permanent
+                // "Restart required").
+                if !a.claim.is_empty() {
+                    a.claim.clear();
+                    dirty = true;
+                }
+                let matches = o.running.known && prune_policy_matches(&o.configured, &o.running);
+                if o.node_running && o.running_known && !o.node_user_stopped && !o.low_storage_stop && !matches {
+                    let defer = o.wallet_busy || o.voter_voting_recent || o.replay_active;
+                    let in_flight = a.attempt_last_at > 0 && o.now.saturating_sub(a.attempt_last_at) < SAVER_RESTART_CONFIRM_SECS;
+                    if !defer && !in_flight {
+                        if a.attempts >= SAVER_MAX_RESTART_ATTEMPTS {
+                            if a.error.is_empty() {
+                                a.error = "Could not stop Storage Saver after two graceful restarts — check the running node".into();
+                                a.error_at = o.now;
+                                dirty = true;
+                            }
+                        } else if a.attempt_last_at == 0 || o.now.saturating_sub(a.attempt_last_at) >= SAVER_RESTART_MIN_INTERVAL_SECS {
+                            requests_restart = true;
+                        }
+                    }
+                } else if (matches || !o.node_running || !o.running_known) && (a.attempts != 0 || a.attempt_last_at != 0) {
                     a.attempts = 0;
                     a.attempt_last_at = 0;
                     dirty = true;
@@ -2075,11 +2148,18 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     // owner's — it is never overwritten, never restarted for, and never reported as active.
     let cfg_managed = saver_managed_profile(&o.configured);
     let cfg_plain = cfg_managed || (a.fingerprint.is_empty() && config_is_stock_one_day(&o.configured));
-    let custom_policy = !cfg_plain;
     let cfg_owner = saver_config_owner(a, &o.configured);
     let cfg_fp = storage_fingerprint(&o.configured);
     let claimed = desired == Some(true) && cfg_owner == SaverConfigOwner::Owner && !a.claim.is_empty() && a.claim == cfg_fp;
     let owner_managed = cfg_owner == SaverConfigOwner::Owner && !claimed;
+    // Owner-managed storage keys (F003/F075): a configuration the recorded fingerprint does not
+    // cover (archive, custom depth/cache, a hand edit onto another profile, or legacy stock under
+    // an automatic state). Under OFF only saver_off_managed's configurations are Storage
+    // Saver's; everything else is kept unchanged and reported as Disabled (custom/archive).
+    let custom_policy = match desired {
+        Some(false) => saver_off_custom(a, &o.configured),
+        _ => !cfg_plain || owner_managed,
+    };
     let switch_on = match desired {
         Some(_) if owner_managed => false,
         Some(v) => v,
@@ -2098,7 +2178,12 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
     let stock_detail = "Gabara Storage Saver is off. Stock default of z0 3.0.0: one day of proofs (2,880 blocks) and an unbounded statements cache.";
     let archive_detail = "Archive mode is on: every block is kept with its proofs; nothing is pruned.";
     let pending_disable = || -> (&'static str, &'static str, String) { ("pending", "pending-restart", "Restart required to finish disabling Storage Saver.".into()) };
-    let (state, sub, detail): (&str, &str, String) = if desired == Some(false) {
+    // A data/z0d.json read/parse/write error is reported as Error before any ownership branch
+    // (a corrupt file must not be described as a kept custom configuration).
+    let z0d_err = has_err && (a.error.starts_with("data/z0d.json") || a.error.starts_with("cannot read data/z0d.json") || a.error.starts_with("cannot write data/z0d.json"));
+    let (state, sub, detail): (&str, &str, String) = if z0d_err {
+        ("error", "error", a.error.clone())
+    } else if desired == Some(false) {
         if custom_policy && o.configured.archive {
             ("disabled", "archive", archive_detail.into())
         } else if custom_policy {
@@ -2120,8 +2205,10 @@ fn saver_view(a: &SaverAuto, o: &SaverObs, last_prune_error: &str, punch_support
         if owner_managed {
             let d = if o.configured.archive {
                 "Storage Saver stood down: archive mode is on in data/z0d.json (or the storage settings were edited outside the app). Archive mode is kept and is never removed automatically; the node is not restarted. Edit data/z0d.json by hand, or explicitly choose a Storage Saver profile, to enable Storage Saver again."
+            } else if config_is_legacy_stock(&o.configured) && cfg_managed {
+                "Storage Saver stood down: the storage policy in data/z0d.json is the z0 2.2.0 stock retention profile (40,320 blocks, pruned only below the checkpoint). It is kept and is not overwritten; no restart is requested. Choose a Storage Saver profile explicitly, or edit data/z0d.json, to let Storage Saver manage storage again."
             } else {
-                "Storage Saver stood down: the storage policy in data/z0d.json is not a profile Storage Saver wrote (custom pruning keys, archive mode or a hand edit). The configured policy is kept and is not overwritten; no restart is requested. Edit data/z0d.json by hand, or explicitly choose a Storage Saver profile, to let Storage Saver manage storage again."
+                "Storage Saver stood down: the storage policy in data/z0d.json is not the profile Storage Saver last wrote (custom pruning keys, a hand edit, or a command-line prune flag). The configured policy is kept and is not overwritten; no restart is requested. Edit data/z0d.json by hand, or explicitly choose a Storage Saver profile, to let Storage Saver manage storage again."
             };
             ("disabled", if o.configured.archive { "archive" } else { "custom" }, d.into())
         } else if running_target && !pending_restart {
@@ -5079,14 +5166,15 @@ mod saver_tests {
         fs::write(d.join("data/z0d.json"), r#"{"archive":true,"p2p_port":9931}"#).unwrap();
         fs::write(
             d.join("run/saver.auto.json"),
-            format!(r#"{{"v":2,"auto":true,"user":"auto","verified_at":{},"initialized_at":{},"profile_depth":2880,"fingerprint":"d2880:finality:cache256"}}"#, now - 100, now - 200),
+            format!(r#"{{"v":2,"auto":true,"user":"auto","verified_at":{},"initialized_at":{},"profile_depth":2880,"fingerprint":"d2880:finality:cache256","claim":null}}"#, now - 100, now - 200),
         )
         .unwrap();
         let before = fs::read_to_string(d.join("data/z0d.json")).unwrap();
         let mut o = obs(now);
         o.configured = prune_config(&d, &[]);
         o.running_known = true;
-        o.running = one_day_running();
+        // The running node differs from the target profile, so a restart request would be visible.
+        o.running = legacy_stock_running();
         let a = tick_and_refresh(&d, &mut o);
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), before, "archive config is never rewritten by Storage Saver");
         assert!(!d.join("run/ctl").exists(), "no restart for an owner-managed config");
@@ -5094,6 +5182,8 @@ mod saver_tests {
         assert!(a.error.is_empty());
         assert_eq!(a.fingerprint, "d2880:finality:cache256");
         assert!(a.claim.is_empty());
+        let persisted = fs::read_to_string(d.join("run/saver.auto.json")).unwrap();
+        assert!(persisted.contains("\"fingerprint\":\"d2880:finality:cache256\"") && persisted.contains("\"claim\":null"), "persisted state keeps the fingerprint and no claim: {persisted}");
         let v = saver_view(&a, &o, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
@@ -5126,7 +5216,8 @@ mod saver_tests {
         o.install_fresh = Some(false);
         o.configured = prune_config(&d, &[]);
         o.running_known = true;
-        o.running = saver_running(); // the node still runs the seven-day profile
+        // The running node differs from the target profile (legacy stock), so a restart request would be visible.
+        o.running = legacy_stock_running();
         let a = tick_and_refresh(&d, &mut o);
         assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), before, "hand-edited custom depth is kept");
         assert!(!d.join("run/ctl").exists());
@@ -5158,7 +5249,7 @@ mod saver_tests {
         fs::write(d.join("data/z0d.json"), r#"{"archive":true}"#).unwrap();
         fs::write(
             d.join("run/saver.auto.json"),
-            format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{},"fingerprint":"d40320:checkpoint:nocache","error":"stale error","error_at":{}}}"#, now - 100, now - 90),
+            format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{},"fingerprint":"d40320:checkpoint:nocache","error":"stale error","error_at":{},"claim":"archive"}}"#, now - 100, now - 90),
         )
         .unwrap();
         let before = fs::read_to_string(d.join("data/z0d.json")).unwrap();
@@ -5172,6 +5263,9 @@ mod saver_tests {
         assert!(!d.join("run/ctl").exists());
         assert_eq!(a.attempts, 0);
         assert!(a.error.is_empty(), "stale error cleared on stand-down");
+        assert!(a.claim.is_empty(), "a stale mismatched claim is cleared on stand-down");
+        let persisted = fs::read_to_string(d.join("run/saver.auto.json")).unwrap();
+        assert!(persisted.contains("\"claim\":null"), "persisted state has no claim: {persisted}");
         let v = saver_view(&a, &o, "", true);
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
@@ -5227,6 +5321,31 @@ mod saver_tests {
         o3.running = custom_running;
         let v3 = saver_view(&a, &o3, "", true);
         assert_eq!(v3.get("state").and_then(|x| x.s()), Some("pending"));
+        // Tick coverage (TEST 4 POST): OFF on a custom configuration never writes or restarts.
+        let d = tdir("off-custom-tick");
+        let now2 = now_unix();
+        fs::write(d.join("data/z0d.json"), r#"{"prune_depth":40320,"prune_without_finality":true,"statements_cache_mb":512,"note":"keep"}"#).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{},"fingerprint":"d40320:checkpoint:nocache"}}"#, now2 - 50)).unwrap();
+        let before = fs::read_to_string(d.join("data/z0d.json")).unwrap();
+        let mut t = obs(now2);
+        t.install_fresh = Some(false);
+        t.configured = prune_config(&d, &[]);
+        t.running_known = true;
+        t.running = RunningPruneConfig { known: true, archive: false, depth: Some(40_320), explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(512) };
+        for _ in 0..2 {
+            let ta = tick_and_refresh(&d, &mut t);
+            assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), before, "OFF on a custom policy never rewrites data/z0d.json");
+            assert!(!d.join("run/ctl").exists(), "OFF on a custom policy never requests a restart");
+            assert_eq!(ta.attempts, 0);
+            assert!(ta.error.is_empty());
+            let tv = saver_view(&ta, &t, "", true);
+            assert_eq!(tv.get("state").and_then(|x| x.s()), Some("disabled"));
+            assert_eq!(tv.get("sub").and_then(|x| x.s()), Some("custom"));
+            assert_eq!(tv.get("custom_policy").and_then(|x| x.b()), Some(true));
+            t.now += 300;
+            t.height += 10;
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -5234,7 +5353,8 @@ mod saver_tests {
         let now = now_unix();
         // (A) Legacy v1 state with the seven-day profile configured and running: adopted, not rewritten.
         let d = tdir("adopt-legacy");
-        let seven = r#"{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        // Non-canonical formatting and an unrelated key: adoption must not rewrite the file.
+        let seven = r#"{ "note": "keep me", "statements_cache_mb": 256, "prune_without_finality": true, "prune_depth": 20160, "p2p_port": 9931 }"#;
         fs::write(d.join("data/z0d.json"), seven).unwrap();
         fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":1,"auto":true,"user":"auto","verified_at":{},"activated_at":{},"initialized_at":{},"profile_depth":0}}"#, now - 500, now - 400, now - 600)).unwrap();
         let mut o = obs(now);
@@ -5303,6 +5423,10 @@ mod saver_tests {
         let v4 = saver_view(&a4, &o4, "", true);
         assert_eq!(v4.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v4.get("sub").and_then(|x| x.s()), Some("custom"));
+        assert_eq!(v4.get("custom_policy").and_then(|x| x.b()), Some(true), "legacy stock under auto is an owner-managed stand-down");
+        assert_eq!(v4.get("saver_managed").and_then(|x| x.b()), Some(true), "the configuration is still a Storage Saver profile shape");
+        let d4txt = v4.get("detail").and_then(|x| x.s()).unwrap_or("");
+        assert!(d4txt.contains("stock retention") && d4txt.contains("not overwritten") && d4txt.contains("no restart is requested"), "detail: {d4txt}");
         let _ = fs::remove_dir_all(&d4);
         // Explicit ON on the same legacy stock: becomes adoptable and is re-targeted.
         let d5 = tdir("legacy-stock-on");
@@ -5370,6 +5494,17 @@ mod saver_tests {
         fs::write(d.join("data/z0d.json"), r#"{"prune_depth":40320,"prune_without_finality":false}"#).unwrap();
         saver_record_claim(&d, &mut a);
         assert_eq!(a.claim, "d40320:checkpoint:nocache", "legacy stock differs from the recorded fingerprint");
+        // A custom-depth configuration is claimable as an owner edit, with or without a fingerprint.
+        fs::write(d.join("data/z0d.json"), r#"{"prune_depth":10080,"prune_without_finality":true}"#).unwrap();
+        saver_record_claim(&d, &mut a);
+        assert_eq!(a.claim, "d10080:finality:nocache", "custom depth 10,080 differs from the recorded fingerprint");
+        let mut a_nofp = SaverAuto::default();
+        saver_record_claim(&d, &mut a_nofp);
+        assert_eq!(a_nofp.claim, "d10080:finality:nocache", "custom depth 10,080 without a fingerprint is the owner's");
+        fs::write(d.join("data/z0d.json"), r#"{"prune_depth":10080,"prune_without_finality":true,"statements_cache_mb":256}"#).unwrap();
+        saver_record_claim(&d, &mut a_nofp);
+        assert_eq!(a_nofp.claim, "d10080:finality:cache256", "custom depth 10,080 with the 256 MiB cache");
+        a.claim.clear();
         // No recorded fingerprint: saver profiles and stock default need no claim; legacy stock is
         // re-targetable only on explicit ON (user_on Some(true)).
         a.fingerprint.clear();
@@ -5421,6 +5556,39 @@ mod saver_tests {
         assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v.get("sub").and_then(|x| x.s()), Some("archive"));
         let _ = fs::remove_dir_all(&d);
+        // Explicit ON over a claimed custom 10,080 configuration replaces it once and keeps
+        // unrelated keys; a later hand edit back to the custom depth is protected again.
+        let d3 = tdir("claim-custom");
+        let now3 = now_unix();
+        let custom3 = r#"{"prune_depth":10080,"prune_without_finality":true,"statements_cache_mb":256,"note":"keep"}"#;
+        fs::write(d3.join("data/z0d.json"), custom3).unwrap();
+        fs::write(
+            d3.join("run/saver.auto.json"),
+            format!(r#"{{"v":2,"auto":false,"user":"on","verified_at":{},"initialized_at":{},"profile_depth":20160,"fingerprint":"d2880:finality:cache256","claim":"d10080:finality:cache256"}}"#, now3 - 10, now3 - 20),
+        )
+        .unwrap();
+        let mut t = obs(now3);
+        t.install_fresh = Some(false);
+        t.configured = prune_config(&d3, &[]);
+        t.running_known = true;
+        t.running = legacy_stock_running();
+        let ta = tick_and_refresh(&d3, &mut t);
+        assert_eq!(ta.fingerprint, "d20160:finality:cache256");
+        assert!(ta.claim.is_empty(), "the claim is consumed by the confirmed replacement");
+        let j3 = parse_json(&fs::read_to_string(d3.join("data/z0d.json")).unwrap()).unwrap();
+        assert_eq!(j3.get("prune_depth").and_then(|v| v.f()), Some(SAVER_DEPTH as f64));
+        assert_eq!(j3.get("statements_cache_mb").and_then(|v| v.f()), Some(SAVER_CACHE_MB as f64));
+        assert_eq!(j3.get("note").and_then(|v| v.s()), Some("keep"), "unrelated keys kept");
+        assert_eq!(ta.attempts, 1, "one graceful restart applies the replaced profile");
+        let _ = fs::remove_file(d3.join("run/ctl"));
+        fs::write(d3.join("data/z0d.json"), custom3).unwrap();
+        t.configured = prune_config(&d3, &[]);
+        t.now += 30;
+        let tb = tick_and_refresh(&d3, &mut t);
+        assert_eq!(fs::read_to_string(d3.join("data/z0d.json")).unwrap(), custom3, "the later hand edit is protected again");
+        assert!(!d3.join("run/ctl").exists());
+        assert_eq!(tb.attempts, 0);
+        let _ = fs::remove_dir_all(&d3);
     }
 
     #[test]
@@ -5449,10 +5617,222 @@ mod saver_tests {
         assert_eq!(saver_config_owner(&a_fp, &saver_config()), SaverConfigOwner::Owner, "another saver profile than the recorded one is an owner edit");
         assert_eq!(saver_config_owner(&a_fp, &PruneConfig::default()), SaverConfigOwner::Owner, "fingerprint set + stock default is an owner edit");
         assert_eq!(saver_config_owner(&a_fp, &one_day_config()), SaverConfigOwner::Saver);
+        // A 2.2.0-style file without an explicit prune_depth resolves to the legacy stock rule.
+        let depthless = PruneConfig { depth: None, archive: false, explicit: false, without_finality: false, checkpoint_only: true, cache_mb: None };
+        assert_eq!(storage_fingerprint(&depthless), "d40320:checkpoint:nocache");
+        assert!(config_is_legacy_stock(&depthless), "prune_without_finality:false without a depth is legacy stock");
+        // OFF management classification (saver_off_managed / saver_off_custom).
+        let a_off = SaverAuto { user_on: Some(false), ..Default::default() };
+        assert!(saver_off_managed(&a_off, &saver_config()));
+        assert!(saver_off_managed(&a_off, &one_day_config()));
+        assert!(saver_off_managed(&a_off, &legacy));
+        assert!(!saver_off_managed(&a_off, &PruneConfig::default()), "the keyless stock default is not written by OFF");
+        assert!(!saver_off_managed(&a_off, &archive));
+        assert!(!saver_off_managed(&a_off, &custom));
+        assert!(!saver_off_custom(&a_off, &PruneConfig::default()), "the keyless stock default is not a custom policy");
+        assert!(saver_off_custom(&a_off, &custom));
+        assert!(saver_off_custom(&a_off, &archive));
+        let a_fp40320 = SaverAuto { user_on: Some(false), fingerprint: "d40320:checkpoint:nocache".into(), ..Default::default() };
+        assert!(saver_off_managed(&a_fp40320, &legacy));
+        assert!(!saver_off_managed(&a_fp40320, &saver_config()), "a hand edit away from the recorded fingerprint is the owner's under OFF");
+        assert!(saver_off_custom(&a_fp40320, &saver_config()));
+        let a_fp20160 = SaverAuto { user_on: Some(true), fingerprint: "d20160:finality:cache256".into(), ..Default::default() };
+        assert!(saver_off_managed(&a_fp20160, &saver_config()), "a matching fingerprint is managed");
+        // View ownership fields: a fingerprint-mismatched saver profile and legacy stock under an
+        // automatic state are stand-downs with custom_policy true and saver_managed true.
+        let mut o9 = obs(1_000);
+        o9.configured = one_day_config();
+        o9.running_known = true;
+        o9.running = saver_running();
+        let a_hs = SaverAuto { auto: false, user_on: Some(true), verified_at: 900, profile_depth: SAVER_DEPTH, fingerprint: "d20160:finality:cache256".into(), ..Default::default() };
+        let v9 = saver_view(&a_hs, &o9, "", true);
+        assert_eq!(v9.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v9.get("sub").and_then(|x| x.s()), Some("custom"));
+        assert_eq!(v9.get("custom_policy").and_then(|x| x.b()), Some(true));
+        assert_eq!(v9.get("saver_managed").and_then(|x| x.b()), Some(true));
+        let d9 = v9.get("detail").and_then(|x| x.s()).unwrap_or("");
+        assert!(d9.contains("not the profile Storage Saver last wrote") && d9.contains("no restart is requested"), "detail: {d9}");
+        let mut o10 = obs(1_000);
+        o10.install_fresh = Some(false);
+        o10.configured = legacy.clone();
+        o10.running_known = true;
+        o10.running = legacy_stock_running();
+        let a_auto = SaverAuto { auto: true, verified_at: 900, initialized_at: 1, ..Default::default() };
+        let v10 = saver_view(&a_auto, &o10, "", true);
+        assert_eq!(v10.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v10.get("sub").and_then(|x| x.s()), Some("custom"));
+        assert_eq!(v10.get("custom_policy").and_then(|x| x.b()), Some(true));
+        assert_eq!(v10.get("saver_managed").and_then(|x| x.b()), Some(true));
+        let d10 = v10.get("detail").and_then(|x| x.s()).unwrap_or("");
+        assert!(d10.contains("stock retention") && d10.contains("not overwritten"), "detail: {d10}");
         // Unrelated keys/formatting do not change the fingerprint.
         let d = tdir("fp-format");
         fs::write(d.join("data/z0d.json"), r#"{ "note": "x", "prune_depth": 2880, "prune_without_finality": true, "statements_cache_mb": 256, "p2p_port": 9931 }"#).unwrap();
         assert_eq!(storage_fingerprint(&prune_config(&d, &[])), storage_fingerprint(&one_day_config()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_reports_corrupt_z0d_json_as_error_without_rewriting() {
+        let d = tdir("corrupt-z0d");
+        let now = now_unix();
+        fs::write(d.join("data/z0d.json"), "{not json").unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"on","verified_at":{},"initialized_at":{},"profile_depth":20160,"fingerprint":"d20160:finality:cache256"}}"#, now - 50, now - 100)).unwrap();
+        let mut o = obs(now);
+        o.install_fresh = Some(false);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = legacy_stock_running();
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), "{not json", "a corrupt file is never rewritten");
+        assert!(!d.join("run/ctl").exists(), "no restart for a corrupt file");
+        assert_eq!(a.attempts, 0);
+        assert_eq!(a.error, "data/z0d.json is not valid JSON");
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("error"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("error"));
+        assert_eq!(v.get("detail").and_then(|x| x.s()), Some("data/z0d.json is not valid JSON"));
+        // A second tick keeps reporting the error (the stand-down never clears it).
+        o.now += 200;
+        let a2 = tick_and_refresh(&d, &mut o);
+        assert_eq!(a2.error, "data/z0d.json is not valid JSON");
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), "{not json");
+        assert!(!d.join("run/ctl").exists());
+        // OFF behaves the same way.
+        let d2 = tdir("corrupt-z0d-off");
+        fs::write(d2.join("data/z0d.json"), "{not json").unwrap();
+        fs::write(d2.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{},"fingerprint":"d40320:checkpoint:nocache"}}"#, now - 100)).unwrap();
+        let mut o2 = obs(now);
+        o2.install_fresh = Some(false);
+        o2.configured = prune_config(&d2, &[]);
+        o2.running_known = true;
+        o2.running = legacy_stock_running();
+        let b = tick_and_refresh(&d2, &mut o2);
+        assert_eq!(fs::read_to_string(d2.join("data/z0d.json")).unwrap(), "{not json");
+        assert!(!d2.join("run/ctl").exists());
+        let v2 = saver_view(&b, &o2, "", true);
+        assert_eq!(v2.get("state").and_then(|x| x.s()), Some("error"));
+        assert_eq!(v2.get("detail").and_then(|x| x.s()), Some("data/z0d.json is not valid JSON"));
+        let _ = fs::remove_dir_all(&d2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_claim_recorded_from_file_still_applies_once_when_cli_flags_override_the_policy() {
+        let d = tdir("claim-cli");
+        let now = now_unix();
+        // File: archive:true (the claimed content). The configured policy as merged from
+        // command-line prune flags is the 2.2.0 legacy stock — it differs from the file.
+        fs::write(d.join("data/z0d.json"), r#"{"archive":true,"p2p_port":9931}"#).unwrap();
+        fs::write(
+            d.join("run/saver.auto.json"),
+            format!(r#"{{"v":2,"auto":false,"user":"on","verified_at":{},"initialized_at":{},"profile_depth":20160,"fingerprint":"d2880:finality:cache256","claim":"archive"}}"#, now - 10, now - 20),
+        )
+        .unwrap();
+        let cli_legacy = PruneConfig { depth: Some(LEGACY_STOCK_DEPTH), archive: false, explicit: true, without_finality: false, checkpoint_only: true, cache_mb: None };
+        let mut o = obs(now);
+        o.install_fresh = Some(false);
+        o.configured = cli_legacy.clone();
+        o.running_known = true;
+        o.running = legacy_stock_running();
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(a.fingerprint, "d20160:finality:cache256", "the claimed file was replaced with the confirmed target profile");
+        assert!(a.claim.is_empty(), "the one-shot claim is consumed");
+        let j = parse_json(&fs::read_to_string(d.join("data/z0d.json")).unwrap()).unwrap();
+        assert!(j.get("archive").is_none(), "the explicitly confirmed choice replaced archive mode");
+        assert_eq!(j.get("prune_depth").and_then(|v| v.f()), Some(SAVER_DEPTH as f64));
+        assert_eq!(j.get("p2p_port").and_then(|v| v.f()), Some(9931.0));
+        assert_eq!(a.attempts, 1, "one graceful restart applies the replaced profile");
+        // The command-line flags still override the policy of the running node: the next tick
+        // stands down (no second write, no second restart) because the effective policy is not
+        // what Storage Saver wrote.
+        let _ = fs::remove_file(d.join("run/ctl"));
+        let before = fs::read_to_string(d.join("data/z0d.json")).unwrap();
+        o.configured = cli_legacy;
+        o.now += 60;
+        let _ = tick_and_refresh(&d, &mut o);
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), before, "no second rewrite under the CLI override");
+        assert!(!d.join("run/ctl").exists(), "no second restart under the CLI override");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_off_keeps_a_hand_edited_saver_profile_that_differs_from_the_fingerprint() {
+        let d = tdir("off-mismatch");
+        let now = now_unix();
+        // OFF recorded fingerprint d40320 (legacy stock written by OFF); the owner hand-edits
+        // data/z0d.json to the one-day Storage Saver profile and restarts the node with it.
+        let edited = r#"{"prune_depth":2880,"prune_without_finality":true,"statements_cache_mb":256}"#;
+        fs::write(d.join("data/z0d.json"), edited).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{},"fingerprint":"d40320:checkpoint:nocache"}}"#, now - 100)).unwrap();
+        let mut o = obs(now);
+        o.install_fresh = Some(false);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = one_day_running();
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), edited, "a fingerprint-mismatched hand edit is never rewritten under OFF");
+        assert!(!d.join("run/ctl").exists(), "no restart to revert a hand edit under OFF");
+        assert_eq!(a.attempts, 0);
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("custom"));
+        assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(true));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_off_accepts_a_depthless_legacy_stock_file_matching_the_fingerprint() {
+        let d = tdir("off-depthless-legacy");
+        let now = now_unix();
+        let file = r#"{"prune_without_finality":false,"p2p_port":9931}"#;
+        fs::write(d.join("data/z0d.json"), file).unwrap();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{},"fingerprint":"d40320:checkpoint:nocache"}}"#, now - 100)).unwrap();
+        let mut o = obs(now);
+        o.install_fresh = Some(false);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = legacy_stock_running();
+        let a = tick_and_refresh(&d, &mut o);
+        assert_eq!(fs::read_to_string(d.join("data/z0d.json")).unwrap(), file, "already the stock retention policy: nothing to write");
+        assert!(!d.join("run/ctl").exists());
+        assert_eq!(a.attempts, 0);
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("stock-legacy"));
+        assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(false));
+        assert_eq!(v.get("switch_on").and_then(|x| x.b()), Some(false));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saver_tick_off_requests_one_restart_for_the_keyless_default_and_leaves_the_file_absent() {
+        let d = tdir("off-stock-default");
+        let now = now_unix();
+        fs::write(d.join("run/saver.auto.json"), format!(r#"{{"v":2,"auto":false,"user":"off","initialized_at":{}}}"#, now - 100)).unwrap();
+        let mut o = obs(now);
+        o.install_fresh = Some(false);
+        o.configured = prune_config(&d, &[]);
+        o.running_known = true;
+        o.running = legacy_stock_running(); // the node still runs another known policy
+        let a = tick_and_refresh(&d, &mut o);
+        assert!(!d.join("data/z0d.json").exists(), "the keyless default is not written by OFF");
+        assert_eq!(a.attempts, 1, "one graceful restart drops the running node to the default");
+        assert_eq!(fs::read_to_string(d.join("run/ctl")).unwrap(), "restart");
+        let v = saver_view(&a, &o, "", true);
+        assert_eq!(v.get("state").and_then(|x| x.s()), Some("pending"));
+        assert_eq!(v.get("sub").and_then(|x| x.s()), Some("pending-restart"));
+        assert_eq!(v.get("custom_policy").and_then(|x| x.b()), Some(false));
+        // After the restart the node runs the z0 3.0.0 default: Disabled (stock default), no loop.
+        let _ = fs::remove_file(d.join("run/ctl"));
+        o.now += 400;
+        o.running = RunningPruneConfig { known: true, archive: false, depth: Some(DEFAULT_PRUNE_DEPTH), explicit: false, without_finality: true, checkpoint_only: false, cache_mb: None };
+        let a2 = tick_and_refresh(&d, &mut o);
+        assert_eq!(a2.attempts, 0);
+        assert!(!d.join("run/ctl").exists());
+        let v2 = saver_view(&a2, &o, "", true);
+        assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
+        assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("stock-one-day"));
         let _ = fs::remove_dir_all(&d);
     }
 }

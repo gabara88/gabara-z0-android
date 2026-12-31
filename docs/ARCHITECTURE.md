@@ -206,11 +206,17 @@ a state without fingerprint), or `Owner` (archive, custom depth/cache, or any ed
 for an `Owner` configuration unless it matches a claim recorded by an explicit confirmed
 ON/profile POST; the claim is consumed by that one write. Legacy states without a fingerprint
 adopt a Storage Saver profile without rewriting; a 2.2.0 legacy-stock configuration is only
-re-targeted after an explicit ON. `/api/status` exposes `storage_saver` (including
+re-targeted after an explicit ON. Under OFF, `saver_off_managed` limits conversion (to the 2.2.0
+stock profile) to Storage Saver's own profiles and to configurations matching the recorded
+fingerprint; a keyless stock default is left unwritten (one restart drops a running node that
+still loads another policy to the default), and a `data/z0d.json` read/parse error is reported as
+`Error` before any ownership branch. `/api/status` exposes `storage_saver` (including
 `custom_policy` and `saver_managed`) and `storage.sync_phase`; `POST /api/storage/saver`
-records the user's ON/OFF decision (disable removes the profile keys and restarts once if the
-running node still prunes); `run/storage-saver.json` is the compact copy for the native startup
-screen. `NodeService` writes `run/install.json` once and no longer fabricates a 6,500 MB/day
+records the user's ON/OFF decision (ON/Seven days/One day replace an owner-managed configuration
+once via the one-shot claim; OFF switches a Storage Saver-managed configuration to the 2.2.0
+stock retention profile and restarts once if the running node still differs; a custom/archive
+configuration is kept unchanged and never restarted for); `run/storage-saver.json` is the
+compact copy for the native startup screen. `NodeService` writes `run/install.json` once and no longer fabricates a 6,500 MB/day
 growth fallback; `MainActivity` renders status cards, and `app/res/` supplies the adaptive
 launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 

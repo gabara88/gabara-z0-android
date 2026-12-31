@@ -162,7 +162,9 @@ not guarantees.
 ### Existing installation or manual control
 
 - Storage settings survive the v3.0.0 migration unchanged (see the table above). Use the
-  permanent Storage Saver switch (ON = seven-day profile, OFF = 2.2.0 stock retention) or the
+  permanent Storage Saver switch (ON = seven-day profile; OFF = the 2.2.0 stock retention
+  profile for a configuration Storage Saver itself manages — a custom, archive or hand-edited
+  configuration is kept unchanged, see below) or the
   **Storage retention profiles** card (**Seven days** 20,160, **One day** 2,880, **Stock**
   40,320 checkpoint-only; each confirmed and applied with one graceful restart when safe).
   Turning Storage Saver off is permanent — automatic mode never turns it back on.
@@ -174,11 +176,17 @@ not guarantees.
   a custom depth/cache, or any hand edit) it stands down: no rewrite, no restart, and the status
   shows **Disabled** with a custom/archive detail (`custom_policy: true`). Upgrading from a build
   without a fingerprint adopts one of Storage Saver's own profiles without rewriting and stands
-  down for anything else (a 2.2.0 legacy-stock configuration under automatic mode is kept as-is).
+  down for anything else — except the keyless z0 3.0.0 stock default, which fresh automatic mode
+  or an explicit ON still writes to its chosen profile (a 2.2.0 legacy-stock configuration under
+  automatic mode is kept as-is). A `data/z0d.json` that is not valid JSON is reported as
+  **Error** and never rewritten.
 - An explicit, confirmed switch **ON** / retention profile in the app replaces an owner-managed
   configuration once (a one-shot `claim` recorded in `run/saver.auto.json`) and records the new
   fingerprint; archive mode is only switched off by that explicit confirmed choice. **OFF** /
-  **Stock** on a custom configuration leaves the file unchanged and reports **Disabled** (custom).
+  **Stock** on a custom configuration leaves the file unchanged and reports **Disabled** (custom);
+  OFF only converts configurations Storage Saver itself manages (its own profiles, and legacy
+  stock while the recorded fingerprint matches), and it leaves a keyless stock default unwritten
+  (one graceful restart drops a running node to the default if it still loads another policy).
 - During the first replay after the upgrade (z0d replays the stored chain once), pruning runs
   only after the node is open; the app shows "Replaying saved blocks N%" and pauses restarts.
   While `run/manager.state` reports `replay_active`, Storage Saver restart requests are deferred.
