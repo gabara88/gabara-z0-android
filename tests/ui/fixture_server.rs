@@ -48,8 +48,8 @@ const LOG_SERVICE: &str = include_str!("fixtures/service.log");
 const LOGO_JPG: &[u8] = include_bytes!("../../dashboard/src/ui_logo.jpg");
 const PERF_DEFAULT: &str = r#"{"profile":"auto","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}"#;
 const PERF_DEFAULT_VALUE: &str = r#"{"profile":"auto","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}"#;
-const MINER_ON: &str = r#"{"running":true,"pid":22222,"uptime_secs":5400,"configured":true,"hashrate_mh":0.42,"shares_sent":128,"shares_ok":124,"shares_bad":4,"z0_blocks":0,"config":{"address":"z012fixtureaddress000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","pool_site":"https://pool.z0.network","rig":"tab-a11","cpu_workers":1,"temp_limit_c":40,"charging_only":true}}"#;
-const MINER_OFF: &str = r#"{"running":false,"pid":null,"uptime_secs":null,"configured":false,"hashrate_mh":null,"shares_sent":null,"shares_ok":null,"shares_bad":null,"z0_blocks":null,"config":null}"#;
+const MINER_ON: &str = r#"{"running":true,"pid":22222,"uptime_secs":5400,"configured":true,"hashrate_mh":0.42,"shares_sent":128,"shares_ok":124,"shares_bad":4,"z0_blocks":0,"config":{"address":"z012fixtureaddress000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","pool_site":"https://pool.z0.network","rig":"tab-a11","cpu_workers":1,"temp_limit_c":40,"charging_only":true},"want":true,"paused":false,"paused_reason":null,"paused_detail":null,"paused_since":null,"rate_limited":false}"#;
+const MINER_OFF: &str = r#"{"running":false,"pid":null,"uptime_secs":null,"configured":false,"hashrate_mh":null,"shares_sent":null,"shares_ok":null,"shares_bad":null,"z0_blocks":null,"config":null,"want":false,"paused":false,"paused_reason":null,"paused_detail":null,"paused_since":null,"rate_limited":false}"#;
 const ADDR_DEFAULT: &str = r#"[{"label":"Pool payout","address":"z01poolfixtureaddress0000000000000000000000000000000000000000000000"},{"label":"Alice (example)","address":"z01alicefixtureaddress000000000000000000000000000000000000000000000"}]"#;
 
 fn now() -> u64 {
@@ -227,6 +227,19 @@ struct St {
     // carry stalled=true/progress_stalled=false and progress_stalled=true respectively, so the
     // "No-progress stall samples" counter must be 1.
     hist_progress: bool,
+    // WP2 C2 fixtures (D3/F083/F034/F032): keeper tri-state (&keeper=unknown|false: 0 alive,
+    // 1 unknown/null, 2 NOT running), CPU source (&cpu=device or &cpu=none for an unreported
+    // source), miner guard pause
+    // (&minerpaused=charging|thermal|rate_limited), history keeper samples
+    // (&keeperhist=unknown|down) and a scaled history CPU sample (&histcpu=180).
+    keeper: u8,
+    cpu_source: &'static str,
+    miner_paused: Option<&'static str>,
+    keeper_hist: &'static str,
+    hist_cpu: Option<u32>,
+    // WP2 C2 (F032) migration fixture ("&migration=pending|blocked"): the status reports a
+    // pending (amber) or blocked (red) v3 migration with a note/reason.
+    migration: Option<&'static str>,
     // WP1: an unfinished stake queue in the wallet (`&stakequeue=1`): `bonds` lists it, a new
     // stake without `resume` is refused, and a real resume job clears it.
     stake_queue: bool,
@@ -300,6 +313,12 @@ impl St {
             sync: None,
             replay_kind: None,
             hist_progress: false,
+            keeper: 0,
+            cpu_source: "z0d",
+            miner_paused: None,
+            keeper_hist: "",
+            hist_cpu: None,
+            migration: None,
             stake_queue: false,
             stake_ambig: false,
             restore_pending: false,
@@ -319,6 +338,12 @@ impl St {
         self.sync = None;
         self.replay_kind = None;
         self.hist_progress = false;
+        self.keeper = 0;
+        self.cpu_source = "z0d";
+        self.miner_paused = None;
+        self.keeper_hist = "";
+        self.hist_cpu = None;
+        self.migration = None;
         self.stake_queue = false;
         self.stake_ambig = false;
         self.restore_pending = false;
@@ -458,6 +483,64 @@ fn status_json(st: &St) -> String {
     }
     if st.miner_on {
         rep(&mut s, MINER_OFF, MINER_ON);
+    }
+    // WP2 C2 (D3/F083/F034): keeper tri-state + heartbeat age, CPU source and miner paused fields.
+    match st.keeper {
+        1 => {
+            rep(&mut s, "\"keeper_alive\":true", "\"keeper_alive\":null");
+            rep(&mut s, "\"keeper_heartbeat_age_secs\":3", "\"keeper_heartbeat_age_secs\":null");
+        }
+        2 => {
+            rep(&mut s, "\"keeper_alive\":true", "\"keeper_alive\":false");
+            rep(&mut s, "\"keeper_heartbeat_age_secs\":3", "\"keeper_heartbeat_age_secs\":37");
+        }
+        _ => {}
+    }
+    if st.cpu_source == "device" {
+        rep(&mut s, "\"cpu_source\":\"z0d\"", "\"cpu_source\":\"device\"");
+    } else if st.cpu_source == "null" {
+        // WP2 C2 review (G9): live CPU source not reported (null); history may still hold > 100 %.
+        rep(&mut s, "\"cpu_source\":\"z0d\"", "\"cpu_source\":null");
+    }
+    // WP2 C2 (F032): pending/blocked migration status fields (amber / red banner).
+    if let Some(m) = st.migration {
+        match m {
+            "pending" => {
+                rep(&mut s, "\"migration_pending\":false", "\"migration_pending\":true");
+                rep(&mut s, "\"migration_note\":null", "\"migration_note\":\"waiting for the running services / wallet operation to finish before the v3.0.0 update\"");
+            }
+            "blocked" => {
+                rep(&mut s, "\"migration_pending\":false", "\"migration_pending\":true");
+                rep(&mut s, "\"migration_blocked\":false", "\"migration_blocked\":true");
+                rep(&mut s, "\"migration_reason\":null", "\"migration_reason\":\"unknown modification of required network file(s) data/genesis.json - left untouched, update stopped\"");
+            }
+            _ => {}
+        }
+    }
+    if let Some(mp) = st.miner_paused {
+        let (reason, detail, rl) = match mp {
+            "thermal" => ("thermal", "thermal status 3", false),
+            "rate_limited" => ("rate_limited", "miner exited 5 times in 10 min - next automatic start in 420 s; press Start to retry now", true),
+            _ => ("not_charging", "not charging (charging-only mining)", false),
+        };
+        let cur = if st.miner_on { MINER_ON } else { MINER_OFF };
+        let mut o = cur.to_string();
+        if st.miner_on {
+            o = o.replace("\"running\":true", "\"running\":false");
+            o = o.replace("\"pid\":22222", "\"pid\":null");
+            o = o.replace("\"uptime_secs\":5400", "\"uptime_secs\":null");
+            o = o.replace("\"hashrate_mh\":0.42", "\"hashrate_mh\":null");
+        } else {
+            o = o.replace("\"want\":false", "\"want\":true");
+        }
+        o = o.replace("\"paused\":false", "\"paused\":true");
+        o = o.replace("\"paused_reason\":null", &format!("\"paused_reason\":{}", jstr(reason)));
+        o = o.replace("\"paused_detail\":null", &format!("\"paused_detail\":{}", jstr(detail)));
+        o = o.replace("\"paused_since\":null", &format!("\"paused_since\":{}", now().saturating_sub(60)));
+        if rl {
+            o = o.replace("\"rate_limited\":false", "\"rate_limited\":true");
+        }
+        rep(&mut s, cur, &o);
     }
     rep(&mut s, &format!("\"lock_minutes\":15"), &format!("\"lock_minutes\":{}", st.lock_minutes as u64));
     rep(&mut s, PERF_DEFAULT, &st.perf);
@@ -819,6 +902,26 @@ fn history_json(st: &St, hours: u64) -> String {
         out[n - 2].1 = set_json_field(&out[n - 2].1, "progress_stalled", "false");
         out[n - 1].1 = set_json_field(&out[n - 1].1, "stalled", "false");
         out[n - 1].1 = set_json_field(&out[n - 1].1, "progress_stalled", "true");
+    }
+    // WP2 C2 (D3): keeper history samples for the Reliability keeper-down counter. "unknown"
+    // puts null (not reported: never counted) into every point; "down" puts an explicit false.
+    if st.keeper_hist == "unknown" || st.keeper_hist == "down" {
+        let to = if st.keeper_hist == "unknown" { "\"keeper_alive\":null" } else { "\"keeper_alive\":false" };
+        for (_, o) in out.iter_mut() {
+            *o = o.replace("\"keeper_alive\":true", to);
+        }
+    }
+    // WP2 C2 (F083): scale every history CPU sample (e.g. &histcpu=180, z0d CPU > 100 %).
+    if let Some(c) = st.hist_cpu {
+        for (_, o) in out.iter_mut() {
+            if let Some(p) = o.find("\"cpu\":") {
+                let vs = p + 6;
+                let ve = o[vs..].find(|ch: char| ch == ',' || ch == '}').map(|x| vs + x).unwrap_or(o.len());
+                if o[vs..ve].parse::<f64>().is_ok() {
+                    o.replace_range(vs..ve, &c.to_string());
+                }
+            }
+        }
     }
     let interval = if out.len() >= 2 {
         let mut ds: Vec<u64> = out.windows(2).map(|w| w[1].0.saturating_sub(w[0].0)).filter(|d| *d > 0).collect();
@@ -1840,6 +1943,33 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(hp) = q.get("histprogress") {
                 g.hist_progress = hp == "1";
+            }
+            if let Some(k) = q.get("keeper") {
+                g.keeper = match k.as_str() { "unknown" => 1, "false" => 2, _ => 0 };
+            }
+            if let Some(c) = q.get("cpu") {
+                g.cpu_source = match c.as_str() { "device" => "device", "none" => "null", _ => "z0d" };
+            }
+            if let Some(mp) = q.get("minerpaused") {
+                g.miner_paused = match mp.as_str() {
+                    "charging" => Some("charging"),
+                    "thermal" => Some("thermal"),
+                    "rate_limited" => Some("rate_limited"),
+                    _ => None,
+                };
+            }
+            if let Some(kh) = q.get("keeperhist") {
+                g.keeper_hist = match kh.as_str() { "unknown" => "unknown", "down" => "down", _ => "" };
+            }
+            if let Some(hc) = q.get("histcpu") {
+                g.hist_cpu = hc.parse::<u32>().ok();
+            }
+            if let Some(mg) = q.get("migration") {
+                g.migration = match mg.as_str() {
+                    "pending" => Some("pending"),
+                    "blocked" => Some("blocked"),
+                    _ => None,
+                };
             }
             if let Some(v) = q.get("stakequeue") {
                 g.stake_queue = v == "1";

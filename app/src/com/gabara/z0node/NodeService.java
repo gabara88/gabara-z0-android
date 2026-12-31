@@ -68,6 +68,8 @@ import java.util.Map;
 public class NodeService extends Service {
     public static final String ACTION_START = "com.gabara.z0node.START";
     public static final String ACTION_STOP = "com.gabara.z0node.STOP";
+    /** WP2 C2 (F085/F027): set by WatchdogReceiver so a racing alarm can never clear a user stop. */
+    static final String EXTRA_ALARM = "com.gabara.z0node.ALARM";
     private static final String CHANNEL = "z0node";
     private static final int NOTIF_ID = 1;
 
@@ -108,8 +110,22 @@ public class NodeService extends Service {
 
     File base, bin, data, logs, run;
 
-    private volatile boolean stopped = false;
+    // WP2 C2 (F085): start/stop state machine. `stopped` is written under loopLock (ACTION_STOP,
+    // ctl stop-all, onDestroy, onStartCommand) and read everywhere; `loop` is the live watchdog
+    // thread (guarded by loopLock), null when no loop is running. A loop that exits while
+    // !stopped restarts itself in runLoopEntry's finally block, so the service is never left
+    // foreground without a live watchdog loop.
+    private final Object loopLock = new Object();
+    private volatile boolean stopped = true;
     private Thread loop;
+    // WP2 C2 review (G1): set under loopLock when the loop parked on an unsupported CPU
+    // architecture; the runLoopEntry finally-restart never restarts a parked loop (terminal
+    // until the next ACTION_START starts a fresh one).
+    private boolean loopTerminal = false;
+    // WP2 C2 review (G2): incremented under loopLock on every ACTION_START. The ACTION_STOP
+    // worker and the ctl stop-all teardown capture it synchronously and skip the teardown when
+    // a newer start arrived in the meantime.
+    private long startGen = 0;
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
     private ConnectivityManager.NetworkCallback netCb;
@@ -120,8 +136,13 @@ public class NodeService extends Service {
     private long lastHeightChange = 0;
     private int rpcFails = 0;
     private long firstSeenZ0d = 0;
-    private final List<Long> z0dRestarts = new ArrayList<>();
+    // WP2 C2 (F031/F058/F080/F081/F104/F105): the z0d automatic-restart budget (5 restarts per
+    // 10 min, no clear shortcut, monotonic "since service start" counter) and the single-SIGTERM
+    // rule (one SIGTERM per z0d process identified by pid + /proc starttime).
+    private final WatchdogPolicy watchdog = new WatchdogPolicy();
     private final List<Long> dashRestarts = new ArrayList<>();
+    private long lastStallNoPeerLog = 0;
+    private long lastStateFailLog = 0;
     private long lastUpdater = 0;
     private long lastStorageWarn = 0;
     private int lastThermal = -1;
@@ -139,7 +160,15 @@ public class NodeService extends Service {
     private volatile boolean migrationBlocked = false;
     private String migrationBlockedReason = "";
     private String migrationNoteLogged = "";
+    // WP2 C2 fix round 2: the log dedup for identical repeated blocks / deferrals lives in its
+    // own fields, separate from the state fields cleared at the start of every retry attempt
+    // (so the pending state never shows a stale blocked reason / note, yet a block that repeats
+    // every 60 s is still logged only once).
+    private String migrationLastBlockLogged = "";
+    private String migrationLastDeferLogged = "";
     private long migrationRetryAt = 0;
+    // Throttle for refreshMigrationProgress() (heartbeat + pending state during staging/verify).
+    private long lastMigrationRefresh = 0;
     private volatile boolean replayActive = false;
     private volatile int replayPercent = -1;
     // WP2 C1 (F107): run/replay-pending.json is written by the migration that replaces z0d /
@@ -161,8 +190,6 @@ public class NodeService extends Service {
     private final boolean[] tierWarned = new boolean[STORAGE_TIERS_MB.length];
     private volatile String lowWarn = "";
     private long lastDataMissingLog = 0;
-    private long lowStopSentPid = 0;
-    private long lowStopSentAt = 0;
     private long lastLowLog = 0;
     // Storage accounting v2 (StoragePolicy/StorageScan): the latest allocation reading of the
     // data directory (null when the last scan failed: reported as unavailable, never as a stale
@@ -201,15 +228,23 @@ public class NodeService extends Service {
     private boolean stateAc = false;
     private long stateUptime = 0;
     private long stateZ0dUp = -1, stateVoterUp = -1, stateDashUp = -1, stateMinerUp = -1;
+    // WP2 C2 (F108): the pid each uptime sample belongs to and when the sample was taken (epoch
+    // seconds). The dashboard uses a sample only when its pid matches the live process and the
+    // sample is fresh (<= 45 s), so a respawned process never shows the old uptime.
+    private int stateZ0dPid = 0, stateVoterPid = 0, stateDashPid = 0, stateMinerPid = 0;
+    private long stateZ0dUpAt = 0, stateVoterUpAt = 0, stateDashUpAt = 0, stateMinerUpAt = 0;
     private long lastAppUpdater = 0;
     // Optional pool miner (disabled by default): run/miner.want enables it, run/miner.json
-    // configures it. Guards: thermal status >= 3, battery temperature >= temp_limit_c, and
-    // charging-only mode when the tablet is not on USB/AC power.
+    // configures it. WP2 C2 (F034/F090): the guard/state machine (MinerGuard) decides pause,
+    // stop and start; the single-SIGTERM stop record lives here.
     private JSONObject minerCfgCache = null;
     private long minerCfgRead = 0;
-    private final List<Long> minerRestarts = new ArrayList<>();
-    private long lastMinerGuardLog = 0;
-    private String lastMinerGuard = "";
+    private final MinerGuard minerGuard = new MinerGuard();
+    // WP2 C2 review (G3): the running service's miner guard, used by the static restore
+    // quiesce (quiesceForRestore) through killMinerExpected() so a restore kill of z0-miner is
+    // never counted as a miner crash on the next restart.
+    private static volatile MinerGuard sMinerGuard;
+    private long minerStopPid = 0, minerStopAt = 0, lastMinerWaitLog = 0;
     private volatile String appVersion = "?";
     private volatile String voterAddrLogged = "";
     private long lastSimLogged = -1;
@@ -240,6 +275,12 @@ public class NodeService extends Service {
         data.mkdirs();
         logs.mkdirs();
         run.mkdirs();
+        // WP2 C2 (F084): a process killed mid-write may leave a stale temp file behind.
+        // writeTextAtomic names its temp <file>.<tid>.<hex>.v3tmp (unique per call), so the
+        // cleanup matches the ".v3tmp" suffix in run/ and only removes files older than 60 s
+        // (never a temp that is being written right now).
+        cleanupRunTmps();
+        sMinerGuard = minerGuard;
         sRunDir = run;
         sLogFile = new File(logs, "service.log");
         machineId = ensureMachineId();
@@ -285,16 +326,23 @@ public class NodeService extends Service {
 
     /**
      * CPU % of z0d (delta of utime+stime from /proc/&lt;pid&gt;/stat over the last sample) and the
-     * uptimes of z0d, z0-voter and z0-dashboard from their /proc/&lt;pid&gt;/stat start times against
-     * SystemClock.elapsedRealtime(). Anything unreadable stays -1 and is simply omitted.
+     * uptimes of z0d, z0-voter, z0-dashboard and z0-miner from their /proc/&lt;pid&gt;/stat start
+     * times against SystemClock.elapsedRealtime(). Anything unreadable stays -1 and is simply
+     * omitted. WP2 C2 (F108/A4): every uptime sample records the pid it belongs to and the wall
+     * time it was taken; when z0d is absent the z0d CPU value is cleared (never a stale value).
      */
     private void batterySample(int z0dPid) {
         long nowMs = SystemClock.elapsedRealtime();
+        long wall = System.currentTimeMillis() / 1000;
         stateUptime = nowMs / 1000;
         stateZ0dUp = stateVoterUp = stateDashUp = stateMinerUp = -1;
+        stateZ0dPid = stateVoterPid = stateDashPid = stateMinerPid = 0;
+        stateZ0dUpAt = stateVoterUpAt = stateDashUpAt = stateMinerUpAt = 0;
         long[] z = z0dPid != 0 ? procStat(z0dPid) : null;
         if (z != null) {
             stateZ0dUp = nowMs / 1000 - z[1] / 100;
+            stateZ0dPid = z0dPid;
+            stateZ0dUpAt = wall;
             if (lastCpuTicks >= 0 && nowMs - lastCpuAt >= 1000) {
                 long dt = nowMs - lastCpuAt;
                 long dticks = z[0] - lastCpuTicks;
@@ -302,21 +350,38 @@ public class NodeService extends Service {
             }
             lastCpuTicks = z[0];
             lastCpuAt = nowMs;
+        } else {
+            // WP2 C2 (A4): no z0d -> no stale z0d CPU percentage
+            stateCpuPct = -1;
+            lastCpuTicks = -1;
+            lastCpuAt = 0;
         }
         List<Integer> v = pidsOf("z0-voter");
         if (!v.isEmpty()) {
             long[] s = procStat(v.get(0));
-            if (s != null) stateVoterUp = nowMs / 1000 - s[1] / 100;
+            if (s != null) {
+                stateVoterUp = nowMs / 1000 - s[1] / 100;
+                stateVoterPid = v.get(0);
+                stateVoterUpAt = wall;
+            }
         }
         List<Integer> d = pidsOf("z0-dashboard");
         if (!d.isEmpty()) {
             long[] s = procStat(d.get(0));
-            if (s != null) stateDashUp = nowMs / 1000 - s[1] / 100;
+            if (s != null) {
+                stateDashUp = nowMs / 1000 - s[1] / 100;
+                stateDashPid = d.get(0);
+                stateDashUpAt = wall;
+            }
         }
         List<Integer> mn = pidsOf("z0-miner");
         if (!mn.isEmpty()) {
             long[] s = procStat(mn.get(0));
-            if (s != null) stateMinerUp = nowMs / 1000 - s[1] / 100;
+            if (s != null) {
+                stateMinerUp = nowMs / 1000 - s[1] / 100;
+                stateMinerPid = mn.get(0);
+                stateMinerUpAt = wall;
+            }
         }
     }
 
@@ -370,7 +435,14 @@ public class NodeService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            stopped = true;
+            // WP2 C2 (F085): the stop flag is set synchronously under loopLock; a live loop
+            // re-checks it and exits, and runLoopEntry never restarts a stopped loop. The start
+            // generation is captured here so a later ACTION_START (G2) cancels this teardown.
+            final long gen;
+            synchronized (loopLock) {
+                stopped = true;
+                gen = startGen;
+            }
             // Manual "Stop All Services": remember the choice so the watchdog alarm, the boot
             // receiver and START_STICKY do not restart the services by themselves. Opening the
             // app again (ACTION_START) clears the marker and starts everything normally.
@@ -382,42 +454,132 @@ public class NodeService extends Service {
             // Stopped at once, and remove the keeper files. The lock can be held by an in-flight
             // tick (RPC timeouts), so the work runs on a worker thread, never on the main thread
             // (ANR risk); the stop flag and the user-stopped marker are set synchronously above.
-            // stopForeground/stopSelf always run (finally), and repeated ACTION_STOPs are
-            // idempotent.
+            // WP2 C2 review (G2): an ACTION_START that arrives while this worker waits for the
+            // lock sets stopped=false and bumps startGen; the worker then skips killAll / the
+            // terminal state / the keeper-file deletion / stopForeground / stopSelf entirely
+            // (the new start owns the service). stopForeground/stopSelf run in finally only
+            // when the service is still stopped with the same generation; repeated ACTION_STOPs
+            // stay idempotent. WP2 C2 fix round 2: the final check and stopForeground/stopSelf
+            // run on the main looper (serialized with onStartCommand, like ctl stop-all) and
+            // stopSelf(startId) only stops this stop's own start, so an ACTION_START can never
+            // be caught between the check and the stop.
+            final int stopStartId = startId;
             Thread stopper = new Thread(() -> {
                 try {
                     synchronized (SUPERVISE_LOCK) {
-                        killAll();
-                        writeFinalStoppedState();
-                        deleteKeeperFiles();
+                        boolean proceed;
+                        synchronized (loopLock) {
+                            proceed = stopped && gen == startGen;
+                        }
+                        if (proceed) killAll();
+                        synchronized (loopLock) {
+                            proceed = proceed && stopped && gen == startGen;
+                        }
+                        if (proceed) {
+                            writeFinalStoppedState();
+                            deleteKeeperFiles();
+                        }
                     }
                 } catch (Throwable t) {
                     log("stop-all error: " + t);
                 } finally {
-                    try {
-                        stopForeground(true);
-                    } catch (Throwable ignored) {
-                    }
-                    stopSelf();
+                    // WP2 C2 fix round 2: main looper (serialized with onStartCommand) +
+                    // stopSelf(stopStartId): an ACTION_START that arrives before the check bumps
+                    // startGen/stopped and cancels the stop, and one that arrives after is a
+                    // newer start id that stopSelf(stopStartId) cannot stop.
+                    new android.os.Handler(getMainLooper()).post(() -> {
+                        boolean stopNow;
+                        synchronized (loopLock) {
+                            stopNow = stopped && gen == startGen;
+                        }
+                        if (stopNow) {
+                            try {
+                                stopForeground(true);
+                            } catch (Throwable ignored) {
+                            }
+                            stopSelf(stopStartId);
+                        }
+                    });
                 }
             }, "z0-stop-all");
             stopper.start();
             return START_NOT_STICKY;
         }
+        // WP2 C2 (F085/F027): a racing 15-min alarm or a START_STICKY restart must never clear
+        // the owner's "Stop all services" marker. The alarm is tagged EXTRA_ALARM; the check and
+        // the marker delete happen on the main thread (single-threaded onStartCommand), so an
+        // alarm that arrives after the marker exists stops here (stopSelf keeps the 5 s
+        // foreground-start contract). ACTION_START (the user opened the app / tapped Start)
+        // always clears the marker.
+        boolean fromAlarm = intent != null && intent.getBooleanExtra(EXTRA_ALARM, false);
+        if ((fromAlarm || intent == null) && new File(run, "user-stopped").exists()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         new File(run, "user-stopped").delete();
         startForegroundCompat("Gabara Z0 Node starting…");
         scheduleWatchdogAlarm();
-        if (loop == null) {
-            stopped = false;
-            loop = new Thread(this::runLoop, "z0-watchdog");
-            loop.start();
+        synchronized (loopLock) {
+            startGen++; // WP2 C2 review (G2): invalidates any ACTION_STOP / ctl stop-all teardown in progress
+            stopped = false; // cancels a teardown in progress (the worker and a live loop re-check it)
+            // WP2 C2 fix round 2: cleared unconditionally, before the liveness branch. A parked
+            // unsupported-architecture loop that is already exiting (it saw stopped just before
+            // this start, its finally has not run yet) is still alive, so the branch below would
+            // skip the restart; with loopTerminal=true its finally would not restart either,
+            // leaving the service foreground with no watchdog. Cleared here, that finally
+            // restarts a fresh loop because !stopped && !loopTerminal.
+            loopTerminal = false;
+            Thread cur = loop;
+            if (cur == null || !cur.isAlive()) {
+                loop = new Thread(this::runLoopEntry, "z0-watchdog");
+                loop.start();
+            }
         }
         return START_STICKY;
     }
 
+    /**
+     * WP2 C2 (F085): the watchdog thread entry. Whatever way runLoop ends (stop, error), the
+     * loop reference is cleared and — when the service is not stopped — a fresh loop is started
+     * (after a short pause for an abnormal exit). The service is therefore never foreground
+     * without a live loop, and a dead Thread reference is never left behind.
+     */
+    private void runLoopEntry() {
+        boolean normal = false;
+        try {
+            runLoop();
+            normal = true;
+        } catch (Throwable t) {
+            log("watchdog loop error: " + t);
+        } finally {
+            synchronized (loopLock) {
+                if (loop == Thread.currentThread()) {
+                    loop = null; // a dead reference is never left behind
+                    // WP2 C2 review (G1): a loop that parked on an unsupported CPU architecture
+                    // is terminal for this start (loopTerminal): it wrote the unsupported-arch
+                    // state and kept the heartbeat fresh while parked, so it must never be
+                    // restarted here in a hot loop. A later ACTION_START starts a fresh loop.
+                    if (!stopped && !loopTerminal) {
+                        // a start arrived while this loop was exiting, or it died unexpectedly
+                        if (!normal) {
+                            try {
+                                Thread.sleep(2000);
+                            } catch (InterruptedException ignored) {
+                            }
+                        }
+                        loop = new Thread(this::runLoopEntry, "z0-watchdog");
+                        loop.start();
+                    }
+                }
+            }
+        }
+    }
+
     @Override
     public void onDestroy() {
-        stopped = true;
+        synchronized (loopLock) {
+            stopped = true;
+        }
         deleteKeeperFiles();
         try {
             if (netCb != null) ((ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netCb);
@@ -430,6 +592,18 @@ public class NodeService extends Service {
         try {
             if (wake != null && wake.isHeld()) wake.release();
         } catch (Throwable ignored) {
+        }
+        // WP2 C2 (F090): a graceful service destroy must not leave the miner hashing
+        // unsupervised (single SIGTERM + log; the 15-min alarm and START_STICKY remain the
+        // recovery path after an abrupt process death).
+        try {
+            List<Integer> mp = pidsOf("z0-miner");
+            if (!mp.isEmpty()) {
+                for (int p : mp) killMinerExpected(p);
+                log("miner stopped: service destroyed (SIGTERM sent to pid " + mp + ")");
+            }
+        } catch (Throwable t) {
+            log("miner stop on destroy: " + t);
         }
         log("service destroyed");
         super.onDestroy();
@@ -542,10 +716,29 @@ public class NodeService extends Service {
         if (m != null && m.optBoolean("complete", false) && m.optInt("code", -1) == code) {
             if (coreVersion.isEmpty()) coreVersion = readText(new File(run, "core-version")).trim();
             migrationBlocked = false;
+            migrationBlockedReason = "";
+            migrationNoteLogged = "";
+            migrationLastBlockLogged = "";
+            migrationLastDeferLogged = "";
             return true;
         }
         long now = SystemClock.elapsedRealtime();
         if (now < migrationRetryAt) return false;
+        // WP2 C2 fix round 2: a new attempt starts clean. The previous attempt's blocked flag,
+        // reason and deferral note are dropped before the pending state is written, so the state
+        // refreshed through the slow path (stop wait, staging, renames, verification) shows
+        // "Updating app files…" and never a stale "Update blocked" reason while the files are in
+        // fact being replaced. The log dedup for repeated identical blocks / deferrals lives in
+        // migrationLastBlockLogged / migrationLastDeferLogged, not in these state fields.
+        migrationBlocked = false;
+        migrationBlockedReason = "";
+        migrationNoteLogged = "";
+        // WP2 C2 review (F032): announce the pending migration (manager.state) and refresh the
+        // keeper heartbeat BEFORE the slow part (stop wait up to 45 s, staging/hashing), so the
+        // app shows "Updating app files…" instead of a stopped watchdog while the service works.
+        writeKeeperHeartbeat();
+        writeMigrationState();
+        lastMigrationRefresh = SystemClock.elapsedRealtime();
         try {
             return runMigrationV3(marker, code);
         } catch (Throwable t) {
@@ -553,6 +746,52 @@ public class NodeService extends Service {
             return deferMigration(marker, "migration error: " + t);
         } finally {
             migrationRetryAt = SystemClock.elapsedRealtime() + (migrationBlocked ? 60_000L : 15_000L);
+        }
+    }
+
+    /**
+     * WP2 C2 fix round 2: keep run/keeper.heartbeat and the pending manager.state fresh through
+     * the slow staging / rename / verification phases (at most one refresh every 2 s). Both
+     * writes honour the stopped rule (writeKeeperHeartbeat under loopLock, writeMigrationState
+     * under SUPERVISE_LOCK), so a stop during the migration is never overwritten.
+     */
+    private void refreshMigrationProgress() {
+        long nowMs = SystemClock.elapsedRealtime();
+        if (nowMs - lastMigrationRefresh < 2000L) return;
+        lastMigrationRefresh = nowMs;
+        writeKeeperHeartbeat();
+        writeMigrationState();
+    }
+
+    /**
+     * WP2 C2 fix round 2: SHA-256 of a file while refreshing the migration heartbeat/state
+     * between 64 KiB reads (hashing one large binary on slow storage can take longer than the
+     * 10 s heartbeat freshness). Throws IOException on a read failure like AppUpdate.sha256Hex.
+     */
+    private String hashMigrationFile(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            MessageDigest md;
+            try {
+                md = MessageDigest.getInstance("SHA-256");
+            } catch (Exception e) {
+                throw new IllegalStateException("SHA-256 is not available", e);
+            }
+            byte[] buf = new byte[1 << 16];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                md.update(buf, 0, r);
+                refreshMigrationProgress();
+            }
+            return hex(md.digest());
+        }
+    }
+
+    /** Non-throwing hashMigrationFile() for the verification/compare loops ("" on failure). */
+    private String hashOrEmptyProgress(File f) {
+        try {
+            return hashMigrationFile(f);
+        } catch (Throwable t) {
+            return "";
         }
     }
 
@@ -589,7 +828,9 @@ public class NodeService extends Service {
             if (f == null) return blockMigration(marker, "unsafe path in the network manifest: " + p);
             if (f.isFile()) {
                 try {
-                    live.put(p, AppUpdate.sha256Hex(f));
+                    // WP2 C2 fix round 2: hashMigrationFile refreshes the heartbeat/state while it
+                    // reads, so the planning hash of the network bundle never ages them out.
+                    live.put(p, hashMigrationFile(f));
                 } catch (IOException e) {
                     return deferMigration(marker, "cannot read data/" + p + ": " + e);
                 }
@@ -604,13 +845,13 @@ public class NodeService extends Service {
         boolean binsOk = true;
         for (Map.Entry<String, String> e : binMan.entrySet()) {
             File f = new File(bin, e.getKey());
-            if (!f.isFile() || !e.getValue().equals(hashOrEmpty(f))) {
+            if (!f.isFile() || !e.getValue().equals(hashOrEmptyProgress(f))) {
                 binsOk = false;
                 break;
             }
         }
         File ir = new File(data, "installed-releases.json");
-        boolean irOk = ir.isFile() && binMan.get("installed-releases.json").equals(hashOrEmpty(ir));
+        boolean irOk = ir.isFile() && binMan.get("installed-releases.json").equals(hashOrEmptyProgress(ir));
         boolean netOk = plan.install.isEmpty() && plan.retire.isEmpty();
         boolean coreOk = bundledCore.equals(readText(new File(run, "core-version")).trim());
         // --- legacy z0d.json pruning keys: decide first, change only after the files are in
@@ -640,10 +881,14 @@ public class NodeService extends Service {
         List<File[]> renames = new ArrayList<>();
         List<File> staged = new ArrayList<>();
         try {
+            // WP2 C2 review (F032): staging/hashing can take a while: refresh the keeper
+            // heartbeat and the pending manager.state between staged files (no-op once the
+            // service is stopped; WP2 C2 fix round 2: also inside stageAsset's copy loop).
             for (Map.Entry<String, String> e : binMan.entrySet()) {
+                refreshMigrationProgress();
                 String name = e.getKey();
                 File out = new File(bin, name);
-                if (out.isFile() && e.getValue().equals(hashOrEmpty(out))) continue;
+                if (out.isFile() && e.getValue().equals(hashOrEmptyProgress(out))) continue;
                 File tmp = new File(bin, name + ".v3tmp");
                 if (!stageAsset("bin/" + name, tmp, e.getValue())) return failMigration(marker, "staged bin/" + name + " failed its checksum");
                 renames.add(new File[]{tmp, out});
@@ -662,6 +907,7 @@ public class NodeService extends Service {
                 staged.add(tmp);
             }
             for (String p : plan.install) {
+                refreshMigrationProgress(); // WP2 C2 fix round 2: keep the heartbeat and the pending state fresh while staging
                 File out = safeChild(data, p);
                 if (out == null) return failMigration(marker, "unsafe path in the network manifest: " + p);
                 File parent = out.getParentFile();
@@ -703,6 +949,7 @@ public class NodeService extends Service {
         for (String b : AssetSync.BINARIES) new File(bin, b).setExecutable(true, false);
         fsyncDir(bin);
         fsyncDir(data);
+        refreshMigrationProgress(); // WP2 C2 fix round 2: refresh before the post-update verification pass
         // --- legacy z0d.json pruning keys (other settings stay untouched)
         if (!cfgOk) {
             try {
@@ -753,15 +1000,27 @@ public class NodeService extends Service {
         log("migration: stopping running services before replacing app-managed files (z0d " + z + ", voter " + v + ", dashboard " + d + ", miner " + m + ")");
         for (int p : u) kill(p);
         for (int p : d) kill(p);
-        for (int p : m) kill(p);
+        for (int p : m) killMinerExpected(p); // WP2 C2 review (G3): expected miner exit, not a crash
         for (int p : z) kill(p); // SIGTERM = z0d's graceful stop; it stops z0-voter itself
         for (int p : v) if (z.isEmpty()) kill(p);
         long deadline = SystemClock.elapsedRealtime() + 45_000L;
+        long lastRefresh = 0;
         while (SystemClock.elapsedRealtime() < deadline && !stopped) {
             if (pidsOf("z0d").isEmpty() && pidsOf("z0-voter").isEmpty() && pidsOf("z0-miner").isEmpty()
                     && pidsOf("z0-dashboard").isEmpty() && pidsOf("z0-updater").isEmpty()) {
                 log("migration: services stopped");
                 return true;
+            }
+            // WP2 C2 review (F032): keep the keeper heartbeat and the pending migration state
+            // fresh while the services are given time to stop gracefully (the wait can last up
+            // to 45 s; without this the heartbeat aged out and the app reported the watchdog as
+            // stopped during a working migration). Both writes honour the stopped rule.
+            long nowWait = SystemClock.elapsedRealtime();
+            if (nowWait - lastRefresh >= 2000L) {
+                lastRefresh = nowWait;
+                lastMigrationRefresh = nowWait;
+                writeKeeperHeartbeat();
+                writeMigrationState();
             }
             try {
                 Thread.sleep(250);
@@ -774,18 +1033,21 @@ public class NodeService extends Service {
     }
 
     private String verifyBundled(Map<String, String> binMan, Map<String, String> bundle, String bundledCore) {
+        // WP2 C2 fix round 2: every hash here refreshes the keeper heartbeat and the pending
+        // manager.state while it reads (hashOrEmptyProgress -> refreshMigrationProgress, throttled
+        // to 2 s), so re-hashing ~93 MB on slow storage never ages them past 10 s / 45 s.
         for (Map.Entry<String, String> e : binMan.entrySet()) {
             File f = new File(bin, e.getKey());
             if (!f.isFile()) return "bin/" + e.getKey() + " is missing";
-            if (!e.getValue().equals(hashOrEmpty(f))) return "bin/" + e.getKey() + " does not match the bundled checksum";
+            if (!e.getValue().equals(hashOrEmptyProgress(f))) return "bin/" + e.getKey() + " does not match the bundled checksum";
         }
         File ir = new File(data, "installed-releases.json");
-        if (!ir.isFile() || !binMan.get("installed-releases.json").equals(hashOrEmpty(ir))) return "data/installed-releases.json does not match the bundled file";
+        if (!ir.isFile() || !binMan.get("installed-releases.json").equals(hashOrEmptyProgress(ir))) return "data/installed-releases.json does not match the bundled file";
         for (Map.Entry<String, String> e : bundle.entrySet()) {
             File f = safeChild(data, e.getKey());
             if (f == null) return "unsafe path " + e.getKey();
             if (!f.isFile()) return "data/" + e.getKey() + " is missing";
-            if (!e.getValue().equals(hashOrEmpty(f))) return "data/" + e.getKey() + " does not match the bundled checksum";
+            if (!e.getValue().equals(hashOrEmptyProgress(f))) return "data/" + e.getKey() + " does not match the bundled checksum";
         }
         if (!bundledCore.equals(readText(new File(run, "core-version")).trim())) return "run/core-version does not match the bundled core (" + bundledCore + ")";
         return null;
@@ -827,13 +1089,25 @@ public class NodeService extends Service {
         migrationBlocked = false;
         migrationBlockedReason = "";
         migrationNoteLogged = "";
+        migrationLastBlockLogged = "";
+        migrationLastDeferLogged = "";
         log("migration complete: core " + bundledCore + ", network installed " + plan.install.size() + " / kept " + plan.keep.size()
                 + ", config " + action + (plan.leftAlone.isEmpty() ? "" : ", left alone " + plan.leftAlone));
     }
 
     private boolean deferMigration(File marker, String reason) {
-        if (!reason.equals(migrationNoteLogged)) {
-            migrationNoteLogged = reason;
+        // WP2 C2 review (G6/#31): a deferred attempt is not a block. Clear any blocked flag and
+        // its reason from an earlier attempt so a later deferral never shows "Update blocked"
+        // with a stale reason (writeMigrationState then emits the note only).
+        migrationBlocked = false;
+        migrationBlockedReason = "";
+        migrationLastBlockLogged = "";
+        migrationNoteLogged = reason;
+        // WP2 C2 fix round 2: log and rewrite the marker only when the deferral reason changed
+        // (a deferral streak that repeats the same reason every 15 s is logged once), while the
+        // state note is always emitted by writeMigrationState.
+        if (!reason.equals(migrationLastDeferLogged)) {
+            migrationLastDeferLogged = reason;
             log("migration deferred: " + reason);
             writeMigrationMarker(marker, false, reason);
         }
@@ -842,8 +1116,14 @@ public class NodeService extends Service {
 
     private boolean blockMigration(File marker, String reason) {
         migrationBlocked = true;
-        if (!reason.equals(migrationBlockedReason)) {
-            migrationBlockedReason = reason;
+        migrationNoteLogged = ""; // WP2 C2 review (G6/#31): a block carries its reason, never a stale deferral note
+        migrationLastDeferLogged = "";
+        migrationBlockedReason = reason;
+        // WP2 C2 fix round 2: the dedup uses the separate last-logged field, so clearing the
+        // state fields at the start of a retry never re-logs the same MIGRATION BLOCKED line
+        // every 60 s; a transition (deferral in between, finalize) clears it and logs again.
+        if (!reason.equals(migrationLastBlockLogged)) {
+            migrationLastBlockLogged = reason;
             log("MIGRATION BLOCKED (nothing was changed): " + reason);
         }
         writeMigrationMarker(marker, false, reason);
@@ -866,6 +1146,26 @@ public class NodeService extends Service {
             if (note != null && !note.isEmpty()) o.put("note", note);
             o.put("at", System.currentTimeMillis() / 1000);
             writeTextAtomic(marker, o.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * WP2 C2 review (F084): remove orphaned run/*.v3tmp files left by a process killed between
+     * the temp write and the atomic rename. writeTextAtomic uses a unique per-call name
+     * "&lt;file&gt;.&lt;tid&gt;.&lt;hex&gt;".v3tmp, so the suffix is the only stable part; only files older
+     * than 60 s are deleted so a temp written right now is never removed. Bounded to the single
+     * run/ directory.
+     */
+    private void cleanupRunTmps() {
+        try {
+            File[] kids = run == null ? null : run.listFiles();
+            if (kids == null) return;
+            long cutoff = System.currentTimeMillis() - 60_000L;
+            for (File k : kids) {
+                if (k.isDirectory() || !k.getName().contains(".v3tmp")) continue;
+                if (k.lastModified() <= cutoff) k.delete();
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -911,7 +1211,11 @@ public class NodeService extends Service {
                     os.write(buf, 0, r);
                     md.update(buf, 0, r);
                     total += r;
+                    // WP2 C2 fix round 2: keep the heartbeat/state fresh while one large asset
+                    // (e.g. the 16.5 MB z0d binary) is copied and fsynced on slow storage.
+                    refreshMigrationProgress();
                 }
+                refreshMigrationProgress();
                 os.flush();
                 os.getFD().sync();
             }
@@ -972,9 +1276,10 @@ public class NodeService extends Service {
 
     private boolean writeTextAtomic(File f, String s) {
         // WP2 C1 (review): the temp name is unique per call (thread id + nanoTime) so two writers
-        // can never share a temp file; it still ends in ".v3tmp" so cleanupStaleTmps/deleteTmps
-        // remove a leftover after a crash. The manager.state writers are additionally serialized
-        // under SUPERVISE_LOCK.
+        // can never share a temp file; it still ends in ".v3tmp": cleanupStaleTmps/deleteTmps
+        // remove leftovers under bin/ and data/ after the migration, and cleanupRunTmps removes
+        // run/*.v3tmp orphans older than 60 s on service create (WP2 C2 review, F084). The
+        // manager.state writers are additionally serialized under SUPERVISE_LOCK.
         File tmp = new File(f.getParentFile(), f.getName() + "." + Thread.currentThread().getId() + "." + Long.toHexString(System.nanoTime()) + ".v3tmp");
         try (FileOutputStream os = new FileOutputStream(tmp)) {
             os.write(s.getBytes(StandardCharsets.UTF_8));
@@ -1226,7 +1531,8 @@ public class NodeService extends Service {
                     signalled = true;
                     for (int p : pidsOf("z0-updater")) kill(p);
                     for (int p : pidsOf("z0-dashboard")) kill(p);
-                    for (int p : pidsOf("z0-miner")) kill(p);
+                    // WP2 C2 review (G3): the restore's kill of z0-miner is expected, never a crash
+                    for (int p : pidsOf("z0-miner")) killMinerExpected(p);
                     for (int p : z) kill(p); // SIGTERM = z0d's graceful stop
                     slog("restore: stopping services (z0d " + z + ")");
                 }
@@ -1379,37 +1685,207 @@ public class NodeService extends Service {
         return false;
     }
 
+    /**
+     * WP2 D3: run/keeper.heartbeat "&lt;epoch_secs&gt; &lt;pid&gt;\n", rewritten every tick; keeper_alive is
+     * true iff &lt;= 10 s old. WP2 C2 review (G2/#33): every heartbeat write takes loopLock and
+     * checks `stopped` inside the lock, and deleteKeeperFiles() takes the same lock, so no
+     * heartbeat write can ever land after ACTION_STOP / ctl stop-all / onDestroy deleted the
+     * keeper files (stopped is set under loopLock before any deletion).
+     */
+    private void writeKeeperHeartbeat() {
+        synchronized (loopLock) {
+            if (stopped) return;
+            writeTextAtomic(new File(run, "keeper.heartbeat"), (System.currentTimeMillis() / 1000) + " " + android.os.Process.myPid() + "\n");
+        }
+    }
+
+    /**
+     * WP2 C2 (F032): while the v3 migration is pending or blocked the loop still answers
+     * run/ctl, keeps the notification and manager.state fresh and writes the heartbeat (the
+     * caller writes it). Returns true when the loop must stop (ctl stop-all).
+     */
+    private boolean serviceWhileMigrationPending() {
+        long now = SystemClock.elapsedRealtime();
+        if (handleCtl(0, -1, now)) return true;
+        updateNotification(migrationBlocked ? "Update blocked - open the app for details" : "Updating app files…");
+        writeMigrationState();
+        return false;
+    }
+
+    /**
+     * run/ctl protocol shared by tick() and the migration wait (same command strings as the
+     * shell supervisor; the dashboard only writes run/ctl). Returns true after ctl stop-all
+     * (the loop must stop).
+     */
+    private boolean handleCtl(int z0d, long z0dTicks, long now) {
+        File ctl = new File(run, "ctl");
+        if (!ctl.exists()) return false;
+        String cmd = readText(ctl).trim();
+        ctl.delete();
+        if (cmd.equals("start")) {
+            new File(run, "stopped").delete();
+            if (z0d == 0) watchdog.onManualRestart();
+            log("ctl: start");
+        } else if (cmd.equals("stop")) {
+            writeText(new File(run, "stopped"), "1");
+            watchdog.onCtlStop();
+            log("ctl: stop");
+            if (z0d != 0) gracefulStopZ0d(z0d, z0dTicks, "ctl stop");
+        } else if (cmd.equals("restart")) {
+            new File(run, "stopped").delete();
+            watchdog.onManualRestart();
+            log("ctl: restart");
+            if (z0d != 0) gracefulStopZ0d(z0d, z0dTicks, "ctl restart");
+        } else if (cmd.equals("miner-start")) {
+            writeText(new File(run, "miner.want"), "1");
+            minerGuard.onManualStart(now);
+            log("ctl: miner-start (miner enabled; guard rules apply)");
+        } else if (cmd.equals("miner-stop")) {
+            new File(run, "miner.want").delete();
+            minerGuard.onManualStop();
+            log("ctl: miner-stop");
+            for (int p : pidsOf("z0-miner")) stopMinerExpected(p, now);
+        } else if (cmd.equals("miner-restart")) {
+            writeText(new File(run, "miner.want"), "1");
+            minerGuard.onManualStop();
+            minerGuard.onManualStart(now);
+            log("ctl: miner-restart");
+            for (int p : pidsOf("z0-miner")) stopMinerExpected(p, now);
+        } else if (cmd.equals("wallet-enable") || cmd.equals("wallet-disable")) {
+            log("ctl: " + cmd + " ignored — wallet mode is set in the dashboard Settings (run/wallet.mode)");
+        } else if (cmd.equals("stop-all")) {
+            // Manual Stop All Services from the dashboard: stop every process, stop the
+            // foreground service and stay stopped until the app is opened again.
+            log("ctl: stop-all — stopping every service");
+            // WP2 C2 fix round 2: snapshot the generation and set stopped under loopLock FIRST;
+            // the side effects (run/user-stopped marker, watchdog alarm cancel, killAll) run only
+            // while this stop is still in force, so an ACTION_START that interleaves here is
+            // never left marked user-stopped with the alarm cancelled (before, the G2 abort path
+            // skipped the stop yet kept the marker written after ACTION_START's delete and the
+            // cancelled alarm: the UI showed stopped while z0d ran, WatchdogReceiver skipped and
+            // a later START_STICKY self-stop orphaned z0d).
+            final long gen;
+            synchronized (loopLock) {
+                stopped = true;
+                gen = startGen;
+            }
+            final boolean[] sideEffects = {false};
+            boolean stillStopped;
+            synchronized (loopLock) {
+                stillStopped = stopped && gen == startGen;
+            }
+            if (stillStopped) {
+                writeText(new File(run, "user-stopped"), "1\n");
+                cancelWatchdogAlarm();
+                sideEffects[0] = true;
+                killAll();
+                // WP2 C2 review (G2): re-check after killAll; a newer ACTION_START (generation
+                // changed) keeps the service and its supervisor alive.
+                synchronized (loopLock) {
+                    stillStopped = stopped && gen == startGen;
+                }
+            }
+            // WP2 C1 (F046): terminal stopped state (pids 0, rpc_ok false, stopped true,
+            // offline) and the keeper files removed.
+            if (stillStopped) {
+                writeFinalStoppedState();
+                deleteKeeperFiles();
+            }
+            new android.os.Handler(getMainLooper()).post(() -> {
+                boolean stopNow;
+                boolean undo;
+                synchronized (loopLock) {
+                    stopNow = stopped && gen == startGen;
+                    undo = !stopped && gen != startGen;
+                }
+                if (stopNow) {
+                    try {
+                        stopForeground(true);
+                    } catch (Throwable ignored) {
+                    }
+                    stopSelf();
+                } else if (undo && sideEffects[0]) {
+                    // WP2 C2 fix round 2: an ACTION_START superseded this stop after the side
+                    // effects were applied (its own delete/schedule may have run before ours).
+                    // Undo them on the main looper (serialized with onStartCommand) so a running
+                    // service is neither marked user-stopped nor left without its alarm.
+                    new File(run, "user-stopped").delete();
+                    scheduleWatchdogAlarm();
+                }
+            });
+            return true;
+        } else {
+            log("ctl: unknown command '" + cmd + "' ignored");
+        }
+        return false;
+    }
+
+    /**
+     * WP2 C1 (review): the unsupported-architecture manager.state, serialized with the other
+     * manager.state writers under SUPERVISE_LOCK and skipped once the service is stopped, so it
+     * can never overwrite a terminal stopped state (WP2 C2 review G1: refreshed every 30 s while
+     * the parked loop keeps the keeper heartbeat fresh).
+     */
+    private void writeUnsupportedArchState(String msg) {
+        synchronized (SUPERVISE_LOCK) {
+            if (stopped) return;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("updated", System.currentTimeMillis() / 1000);
+                o.put("unsupported_arch", true);
+                o.put("reason", msg);
+                o.put("app_version", appVersion);
+                o.put("device", deviceInfo());
+                writeManagerState(o);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void runLoop() {
         int n = 0;
-        // this service's watchdog loop is the "keeper" now: the dashboard shows run/keeper.pid as alive
-        writeText(new File(run, "keeper.pid"), String.valueOf(android.os.Process.myPid()));
+        // this service's watchdog loop is the "keeper": run/keeper.pid stays as diagnostics only,
+        // run/keeper.heartbeat is the liveness signal (D3), rewritten every tick below.
+        // WP2 C2 review (#33): both writes happen under loopLock with the stopped check, so a
+        // loop that lost the race against ACTION_STOP / onDestroy never recreates a keeper file.
+        synchronized (loopLock) {
+            if (stopped) return;
+            writeText(new File(run, "keeper.pid"), String.valueOf(android.os.Process.myPid()));
+            writeKeeperHeartbeat();
+        }
         if (!abiSupported()) {
             // Phase 21: clearly reject unsupported CPU architectures (the z0 binaries are
             // arm64-v8a only). Keep the foreground service alive, write the reason where the
             // app screen and the dashboard can show it, and start nothing.
+            // WP2 C2 review (G1): this branch is TERMINAL for this start (loopTerminal): instead
+            // of returning into runLoopEntry's finally-restart (which would spin forever with
+            // no delay, rewriting files and fsyncing every pass), the thread parks here until
+            // stopped, keeping the keeper heartbeat fresh every 2 s and the unsupported-arch
+            // manager.state fresh every 30 s. A later ACTION_START starts a fresh loop.
             String abis = Build.SUPPORTED_ABIS == null ? "unknown" : java.util.Arrays.toString(Build.SUPPORTED_ABIS);
             String msg = "unsupported CPU architecture " + abis + ": Gabara z0 Node needs an ARM64 (arm64-v8a) device";
             log(msg);
             writeText(new File(run, "unsupported-arch"), msg);
-            // WP2 C1 (review): serialized with the other manager.state writers and skipped once
-            // the service is stopped, so it can never overwrite a terminal stopped state.
-            synchronized (SUPERVISE_LOCK) {
+            synchronized (loopLock) {
+                if (loop == Thread.currentThread()) loopTerminal = true;
+            }
+            for (int k = 0; ; k++) {
                 if (stopped) return;
+                if (k % 15 == 0) writeUnsupportedArchState(msg);
+                writeKeeperHeartbeat();
                 try {
-                    JSONObject o = new JSONObject();
-                    o.put("updated", System.currentTimeMillis() / 1000);
-                    o.put("unsupported_arch", true);
-                    o.put("reason", msg);
-                    o.put("app_version", appVersion);
-                    o.put("device", deviceInfo());
-                    writeText(new File(run, "manager.state"), o.toString());
-                } catch (Throwable ignored) {
+                    Thread.sleep(2000);
+                } catch (InterruptedException e) {
+                    return;
                 }
             }
-            return;
         }
         boolean migrated = false;
         while (!stopped) {
+            synchronized (loopLock) {
+                if (stopped) return;
+            }
+            writeKeeperHeartbeat();
             if (!migrated) {
                 // v3.0.0: stage, verify and apply the bundled binaries/network bundle and the
                 // legacy config migration BEFORE anything is started; never start the node on a
@@ -1420,14 +1896,28 @@ public class NodeService extends Service {
                 // migration state (or anything else) once the service is stopped.
                 if (stopped) break;
                 if (!migrated) {
-                    writeMigrationState();
+                    // WP2 C2 (F032): keep run/ctl, the notification, the state and the heartbeat
+                    // alive while the migration is pending or blocked.
+                    try {
+                        if (serviceWhileMigrationPending()) return;
+                    } catch (Throwable t) {
+                        log("migration tick error: " + t);
+                    }
+                    // WP2 C2 review (F032): the wait iterations are not ticks: they must not
+                    // advance the tick counter (carrying n over delayed the first post-migration
+                    // manager.state write by up to ~28 s).
                     try {
                         Thread.sleep(2000);
                     } catch (InterruptedException e) {
-                        break;
+                        return;
                     }
                     continue;
                 }
+                // WP2 C2 review (F032): the slow migration path wrote a migration_pending
+                // manager.state (and refreshed it while it waited/staged). Flip manager.state
+                // back at once on success instead of waiting for the next 30 s write, so
+                // status and the native screen never show a stale pending/blocked update.
+                writeState(false, -1, stateThermal, stateBatTemp, stateFreeMb);
             }
             try {
                 tick(n);
@@ -1438,7 +1928,7 @@ public class NodeService extends Service {
             try {
                 Thread.sleep(2000);
             } catch (InterruptedException e) {
-                break;
+                return;
             }
         }
     }
@@ -1456,8 +1946,10 @@ public class NodeService extends Service {
                 o.put("height", -1);
                 o.put("migration_pending", true);
                 o.put("migration_blocked", migrationBlocked);
-                if (!migrationBlockedReason.isEmpty()) o.put("migration_reason", migrationBlockedReason);
-                if (!migrationNoteLogged.isEmpty()) o.put("migration_note", migrationNoteLogged);
+                // WP2 C2 review (G6/#31): a blocked migration carries its reason only; a deferred
+                // one carries its note only (never a stale reason from an earlier block).
+                if (migrationBlocked && !migrationBlockedReason.isEmpty()) o.put("migration_reason", migrationBlockedReason);
+                if (!migrationBlocked && !migrationNoteLogged.isEmpty()) o.put("migration_note", migrationNoteLogged);
                 o.put("core_version", coreVersion);
                 o.put("app_version", appVersion);
                 o.put("device", deviceInfo());
@@ -1473,10 +1965,82 @@ public class NodeService extends Service {
                 o.put("replay_active", false);
                 o.put("rpc_sample_at", 0);
                 o.put("low_storage_stop", new File(run, "low_storage.flag").exists());
-                writeTextAtomic(new File(run, "manager.state"), o.toString());
+                // WP2 C2 (F032/F058/F080): the watchdog restart counter, the retry countdown and
+                // the owner's user-stopped marker stay visible while the migration waits.
+                o.put("restarts_z0d", watchdog.restartsZ0d());
+                long nowE = SystemClock.elapsedRealtime();
+                long retryIn = migrationRetryAt > nowE ? Math.max(0L, (migrationRetryAt - nowE + 999L) / 1000L) : 0L;
+                o.put("migration_retry_in_secs", retryIn);
+                o.put("user_stopped", new File(run, "user-stopped").exists());
+                writeManagerState(o);
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /** WP2 C2 (F084): one atomic manager.state writer; a failed write is logged at most every 5 min. */
+    private void writeManagerState(JSONObject o) {
+        if (!writeTextAtomic(new File(run, "manager.state"), o.toString())) {
+            long nowE = SystemClock.elapsedRealtime();
+            if (nowE - lastStateFailLog > 300_000L) {
+                lastStateFailLog = nowE;
+                log("manager.state write failed");
+            }
+        }
+    }
+
+    /**
+     * WP2 C2 (F031): one SIGTERM per z0d process (pid + /proc starttime). A second signal would
+     * exit z0d at once and risk a half-written store, so a z0d that does not finish its graceful
+     * stop is never signalled twice (a wait line is logged every 5 min).
+     */
+    private boolean gracefulStopZ0d(int pid, long startTicks, String reason) {
+        if (pid == 0) return false;
+        long now = SystemClock.elapsedRealtime();
+        if (watchdog.requestStop(pid, startTicks, now, reason)) {
+            kill(pid);
+            log("SIGTERM sent to z0d pid " + pid + " (" + reason + ")");
+            return true;
+        }
+        if (watchdog.takeWaitLog(pid, startTicks, now)) {
+            log("z0d pid " + pid + " still stopping " + ((now - watchdog.stopSentAtMs()) / 1000) + " s after SIGTERM (" + watchdog.stopReason() + ") — waiting, no second signal");
+        }
+        return false;
+    }
+
+    /** WP2 C2: one SIGTERM per z0-miner pid; a hung miner is never signalled twice (logged every 5 min). */
+    private void stopMinerOnce(int pid, long now) {
+        if (pid == 0) return;
+        if (minerStopPid != pid) {
+            minerStopPid = pid;
+            minerStopAt = now;
+            kill(pid);
+            log("SIGTERM sent to z0-miner pid " + pid);
+        } else if (now - minerStopAt > 120_000L && now - lastMinerWaitLog > 300_000L) {
+            lastMinerWaitLog = now;
+            log("z0-miner pid " + pid + " still running 2 min after SIGTERM — waiting, no second signal");
+        }
+    }
+
+    /**
+     * WP2 C2 review (G3): every intentional SIGTERM sent to a z0-miner pid goes through here:
+     * MinerGuard is told first that this pid's exit is expected (expectedStop = true,
+     * stopPid = pid), so an external kill (restore quiesce, migration stop, duplicate cleanup,
+     * ctl miner-stop/restart, stop-all, onDestroy) is never counted as a miner crash on the
+     * next restart. Static so the static restore quiesce can use the running service's guard.
+     */
+    private static void killMinerExpected(int pid) {
+        if (pid == 0) return;
+        MinerGuard g = sMinerGuard;
+        if (g != null) g.noteExpectedStop(pid);
+        kill(pid);
+    }
+
+    /** WP2 C2 review (G3): expected-stop miner SIGTERM with the single-SIGTERM-per-pid logging. */
+    private void stopMinerExpected(int pid, long now) {
+        if (pid == 0) return;
+        minerGuard.noteExpectedStop(pid);
+        stopMinerOnce(pid, now);
     }
 
     private void tick(int n) {
@@ -1485,63 +2049,21 @@ public class NodeService extends Service {
         // adopt whatever survived a service restart
         int z0d = pidsOf("z0d").isEmpty() ? 0 : pidsOf("z0d").get(0);
         long now = SystemClock.elapsedRealtime();
-
-        // --- dashboard control actions (run/ctl), same protocol the shell supervisor used ---
-        File ctl = new File(run, "ctl");
-        if (ctl.exists()) {
-            String cmd = readText(ctl).trim();
-            ctl.delete();
-            if (cmd.equals("start")) {
-                new File(run, "stopped").delete();
-                log("ctl: start");
-            } else if (cmd.equals("stop")) {
-                writeText(new File(run, "stopped"), "1");
-                log("ctl: stop");
-                if (z0d != 0) kill(z0d);
-            } else if (cmd.equals("restart")) {
-                new File(run, "stopped").delete();
-                log("ctl: restart");
-                if (z0d != 0) kill(z0d);
-            } else if (cmd.equals("miner-start")) {
-                writeText(new File(run, "miner.want"), "1");
-                log("ctl: miner-start (miner enabled; guard rules apply)");
-            } else if (cmd.equals("miner-stop")) {
-                new File(run, "miner.want").delete();
-                log("ctl: miner-stop");
-                for (int p : pidsOf("z0-miner")) kill(p);
-            } else if (cmd.equals("miner-restart")) {
-                writeText(new File(run, "miner.want"), "1");
-                log("ctl: miner-restart");
-                for (int p : pidsOf("z0-miner")) kill(p);
-            } else if (cmd.equals("wallet-enable") || cmd.equals("wallet-disable")) {
-                log("ctl: " + cmd + " ignored — wallet mode is set in the dashboard Settings (run/wallet.mode)");
-            } else if (cmd.equals("stop-all")) {
-                // Manual Stop All Services from the dashboard: stop every process, stop the
-                // foreground service and stay stopped until the app is opened again.
-                log("ctl: stop-all — stopping every service");
-                writeText(new File(run, "user-stopped"), "1\n");
-                cancelWatchdogAlarm();
-                killAll();
-                stopped = true;
-                // WP2 C1 (F046): terminal stopped state (pids 0, rpc_ok false, stopped true,
-                // offline) and the keeper files removed.
-                writeFinalStoppedState();
-                deleteKeeperFiles();
-                new android.os.Handler(getMainLooper()).post(() -> {
-                    try {
-                        stopForeground(true);
-                    } catch (Throwable ignored) {
-                    }
-                    stopSelf();
-                });
-                return;
-            } else {
-                log("ctl: unknown command '" + cmd + "' ignored");
-            }
+        long[] zst = z0d != 0 ? procStat(z0d) : null;
+        long zTicks = zst != null ? zst[1] : -1;
+        // WP2 C2 (F031): one stop record per z0d process (pid + /proc starttime); a new or
+        // adopted z0d clears the previous process's record so a recycled pid is never confused.
+        watchdog.observeZ0d(z0d, zTicks);
+        // WP2 C2 review (F031/G4): service the stopping state once per tick, whoever sent the
+        // SIGTERM (stall, RPC unreachable, ctl stop/restart, low storage): a z0d that is still
+        // running after its single SIGTERM gets the documented wait line every 5 min, exactly
+        // once per window (WatchdogPolicy.takeWaitLog is shared with gracefulStopZ0d).
+        if (z0d != 0 && watchdog.isStopping(z0d, zTicks) && watchdog.takeWaitLog(z0d, zTicks, now)) {
+            log("z0d pid " + z0d + " still stopping " + ((now - watchdog.stopSentAtMs()) / 1000) + " s after SIGTERM (" + watchdog.stopReason() + ") — waiting, no second signal");
         }
 
-        // --- optional pool miner: start/stop + thermal / battery / charging guards ---
-        tickMiner(n, now);
+        // --- dashboard control actions (run/ctl), same protocol the shell supervisor used ---
+        if (handleCtl(z0d, zTicks, now)) return;
 
         // --- duplicates (keep the oldest process by start time, kill the rest) ---
         // Do NOT order by pid number: Android recycles pids after ~32768, so a newer process can
@@ -1569,7 +2091,9 @@ public class NodeService extends Service {
                 long ageMs = st != null ? nowMs - st[1] * 10L : -1; // USER_HZ 100 → 10 ms per tick
                 if (ageMs < 5000) continue; // unreadable or a brand-new fork, not a real duplicate
                 log("duplicate " + name + " pid " + p + " killed");
-                kill(p);
+                // WP2 C2 review (G3): a killed duplicate z0-miner is an expected exit (not a crash)
+                if ("z0-miner".equals(name)) killMinerExpected(p);
+                else kill(p);
             }
         }
 
@@ -1617,7 +2141,22 @@ public class NodeService extends Service {
                 }
             } else if (lowStorageHold()) {
                 // low-storage shutdown in effect: z0d stays down until free space recovers
-            } else if (canRestart(z0dRestarts, 5, 10 * 60 * 1000L)) {
+                watchdog.onLowStorageHold();
+            } else {
+                // WP2 C2 (F058/F080/F081/F104/F105): at most 5 automatic restarts per 10 min,
+                // no clear shortcut; the initial start, a manual Start/Restart and the
+                // low-storage resume consume no budget and are not counted. restarts_z0d is the
+                // monotonic watchdog restart count since service start.
+                WatchdogPolicy.StartKind kind = watchdog.nextStartKind();
+                boolean allowed = kind != WatchdogPolicy.StartKind.AUTO || watchdog.autoAllowed(now);
+                if (!allowed) {
+                    if (watchdog.markRateLimited(now)) {
+                        log("z0d restart rate limit reached (5 automatic restarts in 10 min) — waiting "
+                                + ((watchdog.autoRetryAtMs(now) - now + 999) / 1000) + " s; manual Start/Restart is not limited");
+                    }
+                } else {
+                    if (watchdog.clearRateLimited()) log("z0d restart rate limit cleared — starting z0d again");
+                    watchdog.onStarted(kind, now); // AUTO: stamp + restartsZ0d++; INITIAL/MANUAL/RESUME: neither
                 rotateIfBig(new File(logs, "z0d.log"), 4L * 1024 * 1024);
                 // R4 follow-up (finding 18): z0d from v3.0.3 and earlier wrote the pairing code
                 // (z0v1:...) to z0d.log. Mask any such code in the existing log (now bounded by
@@ -1644,23 +2183,24 @@ public class NodeService extends Service {
                 a.add(data.getAbsolutePath());
                 a.add("127.0.0.1:9930");
                 a.add("0.0.0.0:9931");
+                if (stopped) return; // WP2 C2 review (G2): never spawn after a stop landed mid-tick
                 try {
                     spawn("z0d", a.toArray(new String[0]), new File(logs, "z0d.log"));
-                    log("started z0d");
+                    log("started z0d (" + kind + ")");
                 } catch (Throwable t) {
                     log("start z0d failed: " + t);
                 }
-            } else {
-                log("z0d restart rate limit reached — waiting");
-                if (n % 30 == 0) z0dRestarts.clear(); // retry after a minute window anyway
+                }
             }
         } else if (firstSeenZ0d == 0) {
             firstSeenZ0d = now;
+            watchdog.onAdopted();
             log("z0d running pid " + z0d);
         }
 
         // --- ensure dashboard (loopback only: credentials never cross the network) ---
         if (pidsOf("z0-dashboard").isEmpty() && canRestart(dashRestarts, 5, 10 * 60 * 1000L)) {
+            if (stopped) return; // WP2 C2 review (G2): never spawn after a stop landed mid-tick
             rotateIfBig(new File(logs, "dashboard.log"), 2L * 1024 * 1024);
             try {
                 spawn("z0-dashboard", new String[]{"--base", base.getAbsolutePath(), "--listen", "127.0.0.1:8080"}, new File(logs, "dashboard.log"));
@@ -1673,6 +2213,7 @@ public class NodeService extends Service {
         // --- update check every 6 h (official z0 upstream releases) ---
         if (now - lastUpdater > 6L * 3600 * 1000 || lastUpdater == 0) {
             lastUpdater = now;
+            if (stopped) return; // WP2 C2 review (G2): never spawn after a stop landed mid-tick
             try {
                 rotateIfBig(new File(logs, "updater.log"), 1L * 1024 * 1024);
                 spawn("z0-updater", new String[]{"--out", new File(run, "updates.json").getAbsolutePath(),
@@ -1697,6 +2238,7 @@ public class NodeService extends Service {
                 String auto = readText(new File(run, "app-update-auto")).trim();
                 boolean useDefault = !srcFile.exists();
                 if ((!src.isEmpty() || useDefault) && !auto.equals("0") && new File(bin, "z0-updater").exists()) {
+                    if (stopped) return; // WP2 C2 review (G2): never spawn after a stop landed mid-tick
                     rotateIfBig(new File(logs, "updater.log"), 1L * 1024 * 1024);
                     List<String> a = new ArrayList<>();
                     a.add("--app");
@@ -1719,6 +2261,11 @@ public class NodeService extends Service {
             // once after the update, or after an unclean stop: RPC is not listening yet. A
             // healthy replay must never be restarted for the missing RPC answer or a still tip.
             boolean replayHealthy = updateReplay(readReplayState(), now);
+            if (watchdog.isStopping(z0d, zTicks)) {
+                // WP2 C2 (F031): a stopping z0d is expected to stop answering — no RPC or stall
+                // trigger while it shuts down (the stop record is per pid + starttime).
+                rpcFails = 0;
+            } else {
             // WP2 D2 (F017): parse the RPC replies structurally (NodeRpcJson). z0d sorts JSON
             // keys alphabetically, so the top-level version / height / tip_age must be read from
             // the parsed result object, never by substring search.
@@ -1745,9 +2292,21 @@ public class NodeService extends Service {
                     lastHeight = height;
                     lastHeightChange = now;
                 } else if (!replayHealthy && netAvailable && now - firstSeenZ0d > 15L * 60 * 1000 && lastHeightChange > 0 && now - lastHeightChange > 15L * 60 * 1000) {
-                    log("STALL: height " + height + " unchanged for 15 min -> restarting z0d");
-                    lastHeightChange = now;
-                    kill(z0d);
+                    // WP2 C2 (F057): a 15-min stall restart needs at least one outbound peer (or,
+                    // when the outbound count is unknown, one peer in total). With 0/unknown peers
+                    // the node cannot download blocks: log (throttled) and reset the clock.
+                    boolean hasPeer = statePeersOut >= 1 || (statePeersOut < 0 && statePeers >= 1);
+                    if (hasPeer) {
+                        log("STALL: height " + height + " unchanged for 15 min with " + statePeers + " peer(s) (" + statePeersOut + " outbound) -> restarting z0d pid " + z0d);
+                        lastHeightChange = now;
+                        gracefulStopZ0d(z0d, zTicks, "stall: height unchanged 15 min with peers");
+                    } else {
+                        if (now - lastStallNoPeerLog > 600_000L) {
+                            lastStallNoPeerLog = now;
+                            log("STALL: height " + height + " unchanged for 15 min but peers out=" + statePeersOut + " total=" + statePeers + " — not restarting; waiting for peers");
+                        }
+                        lastHeightChange = now; // back off: a fresh 15 min window once peers exist
+                    }
                 }
             } else {
                 // No valid getinfo answer (unreachable, malformed or a top-level RPC error):
@@ -1766,11 +2325,12 @@ public class NodeService extends Service {
                     rpcFails++;
                     // no RPC answer for ~3 min while the process exists
                     if (rpcFails >= 18 && now - firstSeenZ0d > 3L * 60 * 1000) {
-                        log("RPC unreachable for 3 min -> restarting z0d");
+                        log("RPC unreachable for 3 min -> restarting z0d pid " + z0d);
                         rpcFails = 0;
-                        kill(z0d);
+                        gracefulStopZ0d(z0d, zTicks, "RPC unreachable 3 min");
                     }
                 }
+            }
             }
             stateRpcOk = rpcOk;
             stateHeight = rpcOk ? height : -1;
@@ -1819,6 +2379,10 @@ public class NodeService extends Service {
             stateFreeMb = freeMb;
             rotateIfBig(new File(logs, "service.log"), 2L * 1024 * 1024);
         }
+
+        // --- optional pool miner: after the telemetry block so the guards use the fresh 30 s
+        // battery/thermal sample on the same tick (WP2 C2 F034/F090) ---
+        tickMiner(n, now);
 
         // --- notification + manager.state every ~30 s ---
         if (n % 15 == 3 || n == 1) {
@@ -1887,18 +2451,19 @@ public class NodeService extends Service {
                     f.put("at", System.currentTimeMillis() / 1000);
                     f.put("free_mb", freeMb);
                     writeText(flag, f.toString());
+                    watchdog.onLowStorageHold();
                     log("LOW STORAGE SHUTDOWN: free " + freeMb + " MB < " + LOW_STORAGE_STOP_MB + " MB — stopping z0d gracefully (SIGTERM); it stays down until free >= " + LOW_STORAGE_RESUME_MB + " MB");
                 }
                 List<Integer> z = pidsOf("z0d");
                 if (!z.isEmpty()) {
                     int pid = z.get(0);
                     long nowMs = SystemClock.elapsedRealtime();
-                    if (lowStopSentPid != pid) {
-                        lowStopSentPid = pid;
-                        lowStopSentAt = nowMs;
-                        kill(pid); // SIGTERM = z0d's graceful stop (a second signal would exit at once)
-                        log("low-storage stop: SIGTERM sent to z0d pid " + pid);
-                    } else if (nowMs - lowStopSentAt > 120_000L && nowMs - lastLowLog > 300_000L) {
+                    long[] st = procStat(pid);
+                    long ticks = st != null ? st[1] : -1;
+                    // WP2 C2 (F031): the same single-SIGTERM-per-process rule as every other stop
+                    if (!watchdog.isStopping(pid, ticks)) {
+                        gracefulStopZ0d(pid, ticks, "low storage: free " + freeMb + " MB < " + LOW_STORAGE_STOP_MB + " MB");
+                    } else if (nowMs - watchdog.stopSentAtMs() > 120_000L && nowMs - lastLowLog > 300_000L) {
                         lastLowLog = nowMs;
                         log("low-storage stop: z0d pid " + pid + " still running 2 min after SIGTERM — waiting, no second signal");
                     }
@@ -1915,7 +2480,11 @@ public class NodeService extends Service {
         if (!flag.exists()) return false;
         long free = freeMb();
         if (free >= LOW_STORAGE_RESUME_MB) {
-            if (flag.delete()) log("low-storage hold cleared: free " + free + " MB >= " + LOW_STORAGE_RESUME_MB + " MB — z0d may start again");
+            if (flag.delete()) {
+                // WP2 C2 (F058): the resume after a low-storage hold is a RESUME start (no budget, no count)
+                watchdog.onLowStorageCleared();
+                log("low-storage hold cleared: free " + free + " MB >= " + LOW_STORAGE_RESUME_MB + " MB — z0d may start again");
+            }
             return false;
         }
         long nowMs = SystemClock.elapsedRealtime();
@@ -2104,6 +2673,12 @@ public class NodeService extends Service {
         // (tick() and writeFinalStoppedState() already hold it; synchronized is reentrant), so
         // the terminal stopped state and an in-flight state write can never interleave.
         synchronized (SUPERVISE_LOCK) {
+        // WP2 C2 fix round 2: a non-terminal state write never lands once the service is
+        // stopped. The terminal stopped state (ACTION_STOP / ctl stop-all) or onDestroy may have
+        // set stopped while this thread waited for the lock; without this guard the loop's
+        // post-migration writeState could overwrite the terminal state with stopped:false and a
+        // dead pid as current.
+        if (!terminal && stopped) return;
         try {
             JSONObject o = new JSONObject();
             o.put("updated", System.currentTimeMillis() / 1000);
@@ -2111,10 +2686,12 @@ public class NodeService extends Service {
             List<Integer> v = terminal ? Collections.<Integer>emptyList() : pidsOf("z0-voter");
             List<Integer> d = terminal ? Collections.<Integer>emptyList() : pidsOf("z0-dashboard");
             List<Integer> mn = terminal ? Collections.<Integer>emptyList() : pidsOf("z0-miner");
-            o.put("z0d_pid", z.isEmpty() ? 0 : z.get(0));
-            o.put("voter_pid", v.isEmpty() ? 0 : v.get(0));
-            o.put("dashboard_pid", d.isEmpty() ? 0 : d.get(0));
-            o.put("miner_pid", mn.isEmpty() ? 0 : mn.get(0));
+            // WP2 C2 (F108): *_pid is the pid the uptime sample belongs to (or the live pid when
+            // no sample exists yet); the terminal stopped state always reports 0.
+            o.put("z0d_pid", terminal ? 0 : (stateZ0dPid > 0 ? stateZ0dPid : (z.isEmpty() ? 0 : z.get(0))));
+            o.put("voter_pid", terminal ? 0 : (stateVoterPid > 0 ? stateVoterPid : (v.isEmpty() ? 0 : v.get(0))));
+            o.put("dashboard_pid", terminal ? 0 : (stateDashPid > 0 ? stateDashPid : (d.isEmpty() ? 0 : d.get(0))));
+            o.put("miner_pid", terminal ? 0 : (stateMinerPid > 0 ? stateMinerPid : (mn.isEmpty() ? 0 : mn.get(0))));
             boolean running = !z.isEmpty();
             boolean lowStop = new File(run, "low_storage.flag").exists();
             boolean rep = !terminal && replayActive;
@@ -2139,7 +2716,8 @@ public class NodeService extends Service {
             o.put("sync_state", syncState);
             o.put("stopped", terminal);
             o.put("net", netAvailable);
-            o.put("restarts_z0d", z0dRestarts.size());
+            // WP2 C2 (F058/F080/F104): the monotonic watchdog restart count since service start
+            o.put("restarts_z0d", watchdog.restartsZ0d());
             o.put("thermal", thermal);
             o.put("battery_temp", batTemp);
             o.put("free_mb", freeMb);
@@ -2159,15 +2737,59 @@ public class NodeService extends Service {
             o.put("usb_powered", stateUsb);
             o.put("ac_powered", stateAc);
             o.put("uptime_secs", stateUptime);
-            if (stateZ0dUp >= 0) o.put("z0d_uptime_s", stateZ0dUp);
-            if (stateVoterUp >= 0) o.put("voter_uptime_s", stateVoterUp);
-            if (stateDashUp >= 0) o.put("dash_uptime_s", stateDashUp);
-            if (stateMinerUp >= 0) o.put("miner_uptime_s", stateMinerUp);
+            // WP2 C2 (F108): each uptime sample is paired with its pid (*_pid above) and the
+            // wall time it was taken (*_uptime_at); never written for the terminal state.
+            if (!terminal && stateZ0dUp >= 0) {
+                o.put("z0d_uptime_s", stateZ0dUp);
+                o.put("z0d_uptime_at", stateZ0dUpAt);
+            }
+            if (!terminal && stateVoterUp >= 0) {
+                o.put("voter_uptime_s", stateVoterUp);
+                o.put("voter_uptime_at", stateVoterUpAt);
+            }
+            if (!terminal && stateDashUp >= 0) {
+                o.put("dash_uptime_s", stateDashUp);
+                o.put("dash_uptime_at", stateDashUpAt);
+            }
+            if (!terminal && stateMinerUp >= 0) {
+                o.put("miner_uptime_s", stateMinerUp);
+                o.put("miner_uptime_at", stateMinerUpAt);
+            }
+            // WP2 C2 (F034): the miner guard state (want, running, paused, reason, detail,
+            // paused_since, rate_limited, restarts) for the dashboard Mining page and status.
+            // WP2 C2 review (G7): the terminal stopped state never reports a running miner (the
+            // process may still be exiting right after killAll()).
+            JSONObject ms = minerStateJson();
+            if (terminal) ms.put("running", false);
+            o.put("miner_state", ms);
             o.put("device", deviceInfo());
-            writeTextAtomic(new File(run, "manager.state"), o.toString());
+            writeManagerState(o);
         } catch (Throwable ignored) {
         }
         }
+    }
+
+    /** WP2 C2 (F034): manager.state "miner_state" from the guard + the live process. */
+    private JSONObject minerStateJson() {
+        JSONObject m = new JSONObject();
+        try {
+            m.put("want", new File(run, "miner.want").exists());
+            m.put("running", !pidsOf("z0-miner").isEmpty());
+            m.put("paused", minerGuard.paused());
+            m.put("reason", minerGuard.reason());
+            m.put("detail", minerGuard.detail());
+            long ps = minerGuard.pausedSinceMs();
+            if (minerGuard.paused() && ps > 0) {
+                long ageS = Math.max(0L, SystemClock.elapsedRealtime() - ps) / 1000L;
+                m.put("paused_since", System.currentTimeMillis() / 1000 - ageS);
+            } else {
+                m.put("paused_since", JSONObject.NULL);
+            }
+            m.put("rate_limited", minerGuard.rateLimited());
+            m.put("restarts", minerGuard.restarts());
+        } catch (Throwable ignored) {
+        }
+        return m;
     }
 
     /** Terminal state for ACTION_STOP / ctl stop-all: pids 0, rpc_ok false, stopped true, offline. */
@@ -2177,10 +2799,16 @@ public class NodeService extends Service {
         }
     }
 
-    /** WP2 D3: the keeper diagnostics/heartbeat files are removed when the service stops. */
+    /**
+     * WP2 D3: the keeper diagnostics/heartbeat files are removed when the service stops.
+     * WP2 C2 review (G2/#33): serialized with writeKeeperHeartbeat() under loopLock, so a
+     * heartbeat write that started before the stop completes first and none can follow.
+     */
     private void deleteKeeperFiles() {
-        new File(run, "keeper.pid").delete();
-        new File(run, "keeper.heartbeat").delete();
+        synchronized (loopLock) {
+            new File(run, "keeper.pid").delete();
+            new File(run, "keeper.heartbeat").delete();
+        }
     }
 
     /**
@@ -2225,7 +2853,10 @@ public class NodeService extends Service {
             StringBuilder sb = new StringBuilder(StoragePolicy.HEADER).append('\n');
             for (String l : keep) sb.append(l).append('\n');
             sb.append(StoragePolicy.format(cur)).append('\n');
-            writeText(hf, sb.toString());
+            // WP2 C2 (F084): atomic write; the content is compared first (unchanged -> no write)
+            String content = sb.toString();
+            String prev = hf.exists() ? readText(hf) : "";
+            if (!content.equals(prev)) writeTextAtomic(hf, content);
         } catch (Throwable t) {
             log("storage sample error: " + t);
         }
@@ -2287,7 +2918,11 @@ public class NodeService extends Service {
             while (samples.size() > 200) samples.remove(0);
             StringBuilder sb = new StringBuilder();
             for (long[] p : samples) sb.append(p[0]).append(' ').append(p[1]).append('\n');
-            writeText(hf, sb.toString());
+            // WP2 C2 (F084): rewrite run/storage.history atomically and ONLY when its content
+            // changed (a sample was added or expired); otherwise leave the file untouched.
+            String prevHist = hf.exists() ? readText(hf) : "";
+            String histContent = sb.toString();
+            if (!histContent.equals(prevHist)) writeTextAtomic(hf, histContent);
             double mbPerDay = 0.0;
             boolean measured = false;
             long windowMin = 0;
@@ -2472,83 +3107,73 @@ public class NodeService extends Service {
         }
     }
 
-    /** Start/stop the optional official pool miner and pause it under thermal/battery/power guards. */
+    /**
+     * WP2 C2 (F034/F090): adapter around MinerGuard. The guard owns the pause/stop/start
+     * decisions, the guard-resume cooldown, the crash budget and the transition logging; this
+     * method reads the live inputs (run/miner.want, run/miner.json, the miner pid and the fresh
+     * battery/thermal sample) and applies the returned action (STOP once per pid via
+     * stopMinerOnce, START via startMiner).
+     */
     private void tickMiner(int n, long now) {
+        if (stopped) return; // WP2 C2 fix round 2: never stop/start the miner after a stop landed mid-tick
         try {
-            boolean want = new File(run, "miner.want").exists();
-            List<Integer> ps = pidsOf("z0-miner");
-            int pid = ps.isEmpty() ? 0 : ps.get(0);
-            if (!want) {
-                if (pid != 0) {
-                    kill(pid);
-                    log("miner stopped (miner.want removed)");
-                }
-                return;
-            }
+            MinerGuard.In in = new MinerGuard.In();
+            File wantF = new File(run, "miner.want");
             JSONObject cfg = minerConfig();
-            if (cfg == null) {
-                if (pid != 0) {
-                    kill(pid);
-                    log("miner stopped: run/miner.json has no reward address");
-                }
-                return;
-            }
+            List<Integer> ps = pidsOf("z0-miner");
+            in.want = wantF.exists();
+            in.configured = cfg != null;
+            in.binaryExists = new File(bin, "z0-miner").exists();
+            in.pid = ps.isEmpty() ? 0 : ps.get(0);
+            if (in.pid == 0) minerStopPid = 0; // the stopped process is gone: a new pid may be signalled
+            in.haveSample = stateUptime > 0;
+            in.thermal = stateThermal;
+            in.batTemp = stateBatTemp;
+            in.chargingOnly = cfg != null && cfg.optBoolean("charging_only", true);
             // Hard ceiling 45 C on top of the configured limit (30..70 from the dashboard) so a
             // mis-set config can never run the miner at a battery-damaging temperature.
-            int tempLimit = Math.min(Math.max(30, cfg.optInt("temp_limit_c", 40)), 45);
-            boolean chargingOnly = cfg.optBoolean("charging_only", true);
-            String guard = "";
-            if (stateUptime <= 0) {
-                guard = "waiting for the first battery/thermal sample";
-            } else if (stateThermal >= 3) {
-                guard = "thermal status " + stateThermal;
-            } else if (stateBatTemp >= tempLimit) {
-                guard = "battery " + stateBatTemp + " C >= limit " + tempLimit + " C";
-            } else if (chargingOnly && !(stateUsb || stateAc)) {
-                guard = "not charging (charging-only mining)";
-            }
-            if (pid != 0 && !guard.isEmpty()) {
-                kill(pid);
-                if (!guard.equals(lastMinerGuard) || now - lastMinerGuardLog > 300_000L) {
-                    lastMinerGuardLog = now;
-                    lastMinerGuard = guard;
-                    log("miner paused: " + guard);
-                }
-                return;
-            }
-            if (pid == 0 && guard.isEmpty()) {
-                if (!new File(bin, "z0-miner").exists()) {
-                    log("miner requested but bin/z0-miner is missing");
-                    return;
-                }
-                if (canRestart(minerRestarts, 5, 10 * 60 * 1000L)) {
-                    String addr = cfg.optString("address", "").trim();
-                    String site = cfg.optString("pool_site", "https://pool.z0.network").trim();
-                    String rig = cfg.optString("rig", "rig1").trim();
-                    if (site.isEmpty()) site = "https://pool.z0.network";
-                    if (rig.isEmpty()) rig = "rig1";
-                    int workers = Math.max(1, Math.min(64, cfg.optInt("cpu_workers", 1)));
-                    int perfCap = perfMinerCap();
-                    if (perfCap > 0 && workers > perfCap) workers = perfCap;
-                    List<String> a = new ArrayList<>();
-                    a.add("--address"); a.add(addr);
-                    a.add("--network"); a.add("main");
-                    a.add("--engine"); a.add("cpu");
-                    a.add("--cpu-workers"); a.add(String.valueOf(workers));
-                    a.add("--rig"); a.add(rig);
-                    a.add("--pool-site"); a.add(site);
-                    rotateIfBig(new File(logs, "miner.log"), 1L * 1024 * 1024);
-                    try {
-                        spawn("z0-miner", a.toArray(new String[0]), new File(logs, "miner.log"));
-                        lastMinerGuard = "";
-                        log("started z0-miner (cpu workers " + workers + ", rig " + rig + ", pool " + site + ")");
-                    } catch (Throwable t) {
-                        log("start z0-miner failed: " + t);
-                    }
-                }
-            }
+            in.tempLimit = cfg != null ? Math.min(Math.max(30, cfg.optInt("temp_limit_c", 40)), 45) : 40;
+            in.powered = stateUsb || stateAc;
+            in.nowMs = now;
+            MinerGuard.Out out = minerGuard.decide(in);
+            if (out.action == MinerGuard.Out.STOP) stopMinerExpected(in.pid, now);
+            else if (out.action == MinerGuard.Out.START) startMiner(cfg, now);
+            if (!out.logLine.isEmpty()) log(out.logLine);
         } catch (Throwable t) {
             log("miner tick error: " + t);
+        }
+    }
+
+    /** WP2 C2: start z0-miner with the configured arguments (a failed spawn counts against the guard). */
+    private void startMiner(JSONObject cfg, long now) {
+        try {
+            String addr = cfg.optString("address", "").trim();
+            String site = cfg.optString("pool_site", "https://pool.z0.network").trim();
+            String rig = cfg.optString("rig", "rig1").trim();
+            if (site.isEmpty()) site = "https://pool.z0.network";
+            if (rig.isEmpty()) rig = "rig1";
+            int workers = Math.max(1, Math.min(64, cfg.optInt("cpu_workers", 1)));
+            int perfCap = perfMinerCap();
+            if (perfCap > 0 && workers > perfCap) workers = perfCap;
+            List<String> a = new ArrayList<>();
+            a.add("--address"); a.add(addr);
+            a.add("--network"); a.add("main");
+            a.add("--engine"); a.add("cpu");
+            a.add("--cpu-workers"); a.add(String.valueOf(workers));
+            a.add("--rig"); a.add(rig);
+            a.add("--pool-site"); a.add(site);
+            rotateIfBig(new File(logs, "miner.log"), 1L * 1024 * 1024);
+            if (stopped) return; // WP2 C2 fix round 2: never spawn z0-miner after a stop landed mid-tick
+            try {
+                spawn("z0-miner", a.toArray(new String[0]), new File(logs, "miner.log"));
+                log("started z0-miner (cpu workers " + workers + ", rig " + rig + ", pool " + site + ")");
+            } catch (Throwable t) {
+                log("start z0-miner failed: " + t);
+                minerGuard.onStartFailed(now);
+            }
+        } catch (Throwable t) {
+            log("start z0-miner failed: " + t);
+            minerGuard.onStartFailed(now);
         }
     }
 
@@ -2586,9 +3211,11 @@ public class NodeService extends Service {
     private void killAll() {
         // wallet processes first: stopping them wipes the in-memory passphrase / session, then
         // the node, voter, dashboard and miner
-        for (String name : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover", "z0d", "z0-voter", "z0-dashboard", "z0-updater", "z0-miner"}) {
+        for (String name : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover", "z0d", "z0-voter", "z0-dashboard", "z0-updater"}) {
             for (int p : pidsOf(name)) kill(p);
         }
+        // WP2 C2 review (G3): every SIGTERM to a z0-miner pid is an expected stop for MinerGuard
+        for (int p : pidsOf("z0-miner")) killMinerExpected(p);
         log("stopped by user: processes killed");
     }
 

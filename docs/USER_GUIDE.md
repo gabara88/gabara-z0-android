@@ -21,7 +21,7 @@ rail (Settings → Appearance also switches dark/light theme).
 | **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
 | **Mining** | Off by default. Hashrate chart, pool status, config, accepted/rejected, thermal protection, Start/Stop/Restart |
 | **Node & Storage** | **Node**: sync progress, height, peers, uptime. **Storage**: permanent **Gabara Storage Saver ON/OFF switch** (v2.2.0; also in Settings → Storage and Node & Storage → Pruning) with five statuses — 🟢 Active, 🔵 Waiting for initial sync, 🟡 Activation pending, ⚪ Disabled, 🔴 Error — and the irreversible-removal warning; the Storage Saver card shows Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" during the initial sync), Storage Saver status, Statements cache, Prune passes reported, Logical growth (blocks.z0) and Optimised growth (labelled projection, not measured), with **Network finality** reported separately, expandable **How pruning affects recovery**, capacity bar, historical charts, forecast, filesystem and external storage status. **Pruning**: the switch and the same Storage Saver card with technical details and recovery notes. **Updates** |
-| **System** | **Resources**: CPU, RAM, available memory, battery temperature/charge, storage usage, service uptime, network interruptions, restarts — charts + values; Android-unavailable metrics are labelled. **Services**: centralised controls. **Diagnostics & Logs**: searchable log viewer (file, level, text, limit). **Device**: detected hardware, per-feature compatibility verdicts, storage sizing and the manufacturer background-reliability guide |
+| **System** | **Resources**: CPU, RAM, available memory, battery temperature/charge, storage usage, service uptime, network interruptions, restarts — charts + values; the CPU card and chart label the source: on Android the app measures the **z0d CPU (one core = 100 %)**, on a desktop the device CPU (all cores), and "source not reported" when neither reading exists right now; values above 100 % are shown and the chart axis scales from the plotted history values, never clipped (even when the live source is not reported). Android-unavailable metrics are labelled. **Services**: centralised controls. **Diagnostics & Logs**: searchable log viewer (file, level, text, limit). **Device**: detected hardware, per-feature compatibility verdicts, storage sizing and the manufacturer background-reliability guide |
 | **Settings** | Wallet security (wallet mode, auto-lock, Device Lock & Saved Passphrase), Access & security (token, device-lock dashboard protection, Stop all services), Staking automation, Node, Storage, Mining, Appearance, Alerts, Updates, Backup & recovery, Advanced (setup wizard), Performance, About |
 
 **Wallet status eye (rc10.2):** the large ring on the Verified Holdings card shows a decorative
@@ -252,16 +252,17 @@ the dashboard keeps running in the background):
 | Card / action | Meaning |
 |---|---|
 | Header | G mark, "Gabara Z0", status chip (Online / Starting / Stopped); Stopped after Stop all, or when `manager.state` is older than 45 s |
-| **Node status** | running / starting / stopped / Paused — low storage (the low-storage hold stopped z0d; free space to at least 8 GB or tap Start node service), RPC, peer count (outbound), watchdog restarts, stale-state note |
+| **Node status** | running / starting / stopped / Paused — low storage (the low-storage hold stopped z0d; free space to at least 8 GB or tap Start node service), RPC, peer count (outbound), watchdog restarts N (since service start — the monotonic count for this service run), stale-state note |
+| **App update / migration** | while the bundled-file update is being applied the Node card reads "Updating app files…" (sync card "Updating…"; the Storage card follows with the update wording instead of claiming an initial synchronisation) and the node card says the node starts automatically when it finishes; when the update cannot run the card reads **Update blocked** with the reason and the node stays stopped until it is resolved (see `docs/MIGRATION_V3.md`). In the control panel a native migration panel with **Retry** appears instead of a browser error page (also on the start screen while the dashboard token does not exist yet, where Retry refreshes the update state and opens the dashboard once the token exists), hides by itself and reloads the dashboard when the update finishes (on unlock when the app was locked; reloads keep the current page's `#/` route) |
 | **Synchronisation** | Synchronised / Synchronising… / Stalled — no progress / Waiting for peers / Paused — low storage / Sync state unknown / Replaying saved blocks N% / Starting… / Node offline, with height, peers (outbound) and tip age; a `manager.state` older than 45 s, a stop marker or the stopped state shows Stopped/offline with zero PIDs |
 | **Storage** | Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" while syncing), Storage Saver status (Active / Waiting for initial sync / Activation pending / Disabled / Error) |
 | **Battery temperature** | battery %, charge state, USB/AC, temperature with colour thresholds (amber ≥ 38 °C, red ≥ 42 °C) and Android thermal status |
-| **Background operation** | battery-optimisation exemption state (must be ON for reliable 24/7 operation) with **Allow running in the background** when not exempt; foreground-service check from the keeper heartbeat file (`run/keeper.heartbeat`: running / not running / not detected yet — never a `/proc` process probe) |
+| **Background operation** | battery-optimisation exemption state (must be ON for reliable 24/7 operation) with **Allow running in the background** when not exempt; foreground-service check from the keeper heartbeat file (`run/keeper.heartbeat`, 10 s freshness): "Foreground service is running (watchdog heartbeat N s ago)." / "Foreground service watchdog is stopped (last heartbeat N s ago)." (or "last heartbeat unreadable" for an empty/unparseable file — never a null age) / stopped after Stop all services (open the app again or tap Start node service) / "Foreground service not detected yet." — never a `/proc` process probe |
 | **Open control panel** | brings the in-app dashboard to the front |
 | **Reload control panel** | brings the dashboard to the front and reloads its page (same as a browser refresh) |
 | **Start node service** | starts the foreground service (also started automatically on open/boot; clears a Stop All Services) |
-| **Stop all services** | confirmation dialog, then stops the service and kills node, voter, wallet/staking, dashboard and miner; writes the terminal stopped state and removes the keeper files; stays stopped after a reboot until started again |
-| **Advanced** (collapsed) | app version, device / Android / ABIs (with an UNSUPPORTED CPU notice on non-ARM64 devices), PIDs, sync state, RPC / height / peers / tip age, RPC sample age, thermal status, restarts, state (live or stale/stopped, ignored), loopback URL `http://127.0.0.1:8080/`, the note that the dashboard token is hidden here (use Settings → Access & security → Show token), `adb forward tcp:18080 tcp:8080`, and log paths |
+| **Stop all services** | confirmation dialog, then stops the service and kills node, voter, wallet/staking, dashboard and miner; writes the terminal stopped state and removes the keeper files; stays stopped after a reboot until started again. To start again, open the Gabara Z0 Node app again (bring the app back to the screen) to restart the node service (or tap Start node service); the same stop-all from the dashboard's Settings restarts the same way. A racing 15-minute watchdog alarm never cancels this choice |
+| **Advanced** (collapsed) | app version, device / Android / ABIs (with an UNSUPPORTED CPU notice on non-ARM64 devices), PIDs, sync state, RPC / height / peers / tip age, RPC sample age, thermal status, restarts (since service start), miner state (want / paused reason / rate limit; shown only from a live state, "—" when stale or stopped), state (live or stale/stopped, ignored), loopback URL `http://127.0.0.1:8080/`, the note that the dashboard token is hidden here (use Settings → Access & security → Show token), `adb forward tcp:18080 tcp:8080`, and log paths |
 
 ### Synchronisation states
 
@@ -457,12 +458,29 @@ click within 8 seconds, keeping the output dialog open.
 - **Configuration** (Mining tab): reward address, pool site (default `https://pool.z0.network`),
   rig name, CPU workers 1–64, battery temperature limit (30–70 °C, hard ceiling 45 °C in the
   service), charging-only (default on).
-- **Guards** (checked every 2 s by `NodeService`): miner is paused when Android thermal status
-  ≥ 3, when battery temperature ≥ limit, or (if charging-only) when not on USB/AC power; restarts
-  are rate-limited; pause/resume reasons are logged in `service.log`.
+- **Guards** (checked every 2 s by `NodeService` with the `MinerGuard` state machine): the miner
+  is paused when Android thermal status ≥ 3, when battery temperature ≥ limit, or (if
+  charging-only) when not on USB/AC power. The Mining page shows **Mining paused.** with the
+  pause reason/detail (for example "not charging (charging-only mining)", "thermal status 3" or
+  "battery 41.5 C >= limit 40 C"); the 10 s resume cooldown is counted from the moment the
+  condition clears (once per pause), and then the miner resumes automatically. Before the
+  first battery/thermal sample the app only
+  waits (an adopted miner is left running, nothing is started). A miner that was told to stop
+  (guard pause, Stop/Restart, restore or update quiesce, duplicate cleanup) is waited for while
+  it is still alive (shown as "stopping") instead of being started twice, and that exit is
+  never counted as a crash. A miner that exits
+  unexpectedly (or fails to start) is restarted automatically at most **5 times in 10 minutes**
+  (each restart attempt counts once, even when the start fails after a crash);
+  the sixth crash pauses with a rate-limit note ("next automatic start in W s; press Start to
+  retry now") and **Start**/**Restart** clears the budget and starts immediately. A healthy
+  10-minute run clears the crash budget. Pause/resume reasons are logged once in `service.log`.
 - **Counters**: hashrate/shares/blocks from `logs/miner.log`.
 - **Solo mining is not supported on Android** (needs `z0-poold`); pool mining depends on the
   pool. Enabling the miner is a manual choice; mining uses CPU and battery.
+- **Stopping the miner**: stopping the service from the app (or the dashboard) sends the miner
+  one SIGTERM. **After an abrupt app crash (OOM/native crash) the miner can keep hashing until
+  Android restarts the service (START_STICKY or the 15-minute watchdog alarm); force-stop of
+  the app is the hard stop** for the miner.
 
 ### Device integrations (in-app control panel only; device test pending)
 

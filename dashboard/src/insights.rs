@@ -84,6 +84,9 @@ pub fn history_point(status_json: &str) -> Option<String> {
         ("voter_running", flag(sel(v, "running"))),
         ("keeper_alive", flag(j.get("keeper_alive"))),
         ("cpu", num(sel(s, "cpu_percent"))),
+        // WP2 C2 (F083): where the CPU sample came from ("device" all cores / "z0d" one core =
+        // 100 % / null when not reported) so Reliability and charts do not mix the two scales.
+        ("cpu_source", text(sel(s, "cpu_source"))),
         ("mem_avail_kb", num(sel(s, "mem_available_kb"))),
         ("mem_total_kb", num(sel(s, "mem_total_kb"))),
         ("bat_temp", num(sel(s, "battery_temp_c"))),
@@ -585,7 +588,7 @@ mod tests {
         d
     }
 
-    const SAMPLE: &str = r#"{"now":1798460738,"keeper_alive":true,"storage":{"chain_logical_bytes":41939364187,"chain_allocated_bytes":41980608512,"reclaimed_bytes":0,"growth_mb_per_day":7713.9,"days_left":6.27},"node":{"running":true,"rpc_ok":true,"height":47611,"uptime_secs":1485,"tip_lane_age_secs":0,"stalled":false,"peers":{"count":2}},"voter":{"running":true,"uptime_secs":1465},"miner":{"running":false,"hashrate_mh":null},"wallet":{"unlocked":true,"daemon_running":true},"system":{"cpu_percent":38.43,"mem_available_kb":2378416,"mem_total_kb":5760828,"battery_temp_c":28.9,"battery_level":98,"battery_status":"full","thermal_status":0,"usb_powered":true,"ac_powered":false,"storage_total_kb":108306432,"storage_used_kb":58607896,"storage_avail_kb":49567464,"uptime_secs":12301,"dashboard_uptime_secs":1485,"restarts_z0d":1,"network_up":true,"storage_est":{"days_to_stop":5.5,"days_left":6}}}"#;
+    const SAMPLE: &str = r#"{"now":1798460738,"keeper_alive":true,"storage":{"chain_logical_bytes":41939364187,"chain_allocated_bytes":41980608512,"reclaimed_bytes":0,"growth_mb_per_day":7713.9,"days_left":6.27},"node":{"running":true,"rpc_ok":true,"height":47611,"uptime_secs":1485,"tip_lane_age_secs":0,"stalled":false,"peers":{"count":2}},"voter":{"running":true,"uptime_secs":1465},"miner":{"running":false,"hashrate_mh":null},"wallet":{"unlocked":true,"daemon_running":true},"system":{"cpu_percent":38.43,"cpu_source":"z0d","mem_available_kb":2378416,"mem_total_kb":5760828,"battery_temp_c":28.9,"battery_level":98,"battery_status":"full","thermal_status":0,"usb_powered":true,"ac_powered":false,"storage_total_kb":108306432,"storage_used_kb":58607896,"storage_avail_kb":49567464,"uptime_secs":12301,"dashboard_uptime_secs":1485,"restarts_z0d":0,"network_up":true,"storage_est":{"days_to_stop":5.5,"days_left":6}}}"#;
 
     #[test]
     fn history_point_extracts_real_metrics() {
@@ -596,6 +599,10 @@ mod tests {
         assert_eq!(j.get("rpc_ok"), Some(&J::Bool(true)));
         assert_eq!(j.get("voter_running"), Some(&J::Bool(true)));
         assert_eq!(j.get("cpu").unwrap().f(), Some(38.43));
+        // WP2 C2 (F083): the CPU source is recorded next to the CPU value; restarts_z0d is the
+        // since-service-start watchdog counter (fixture aligned: 0, never a reset counter).
+        assert_eq!(j.get("cpu_source").and_then(|v| v.s()), Some("z0d"));
+        assert_eq!(j.get("restarts").unwrap().f(), Some(0.0));
         assert_eq!(j.get("bat_status").unwrap().s(), Some("full"));
         assert_eq!(j.get("days_to_stop").unwrap().f(), Some(5.5));
         assert_eq!(j.get("net_up"), Some(&J::Bool(true)));
@@ -607,6 +614,24 @@ mod tests {
         assert_eq!(j.get("tip_edge"), Some(&J::Null));
         assert!(history_point("not json").is_none());
         assert!(history_point("{}").is_none());
+    }
+
+    /// WP2 C2 (D3): a history sample whose keeper_alive is null/unknown stays JSON null (never
+    /// Bool(false)); only an explicit false is recorded as false (Reliability counts only false).
+    #[test]
+    fn history_point_keeps_unknown_keeper_null() {
+        let unk = SAMPLE.replace("\"keeper_alive\":true", "\"keeper_alive\":null");
+        let j = parse_json(&history_point(&unk).unwrap()).unwrap();
+        assert_eq!(j.get("keeper_alive"), Some(&J::Null), "unknown keeper stays null (not counted as down)");
+        let down = SAMPLE.replace("\"keeper_alive\":true", "\"keeper_alive\":false");
+        let j2 = parse_json(&history_point(&down).unwrap()).unwrap();
+        assert_eq!(j2.get("keeper_alive"), Some(&J::Bool(false)), "an explicit false is kept as false");
+        let up = parse_json(&history_point(SAMPLE).unwrap()).unwrap();
+        assert_eq!(up.get("keeper_alive"), Some(&J::Bool(true)));
+        // A status without keeper_alive at all reads back as null too.
+        let absent = r#"{"now":1798460738,"system":{"cpu_percent":10.0}}"#;
+        let j3 = parse_json(&history_point(absent).unwrap()).unwrap();
+        assert_eq!(j3.get("keeper_alive"), Some(&J::Null));
     }
 
     #[test]

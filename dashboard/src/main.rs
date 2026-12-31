@@ -330,6 +330,100 @@ fn proc_uptime_secs(pid: u32) -> Option<f64> {
     (secs >= -2.0).then(|| secs.max(0.0))
 }
 
+/// WP2 D3: keeper heartbeat freshness window (seconds). Must equal KeeperHeartbeat.MAX_AGE_SECS.
+const KEEPER_HEARTBEAT_MAX_AGE_SECS: u64 = 10;
+/// WP2 F108: a manager.state uptime sample is trusted only when its pid matches the live
+/// process and the sample is at most this old (seconds).
+const MSTATE_UPTIME_MAX_AGE_SECS: u64 = 45;
+
+/// WP2 D3: (keeper_alive, keeper_heartbeat_age_secs). The heartbeat file written by NodeService
+/// every tick (`run/keeper.heartbeat`, "<epoch_secs> <pid>\n") wins: fresh (<= 10 s) =>
+/// Some(true), stale or unparseable => Some(false), age None when unparseable. Without a
+/// heartbeat file the desktop/legacy `run/keeper.pid` + /proc probe is a fallback ONLY — never
+/// on Android, where /proc/<app pid> is not a valid liveness probe (F030/F082).
+fn keeper_state(root: &Path, now: u64) -> (Option<bool>, Option<u64>) {
+    if let Ok(text) = fs::read_to_string(root.join("run/keeper.heartbeat")) {
+        let epoch = text.split_whitespace().next().and_then(|x| x.parse::<u64>().ok());
+        return match epoch {
+            Some(e) => {
+                let age = now.saturating_sub(e); // a future epoch clamps to age 0 (alive)
+                (Some(age <= KEEPER_HEARTBEAT_MAX_AGE_SECS), Some(age))
+            }
+            None => (Some(false), None),
+        };
+    }
+    if cfg!(target_os = "android") {
+        return (None, None);
+    }
+    match fs::read_to_string(root.join("run/keeper.pid")).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(p) => (Some(Path::new(&format!("/proc/{p}")).exists()), None),
+        None => (None, None),
+    }
+}
+
+/// WP2 F108: an uptime sample from run/manager.state is used only when it belongs to the live
+/// pid (`*_pid` equals the pid found right now) and is fresh (`*_uptime_at` within 45 s of now).
+/// After a respawn the old process's sample is ignored (an honest gap, never the old uptime).
+fn mstate_uptime(m: &J, pid_key: &str, up_key: &str, at_key: &str, live_pid: Option<u32>, now: u64) -> Option<f64> {
+    let live = live_pid?;
+    let mpid = m.get(pid_key)?.f()?;
+    if mpid <= 0.0 || mpid as u32 != live {
+        return None;
+    }
+    let at = m.get(at_key)?.f()?;
+    if at <= 0.0 || now.saturating_sub(at as u64) > MSTATE_UPTIME_MAX_AGE_SECS {
+        return None;
+    }
+    m.get(up_key)?.f()
+}
+
+/// WP2 F083: label where the CPU percentage comes from. The device-wide /proc/stat reading on
+/// a desktop is "device" (all cores); Android denies /proc/stat to apps, so the app's z0d-only
+/// percentage (one core = 100 %, may exceed 100 %) is "z0d"; neither => null.
+fn cpu_with_source(device: J, z0d: Option<f64>) -> (J, Option<&'static str>) {
+    if device.f().is_some() {
+        (device, Some("device"))
+    } else if let Some(c) = z0d {
+        (J::Num(c), Some("z0d"))
+    } else {
+        (J::Null, None)
+    }
+}
+
+/// WP2 F108: the voter process is alive while z0d is absent — a stopping/orphaned voter.
+fn voter_stopping(voter_pids: &[u32], z0d_pids: &[u32]) -> bool {
+    !voter_pids.is_empty() && z0d_pids.is_empty()
+}
+
+/// WP2 C2 review (G6): the migration fields reported by status() from run/manager.state.
+/// Trusted only while the state is fresh (D-spec freshness, MANAGER_STATE_FRESH_SECS) and no
+/// z0d is running: a stale payload or a state left over after the service moved on (z0d is back
+/// up) never reports a pending or blocked update. A blocked migration carries its reason only;
+/// a deferred one its note only.
+fn migration_view(fresh: bool, pending: bool, blocked: bool, reason: &str, note: &str, z0d_running: bool) -> (bool, bool, String, String) {
+    if !(fresh && pending && !z0d_running) {
+        return (false, false, String::new(), String::new());
+    }
+    (true, blocked, if blocked { reason.to_string() } else { String::new() }, note.to_string())
+}
+
+/// WP2 F034: the miner guard view from manager.state "miner_state" (want, paused, paused_reason,
+/// paused_detail, paused_since, rate_limited). Absent or malformed state reports paused false
+/// and null fields.
+fn miner_guard_view(mstate: &J) -> Vec<(String, J)> {
+    let ms = mstate.get("miner_state");
+    let b = |k: &str| ms.and_then(|m| m.get(k)).and_then(|v| v.b()).unwrap_or(false);
+    let s = |k: &str| ms.and_then(|m| m.get(k)).and_then(|v| v.s().map(|x| x.to_string())).filter(|x| !x.is_empty());
+    vec![
+        ("want".into(), J::Bool(b("want"))),
+        ("paused".into(), J::Bool(b("paused"))),
+        ("paused_reason".into(), s("reason").map(J::Str).unwrap_or(J::Null)),
+        ("paused_detail".into(), s("detail").map(J::Str).unwrap_or(J::Null)),
+        ("paused_since".into(), ms.and_then(|m| m.get("paused_since")).and_then(|v| v.f()).filter(|v| v.is_finite()).map(J::Num).unwrap_or(J::Null)),
+        ("rate_limited".into(), J::Bool(b("rate_limited"))),
+    ]
+}
+
 fn cmd_out(prog: &str, args: &[&str]) -> String {
     std::process::Command::new(prog)
         .args(args)
@@ -2657,9 +2751,18 @@ fn status(b: &Arc<Base>) -> String {
     let replay_percent = if replay_active { mnum("replay_percent") } else { None };
     let replayed_blocks = mnum("replayed_blocks");
     let migration = json_or_null(fs::read_to_string(root.join("run/migration-v3.json")).ok());
-    let z0d_uptime = z0d_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("z0d_uptime_s"));
-    let voter_uptime = voter_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("voter_uptime_s"));
-    let dash_uptime = dash_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("dash_uptime_s"));
+    // WP2 C2 (D3/F108): the keeper heartbeat tri-state and pid-matched, fresh manager.state
+    // uptimes (an old process's uptime is never shown for a respawned process).
+    let now_c2 = now_unix();
+    let (keeper_alive, keeper_age) = keeper_state(root, now_c2);
+    let z0d_uptime = z0d_pids.first().and_then(|p| proc_uptime_secs(*p))
+        .or_else(|| mstate_uptime(&mstate, "z0d_pid", "z0d_uptime_s", "z0d_uptime_at", z0d_pids.first().copied(), now_c2));
+    let voter_uptime = voter_pids.first().and_then(|p| proc_uptime_secs(*p))
+        .or_else(|| mstate_uptime(&mstate, "voter_pid", "voter_uptime_s", "voter_uptime_at", voter_pids.first().copied(), now_c2));
+    let dash_uptime = dash_pids.first().and_then(|p| proc_uptime_secs(*p))
+        .or_else(|| mstate_uptime(&mstate, "dashboard_pid", "dash_uptime_s", "dash_uptime_at", dash_pids.first().copied(), now_c2));
+    let miner_uptime = miner_pids.first().and_then(|p| proc_uptime_secs(*p))
+        .or_else(|| mstate_uptime(&mstate, "miner_pid", "miner_uptime_s", "miner_uptime_at", miner_pids.first().copied(), now_c2));
 
     // --- CPU: delta of /proc/stat ---
     let mut cpu_pct = J::Null;
@@ -2688,7 +2791,9 @@ fn status(b: &Arc<Base>) -> String {
         }
     }
 
-    let cpu_pct = if cpu_pct.f().is_some() { cpu_pct } else { mnum("cpu_percent").map(J::Num).unwrap_or(J::Null) };
+    // WP2 C2 (F083): CPU value + honest source label ("device" all cores on a desktop, "z0d"
+    // one core = 100 % from the app telemetry on Android, null when neither is available).
+    let (cpu_pct, cpu_source) = cpu_with_source(cpu_pct, mnum("cpu_percent"));
 
     // --- memory ---
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -3197,16 +3302,41 @@ fn status(b: &Arc<Base>) -> String {
     let job_err = if job_cmd.is_empty() { String::new() } else { tail_chars(insights::redact_log(&fs::read_to_string(root.join(format!("logs/job-{job_cmd}.err"))).unwrap_or_default(), &secrets), 2500) };
     let wlog = insights::redact_log(&tail_file(&root.join("logs/wallet.log"), 12_000), &secrets);
     let wlog_tail: Vec<&str> = wlog.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect();
-    // ---- updates report (written by z0-updater every 6 h) and keeper watchdog state ----
+    // ---- updates report (written by z0-updater every 6 h) ----
     let updates = json_or_null(fs::read_to_string(root.join("run/updates.json")).ok());
-    let keeper_alive = fs::read_to_string(root.join("run/keeper.pid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|p| Path::new(&format!("/proc/{p}")).exists())
-        .unwrap_or(false);
+    // WP2 C2 (F032): migration state reported by the service while it waits/blocks (the node
+    // card and the dashboard banner use it; normally no dashboard runs during a migration).
+    // WP2 C2 review (G6): trusted only while manager.state is fresh (D-spec 90 s, like the
+    // replay flags) and no z0d is running - once the service has moved on a leftover payload
+    // never reports a pending/blocked update.
+    let (mig_pending, mig_blocked, mig_reason, mig_note) = migration_view(
+        mstate_fresh,
+        mbool("migration_pending"),
+        mbool("migration_blocked"),
+        &mstr("migration_reason"),
+        &mstr("migration_note"),
+        !z0d_pids.is_empty(),
+    );
 
     let o = |v: Option<f64>| v.map(J::Num).unwrap_or(J::Null);
     let os = |v: &str| if v.is_empty() { J::Null } else { J::Str(v.to_string()) };
+
+    let mut miner_obj = vec![
+        ("running".into(), J::Bool(!miner_pids.is_empty())),
+        ("pid".into(), o(miner_pids.first().map(|p| *p as f64))),
+        // On Android /proc/uptime is unreadable to apps, so the app's watchdog writes miner
+        // uptimes into manager.state (used only when the pid matches and the sample is fresh).
+        ("uptime_secs".into(), o(miner_uptime)),
+        ("configured".into(), J::Bool(!cmd_args(root).is_empty() || miner_has_address)),
+        ("hashrate_mh".into(), o(hashrate_mh)),
+        ("shares_sent".into(), m_sent.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("shares_ok".into(), m_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("shares_bad".into(), m_bad.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("z0_blocks".into(), m_z0blk.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
+    ];
+    // WP2 F034: want / paused / paused_reason / paused_detail / paused_since / rate_limited
+    miner_obj.extend(miner_guard_view(&mstate));
 
     let obj = J::Obj(vec![
         ("now".into(), J::Num(now_unix() as f64)),
@@ -3221,7 +3351,16 @@ fn status(b: &Arc<Base>) -> String {
         ("core_replay_percent".into(), o(replay_percent)),
         ("core_replayed_blocks".into(), o(replayed_blocks)),
         ("migration".into(), migration),
-        ("keeper_alive".into(), J::Bool(keeper_alive)),
+        // WP2 C2 (D3): tri-state keeper (true running / false NOT running / null unknown) and
+        // the heartbeat age in seconds (null when no heartbeat / unparseable).
+        ("keeper_alive".into(), keeper_alive.map(J::Bool).unwrap_or(J::Null)),
+        ("keeper_heartbeat_age_secs".into(), o(keeper_age.map(|a| a as f64))),
+        // WP2 C2 (F032): migration state reported by the service (additive).
+        ("migration_pending".into(), J::Bool(mig_pending)),
+        ("migration_blocked".into(), J::Bool(mig_blocked)),
+        ("migration_reason".into(), os(&mig_reason)),
+        ("migration_note".into(), os(&mig_note)),
+        // (gated by migration_view above: fresh manager.state and z0d not running)
         ("updates".into(), updates),
         ("storage".into(), storage_json),
         ("storage_saver".into(), saver_j),
@@ -3269,26 +3408,15 @@ fn status(b: &Arc<Base>) -> String {
             ("running".into(), J::Bool(!voter_pids.is_empty())),
             ("pid".into(), o(voter_pids.first().map(|p| *p as f64))),
             ("uptime_secs".into(), o(voter_uptime)),
+            // WP2 F108: voter pid alive while z0d is absent = a stopping/orphaned voter
+            ("stopping".into(), J::Bool(voter_stopping(&voter_pids, &z0d_pids))),
             ("key_exists".into(), J::Bool(voter_key)),
             ("initialized".into(), J::Bool(voter_paired)),
             ("waiting_for_node".into(), J::Bool(voter_waiting)),
             ("votes_reported".into(), J::Num(votes_lines.len() as f64)),
             ("last_vote_line".into(), os(&last_vote)),
         ])),
-        ("miner".into(), J::Obj(vec![
-            ("running".into(), J::Bool(!miner_pids.is_empty())),
-            ("pid".into(), o(miner_pids.first().map(|p| *p as f64))),
-            // On Android /proc/uptime is unreadable to apps, so the app's watchdog writes
-            // miner_uptime_s into manager.state (same fallback as z0d / voter / dashboard).
-            ("uptime_secs".into(), o(miner_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("miner_uptime_s")))),
-            ("configured".into(), J::Bool(!cmd_args(root).is_empty() || miner_has_address)),
-            ("hashrate_mh".into(), o(hashrate_mh)),
-            ("shares_sent".into(), m_sent.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
-            ("shares_ok".into(), m_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
-            ("shares_bad".into(), m_bad.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
-            ("z0_blocks".into(), m_z0blk.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
-            ("config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
-        ])),
+        ("miner".into(), J::Obj(miner_obj)),
         ("miner_config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
         ("onboarding".into(), json_or_null(fs::read_to_string(root.join("run/onboarding.json")).ok())),
         ("wallet".into(), wallet_json),
@@ -3309,6 +3437,8 @@ fn status(b: &Arc<Base>) -> String {
         ])),
         ("system".into(), J::Obj(vec![
             ("cpu_percent".into(), cpu_pct),
+            // WP2 F083: "device" (all cores), "z0d" (one core = 100 %) or null
+            ("cpu_source".into(), cpu_source.map(|s| J::Str(s.into())).unwrap_or(J::Null)),
             ("loadavg".into(), os(load.trim())),
             ("mem_total_kb".into(), J::Num(mem_total)),
             ("mem_available_kb".into(), J::Num(mem_avail)),
@@ -4184,6 +4314,7 @@ const CSRF="__Z0_CSRF__";
 const $=id=>document.getElementById(id);
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function row(k,v,cls){return `<div class="row"><span>${esc(k)}</span><span class="${cls||''}">${v}</span></div>`}
+function kvRow(a){return a===true?row('Keeper watchdog','<span class="ok">running</span>','ok'):a===false?row('Keeper watchdog','<span class="bad">NOT running</span>','bad'):row('Keeper watchdog','<span class="mut">unknown (not reported)</span>','mut')}
 function card(t,body){return `<div class="card"><h2>${esc(t)}</h2>${body}</div>`}
 function fmtBytes(kb){if(!kb)return '—';const u=['KB','MB','GB','TB'];let i=0,v=kb;while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(i?1:0)+' '+u[i]}
 function fmtDur(s){if(s==null)return '—';s=Math.floor(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'}
@@ -4223,7 +4354,7 @@ async function tick(){
   );
   const w=f.weekly||{};
   const reg=w.registration;
-  h+=card('Voter & finality', row('Voter process', v.running?'<span class="ok">running (pid '+v.pid+')</span>':'<span class="bad">not running</span>')
+  h+=card('Voter & finality', row('Voter process', v.running?(v.stopping?'<span class="warn">stopping (node is down)</span>':'<span class="ok">running (pid '+v.pid+')</span>'):'<span class="bad">not running</span>')
     +row('Voter uptime', v.uptime_secs!=null?fmtDur(v.uptime_secs):'—')
     +row('Voter key', v.key_exists?'<span class="ok">created</span>':'<span class="warn">not created</span>')
     +row('Voter journal', v.initialized?'<span class="ok">votes journal present</span>':'<span class="warn">not initialized</span>')
@@ -4236,14 +4367,15 @@ async function tick(){
     +row('Weekly keys registered', w.registration? `${reg.registered} this week (week ${reg.week}, blocks ${reg.first_height}–${reg.last_height})`:'—')
     +row('Offences', Array.isArray(f.offences)?f.offences.length:0, (f.offences&&f.offences.length)?'bad':'ok')
   );
-  h+=card('System', row('Keeper watchdog', s.keeper_alive?'<span class="ok">running</span>':'<span class="bad">NOT running</span>', s.keeper_alive?'ok':'bad')
-    +row('CPU', y.cpu_percent!=null?y.cpu_percent.toFixed(1)+' %':'—')
+  h+=card('System', kvRow(s.keeper_alive)
+    +row(y.cpu_source==='z0d'?'z0d CPU (one core = 100 %)':'CPU', y.cpu_percent!=null?y.cpu_percent.toFixed(1)+' %':'—')
     +row('Load average', y.loadavg||'—')
     +row('RAM available', fmtBytes(y.mem_available_kb)+' of '+fmtBytes(y.mem_total_kb))
     +row('Swap free', fmtBytes(y.swap_free_kb)+' of '+fmtBytes(y.swap_total_kb))
     +row('Storage free', fmtBytes(y.storage_avail_kb)+' of '+fmtBytes(y.storage_total_kb))
     +row('Uptime', fmtDur(y.uptime_secs))
     +row('IP (wlan0)', y.ip||'—')
+    +row('Watchdog restarts (since service start)', y.restarts_z0d!=null?String(y.restarts_z0d):'—')
   );
   const st=s.storage||{};
   h+=card('Storage & pruning — Gabara Storage Saver', row('Chain logical', st.chain_logical_bytes!=null?fmtBytes(st.chain_logical_bytes/1024):'—')
@@ -4271,7 +4403,7 @@ async function tick(){
     +row('Temps', ts)
     +row('Power', y.ac_powered?'AC powered':(y.usb_powered?'USB powered':'battery only'), batOk?'ok':'bad')
   );
-  h+=card('Miner (optional)', row('Miner process', m.running?'<span class="ok">running</span>':'<span class="mut">stopped</span>')
+  h+=card('Miner (optional)', row('Miner process', m.running?'<span class="ok">running</span>':(m.paused?'<span class="warn">paused</span> — '+esc(m.paused_detail||m.paused_reason||''):'<span class="mut">stopped</span>'))
     +row('Configured', m.configured?'<span class="ok">yes (run/miner.args)</span>':'<span class="mut">no</span>')
     +row('Hashrate', m.hashrate_mh!=null?m.hashrate_mh.toFixed(2)+' MH/s':'—')
   );
@@ -5046,6 +5178,150 @@ mod security_tests {
         let req = r.expect("/login body of exactly 16 KiB is accepted");
         assert_eq!(req.path, "/login");
         assert_eq!(req.body.len(), 16_384);
+    }
+
+    // ---- WP2 C2: keeper heartbeat (D3), pid-matched uptimes (F108), CPU source (F083),
+    // voter stopping and the miner guard view (F034) ----
+
+    #[test]
+    fn c2_keeper_heartbeat_true_false_null_and_age() {
+        let dir = temp_dir("c2keeper");
+        let run = dir.join("run");
+        fs::write(run.join("keeper.heartbeat"), format!("{} 123\n", 1000 - 3)).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(true), Some(3)));
+        fs::write(run.join("keeper.heartbeat"), format!("{} 123\n", 1000 - 10)).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(true), Some(10)), "10 s old is still fresh (boundary)");
+        fs::write(run.join("keeper.heartbeat"), format!("{} 123\n", 1000 - 11)).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(false), Some(11)), "11 s old is stale");
+        fs::remove_file(run.join("keeper.heartbeat")).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (None, None), "no heartbeat and no keeper.pid -> unknown");
+        fs::write(run.join("keeper.heartbeat"), "abc 1\n").unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(false), None), "unparseable heartbeat -> NOT running, no age");
+        fs::write(run.join("keeper.heartbeat"), format!("{} 123\n", 1100)).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(true), Some(0)), "a future epoch clamps to age 0 (alive)");
+        // A stale heartbeat wins over a live keeper.pid: the heartbeat is the liveness signal.
+        fs::write(run.join("keeper.pid"), std::process::id().to_string()).unwrap();
+        fs::write(run.join("keeper.heartbeat"), format!("{} 123\n", 1000 - 30)).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(false), Some(30)), "stale heartbeat wins, no /proc probe");
+        // A fresh heartbeat wins over a dead keeper.pid.
+        fs::write(run.join("keeper.pid"), "999999".to_string()).unwrap();
+        fs::write(run.join("keeper.heartbeat"), format!("{} 123\n", 1000 - 2)).unwrap();
+        assert_eq!(keeper_state(&dir, 1000), (Some(true), Some(2)));
+        fs::remove_file(run.join("keeper.heartbeat")).unwrap();
+        if cfg!(target_os = "android") {
+            assert_eq!(keeper_state(&dir, 1000), (None, None), "no /proc/<app pid> probe on Android");
+        } else {
+            // Desktop/legacy fallback: keeper.pid + /proc, only when no heartbeat file exists.
+            fs::write(run.join("keeper.pid"), std::process::id().to_string()).unwrap();
+            let proc_live = Path::new(&format!("/proc/{}", std::process::id())).exists();
+            assert_eq!(keeper_state(&dir, 1000), (Some(proc_live), None), "keeper.pid fallback: process id alive iff /proc/<pid> exists (no age)");
+            fs::write(run.join("keeper.pid"), "999999".to_string()).unwrap();
+            assert_eq!(keeper_state(&dir, 1000), (Some(false), None), "keeper.pid=999999 -> not alive");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c2_voter_uptime_requires_matching_pid_and_fresh_sample() {
+        let now = 10_000u64;
+        let m = parse_json(r#"{"voter_pid":500,"voter_uptime_s":900,"voter_uptime_at":9990,"z0d_pid":600,"z0d_uptime_s":120,"z0d_uptime_at":9990,"dashboard_pid":700,"dash_uptime_s":50,"dash_uptime_at":9990,"miner_pid":800,"miner_uptime_s":30,"miner_uptime_at":9990}"#).unwrap();
+        assert_eq!(mstate_uptime(&m, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(500), now), Some(900.0));
+        assert_eq!(mstate_uptime(&m, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(501), now), None, "pid mismatch (respawned voter) -> no stale uptime");
+        // Freshness boundary: exactly 45 s old is accepted, 46 s is not.
+        let at45 = parse_json(r#"{"voter_pid":500,"voter_uptime_s":900,"voter_uptime_at":9955}"#).unwrap();
+        assert_eq!(mstate_uptime(&at45, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(500), now), Some(900.0));
+        let at46 = parse_json(r#"{"voter_pid":500,"voter_uptime_s":900,"voter_uptime_at":9954}"#).unwrap();
+        assert_eq!(mstate_uptime(&at46, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(500), now), None);
+        // Missing at / at 0 / no live pid -> None.
+        let no_at = parse_json(r#"{"voter_pid":500,"voter_uptime_s":900}"#).unwrap();
+        assert_eq!(mstate_uptime(&no_at, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(500), now), None);
+        let at0 = parse_json(r#"{"voter_pid":500,"voter_uptime_s":900,"voter_uptime_at":0}"#).unwrap();
+        assert_eq!(mstate_uptime(&at0, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(500), now), None);
+        assert_eq!(mstate_uptime(&m, "voter_pid", "voter_uptime_s", "voter_uptime_at", None, now), None);
+        let no_pid = parse_json(r#"{"voter_uptime_s":900,"voter_uptime_at":9990}"#).unwrap();
+        assert_eq!(mstate_uptime(&no_pid, "voter_pid", "voter_uptime_s", "voter_uptime_at", Some(500), now), None);
+        // Same rule for z0d / dashboard / miner (one positive + one mismatch each).
+        assert_eq!(mstate_uptime(&m, "z0d_pid", "z0d_uptime_s", "z0d_uptime_at", Some(600), now), Some(120.0));
+        assert_eq!(mstate_uptime(&m, "z0d_pid", "z0d_uptime_s", "z0d_uptime_at", Some(601), now), None);
+        assert_eq!(mstate_uptime(&m, "dashboard_pid", "dash_uptime_s", "dash_uptime_at", Some(700), now), Some(50.0));
+        assert_eq!(mstate_uptime(&m, "dashboard_pid", "dash_uptime_s", "dash_uptime_at", Some(701), now), None);
+        assert_eq!(mstate_uptime(&m, "miner_pid", "miner_uptime_s", "miner_uptime_at", Some(800), now), Some(30.0));
+        assert_eq!(mstate_uptime(&m, "miner_pid", "miner_uptime_s", "miner_uptime_at", Some(801), now), None);
+        assert_eq!(MSTATE_UPTIME_MAX_AGE_SECS, 45);
+    }
+
+    #[test]
+    fn c2_voter_stopping_rule() {
+        // F108: voter.stopping = voter pid alive while z0d is absent (a stopping/orphaned voter).
+        assert!(voter_stopping(&[5], &[]), "voter alive while z0d is absent -> stopping");
+        assert!(!voter_stopping(&[5], &[9]), "voter + z0d alive -> normal running pair");
+        assert!(!voter_stopping(&[5], &[9, 10]), "voter + several z0d -> not stopping");
+        assert!(!voter_stopping(&[], &[9]), "no voter -> not stopping");
+        assert!(!voter_stopping(&[], &[]), "nothing running -> not stopping");
+    }
+
+    #[test]
+    fn c2_cpu_source_and_over_100() {
+        assert_eq!(KEEPER_HEARTBEAT_MAX_AGE_SECS, 10);
+        let (v, s) = cpu_with_source(J::Num(12.5), Some(38.4));
+        assert_eq!((s, v), (Some("device"), J::Num(12.5)), "device /proc/stat value wins and is labelled device");
+        let (v, s) = cpu_with_source(J::Null, Some(138.4));
+        assert_eq!((s, v), (Some("z0d"), J::Num(138.4)), "z0d-only CPU is labelled z0d and never clipped at 100 %");
+        let (v, s) = cpu_with_source(J::Null, None);
+        assert_eq!((s, v), (None, J::Null), "no CPU source -> null");
+        assert!(cpu_with_source(J::Null, Some(138.4)).0.f().unwrap() > 100.0);
+    }
+
+    #[test]
+    fn c2_miner_guard_view_fields() {
+        let m = parse_json(r#"{"miner_state":{"want":true,"paused":true,"reason":"not_charging","detail":"not charging (charging-only mining)","paused_since":123,"rate_limited":false}}"#).unwrap();
+        let v = miner_guard_view(&m);
+        let get = |k: &str| v.iter().find(|(a, _)| a == k).map(|(_, x)| x.clone());
+        assert_eq!(get("want"), Some(J::Bool(true)));
+        assert_eq!(get("paused"), Some(J::Bool(true)));
+        assert_eq!(get("paused_reason").and_then(|x| x.s().map(|s| s.to_string())), Some("not_charging".to_string()));
+        assert_eq!(get("paused_detail").and_then(|x| x.s().map(|s| s.to_string())), Some("not charging (charging-only mining)".to_string()));
+        assert_eq!(get("paused_since").and_then(|x| x.f()), Some(123.0));
+        assert_eq!(get("rate_limited"), Some(J::Bool(false)));
+        let none = parse_json("{}").unwrap();
+        let v2 = miner_guard_view(&none);
+        let get2 = |k: &str| v2.iter().find(|(a, _)| a == k).map(|(_, x)| x.clone());
+        assert_eq!(get2("want"), Some(J::Bool(false)));
+        assert_eq!(get2("paused"), Some(J::Bool(false)));
+        assert_eq!(get2("paused_reason"), Some(J::Null));
+        assert_eq!(get2("paused_detail"), Some(J::Null));
+        assert_eq!(get2("paused_since"), Some(J::Null));
+        assert_eq!(get2("rate_limited"), Some(J::Bool(false)));
+        // rate_limited true and an explicit null paused_since pass through unchanged
+        let rl = parse_json(r#"{"miner_state":{"want":true,"paused":true,"reason":"rate_limited","detail":"miner exited 5 times","paused_since":null,"rate_limited":true}}"#).unwrap();
+        let v3 = miner_guard_view(&rl);
+        let get3 = |k: &str| v3.iter().find(|(a, _)| a == k).map(|(_, x)| x.clone());
+        assert_eq!(get3("rate_limited"), Some(J::Bool(true)));
+        assert_eq!(get3("paused_since"), Some(J::Null));
+        assert_eq!(get3("paused_reason").and_then(|x| x.s().map(|s| s.to_string())), Some("rate_limited".to_string()));
+    }
+
+    #[test]
+    fn c2_migration_fields_gated_by_freshness_and_z0d() {
+        // WP2 C2 review (G6): a fresh pending state without z0d is reported as-is.
+        assert_eq!(
+            migration_view(true, true, false, "", "waiting for the running services", false),
+            (true, false, String::new(), "waiting for the running services".to_string())
+        );
+        assert_eq!(
+            migration_view(true, true, true, "unknown modification of data/genesis.json", "", false),
+            (true, true, "unknown modification of data/genesis.json".to_string(), String::new())
+        );
+        // A non-blocked pending state never carries a reason; a blocked one keeps its note if present.
+        assert_eq!(migration_view(true, true, false, "stale reason", "note", false), (true, false, String::new(), "note".to_string()));
+        assert_eq!(migration_view(true, true, true, "why", "note", false), (true, true, "why".to_string(), "note".to_string()));
+        // Stale manager.state (older than MANAGER_STATE_FRESH_SECS): nothing is reported.
+        assert_eq!(migration_view(false, true, true, "why", "note", false), (false, false, String::new(), String::new()));
+        // z0d is running again (the service moved on): a leftover payload is ignored.
+        assert_eq!(migration_view(true, true, true, "why", "note", true), (false, false, String::new(), String::new()));
+        // Not pending: never blocked, no reason/note.
+        assert_eq!(migration_view(true, false, true, "why", "note", false), (false, false, String::new(), String::new()));
+        assert_eq!(MANAGER_STATE_FRESH_SECS, 90);
     }
 }
 

@@ -83,6 +83,16 @@ function nodeSyncState(s) {
   const st = n.sync_state;
   return (typeof st === "string" && SYNC_LABELS[st]) ? st : syncEvaluate(syncInputsOf(s));
 }
+/* WP2 C2 (D3, F043/F014/F030): keeper watchdog tri-state from the heartbeat (10 s freshness).
+   true = running, false = NOT running, null/undefined = unknown (not reported) in grey — an
+   unreported keeper is never rendered red and the Reliability keeper-down counter counts only
+   keeper_alive === false. */
+function keeperStateHtml(a) {
+  return a === true ? `<span class="ok">running</span>` : a === false ? `<span class="bad">NOT running</span>` : `<span class="mut">unknown (not reported)</span>`;
+}
+function keeperTone(a) {
+  return a === true ? "ok" : a === false ? "bad" : "mut";
+}
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -3279,6 +3289,19 @@ function replayBannerHtml(s) {
   const lead = first ? "First replay after the core update" : "Replaying saved blocks";
   return ` <div class="banner info mb12" data-core-replay${first ? ' data-replay-kind="first_after_update"' : ""}>${icon("refresh")}<div class="bn-body"><b>${lead}${pct}…</b> ${core} is reopening the stored chain from the last checkpoint (or the whole store when no checkpoint is usable). Proofs already verified are not checked again. Restarts are paused while the replay makes progress; the percentage is read from the z0d log.</div></div>`;
 }
+/* WP2 C2 (F032): while the Android service reports a pending/blocked v3 migration (status
+   migration_pending / migration_blocked / migration_reason / migration_note), show what is
+   happening instead of an offline node. Pending = amber, blocked = red. */
+function migrationBannerHtml(s) {
+  s = s || S.status || {};
+  if (s.migration_pending !== true) return "";
+  const blocked = s.migration_blocked === true;
+  const why = String(s.migration_reason || s.migration_note || "").trim();
+  if (blocked) {
+    return `<div class="banner bad mb12" data-migration data-migration-blocked="true">${icon("alert")}<div class="bn-body"><b>Update blocked.</b> The update did not run and nothing was changed${why ? ": " + esc(why) : ""}. The node stays stopped until this is resolved (see docs/MIGRATION_V3.md).</div></div>`;
+  }
+  return `<div class="banner warn mb12" data-migration>${icon("refresh")}<div class="bn-body"><b>Updating app files…</b> ${why ? esc(why) + ". " : ""}The node starts automatically when this finishes.</div></div>`;
+}
 function viewOverview() {
   const s = S.status || {};
   const n = s.node || {};
@@ -3293,7 +3316,7 @@ function viewOverview() {
   const rd = rewardsData();
   const syncSt = nodeSyncState(s);
   const sync = syncLabel(syncSt, numOrNull(s.core_replay_percent));
-  let html = replayBannerHtml(s);
+  let html = migrationBannerHtml(s) + replayBannerHtml(s);
   // storage warnings (rc11: measured physical growth only; "Calculating after synchronisation" during sync)
   const est = y.storage_est || {};
   const syncPhaseOv = storageSyncPhase(st, y);
@@ -3418,8 +3441,14 @@ function viewOverview() {
   const hs = hist.filter((p) => p && p.t != null && (p.cpu != null || p.bat_temp != null));
   const cpuPts = hist.filter((p) => p && p.cpu != null).map((p) => [p.t, p.cpu]);
   const tempPts = hist.filter((p) => p && p.bat_temp != null).map((p) => [p.t, p.bat_temp]);
-  S.charts["ovHealth"] = { kind: "line", spec: { series: [cpuPts.length >= 2 ? { points: cpuPts, color: chartColors().em, fill: true, axis: "left" } : null, tempPts.length >= 2 ? { points: tempPts, color: chartColors().amber, axis: "right" } : null].filter(Boolean), leftFmt: (v) => v.toFixed(0) + "%", rightFmt: (v) => v.toFixed(0) + "°", zero: true, leftMin: 0, leftMax: 100 } };
-  const hLegend = `<span><i style="background:var(--emerald)"></i>CPU %</span><span><i style="background:var(--amber)"></i>Battery °C</span>`;
+  // WP2 C2 (F083/A7): on Android the CPU sample is z0d-only (one core = 100 % and can exceed
+  // 100 %): the axis scales up instead of silently clipping the line. WP2 C2 review (G9): the
+  // scaling is derived from the plotted history values themselves, so a > 100 % point is never
+  // clipped even when the live source is null/unreported or device right now.
+  const ovCpuZ0d = y.cpu_source === "z0d";
+  const ovCpuMax = Math.max(100, Math.ceil(Math.max(0, ...cpuPts.map((p) => p[1])) / 100) * 100);
+  S.charts["ovHealth"] = { kind: "line", spec: { series: [cpuPts.length >= 2 ? { points: cpuPts, color: chartColors().em, fill: true, axis: "left" } : null, tempPts.length >= 2 ? { points: tempPts, color: chartColors().amber, axis: "right" } : null].filter(Boolean), leftFmt: (v) => v.toFixed(0) + "%", rightFmt: (v) => v.toFixed(0) + "°", zero: true, leftMin: 0, leftMax: ovCpuMax } };
+  const hLegend = `<span><i style="background:var(--emerald)"></i>${ovCpuZ0d ? "z0d CPU % (one core = 100 %)" : "CPU %"}</span><span><i style="background:var(--amber)"></i>Battery °C</span>`;
   chartHtml += chartCard("ovHealth", "System Health", "activity", "", hs.length >= chartMin && (cpuPts.length >= 2 || tempPts.length >= 2), `<span class="spinner"></span><span>Collecting system data… (${hs.length}/${chartMin} samples)</span>`, hLegend, "violet");
   chartHtml += `</div>`;
   html += chartHtml;
@@ -5545,7 +5574,14 @@ function viewMining() {
   S.charts["mineHash"] = { kind: "line", spec: { series: [{ points: hr.map((p) => [p.t, p.hashrate]), color: chartColors().em, fill: true }], leftFmt: (v) => v.toFixed(2) + " MH/s", zero: true } };
   const hasHr = hr.length >= 2;
   let html = pageHead("Mining", "Optional pool miner (official z0-miner, QPoW CPU) — disabled by default and independent of the node, staking and voting.", "");
-  if (!m.running) html += `<div class="banner info mb12">${icon("info")}<div class="bn-body"><b>Mining is stopped.</b> Staking, voting and node synchronization always take priority on this tablet. Mining never starts by itself — configure a reward address and press Start.</div></div>`;
+  // WP2 C2 (F034): a paused miner (thermal/battery/charging guard, no telemetry yet, missing
+  // configuration or crash rate limit) shows why; "Mining is stopped." only when it is neither
+  // running nor paused.
+  if (m.paused === true || (m.want === true && !m.running)) {
+    html += `<div class="banner warn mb12" data-miner-paused>${icon("alert")}<div class="bn-body"><b>Mining paused.</b> ${esc(String(m.paused_detail || m.paused_reason || "waiting for the first battery/thermal sample"))}${m.rate_limited === true ? " · next automatic start is rate-limited; press Start to retry now" : ""}</div></div>`;
+  } else if (!m.running) {
+    html += `<div class="banner info mb12">${icon("info")}<div class="bn-body"><b>Mining is stopped.</b> Staking, voting and node synchronization always take priority on this tablet. Mining never starts by itself — configure a reward address and press Start.</div></div>`;
+  }
   const thermal = num(y.thermal_status);
   const btemp = num(y.battery_temp_c);
   const limit = num(cfg.temp_limit_c, 40);
@@ -5562,12 +5598,17 @@ function viewMining() {
       guardTxt = "OK · thermal " + thermal + " · battery " + (btemp != null ? btemp.toFixed(1) + " °C" : "—") + " (limit " + limit + " °C)";
     }
   }
+  // WP2 C2 (F034): the app's own pause reason/detail wins over the UI's thermal/battery guess.
+  const appGuard = m.paused === true && (m.paused_reason === "thermal" || m.paused_reason === "battery_temp");
+  const guardV = appGuard ? "Paused (app)" : guardTone === "red" ? "Paused (thermal)" : guardTone === "amber" ? "Paused (battery)" : thermal != null ? "OK" : "—";
+  const guardS = appGuard ? String(m.paused_detail || (m.paused_reason === "thermal" ? "thermal limit reached" : "battery temperature limit reached")) : guardTxt;
+  const guardCardTone = appGuard ? (m.paused_reason === "thermal" ? "red" : "amber") : guardTone;
   html += `<div class="stats">
-    ${statCard({ icon: "hammer", k: "Miner Process", v: m.running ? "Running" : "Stopped", s: m.running ? "pid " + (m.pid || "?") + (m.uptime_secs != null ? " · " + fmtDur(m.uptime_secs) : "") : configured ? "configured · not started" : "not configured", tone: m.running ? "" : "neutral" })}
+    ${statCard({ icon: "hammer", k: "Miner Process", v: m.running ? "Running" : m.paused === true ? "Paused" : "Stopped", s: m.running ? "pid " + (m.pid || "?") + (m.uptime_secs != null ? " · " + fmtDur(m.uptime_secs) : "") : m.paused === true ? "paused · " + esc(String(m.paused_detail || m.paused_reason || "waiting")) : configured ? "configured · not started" : "not configured", tone: m.running ? "" : m.paused === true ? "amber" : "neutral" })}
     ${statCard({ icon: "zap", k: "Hashrate", v: m.hashrate_mh != null ? fmtHashrate(m.hashrate_mh) : "—", s: m.running ? (m.hashrate_mh != null ? "reported by z0-miner (live log)" : "waiting for the miner's first report") : "miner stopped", tone: "blue" })}
     ${statCard({ icon: "check-circle", k: "Shares", v: m.shares_ok != null ? fmtN(m.shares_ok) + " accepted" : "—", s: m.shares_sent != null ? fmtN(m.shares_sent) + " sent · " + fmtN(m.shares_bad || 0) + " rejected" : m.running ? "hashing · no share sent yet" : "no share report yet", tone: "violet" })}
     ${statCard({ icon: "box", k: "z0 Blocks Found", v: m.z0_blocks != null ? fmtN(m.z0_blocks) : "—", s: "pool report", tone: "amber" })}
-    ${statCard({ icon: "thermo", k: "Thermal Protection", v: guardTone === "red" ? "Paused (thermal)" : guardTone === "amber" ? "Paused (battery)" : thermal != null ? "OK" : "—", s: esc(guardTxt), tone: guardTone })}
+    ${statCard({ icon: "thermo", k: "Thermal Protection", v: guardV, s: esc(guardS), tone: guardCardTone })}
   </div>`;
   const chartHtml = `<div class="grid g2 mt16">${chartCard("mineHash", "Hashrate History", "zap", "", hasHr, `<b>${m.running ? "Collecting hashrate history" : "No hashrate history"}</b><span>${m.running ? "The chart draws after a few one-minute samples." : "Start the miner to record hashrate samples; the chart appears once at least two samples exist."}</span>`, `<span>${icon("zap", "sm")} Reported hashrate (MH/s), one sample per minute while the miner runs</span>`, "")}
     <div class="card"><div class="card-h"><div class="card-ic blue">${icon("cloud")}</div><h2>Pool &amp; Worker Status</h2></div>
@@ -5636,7 +5677,7 @@ function viewNode() {
   else if (sub === "pruning") body = nodePruning();
   else if (sub === "updates") body = nodeUpdates();
   else body = nodePanel();
-  return pageHead("Node & Storage", "Synchronization, network health, Gabara Storage Saver, chain database size and app updates.", "") + subtabsHtml(tabs, sub) + replayBannerHtml(s) + body;
+  return pageHead("Node & Storage", "Synchronization, network health, Gabara Storage Saver, chain database size and app updates.", "") + subtabsHtml(tabs, sub) + migrationBannerHtml(s) + replayBannerHtml(s) + body;
 }
 function nodePanel() {
   const s = S.status || {};
@@ -5660,7 +5701,7 @@ function nodePanel() {
     ${statCard({ icon: "server", k: "Node", v: n.running ? (n.rpc_ok ? "Running" : "Starting…") : "Stopped", s: n.running ? "pid " + (n.pid || "?") + " · " + fmtDur(n.uptime_secs) : "not running", tone: healthTone })}
     ${statCard({ icon: "layers", k: "Chain Height", v: fmtN(n.height), s: "finalized " + fmtN(n.finalized_height) + " · epoch " + (n.epoch != null ? n.epoch : "—"), tone: "blue" })}
     ${statCard({ icon: "wifi", k: "Connected Peers", v: peers.count != null ? String(peers.count) : "—", s: peers.count != null ? "in " + (peers.inbound || 0) + " · out " + (peers.outbound || 0) : "no peer data", tone: peers.count ? "" : "amber" })}
-    ${statCard({ icon: "clock", k: "Node Uptime", v: fmtDur(n.uptime_secs), s: restarts != null ? restarts + " restart(s) by the watchdog" : "watchdog restarts n/a", tone: "violet" })}
+    ${statCard({ icon: "clock", k: "Node Uptime", v: fmtDur(n.uptime_secs), s: restarts != null ? restarts + " watchdog restart(s) since service start" : "watchdog restarts n/a", tone: "violet" })}
   </div>`;
   html += `<div class="split mt16">
     <div class="card"><div class="card-h"><div class="card-ic blue">${icon("server")}</div><h2>Synchronization</h2><span class="sp"></span><span class="chip ${syncSt === "synced" ? "ok" : syncSt === "offline" ? "bad" : "warn"}">${syncSt === "synced" ? icon("check") + syncLabel(syncSt) : esc(syncLabel(syncSt, numOrNull(s.core_replay_percent)))}</span></div>
@@ -5678,10 +5719,10 @@ function nodePanel() {
         ${krow("Epoch", n.epoch != null ? `${n.epoch} → next ${n.epoch + 1}${epochs ? " (" + fmtN(epochs) + " blocks)" : ""}` : "—")}
         ${krow("Eligible stake weight", n.eligible_weight_atoms != null ? fmtZ0(n.eligible_weight_atoms, 2) : "—")}
         ${krow("Node version / network", `${esc(String(n.version || "—"))} · ${esc(String(n.network || "—"))}`)}
-        ${krow("Voter", v.running ? `<span class="ok">running · pid ${esc(String(v.pid || ""))} · ${fmtDur(v.uptime_secs)}</span>` : `<span class="bad">not running</span>`)}
+        ${krow("Voter", v.running ? (v.stopping === true ? `<span class="warn">stopping — the node is down</span>` : `<span class="ok">running · pid ${esc(String(v.pid || ""))} · ${fmtDur(v.uptime_secs)}</span>`) : `<span class="bad">not running</span>`)}
         ${krow("Network interface (app telemetry)", netUp === true ? `<span class="ok">up</span>` : netUp === false ? `<span class="bad">down</span>` : `<span class="mut">not reported</span>`)}
-        ${krow("Watchdog restarts (z0d)", restarts != null ? String(restarts) : `<span class="mut">not reported</span>`)}
-        ${krow("Keeper watchdog", s.keeper_alive ? `<span class="ok">running</span>` : `<span class="bad">NOT running</span>`)}
+        ${krow("Watchdog restarts (z0d, since service start)", restarts != null ? String(restarts) : `<span class="mut">not reported</span>`)}
+        ${krow("Keeper watchdog", keeperStateHtml(s.keeper_alive) + (s.keeper_heartbeat_age_secs != null ? ` <span class="mut">· ${fmtDur(s.keeper_heartbeat_age_secs)} ago</span>` : ""))}
       </div>
       <div class="note mt8">The local node does not expose peer-reported chain heights over RPC; the sync state uses the node's own tip age (getstallreport), outbound peers and the height-progress clock (height unchanged for 15 minutes = stalled). Finalized height stays 0 while network finality is inactive.</div>
     </div>
@@ -6407,15 +6448,22 @@ function systemResources() {
   const s = S.status || {};
   const y = s.system || {};
   const hist = (S.history && S.history.points) || [];
+  // WP2 C2 (F083): the live CPU source decides the label. "device" = all cores (desktop
+  // /proc/stat); "z0d" = the Android app's z0d-only reading (one core = 100 %, may exceed 100 %).
+  // WP2 C2 review (G9): the axis scales from the plotted history values themselves (never
+  // clipped above 100 %, even when the live source is null/unreported right now).
+  const cpuZ0d = y.cpu_source === "z0d";
+  const cpuPts = hist.filter((p) => p && p.cpu != null).map((p) => [p.t, p.cpu]);
+  const cpuMax = Math.max(100, Math.ceil(Math.max(0, ...cpuPts.map((p) => p[1])) / 100) * 100);
+  const cpuSub = cpuZ0d ? "z0d CPU (one core = 100 %)" : y.cpu_source === "device" ? "device CPU (all cores)" : "source not reported";
   const chart = (id, title, ic, cls, pts, fmt, unitLabel, colorVar) => {
     S.charts[id] = { kind: "line", spec: { series: pts.length >= 2 ? [{ points: pts, color: chartColors()[colorVar || "em"], fill: true }] : [], leftFmt: fmt, zero: false } };
     if (id === "syCpu") {
       S.charts[id].spec.leftMin = 0;
-      S.charts[id].spec.leftMax = 100;
+      S.charts[id].spec.leftMax = cpuMax;
     }
     return chartCard(id, title, ic, "", pts.length >= 2, `<b>Collecting data</b><span>${esc(title)} needs at least two one-minute samples (${pts.length}/2).</span>`, `<span>${icon(ic, "sm")} ${esc(unitLabel)} · last 24 h</span>`, cls);
   };
-  const cpuPts = hist.filter((p) => p && p.cpu != null).map((p) => [p.t, p.cpu]);
   const memPts = hist.filter((p) => p && p.mem_avail_kb != null).map((p) => [p.t, (p.mem_avail_kb * 1024) / 1e9]);
   const batTempPts = hist.filter((p) => p && p.bat_temp != null).map((p) => [p.t, p.bat_temp]);
   const batLvlPts = hist.filter((p) => p && p.bat_level != null).map((p) => [p.t, p.bat_level]);
@@ -6427,7 +6475,7 @@ function systemResources() {
   const btemp = num(y.battery_temp_c);
   const th = num(y.thermal_status);
   let html = `<div class="stats six">
-    ${statCard({ icon: "cpu", k: "CPU Usage", v: y.cpu_percent != null ? Number(y.cpu_percent).toFixed(1) + " %" : "—", s: "device CPU (all cores)", tone: "blue" })}
+    ${statCard({ icon: "cpu", k: "CPU Usage", v: y.cpu_percent != null ? Number(y.cpu_percent).toFixed(1) + " %" : "—", s: cpuSub, tone: "blue" })}
     ${statCard({ icon: "memory", k: "RAM Available", v: fmtKb(y.mem_available_kb), s: "of " + fmtKb(y.mem_total_kb) + " total", tone: "" })}
     ${statCard({ icon: "thermo", k: "Battery Temperature", v: btemp != null ? btemp.toFixed(1) + " °C" : "—", s: "thermal status " + (th != null ? th + (th === 0 ? " (nominal)" : "") : "—"), tone: btemp != null && btemp >= 40 ? "amber" : "" })}
     ${statCard({ icon: "battery", k: "Battery Charge", v: bat != null ? bat + " %" : "—", s: esc(String(y.battery_status || "—")) + (y.ac_powered ? " · AC" : y.usb_powered ? " · USB" : " · battery only"), tone: y.ac_powered || y.usb_powered ? "" : "amber" })}
@@ -6435,7 +6483,7 @@ function systemResources() {
     ${statCard({ icon: "wifi", k: "Network", v: y.network_up === false ? "Down" : y.network_up === true ? "Up" : s.node && s.node.rpc_ok ? "Reachable" : "—", s: (s.node && s.node.peers && s.node.peers.count != null ? s.node.peers.count + " peer(s)" : "") + (y.ip ? " · " + esc(String(y.ip)) : ""), tone: y.network_up === false ? "red" : "" })}
   </div>`;
   html += `<div class="grid g3 mt16">
-    ${chart("syCpu", "CPU Usage", "cpu", "blue", cpuPts, (v) => v.toFixed(0) + "%", "CPU %", "blue")}
+    ${chart("syCpu", "CPU Usage", "cpu", "blue", cpuPts, (v) => v.toFixed(0) + "%", cpuZ0d ? "z0d CPU % (one core = 100 %)" : "CPU %", "blue")}
     ${chart("syMem", "Available Memory", "memory", "", memPts, (v) => v.toFixed(2) + " GB", "Available RAM (GB)", "em")}
     ${chart("syTemp", "Battery Temperature", "thermo", "amber", batTempPts, (v) => v.toFixed(1) + " °C", "Battery temperature (°C)", "amber")}
     ${chart("syBat", "Battery Charge", "battery", "", batLvlPts, (v) => (Math.abs(v - Math.round(v)) < 0.05 ? v.toFixed(0) : v.toFixed(1)) + "%", "Battery level (%)", "em")}
@@ -6455,7 +6503,7 @@ function systemResources() {
         if (p.progress_stalled === true) noProgress++;
         if (i > 0 && p.z0d_up != null && pts[i - 1].z0d_up != null && p.z0d_up < pts[i - 1].z0d_up) restarts++;
       }
-      return `<div class="rows tight">${krow("Samples (1/min)", fmtN(pts.length) + " · " + fmtDur(pts.length * 60))}${krow("RPC unreachable samples", fmtN(rpcDown), rpcDown ? "warn" : "ok")}${krow("Longest RPC outage", fmtDur(longest * 60), longest >= 3 ? "warn" : "")}${krow("Voter-down samples", fmtN(voterDown), voterDown ? "warn" : "ok")}${krow("Keeper-down samples", fmtN(keeperDown), keeperDown ? "bad" : "ok")}${krow("Network-down samples", fmtN(netDown), netDown ? "warn" : "ok")}${krow("No-progress stall samples", fmtN(noProgress), noProgress ? "warn" : "ok")}${krow("z0d restarts (uptime resets)", fmtN(restarts), restarts ? "warn" : "ok")}${krow("Watchdog restart counter (app)", num(y.restarts_z0d) != null ? fmtN(y.restarts_z0d) : "—")}</div><div class="note mt8">Derived from the telemetry history; a z0d restart is detected when the z0d uptime counter goes backwards between samples. A no-progress stall sample is a height that stayed unchanged for 15 minutes or more, not a tip that is merely older than expected.</div>`;
+      return `<div class="rows tight">${krow("Samples (1/min)", fmtN(pts.length) + " · " + fmtDur(pts.length * 60))}${krow("RPC unreachable samples", fmtN(rpcDown), rpcDown ? "warn" : "ok")}${krow("Longest RPC outage", fmtDur(longest * 60), longest >= 3 ? "warn" : "")}${krow("Voter-down samples", fmtN(voterDown), voterDown ? "warn" : "ok")}${krow("Keeper-down samples", fmtN(keeperDown), keeperDown ? "bad" : "ok")}${krow("Network-down samples", fmtN(netDown), netDown ? "warn" : "ok")}${krow("No-progress stall samples", fmtN(noProgress), noProgress ? "warn" : "ok")}${krow("z0d restarts (uptime resets)", fmtN(restarts), restarts ? "warn" : "ok")}${krow("Watchdog restarts since service start (app)", num(y.restarts_z0d) != null ? fmtN(y.restarts_z0d) : "—")}</div><div class="note mt8">Derived from the telemetry history; a z0d restart is detected when the z0d uptime counter goes backwards between samples. A no-progress stall sample is a height that stayed unchanged for 15 minutes or more, not a tip that is merely older than expected. Keeper-down samples count only samples in which the keeper explicitly reported NOT running; unknown (not reported) samples are not counted.</div>`;
     })()}</div>
   </div>`;
   // Current readings + unavailable metrics
@@ -6501,7 +6549,7 @@ function systemServices() {
       <div><h3 style="font-size:13px;margin:0 0 8px">Node &amp; voter</h3><div class="rowf"><button class="btn btn-primary" onclick="ctl('start')" ${n.running ? "disabled" : ""}>${icon("play")}Start</button><button class="btn btn-ghost" onclick="ctl('restart','Restart the node and voter?')">${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('stop','Stop the node and voter?', true)" ${!n.running ? "disabled" : ""}>${icon("square")}Stop</button></div><div class="note mt6">Starts or stops z0d and its voter child; the wallet and staking daemon are separate.</div></div>
       <div><h3 style="font-size:13px;margin:0 0 8px">Wallet &amp; staking</h3><div class="rowf">${ws.unlocked ? `<button class="btn btn-ghost" onclick="doLockSpending()">${icon("lock")}Lock spending${ws.staking ? " (keep staking)" : ""}</button>` : `<button class="btn btn-primary" onclick="openUnlockModal()">${icon("unlock")}Unlock wallet</button>`}${ws.staking ? `<button class="btn btn-ghost" onclick="stopDaemonFlow()">${icon("square")}Stop staking daemon</button>` : `<button class="btn btn-ghost" onclick="startDaemonFlow()" ${ws.mode !== "full" || !ws.unlocked || ws.restorePending ? "disabled" : ""}>${icon("layers")}Start staking daemon</button>`}</div>${ws.restorePending ? `<div class="note mt6"><b>Restored from backup — signing locked:</b> confirm the previous device is retired in Settings → Backup &amp; recovery first.</div>` : ""}<div class="note mt6">Restricted signing: the staking daemon never holds spending keys. Auto-lock applies to spending only.</div></div>
       <div><h3 style="font-size:13px;margin:0 0 8px">Pool miner</h3><div class="rowf"><button class="btn btn-primary" onclick="ctl('miner-start','Start the pool miner with the saved configuration?')" ${!cfg.address || m.running ? "disabled" : ""}>${icon("play")}Start miner</button><button class="btn btn-ghost" onclick="ctl('miner-restart','Restart the miner?')" ${!cfg.address ? "disabled" : ""}>${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('miner-stop','Stop the miner?', true)" ${!m.running ? "disabled" : ""}>${icon("square")}Stop miner</button></div><div class="note mt6">Optional; paused automatically on thermal/battery limits. Configure on the Mining page.</div></div>
-      <div><h3 style="font-size:13px;margin:0 0 8px">Dashboard</h3><div class="rows tight">${krow("Dashboard PIDs", fmtN(y.dashboard_pids))}${krow("Dashboard uptime", fmtDur(y.dashboard_uptime_secs))}${krow("Keeper watchdog", s.keeper_alive ? `<span class="ok">running</span>` : `<span class="bad">NOT running</span>`)}${krow("App build", esc(String(s.app_version || "—")))}${nativeHas("openNodeScreen") ? `<div class="rowf mt8"><button class="btn btn-soft btn-sm" onclick="openNodeScreen()">${icon("cpu")}Open node screen</button></div>` : ""}</div></div>
+      <div><h3 style="font-size:13px;margin:0 0 8px">Dashboard</h3><div class="rows tight">${krow("Dashboard PIDs", fmtN(y.dashboard_pids))}${krow("Dashboard uptime", fmtDur(y.dashboard_uptime_secs))}${krow("Keeper watchdog", keeperStateHtml(s.keeper_alive))}${krow("App build", esc(String(s.app_version || "—")))}${nativeHas("openNodeScreen") ? `<div class="rowf mt8"><button class="btn btn-soft btn-sm" onclick="openNodeScreen()">${icon("cpu")}Open node screen</button></div>` : ""}</div></div>
     </div>
   </div>`;
   html += `<div class="card mt16"><div class="card-h"><div class="card-ic blue">${icon("server")}</div><h2>Processes</h2></div><div class="table-wrap"><table class="tbl"><thead><tr><th>Service</th><th>State</th><th class="num">PID</th><th class="num">Uptime</th></tr></thead><tbody>
@@ -6510,7 +6558,7 @@ function systemServices() {
     ${svc("z0-dashboard", "activity", (y.dashboard_pids || 0) > 0, null, y.dashboard_uptime_secs)}
     ${ws.daemonPaused ? `<tr><td><div class="rowf">${icon("layers")}<b>z0-wallet (staking daemon)</b></div></td><td><span class="chip warn">${icon("layers")}Paused — wallet operation in progress</span></td><td class="num">—</td><td class="num">—</td></tr>` : svc("z0-wallet (staking daemon)", "layers", ws.staking, null, ws.wl.daemon_uptime_secs)}
     ${svc("z0-wallet-rpc (hot wallet)", "wallet", ws.rpc, null, null)}
-    ${svc("z0-miner", "hammer", m.running, m.pid, m.uptime_secs)}
+    ${m.running ? svc("z0-miner", "hammer", true, m.pid, m.uptime_secs) : `<tr><td><div class="rowf">${icon("hammer")}<b>z0-miner</b></div></td><td>${m.paused === true ? `<span class="chip warn">${icon("info")}Paused</span>` : `<span class="chip neutral">Stopped</span>`}</td><td class="num">—</td><td class="num">—</td></tr>`}
   </tbody></table></div><div class="note mt8">Process state comes from the dashboard's own /proc scan and the app's telemetry (run/manager.state). A process that exits is restarted by the Android foreground service watchdog where it owns it (z0d, dashboard, voter, miner).</div></div>`;
   return html;
 }
@@ -6855,13 +6903,13 @@ function settingsAccess() {
       <div class="rowf mt12"><a class="btn btn-ghost" href="/classic">Open classic dashboard (v5)</a><a class="btn btn-ghost" href="/logout">${icon("lock")}Log out</a></div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic red">${icon("power")}</div><h2>Stop All Services</h2></div>
-      <div class="note">Stops the Z0 node, finality voter, wallet / staking daemon, dashboard and miner on this device. Nothing is deleted: the blockchain database, wallet files, voter key and voting journal, bonds and settings stay in place. Open the Gabara Z0 Node app again to start the node service.</div>
+      <div class="note">Stops the Z0 node, finality voter, wallet / staking daemon, dashboard and miner on this device. Nothing is deleted: the blockchain database, wallet files, voter key and voting journal, bonds and settings stay in place. Open the Gabara Z0 Node app again (bring it back to the screen) to restart the node service.</div>
       <div class="rowf mt12"><button class="btn btn-danger" id="stopAllBtn" onclick="stopAllServices()">${icon("square")}Stop all services</button></div>
     </div>
   </div>`;
 }
 async function stopAllServices() {
-  const ok = await confirmDlg({ title: "Stop all services", icon: "power", danger: true, confirmText: "Stop all services", body: "Stop the node, voter, wallet / staking, dashboard and miner now?<br><br>Nothing is deleted. Automatic attestations and voting stop while the services are down; open the app again to restart them." });
+  const ok = await confirmDlg({ title: "Stop all services", icon: "power", danger: true, confirmText: "Stop all services", body: "Stop the node, voter, wallet / staking, dashboard and miner now?<br><br>Nothing is deleted. Automatic attestations and voting stop while the services are down; open the Gabara Z0 Node app again (bring it back to the screen) to restart the node service." });
   if (!ok) return;
   try {
     if (nativeHas("stopAllServices")) Z0Native.stopAllServices();

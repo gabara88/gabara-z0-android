@@ -157,21 +157,21 @@ What the script does:
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 95 tests on Windows (100 on unix)
+(cd dashboard && cargo test --release --locked)           # 102 tests on Windows (107 on unix)
 (cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
-# pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 checks
-bash tests/host/test_android_hardening.sh                          # 475 Android source-contract checks
+# pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard)
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 + 204 checks
+bash tests/host/test_android_hardening.sh                          # 777 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/test_update_health.sh                              # 20 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
-bash tests/ui/api_smoke.sh               # 289 checks against the real host dashboard binary
+bash tests/ui/api_smoke.sh               # 313 checks against the real host dashboard binary
 bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
-# self-test (433 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+# self-test (457 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
 # a git-ignored local folder — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -227,16 +227,16 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.0.3)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 95 tests on Windows (100 on unix)
+(cd dashboard && cargo test --locked)                           # 102 tests on Windows (107 on unix)
 (cd dashboard/updater && cargo test --locked)                   # 4 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 checks
-bash tests/host/test_android_hardening.sh                       # 475 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 + 204 checks
+bash tests/host/test_android_hardening.sh                       # 777 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/test_update_health.sh                           # 20 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 433 steps
-bash tests/ui/api_smoke.sh                                      # 289 checks
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 457 steps
+bash tests/ui/api_smoke.sh                                      # 313 checks
 bash tests/ui/update_sim_test.sh                                # 45 checks
 ```
 

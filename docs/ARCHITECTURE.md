@@ -18,7 +18,7 @@ updater. Everything runs as the app's own Linux user (uid of
 │    └─ watchdog loop, every 2 s:                                                                │
 │        run/ctl (start|stop|restart|miner-start|miner-stop|miner-restart) · kill duplicates     │
 │        start missing z0d / dashboard / (optional) z0-miner with thermal/battery/charge guards  │
-│        every 10 s: RPC getinfo (health, height, chain-stall)  → kill z0d if broken             │
+│        every 10 s: RPC getinfo/getstallreport → single-SIGTERM stop (peer-gated stall restart) │
 │        every 30 s: thermal / battery / free space / CPU / uptimes → run/manager.state          │
 │        storage tiers 30/20/10/5 GiB · graceful stop < 5 GiB · resume ≥ 8 GiB                   │
 │        log rotation · z0-updater every 6 h · notification                                      │
@@ -67,7 +67,7 @@ logs/    z0d.log service.log dashboard.log updater.log miner.log (trimmed in pla
          wallet-rpc.log wallet-daemon.log soak.jsonl (+ soak.jsonl.1 at 5 MB)
          history.jsonl (+ .1) — minute telemetry samples (seeded from soak.jsonl, 2 MB rotation)
 run/     dashboard-token dashboard-sessions.json (remembered browser sessions, hashes only)
-         manager.state keeper.pid app-version assets.stamp updates.json app-updates.json
+         manager.state keeper.pid keeper.heartbeat app-version assets.stamp updates.json app-updates.json
          app-update-source.txt app-update-auto app-lock.json perf.json
          storage.history storage.stat storage.alloc.history storage.warn volumes.txt
          [ctl, stopped, user-stopped, low_storage.flag, voter.addr, z0d.json in data/]
@@ -78,6 +78,12 @@ run/     dashboard-token dashboard-sessions.json (remembered browser sessions, h
          [rc11: install.json (fresh vs existing install), saver.auto.json (Storage Saver decision
           state), storage-saver.json (compact copy for the native screen)]
 ```
+
+`run/keeper.heartbeat` (`"<epoch_secs> <pid>\n"`, rewritten atomically by `NodeService` every 2 s
+tick) is the keeper liveness signal: `keeper_alive` is true iff the heartbeat is at most 10 s old
+(D3). `run/keeper.pid` stays as diagnostics only (a desktop fallback probe when no heartbeat file
+exists; never consulted on Android). Both files are deleted by `deleteKeeperFiles()` on
+`ACTION_STOP`, ctl `stop-all` and `onDestroy`.
 
 `z0d.json` (operator configuration, read by `z0d` from the data directory) is optional. Gabara
 Storage Saver writes its three profile keys (`prune_depth` 20160, `prune_without_finality` true,
@@ -90,13 +96,124 @@ keys are preserved. `run/storage.sim-mb` is an acceptance-test-only hook (see
 
 - **Start order**: service starts `z0d` and `z0-dashboard` independently; `z0d` starts `z0-voter`
   and re-spawns it when it exits (2 s pause if it ran ≥ 60 s, otherwise 30 s).
-- **Watchdog**: restarts missing processes (rate limit 5 per 10 min per process), kills duplicate
+- **Watchdog**: restarts missing processes, kills duplicate
   `z0d` / `z0-voter` / `z0-dashboard` / `z0-miner` processes keeping the oldest process by
   start time (never one younger than 5 s), restarts
   `z0d` if RPC has not answered for ~3 min while the process exists, or if the height has not
-  moved for 15 min while the network is up. The optional miner (`run/miner.want` + `run/miner.json`)
-  is started only when thermal status < 3, battery temperature < limit (hard ceiling 45 °C) and,
-  if charging-only, the device is on USB/AC power; pauses and restarts (rate-limited) are logged.
+  moved for 15 min while the network is up **with a peer**: the restart needs outbound ≥ 1,
+  or outbound unknown and at least one peer in total (otherwise — 0 outbound, or outbound
+  unknown and no peers at all — the throttled log `STALL: height … waiting for peers` is
+  written and the 15-min clock is reset; the log names peers and height). **WP2 C2:** every
+  z0d stop (stall, RPC-unreachable, ctl stop/restart, low storage) goes through
+  `gracefulStopZ0d` / `WatchdogPolicy.requestStop(pid, starttime)`: a z0d process (pid +
+  `/proc/<pid>/stat` starttime, so a recycled pid is never mistaken for it) receives **a single
+  SIGTERM** (a second signal would exit at once and risk a half-written store); `tick()`
+  services the stopping state once per tick wherever the stop came from, so a process still
+  stopping is logged every 5 min (`z0d pid N still stopping … s after SIGTERM (reason) —
+  waiting, no second signal`, `WatchdogPolicy.takeWaitLog`, shared with `gracefulStopZ0d`).
+  Automatic z0d restarts are limited to **5 automatic restarts per 10 min** with no
+  clear shortcut (the old `n % 30` clear is gone); the initial start, a manual Start/Restart
+  (ctl) and the low-storage resume consume no budget and are not counted; `restarts_z0d` is the
+  monotonic **watchdog restart count since service start** (manager.state, status and UI labels
+  say "since service start"; it resets only when a new Service instance starts). A rate-limited
+  z0d logs once on entering the limit (`z0d restart rate limit reached (5 automatic restarts in
+  10 min) — waiting N s; …`) and once when it clears; the start log keeps the `started z0d`
+  substring (`started z0d (AUTO|INITIAL|MANUAL|RESUME)`). The dashboard's own restart path
+  (`z0-dashboard` rate list) is unchanged.
+- **Service start/stop state machine (WP2 C2, F085)**: `loopLock` + `stopped` + the `loop`
+  reference + the `startGen` generation counter. `onStartCommand` (ACTION_START) bumps
+  `startGen`, sets `stopped = false` and starts `runLoopEntry` only when no loop is alive;
+  `runLoopEntry`'s `finally` clears the reference and restarts the loop while `!stopped`
+  (after 2 s for an abnormal exit) unless the loop parked terminally on an unsupported CPU
+  architecture (`loopTerminal`): that branch keeps the thread parked until stopped, writes the
+  keeper heartbeat every 2 s and the `unsupported_arch` `manager.state` every 30 s instead of
+  returning into an endless restart; a later ACTION_START clears `loopTerminal` unconditionally
+  under `loopLock` before the loop-liveness branch, so an exiting parked loop restarts a fresh
+  one in its `finally` and a running one simply keeps parking. The 15-min
+  alarm start is tagged `EXTRA_ALARM`; a racing alarm or `START_STICKY` restart never clears
+  `run/user-stopped` and stops itself (it cannot cancel "Stop all services"). `ACTION_STOP`
+  and ctl `stop-all` capture `startGen` synchronously under `loopLock`; the teardown
+  (`killAll`, terminal state, keeper-file deletion, `stopForeground`/`stopSelf`) re-checks
+  `stopped && gen == startGen` once it holds `SUPERVISE_LOCK`, after `killAll` and in the
+  `finally`; the worker's final check and `stopForeground(true)`/`stopSelf(startId)` are
+  posted to the main looper (serialized with `onStartCommand`) and `stopSelf(startId)` only
+  stops the worker's own start, so an ACTION_START that arrives while the worker waits or
+  right after its last check is never undone. ctl `stop-all` snapshots `startGen` and sets
+  `stopped` before any side effect: it writes `run/user-stopped`, cancels the watchdog alarm
+  and runs `killAll` only while still stopped with the same generation, and its main-looper
+  runnable either stops the service or, when a newer ACTION_START won, removes the marker
+  and re-arms the alarm (a running service is never left marked user-stopped).
+  `writeKeeperHeartbeat()` and `deleteKeeperFiles()` are both serialized under `loopLock` and
+  the writer checks `stopped` inside the lock, so no heartbeat can be re-created after the
+  keeper files are deleted. `tick()` re-checks `stopped` before every spawn (the `z0d`,
+  `z0-dashboard`, `z0-updater` and app-updater sites, and `tickMiner()`/`startMiner()` for
+  `z0-miner`, which also returns at entry when stopped). Opening the app
+  (`MainActivity` / `DashboardActivity` `maybeStartServiceOnOpen` on resume / new intent, or
+  `KeeperHeartbeat.shouldStartOnOpen`) restarts a user-stopped or dead service; the dashboard
+  reloads 1.5 s later only when the page was down/errored or the migration panel was showing.
+  Retries and reloads keep the page's `#/<tab>/<sub>` route: the WebView's loopback URL (or
+  the last loopback URL seen, e.g. the route carried by "Reload control panel") is reloaded,
+  and `ORIGIN + "/"` is used only when nothing loopback was loaded.
+- **Migration wait (WP2 C2, F032)**: the slow migration path writes the pending
+  `manager.state` and refreshes `run/keeper.heartbeat` before it stops the services, during
+  the stop wait (every 2 s, up to 45 s), between staged files and — throttled to one refresh
+  every 2 s — through the rename/fsync phase, inside a single large file copy and inside the
+  post-update verification hashes (`refreshMigrationProgress`, which honours the stopped
+  rule). Every retry attempt starts with a clean pending state: the previous attempt's
+  blocked flag, reason and deferral note are cleared before the slow path, so "Update
+  blocked" with a stale reason is never shown while files are in fact being replaced; the
+  log dedup for identical repeated blocks / deferrals lives in separate last-logged fields
+  (the same block is logged once, not every 60 s; a deferral/finalize in between logs again).
+  While the v3 migration is
+  pending or blocked the loop still answers `run/ctl` (`serviceWhileMigrationPending` →
+  `handleCtl`), keeps writing `run/keeper.heartbeat` every 2 s, updates the notification
+  ("Updating app files…" / "Update blocked - open the app for details") and `manager.state`
+  (migration_pending, migration_blocked, migration_reason only when blocked, migration_note
+  only when deferred, migration_retry_in_secs, restarts_z0d, pids 0, user_stopped,
+  stopped:false). It retries every 15 s (deferred) / 60 s (blocked); a later deferral clears
+  any earlier blocked flag/reason. After a successful migration the wait-loop iteration count
+  is not carried into the tick numbering and `manager.state` is rewritten at once (a
+  non-terminal `writeState` is skipped once the service is stopped, so it can never overwrite
+  the terminal stopped state). The
+  dashboard trusts the `migration_*` fields only while `manager.state` is fresh (D-spec, 90 s)
+  and no `z0d` is running (`migration_view`), so a leftover payload can never report a pending
+  or blocked update after the node is back. `MainActivity` shows an "Updating app files…" /
+  "Update blocked" node card (the storage card follows it) decided from the state's own
+  freshness/pending/stopped fields, so it still renders while `run/stopped` exists; and
+  `DashboardActivity` shows a
+  native migration panel with Retry instead of the WebView error page (polling every 1.5 s,
+  also on the token-wait screen where Retry refreshes the migration state at once and opens
+  the dashboard as soon as the token exists; the start screen's own Open node screen button
+  is removed while the panel is shown; the panel is hidden and the dashboard reloaded on resume /
+  unlock when the migration finished; after 12 failed retries (the 13th failed load) a native
+  "Dashboard not reachable yet" panel with Retry / Open node screen, only a successful load
+  resets the retry budget). `stopForMigration()` still blocks the loop up to 45 s while already-running
+  processes exit (documented limitation; the heartbeat/state stay fresh during it).
+- **Optional miner guard (WP2 C2, F034/F090)**: `MinerGuard` (pure Java) owns the miner state
+  machine. No battery/thermal sample yet → wait only (an adopted miner is left running, never
+  stopped; nothing starts). Guards: thermal status ≥ 3, battery temperature ≥ limit (hard
+  ceiling 45 °C), charging-only while not on USB/AC. A guard pauses (reason/detail in
+  `manager.state.miner_state`), stops a running miner once per pid (single SIGTERM) and, once
+  the condition clears, the 10 s **guard-resume cooldown** starts (first clear after a pause,
+  once per pause) before the miner is started again; guard resumes never consume the crash
+  budget. Crash budget: 5 automatic restarts in 10 min (an unexpectedly vanished miner or a
+  failed spawn), one crash stamp per attempt (a crash exit followed by a failed spawn is one
+  attempt); a healthy run of 10 min clears the budget; a manual Start/Restart (ctl
+  `miner-start` / `miner-restart`) clears the budget and cooldown; the sixth crash within
+  10 min pauses with reason `rate_limited` and a "next automatic start in W s; press Start to
+  retry now" detail. Every SIGTERM to a `z0-miner` pid tells the guard the exit is expected
+  (`noteExpectedStop`: guard stop, want removed, manual stop/restart, restore quiesce,
+  migration stop, duplicate cleanup, stop-all, `onDestroy`): a pid told to stop that is still
+  alive is reported as `stopping` (never a healthy resume, never a second miner) and its exit
+  is never counted as a crash. The expected-stop pids are kept in a small bounded set, so a
+  multi-pid stop loop keeps every pid's record (each entry is dropped when that pid is seen
+  gone or another pid runs healthy), and the records survive a manual Start/Restart while the
+  pid may still be exiting (the manual-stop wildcard, used when no pid is recorded yet, is
+  dropped at a manual start). Transitions are logged once (no SIGTERM every 2 s).
+  `onDestroy` stops `z0-miner` (single SIGTERM + log). Residual: after an abrupt process death
+  (OOM / native crash, no `onDestroy`) the miner may keep hashing until `START_STICKY` or the
+  15-min alarm restarts the service; `native/z0-miner` is not modified and force-stop is the
+  hard stop.
 - **Wallet lifecycle**: the dashboard spawns `z0-wallet-rpc` (and CLI jobs / the staking daemon)
   as its own children while the wallet is unlocked and sends them `SIGTERM` on lock. **v2.2
   restricted signing:** starting the staking daemon needs `consent:true` + fresh auth; after the
@@ -146,15 +263,23 @@ and delete `run/keeper.pid` and `run/keeper.heartbeat` (also deleted in `onDestr
 checks `stopped` inside `SUPERVISE_LOCK`, so nothing is spawned after a stop. `ACTION_STOP` sets
 the stop flag, writes `run/user-stopped` and cancels the watchdog alarm synchronously, then runs
 `killAll` / `writeFinalStoppedState` / `deleteKeeperFiles` under `SUPERVISE_LOCK` on a
-`z0-stop-all` worker thread (never the main thread) and always ends with
-`stopForeground(true)` / `stopSelf()` in a `finally` block; `writeMigrationState` and the
+`z0-stop-all` worker thread (never the main thread) and ends with `stopForeground(true)` /
+`stopSelf()` in a `finally` block — skipped, together with the whole teardown, when an
+ACTION_START bumped `startGen` in the meantime (see the state machine below);
+`writeMigrationState` and the
 unsupported-architecture state write are skipped once stopped, and every `manager.state` writer
 is serialized under `SUPERVISE_LOCK` (`writeTextAtomic` also uses a per-call unique `.v3tmp`
-name). With this cluster only the native `MainActivity` reads `run/keeper.heartbeat`
-(`<epoch_secs> <pid>`, 10 s freshness) for its Background card; the heartbeat writer and the
-dashboard `keeper_alive` / `keeper_heartbeat_age_secs` reader arrive with the keeper cluster
-(WP2 C2). Until then the dashboard keeps its `run/keeper.pid` + `/proc` probe for
-`keeper_alive`, and the native card says "Foreground service not detected yet."
+name). **WP2 C2:** `NodeService` writes `run/keeper.heartbeat` (`"<epoch_secs> <pid>\n"`,
+atomically, every 2 s tick — also every 2 s while the v3 migration waits/stops services and
+while the loop is parked on an unsupported CPU architecture, under `loopLock` with the
+`stopped` check so no write can follow `deleteKeeperFiles()`) and keeps `run/keeper.pid` as
+diagnostics only. The dashboard's
+`keeper_state()` reads the heartbeat first: fresh (≤ 10 s, `KEEPER_HEARTBEAT_MAX_AGE_SECS`) →
+`keeper_alive:true`, stale/unparseable → `false`, plus `keeper_heartbeat_age_secs` (number or
+null); only when no heartbeat file exists does the desktop fallback read `run/keeper.pid` and
+probe `/proc/<pid>` — never on Android. `MainActivity` / `DashboardActivity` read the same file
+through `KeeperHeartbeat.parse` (10 s freshness) for the Background card (running / stopped /
+not detected yet) and the open-app start rule.
 `run/replay-pending.json` is written by the v3 migration when it actually replaces the
 bundled core (`bin/z0d` or `run/core-version`) on an existing installation and is removed when
 that replay completes (the store opens / RPC answers); a replay that starts with the marker
@@ -218,6 +343,31 @@ storage" with the low-storage explanation instead of "z0d is not running"; while
 first-after-update replay is running (`replay_kind == "first_after_update"`) the native sync
 card headline reads "First replay after the core update N%" (or "…" when no percentage is
 known); `SyncPolicy.label` stays the default label. The state is diagnostic only.
+
+**WP2 C2 status and manager.state additions.** `run/manager.state` is written atomically
+(`writeManagerState`; a failed write is logged at most every 5 min) and now also carries
+`z0d_pid` / `voter_pid` / `dashboard_pid` / `miner_pid` (the pid each uptime sample belongs
+to), `z0d_uptime_at` / `voter_uptime_at` / `dash_uptime_at` / `miner_uptime_at` (epoch seconds
+of the sample), `miner_state` (`{want, running, paused, reason, detail, paused_since,
+rate_limited, restarts}`) and `restarts_z0d` from the monotonic watchdog counter. The dashboard
+uses a manager.state uptime only when its pid equals the live process pid and the sample is at
+most 45 s old (`MSTATE_UPTIME_MAX_AGE_SECS`), so a respawned process shows an honest gap
+instead of the old uptime. Status adds `keeper_heartbeat_age_secs`, `system.cpu_source`
+(`"device"` for the desktop all-cores `/proc/stat` value, `"z0d"` for the Android app's
+z0d-only CPU where one core = 100 %, or null when neither is available; the CPU chart axis
+scales from the plotted history values so a value above 100 % is never clipped, whatever the
+live source is, and the label follows the live source), `voter.stopping` (voter pid alive
+while z0d is absent), the miner guard fields (`want`, `paused`, `paused_reason`,
+`paused_detail`, `paused_since`, `rate_limited`) and top-level `migration_pending` /
+`migration_blocked` / `migration_reason` / `migration_note` (trusted only from a fresh
+manager.state with z0d not running, `migration_view`).
+The history line records `cpu_source` next to `cpu`, keeps an unknown keeper (`keeper_alive`
+null) as null — the Reliability "Keeper-down samples" counter counts only explicit `false` —
+and the UI renders keeper true/false/null as running / NOT running / unknown (not reported).
+`run/storage.history` is rewritten atomically only when its content changed; the miner's
+`miner_state` `paused_since` is epoch seconds (or null); the terminal stopped state reports
+`miner_state.running:false`. Orphaned `run/*.v3tmp` temp files (the unique per-call
+`writeTextAtomic` names) older than 60 s are removed on service create (`cleanupRunTmps`).
 
 `storage.mb_per_day` (manager.state, logical), `system.storage_est.physical_mb_per_day`
 (manager.state, physical) and `storage.growth_mb_per_day` (dashboard, logical `blocks.z0`) are

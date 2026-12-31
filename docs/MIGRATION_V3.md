@@ -69,8 +69,40 @@ resumable and never replaces the data directory:
 
 Never touched: `blocks.z0` (and no bootstrap snapshot is ever copied over it), the voter
 directory and its vote journal, wallet files, backups, `rpc-token`, dashboard tokens, app
-settings and storage records. Stale `*.new` files from the 2.2.0 extractor and our own
-`*.v3tmp` leftovers are removed after the migration completes.
+settings and storage records. Stale `*.new` files from the 2.2.0 extractor, our own
+`*.v3tmp` leftovers under `bin/`/`data/` after the migration completes, and orphaned
+`run/*.v3tmp` temp files older than 60 s on the next service create (`cleanupRunTmps`) are
+removed.
+
+**When the update is deferred or blocked.** The service stays responsive while the migration
+waits: it still answers `run/ctl`, keeps writing `run/keeper.heartbeat` every 2 s and
+`run/manager.state` (`migration_pending`, `migration_blocked`, `migration_reason` only when
+blocked, `migration_note` only when deferred, `migration_retry_in_secs`, `restarts_z0d`,
+pids 0) and updates the notification ("Updating app files…" / "Update blocked - open the app
+for details"). The same pending state and heartbeat are written before the slow part starts
+and refreshed through the slow path that follows — every 2 s while the services are given
+time to stop (up to 45 s), between staged files, and (throttled to every 2 s) through the
+rename phase, inside a single large file copy and during the post-update verification
+hashes — so the app shows "Updating app files…" instead of a stopped watchdog. Every retry
+attempt starts with a clean pending state (the previous blocked reason or deferral note is
+dropped, so a stale "Update blocked" is never shown while files are being replaced; the
+same block is still logged only once). A deferred
+migration (low storage, a wallet operation running, processes still stopping) retries every
+15 s and clears any earlier blocked flag/reason; a blocked migration retries every 60 s and
+**nothing was changed** — the reason (for example an unknown modification of a required
+network file) is shown in the app: the native Node screen shows **Updating app files…** or
+**Update blocked** with the reason and the note that the node stays stopped until it is
+resolved (also while the node is stopped with `run/stopped`), and the control panel shows a
+native migration panel with the reason and **Retry**
+(instead of a browser error page; also on the start screen while the dashboard token does
+not exist yet, where Retry refreshes the update state at once and opens the dashboard as
+soon as the token exists, and the start screen's own Open node screen button is hidden while
+the panel is shown; after the update finishes the panel hides and the dashboard reloads by
+itself — on unlock if the app was locked; retries and reloads keep the page's
+`#/<tab>/<sub>` route). After a successful migration `manager.state` is rewritten
+at once (no stale `migration_pending`), and the dashboard trusts the `migration_*` fields only
+from a fresh `manager.state` with `z0d` not running. **Stop all services** still works during
+a pending or blocked migration and leaves the terminal stopped state.
 
 `data/installed-releases.json` is refreshed to the new pins (`z0-Network/z0: v3.0.0`,
 `z0-Network/z0-Wallet: v3.0.0`, `z0-Network/z0-Miner: v1.0.0`) and `run/core-version` is written

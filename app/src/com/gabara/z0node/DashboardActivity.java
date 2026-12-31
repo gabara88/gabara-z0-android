@@ -146,6 +146,19 @@ public class DashboardActivity extends Activity {
     private String pendingBackupPass = null;
     private String pendingSealPass = null;
     private int loadRetries = 0;
+    // WP2 C2 (F027/F032): native migration / unreachable panels (instead of the WebView error
+    // page) and the open-app service restart.
+    private boolean webLoadFailed = false, migPolling = false, migPanelShown = false, unreachableShown = false;
+    // WP2 C2 review (G8): a reload owed to the dashboard once it is unlocked and foreground again
+    // (the migration finished or the page failed while the activity was locked/backgrounded).
+    private boolean pendingReload = false;
+    // WP2 C2 fix round 2: the last loopback page URL seen (with its #/<tab>/<sub> route), so
+    // retries and reloadWebNow keep the route instead of dropping to the origin when a reload
+    // fails (dashboard still starting after "Stop all services").
+    private String lastLoopbackUrl = "";
+    private LinearLayout migPanel, unreachablePanel;
+    private TextView migTitle, migBody, unrTitle, unrBody;
+    private Button migRetry;
     private final Handler ui = new Handler(Looper.getMainLooper());
     // Sensitive clipboard: one-time outputs are copied with EXTRA_IS_SENSITIVE (Android 13+)
     // and cleared after 45 s or when the app leaves the foreground.
@@ -271,6 +284,35 @@ public class DashboardActivity extends Activity {
         return ov;
     }
 
+    /** Lazily add the "Open node screen" button to the token-wait start screen (never a dead end). */
+    private void ensureNodeScreenButton() {
+        // WP2 C2 fix round 2: never while the migration panel is shown (it has its own button;
+        // two buttons overlapped, or the hidden button stayed click-through under the panel).
+        if (migPanelShown) return;
+        if (content.findViewWithTag("nodeScreenBtn") != null) return;
+        Button b = new Button(this);
+        b.setTag("nodeScreenBtn");
+        b.setText("Open node screen");
+        b.setAllCaps(false);
+        b.setOnClickListener(v -> {
+            try {
+                startChild(new Intent(DashboardActivity.this, MainActivity.class));
+            } catch (Throwable ignored) {
+            }
+        });
+        float d = getResources().getDisplayMetrics().density;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = (int) (20 * d);
+        lp.topMargin = (int) (140 * d);
+        content.addView(b, lp);
+    }
+
+    /** WP2 C2 fix round 2: drop the start-screen button while the migration panel is shown. */
+    private void removeNodeScreenButton() {
+        View b = content.findViewWithTag("nodeScreenBtn");
+        if (b != null) content.removeView(b);
+    }
+
     /** Poll for the per-device token file the node service/dashboard creates and open the UI. */
     private void pollToken() {
         if (destroyed || web != null) return;
@@ -281,31 +323,37 @@ public class DashboardActivity extends Activity {
         }
         if (!NodeService.abiSupported()) {
             startText.setText("This device's CPU architecture is not supported.\n\nGabara Z0 Node needs an ARM64 (arm64-v8a) device. The node, voter, wallet and miner cannot run here.\n\nOpen the node screen for details.");
-            if (content.findViewWithTag("nodeScreenBtn") == null) {
-                Button b = new Button(this);
-                b.setTag("nodeScreenBtn");
-                b.setText("Open node screen");
-                b.setAllCaps(false);
-                b.setOnClickListener(v -> {
-                    try {
-                        startChild(new Intent(DashboardActivity.this, MainActivity.class));
-                    } catch (Throwable ignored) {
-                    }
-                });
-                float d = getResources().getDisplayMetrics().density;
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-                lp.leftMargin = (int) (20 * d);
-                lp.topMargin = (int) (140 * d);
-                content.addView(b, lp);
-            }
+            ensureNodeScreenButton();
         } else {
+            // WP2 C2 review (G8): a pending/blocked migration defers without a dashboard token
+            // (the dashboard is not started until the migration finishes). Show the native
+            // migration panel here instead of a dead-end "waiting for the dashboard access
+            // token" screen; pollToken keeps polling so the WebView opens once the token exists.
+            JSONObject mig = migrationStateFromFile();
             startText.setText("Starting Gabara Z0 Node…\n\nWaiting for the node service to create the dashboard access token.");
+            if (mig != null) {
+                // WP2 C2 fix round 2: showMigrationPanel removes the start-screen button (it
+                // overlapped the panel; the panel has its own Open node screen button).
+                showMigrationPanel(mig);
+                startMigrationPoll();
+            } else {
+                if (migPanelShown) hideMigrationPanel();
+                ensureNodeScreenButton();
+            }
         }
         ui.postDelayed(this::pollToken, 500);
     }
 
     private void initWeb(String token) {
         content.removeAllViews();
+        // the old start-screen views (start text, node screen button, migration panel) were
+        // removed from content: rebuild them into the WebView layout if they are needed again.
+        ui.removeCallbacks(migrationPoll);
+        migPolling = false;
+        migPanel = null;
+        migPanelShown = false;
+        unreachablePanel = null;
+        unreachableShown = false;
         WebView.setWebContentsDebuggingEnabled(false);
         web = new WebView(this);
         WebSettings s = web.getSettings();
@@ -336,8 +384,24 @@ public class DashboardActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                // WP2 C2 review (G8): a new main-frame load starts clean; only onReceivedError of
+                // this load sets webLoadFailed again.
+                webLoadFailed = false;
+                rememberLoopbackUrl(url); // WP2 C2 fix round 2: keep the route
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
-                loadRetries = 0;
+                // WP2 C2 review (G8/F052): Chromium may call onPageFinished for its own error page
+                // after a failed main-frame load. Only a successful load clears the retry counter
+                // and hides the native panels; the retry budget and panels stay otherwise.
+                if (!webLoadFailed) {
+                    loadRetries = 0;
+                    unreachableShown = false;
+                    hideMigrationPanel();
+                    hideUnreachablePanel();
+                }
                 // A reloaded page has no sensitive overlay on screen: drop the sensitive state.
                 sensitiveScreen = false;
                 applySecureFlag();
@@ -345,15 +409,29 @@ public class DashboardActivity extends Activity {
 
             // On a cold start the app can ask for the page a moment before the dashboard
             // process has bound 127.0.0.1:8080. Retry the loopback page briefly instead of
-            // leaving the WebView's error page on screen.
+            // leaving the WebView's error page on screen. WP2 C2 (F032): while the v3 migration
+            // is pending/blocked the native migration panel is shown and polled (never the
+            // browser error page); after 12 failed retries the native "Dashboard not reachable
+            // yet" panel offers Retry and Open node screen.
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, android.webkit.WebResourceError err) {
                 if (req == null || !req.isForMainFrame()) return;
                 if (!isLoopback(String.valueOf(req.getUrl()))) return;
-                if (loadRetries >= 12) return;
+                webLoadFailed = true;
+                JSONObject mig = migrationStateFromFile();
+                if (mig != null) {
+                    showMigrationPanel(mig);
+                    startMigrationPoll();
+                    return;
+                }
+                if (loadRetries >= 12) {
+                    showUnreachablePanel();
+                    return;
+                }
                 loadRetries++;
                 ui.postDelayed(() -> {
-                    if (!destroyed && !locked && web != null) web.loadUrl(ORIGIN + "/");
+                    // WP2 C2 fix round 2: retry the page that failed (route kept), not ORIGIN+"/".
+                    if (!destroyed && !locked && web != null) reloadKeepingRoute();
                 }, 800);
             }
         });
@@ -593,6 +671,9 @@ public class DashboardActivity extends Activity {
         }
         resumeWeb();
         applySecureFlag();
+        // WP2 C2 review (G8): after unlocking, hide a stale migration/unreachable panel and
+        // reload the dashboard if the migration finished (or the page failed) while locked.
+        recheckMigrationOnResume();
     }
 
     private void requestUnlock() {
@@ -618,12 +699,344 @@ public class DashboardActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        // WP2 C2 (F027): a launcher tap on the already-running task restarts a stopped/dead
+        // service (idempotent) before any reload.
+        maybeStartServiceOnOpen();
         if (intent != null && intent.getBooleanExtra(EXTRA_RELOAD, false) && web != null && !locked) {
-            try {
+            // WP2 C2 review (G8): "Reload control panel" is a browser-style refresh: reload the
+            // current page so its #/<tab>/<sub> route is kept (fall back to the origin only
+            // when nothing loopback is loaded). WP2 C2 fix round 2: the route is remembered so
+            // the retries after a failed reload (dashboard still starting) keep it too.
+            hideMigrationPanel();
+            hideUnreachablePanel();
+            pendingReload = false;
+            webLoadFailed = false;
+            loadRetries = 0;
+            reloadKeepingRoute();
+        }
+    }
+
+    /**
+     * WP2 C2 (F027): opening the app restarts a service the owner stopped ("Stop all services")
+     * or one whose keeper heartbeat is not fresh (idempotent), and retries the dashboard page
+     * once the service has had time to bring the dashboard process back. Uses read-only
+     * app-private files; no new permission.
+     */
+    private void maybeStartServiceOnOpen() {
+        File run = new File(getFilesDir(), "z0/run");
+        boolean userStopped = new File(run, "user-stopped").exists();
+        KeeperHeartbeat.State ks = KeeperHeartbeat.parse(readSmallFile(new File(run, "keeper.heartbeat")), System.currentTimeMillis() / 1000);
+        if (!KeeperHeartbeat.shouldStartOnOpen(userStopped, ks.alive == Boolean.TRUE)) return;
+        try {
+            Intent svc = new Intent(this, NodeService.class);
+            svc.setAction(NodeService.ACTION_START);
+            startForegroundService(svc);
+        } catch (Throwable ignored) {
+        }
+        // WP2 C2 review (G8, draft F027): retry the page only when it was down/errored or the
+        // migration panel was showing. A healthy dashboard is never reloaded just because a
+        // slow RPC tick let the heartbeat age past 10 s.
+        if (web != null && (userStopped || webLoadFailed || migPanelShown || unreachableShown)) {
+            ui.postDelayed(this::reloadWebNow, 1500); // the dashboard was down / migration panel: try again once the service is up
+        }
+    }
+
+    /** WP2 C2 (F027/F032): reload the loopback dashboard now, hiding the native panels first. */
+    private void reloadWebNow() {
+        if (destroyed || web == null) return;
+        // WP2 C2 review (G8): while locked, drop the stale panels and keep the reload pending for
+        // the next unlocked resume (the dashboard must not stay covered by an old panel).
+        if (locked) {
+            hideMigrationPanel();
+            hideUnreachablePanel();
+            pendingReload = true;
+            return;
+        }
+        hideMigrationPanel();
+        hideUnreachablePanel();
+        unreachableShown = false;
+        webLoadFailed = false;
+        loadRetries = 0;
+        pendingReload = false;
+        reloadKeepingRoute();
+    }
+
+    /**
+     * WP2 C2 fix round 2: load the dashboard again keeping its #/<tab>/<sub> route. Reloads the
+     * page the WebView shows (or the last loopback URL seen, e.g. the route carried by
+     * EXTRA_RELOAD before a failed load); ORIGIN + "/" only when nothing loopback was loaded.
+     */
+    private void reloadKeepingRoute() {
+        if (destroyed || locked || web == null) return;
+        try {
+            String cur = web.getUrl();
+            if (cur != null && isLoopback(cur)) {
+                if (cur.indexOf('#') < 0 && lastLoopbackUrl.indexOf('#') >= 0
+                        && lastLoopbackUrl.startsWith(cur + "#")) {
+                    // the callback/getUrl URL lost the fragment: reload the remembered route
+                    web.loadUrl(lastLoopbackUrl);
+                    return;
+                }
+                rememberLoopbackUrl(cur);
                 web.reload();
-            } catch (Throwable ignored) {
+                return;
+            }
+            String last = lastLoopbackUrl;
+            if (last != null && isLoopback(last)) {
+                web.loadUrl(last);
+                return;
+            }
+            web.loadUrl(ORIGIN + "/");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** WP2 C2 fix round 2: remember a loopback URL without dropping a known #/route of the same page. */
+    private void rememberLoopbackUrl(String url) {
+        if (!isLoopback(url)) return;
+        if (url.indexOf('#') >= 0 || lastLoopbackUrl.isEmpty() || lastLoopbackUrl.indexOf('#') < 0
+                || !url.equals(lastLoopbackUrl.substring(0, lastLoopbackUrl.indexOf('#')))) {
+            lastLoopbackUrl = url;
+        }
+    }
+
+    /**
+     * WP2 C2 review (G8): re-check the migration state when the dashboard becomes visible again
+     * (resume / unlock). A pending migration shows the panel and restarts the poll; a stale panel
+     * or an owed reload (migration finished, or the page failed while locked) reloads the page.
+     */
+    private void recheckMigrationOnResume() {
+        if (destroyed || locked || web == null) return;
+        JSONObject st = migrationStateFromFile();
+        if (st != null) {
+            showMigrationPanel(st);
+            startMigrationPoll();
+            return;
+        }
+        boolean wasPanel = migPanelShown;
+        if (wasPanel) hideMigrationPanel();
+        if (pendingReload || wasPanel || webLoadFailed || unreachableShown) {
+            reloadWebNow();
+        }
+    }
+
+    /**
+     * WP2 C2 (F032): the migration state from the app-private run/manager.state, only when it
+     * reports a pending migration written within the last 30 s (stale/stopped states -> null).
+     */
+    private JSONObject migrationStateFromFile() {
+        try {
+            String raw = readBoundedFile(new File(getFilesDir(), "z0/run/manager.state"), 1 << 20);
+            if (raw.trim().isEmpty()) return null;
+            JSONObject st = new JSONObject(raw);
+            if (!st.optBoolean("migration_pending", false)) return null;
+            long updated = st.optLong("updated", 0);
+            if (updated <= 0 || System.currentTimeMillis() / 1000 - updated > 30) return null;
+            return st;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Bounded text read (up to max bytes) for manager.state; "" on any failure. */
+    private static String readBoundedFile(File f, int max) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                bo.write(buf, 0, r);
+                if (bo.size() > max) return "";
+            }
+            return new String(bo.toByteArray(), "UTF-8");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** WP2 C2 (F032): lazily build the native migration panel (added to content, under lockOverlay). */
+    private void ensureMigPanel() {
+        if (migPanel != null) return;
+        float d = getResources().getDisplayMetrics().density;
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setBackgroundColor(BG);
+        int pad = (int) (24 * d);
+        p.setPadding(pad, pad, pad, pad);
+        migTitle = new TextView(this);
+        migTitle.setTextColor(FG);
+        migTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        migTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        p.addView(migTitle);
+        migBody = new TextView(this);
+        migBody.setTextColor(FG2);
+        migBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = (int) (10 * d);
+        p.addView(migBody, blp);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = (int) (16 * d);
+        migRetry = new Button(this);
+        migRetry.setText("Retry");
+        migRetry.setAllCaps(false);
+        migRetry.setOnClickListener(v -> retryMigration());
+        row.addView(migRetry);
+        Button openNode = new Button(this);
+        openNode.setText("Open node screen");
+        openNode.setAllCaps(false);
+        openNode.setOnClickListener(v -> openNodeScreenFromPanel());
+        row.addView(openNode);
+        p.addView(row, rlp);
+        p.setVisibility(View.GONE);
+        content.addView(p, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        migPanel = p;
+    }
+
+    private void openNodeScreenFromPanel() {
+        try {
+            startChild(new Intent(DashboardActivity.this, MainActivity.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * WP2 C2 fix round 2: the migration panel's Retry. With a WebView it reloads the dashboard
+     * (route kept). On the token-wait start screen (web == null) reloadWebNow was a no-op: it
+     * now refreshes the migration state at once and opens the dashboard as soon as a token
+     * exists.
+     */
+    private void retryMigration() {
+        if (destroyed) return;
+        if (web == null) {
+            String token = readToken();
+            if (!token.isEmpty()) {
+                initWeb(token);
+                return;
+            }
+            JSONObject mig = migrationStateFromFile();
+            if (mig != null) {
+                showMigrationPanel(mig);
+                startMigrationPoll();
+            } else {
+                hideMigrationPanel();
+                ensureNodeScreenButton();
+            }
+            return;
+        }
+        reloadWebNow();
+    }
+
+    /** WP2 C2 (F032): show the migration (pending or blocked) state natively instead of an error page. */
+    private void showMigrationPanel(JSONObject st) {
+        if (destroyed) return;
+        boolean blocked = st.optBoolean("migration_blocked", false);
+        String reason = st.optString("migration_reason", "");
+        String note = st.optString("migration_note", "");
+        ensureMigPanel();
+        migTitle.setText(blocked ? "Update blocked" : "Updating app files…");
+        migBody.setText((blocked ? "The update did not run and nothing was changed.\n" : "The node is waiting before it can update its bundled files.\n")
+                + (!reason.isEmpty() ? reason : !note.isEmpty() ? note : "The service is applying its bundled files.") + "\n\n"
+                + (blocked ? "The node stays stopped until this is resolved. Open the Node screen for details (docs/MIGRATION_V3.md)." : "The node starts automatically when this finishes."));
+        removeNodeScreenButton(); // WP2 C2 fix round 2: the panel brings its own Open node screen button
+        migPanel.setVisibility(View.VISIBLE);
+        migPanelShown = true;
+    }
+
+    private void hideMigrationPanel() {
+        if (migPanel != null) migPanel.setVisibility(View.GONE);
+        migPanelShown = false;
+    }
+
+    /** WP2 C2 (F032): while the migration is pending, refresh the panel every 1.5 s, then reload. */
+    private final Runnable migrationPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed) {
+                migPolling = false;
+                return;
+            }
+            JSONObject st = migrationStateFromFile();
+            if (st != null) {
+                showMigrationPanel(st);
+                ui.postDelayed(this, 1500);
+                return;
+            }
+            migPolling = false;
+            // WP2 C2 review (G8): the migration finished. Drop the panel even while the
+            // activity is locked/backgrounded (the lock overlay is drawn above the content);
+            // reloadWebNow() reloads when unlocked or marks the reload pending for the next
+            // unlocked resume. (When no WebView exists yet - pollToken's migration screen -
+            // pollToken keeps polling the token and hides the panel itself.)
+            hideMigrationPanel();
+            hideUnreachablePanel();
+            if (web != null) {
+                pendingReload = true;
+                reloadWebNow(); // migration finished: the dashboard should answer now
             }
         }
+    };
+
+    private void startMigrationPoll() {
+        if (!migPolling) {
+            migPolling = true;
+            ui.postDelayed(migrationPoll, 1500);
+        }
+    }
+
+    /** WP2 C2 (F032): lazily build the native "Dashboard not reachable yet" panel. */
+    private void ensureUnreachablePanel() {
+        if (unreachablePanel != null) return;
+        float d = getResources().getDisplayMetrics().density;
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setBackgroundColor(BG);
+        int pad = (int) (24 * d);
+        p.setPadding(pad, pad, pad, pad);
+        unrTitle = new TextView(this);
+        unrTitle.setText("Dashboard not reachable yet");
+        unrTitle.setTextColor(FG);
+        unrTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        unrTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        p.addView(unrTitle);
+        unrBody = new TextView(this);
+        unrBody.setTextColor(FG2);
+        unrBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        unrBody.setText("The local dashboard (127.0.0.1:8080) has not answered. The node service may still be starting, or it was stopped. Retry, or open the Node screen for the service state and the Start node service button.");
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = (int) (10 * d);
+        p.addView(unrBody, blp);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = (int) (16 * d);
+        Button retry = new Button(this);
+        retry.setText("Retry");
+        retry.setAllCaps(false);
+        retry.setOnClickListener(v -> reloadWebNow());
+        row.addView(retry);
+        Button openNode = new Button(this);
+        openNode.setText("Open node screen");
+        openNode.setAllCaps(false);
+        openNode.setOnClickListener(v -> openNodeScreenFromPanel());
+        row.addView(openNode);
+        p.addView(row, rlp);
+        p.setVisibility(View.GONE);
+        content.addView(p, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        unreachablePanel = p;
+    }
+
+    private void showUnreachablePanel() {
+        if (destroyed) return;
+        ensureUnreachablePanel();
+        unreachablePanel.setVisibility(View.VISIBLE);
+        unreachableShown = true;
+    }
+
+    private void hideUnreachablePanel() {
+        if (unreachablePanel != null) unreachablePanel.setVisibility(View.GONE);
+        unreachableShown = false;
     }
 
     @Override
@@ -671,6 +1084,9 @@ public class DashboardActivity extends Activity {
         // R5: re-evaluate FLAG_SECURE after the lock decisions (clears it for an unlocked,
         // non-sensitive foreground dashboard; a locked/sensitive state keeps it).
         applySecureFlag();
+        // WP2 C2 (F027/F032): opening the app restarts a user-stopped or dead service and
+        // retries the dashboard page once it is back (before the web == null early return).
+        maybeStartServiceOnOpen();
         if (web == null) return;
         // Pick up a token replaced from another client (regenerate / restored backup): the
         // WebView cookie is refreshed from the app-private file, never from a URL.
@@ -684,6 +1100,9 @@ public class DashboardActivity extends Activity {
                 web.evaluateJavascript("window.z0PermRefresh&&window.z0PermRefresh()", null);
             } catch (Throwable ignored) {
             }
+            // WP2 C2 review (G8): a migration may have finished (or a panel/reload be owed)
+            // while the dashboard was backgrounded.
+            recheckMigrationOnResume();
         }
     }
 
@@ -1538,6 +1957,9 @@ public class DashboardActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        // WP2 C2 (F032): stop the migration panel poll (removeCallbacksAndMessages below clears it).
+        ui.removeCallbacks(migrationPoll);
+        migPolling = false;
         // F067/F096: never leave a stale unseal authorization behind.
         WalletVault.disarmUnseal();
         // R2: never keep a pending passphrase for a seal prompt that will not return.

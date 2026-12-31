@@ -69,7 +69,7 @@ if grep -qE 'https?://(cdn|fonts|unpkg|googleapis)' "$BASE/app.html"; then bad "
 # 5. status shape (new fields for v7)
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status.json"
 ST="$(cat "$BASE/status.json")"
-for f in '"staking_locked":false' '"restore_pending":' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"error_active":' '"error_age_secs":' '"node_catching_up":' '"daemon_starting":false' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880' '"sync_state":"offline","caught_up":false' '"progress_stalled":false' '"tip_age_secs":null' '"height_unchanged_secs":null' '"stalled":null' '"core_replay_kind":null' '"node_sync_state":' '"node_catching_up":true'; do
+for f in '"staking_locked":false' '"restore_pending":' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"error_active":' '"error_age_secs":' '"node_catching_up":' '"daemon_starting":false' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880' '"sync_state":"offline","caught_up":false' '"progress_stalled":false' '"tip_age_secs":null' '"height_unchanged_secs":null' '"stalled":null' '"core_replay_kind":null' '"node_sync_state":' '"node_catching_up":true' '"keeper_alive":null' '"keeper_heartbeat_age_secs":null' '"cpu_source":' '"migration_pending":false' '"migration_blocked":false' '"paused":false' '"stopping":false'; do
   contains "$ST" "$f" "status includes $f"
 done
 contains "$ST" '"sync_phase":"offline"' "status reports storage sync_phase offline without a running node"
@@ -191,6 +191,79 @@ curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status9.json"
 contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":2880' "the confirmed one-day profile replaced the claimed archive configuration"
 if grep -q '"archive"' "$BASE/data/z0d.json"; then bad "archive removed by confirmed profile choice" "$(cat "$BASE/data/z0d.json")"; else ok "archive mode was switched off by the confirmed profile choice"; fi
 contains "$(cat "$BASE/run/saver.auto.json")" '"fingerprint":"d2880:finality:cache256"' "the confirmed one-day profile records its fingerprint"
+
+# 6e. WP2 C2 watchdog/keeper status (the draft's "6c"): heartbeat tri-state + age, CPU source,
+# pid-matched voter uptime, restarts_z0d, miner guard fields and migration_*.
+# The dashboard binary probes /proc only on unix-like hosts (Windows hosts have no /proc for the
+# native exe even though Git Bash emulates one), so the positive /proc branches are gated on it.
+HOST_PROC=0
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) HOST_PROC=0 ;;
+  *) [ -r /proc/stat ] && [ -d "/proc/$$" ] && HOST_PROC=1 || HOST_PROC=0 ;;
+esac
+NOWK=$(date +%s)
+printf '%s 12345\n' "$((NOWK - 2))" > "$BASE/run/keeper.heartbeat"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_fresh.json"
+CK="$(cat "$BASE/c2_fresh.json")"
+contains "$CK" '"keeper_alive":true' "C2 keeper: a fresh heartbeat (now-2) reports keeper_alive true"
+if printf '%s' "$CK" | grep -Eq '"keeper_heartbeat_age_secs":(2|3)'; then ok "C2 keeper: the fresh heartbeat age is reported (2-3 s)"; else bad "C2 keeper: fresh heartbeat age" "$(printf '%s' "$CK" | grep -o '"keeper_heartbeat_age_secs":[^,}]*')"; fi
+printf '%s 12345\n' "$((NOWK - 30))" > "$BASE/run/keeper.heartbeat"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_stale.json"
+CK="$(cat "$BASE/c2_stale.json")"
+contains "$CK" '"keeper_alive":false' "C2 keeper: a stale heartbeat (now-30) reports keeper_alive false"
+if printf '%s' "$CK" | grep -Eq '"keeper_heartbeat_age_secs":(30|31|32)'; then ok "C2 keeper: the stale heartbeat age is reported (30-32 s)"; else bad "C2 keeper: stale heartbeat age" "$(printf '%s' "$CK" | grep -o '"keeper_heartbeat_age_secs":[^,}]*')"; fi
+rm -f "$BASE/run/keeper.heartbeat"
+printf '%s' "$$" > "$BASE/run/keeper.pid"
+if [ "$HOST_PROC" = "1" ]; then
+  curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_pidlive.json"
+  contains "$(cat "$BASE/c2_pidlive.json")" '"keeper_alive":true' "C2 keeper: without a heartbeat a live keeper.pid is the desktop fallback (keeper_alive true)"
+else
+  ok "C2 keeper: this host has no /proc for the dashboard binary; the positive keeper.pid fallback branch is skipped"
+fi
+printf '999999' > "$BASE/run/keeper.pid"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_piddead.json"
+contains "$(cat "$BASE/c2_piddead.json")" '"keeper_alive":false' "C2 keeper: a dead keeper.pid (999999) reports keeper_alive false"
+rm -f "$BASE/run/keeper.pid" "$BASE/run/keeper.heartbeat"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_none.json"
+contains "$(cat "$BASE/c2_none.json")" '"keeper_alive":null' "C2 keeper: no heartbeat and no keeper.pid reports keeper_alive null (unknown)"
+contains "$(cat "$BASE/c2_none.json")" '"keeper_heartbeat_age_secs":null' "C2 keeper: keeper_heartbeat_age_secs is null without a heartbeat"
+NOWM2=$(date +%s)
+printf '{"updated":%s,"cpu_percent":138.4,"voter_pid":1,"voter_uptime_s":900,"voter_uptime_at":%s,"restarts_z0d":0,"miner_state":{"want":true,"paused":true,"reason":"not_charging","detail":"not charging (charging-only mining)","paused_since":%s,"rate_limited":false}}' "$NOWM2" "$NOWM2" "$NOWM2" > "$BASE/run/manager.state"
+if [ "$HOST_PROC" = "1" ]; then
+  # WP2 C2 review (G9): deterministic on unix. The dashboard produces a device /proc/stat delta
+  # only for a request at least 200 ms after its previous successful sample (other requests
+  # fall back to the manager.state z0d value). Poll up to ~3 s, one request per 300 ms, until
+  # the device sample is returned.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.3
+    curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_mstate.json"
+    CM="$(cat "$BASE/c2_mstate.json")"
+    [[ "$CM" == *'"cpu_source":"device"'* ]] && break
+  done
+else
+  curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_mstate.json"
+  CM="$(cat "$BASE/c2_mstate.json")"
+fi
+# Both host branches run the same number of checks (2) so the documented total (313) is
+# identical on Windows/macOS and unix hosts (WP2 C2 review G9).
+if [ "$HOST_PROC" = "1" ]; then
+  contains "$CM" '"cpu_source":"device"' "C2 cpu: a readable /proc/stat wins and is labelled device"
+  if printf '%s' "$CM" | grep -Eq '"cpu_percent":[0-9]'; then ok "C2 cpu: the device CPU percentage is reported with the device source"; else bad "C2 cpu: device CPU percentage" "$(printf '%s' "$CM" | grep -o '"cpu_percent":[^,}]*')"; fi
+else
+  contains "$CM" '"cpu_percent":138.4' "C2 cpu: without /proc/stat the z0d CPU value (138.4) is reported"
+  contains "$CM" '"cpu_source":"z0d"' "C2 cpu: without /proc/stat the sample is labelled z0d"
+fi
+contains "$CM" '"voter":{"running":false,"pid":null,"uptime_secs":null' "C2 uptime: a voter uptime sample is ignored when its pid does not match the live voter process"
+contains "$CM" '"restarts_z0d":0' "C2 status carries restarts_z0d from manager.state"
+contains "$CM" '"paused_reason":"not_charging"' "C2 miner: paused_reason is reported from manager.state.miner_state"
+contains "$CM" '"paused_detail":"not charging (charging-only mining)"' "C2 miner: paused_detail is reported from manager.state.miner_state"
+contains "$CM" '"rate_limited":false' "C2 miner: rate_limited is reported from manager.state.miner_state"
+printf '{"updated":%s,"migration_pending":true,"migration_blocked":true,"migration_reason":"unknown modification of required network file(s) data/genesis.json","migration_note":"note"}' "$NOWM2" > "$BASE/run/manager.state"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_mig.json"
+contains "$(cat "$BASE/c2_mig.json")" '"migration_pending":true,"migration_blocked":true,"migration_reason":"unknown modification of required network file(s) data/genesis.json","migration_note":"note"' "C2 migration: pending/blocked/reason/note are echoed from manager.state"
+rm -f "$BASE/run/manager.state"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_mig0.json"
+contains "$(cat "$BASE/c2_mig0.json")" '"migration_pending":false,"migration_blocked":false,"migration_reason":null,"migration_note":null' "C2 migration: without manager.state the migration fields are false/null"
 
 # 7. new endpoints
 curl -s -H "Cookie: $COOKIE" "$URL/api/history?hours=24" -o "$BASE/hist.json"

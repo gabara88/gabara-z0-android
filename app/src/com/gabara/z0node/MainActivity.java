@@ -513,7 +513,52 @@ public class MainActivity extends Activity {
         // R1: only a return from the battery-exemption Settings prompt reports a prompt return
         // (the marker is set right before that Settings launch and cleared here).
         if (consumeBatteryPrompt()) DashboardActivity.notePromptReauth();
+        // WP2 C2 (F027): opening the app restarts a user-stopped or dead service (idempotent).
+        maybeStartServiceOnOpen();
         handler.post(poll);
+    }
+
+    /** WP2 C2 (F027/F085): singleTop launcher taps while this screen is resumed arrive here. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        maybeStartServiceOnOpen();
+    }
+
+    /**
+     * WP2 C2 (F027): documented open-app semantics — opening the app restarts a service the
+     * owner stopped with "Stop all services" (run/user-stopped) or one whose keeper heartbeat is
+     * not fresh. Idempotent: NodeService ignores ACTION_START while its loop is alive.
+     */
+    private void maybeStartServiceOnOpen() {
+        File run = new File(new File(getFilesDir(), "z0"), "run");
+        boolean userStopped = new File(run, "user-stopped").exists();
+        KeeperHeartbeat.State ks = KeeperHeartbeat.parse(readTextOrNull(new File(run, "keeper.heartbeat")), System.currentTimeMillis() / 1000);
+        if (!KeeperHeartbeat.shouldStartOnOpen(userStopped, ks.alive == Boolean.TRUE)) return;
+        try {
+            Intent svc = new Intent(this, NodeService.class);
+            svc.setAction(NodeService.ACTION_START);
+            startForegroundService(svc);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Bounded text read: null when the file is absent/unreadable, "" when empty, truncated at 4 KiB. */
+    private static String readTextOrNull(File f) {
+        if (!f.isFile()) return null;
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[256];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                bo.write(buf, 0, r);
+                if (bo.size() > 4096) return "";
+            }
+            return new String(bo.toByteArray(), "UTF-8");
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     @Override
@@ -593,20 +638,13 @@ public class MainActivity extends Activity {
         boolean exempt = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
         String appVer = read(new File(run, "app-version")).trim();
         boolean tokenReady = new File(run, "dashboard-token").isFile();
-        // WP2 C1 (F046, D3): the foreground service is checked through the keeper heartbeat file
-        // run/keeper.heartbeat ("<epoch_secs> <pid>\n"); the old /proc/<keeper pid> check is not
-        // a valid liveness probe on Android. Until a heartbeat is written the card says so.
-        long keeperEpoch = 0;
-        String hb = read(new File(run, "keeper.heartbeat")).trim();
-        if (!hb.isEmpty()) {
-            String[] hp = hb.split("\\s+");
-            try {
-                keeperEpoch = Long.parseLong(hp[0]);
-            } catch (Throwable ignored) {
-            }
-        }
-        long nowH = System.currentTimeMillis() / 1000;
-        boolean keeperFresh = keeperEpoch > 0 && nowH >= keeperEpoch && nowH - keeperEpoch <= 10;
+        // WP2 C2 (D3, F043/F059/F082): the foreground service card is driven by the keeper
+        // heartbeat file run/keeper.heartbeat through the shared KeeperHeartbeat helper (10 s
+        // freshness: true = running, false = stopped, null = not detected yet), never a
+        // process-table probe.
+        long nowS = System.currentTimeMillis() / 1000;
+        KeeperHeartbeat.State ks = KeeperHeartbeat.parse(readTextOrNull(new File(run, "keeper.heartbeat")), nowS);
+        boolean userStopped = new File(run, "user-stopped").exists();
         String savRaw = read(new File(run, "storage-saver.json"));
         JSONObject sav = null;
         try {
@@ -618,9 +656,23 @@ public class MainActivity extends Activity {
         bgValue.setText(exempt ? "Allowed" : "Restricted");
         bgValue.setTextColor(exempt ? EMER : AMBER);
         String bgLine = (exempt ? "Battery optimisation exemption is ON." : "Battery optimisation exemption is OFF — Android may put the node to sleep.");
-        bgLine += "\n" + (keeperFresh ? "Foreground service is running."
-                : keeperEpoch > 0 ? "Foreground service is not running (last heartbeat " + fmtDur(Math.max(0, nowH - keeperEpoch)) + " ago)."
-                : "Foreground service not detected yet.");
+        // WP2 C2 review (G7): an empty/unparseable heartbeat has no age (ageSecs null) - never
+        // print "null s ago"; say the heartbeat is unreadable instead.
+        String keepLine;
+        if (ks.alive == Boolean.TRUE && ks.ageSecs != null) {
+            keepLine = "Foreground service is running (watchdog heartbeat " + ks.ageSecs + " s ago).";
+        } else if (ks.alive == Boolean.TRUE) {
+            keepLine = "Foreground service is running.";
+        } else if (ks.alive == Boolean.FALSE) {
+            keepLine = ks.ageSecs != null
+                    ? "Foreground service watchdog is stopped (last heartbeat " + ks.ageSecs + " s ago)."
+                    : "Foreground service watchdog is stopped (last heartbeat unreadable — no heartbeat yet or unknown).";
+        } else if (userStopped) {
+            keepLine = "Foreground service is stopped (Stop all services). Open the app again or tap Start node service.";
+        } else {
+            keepLine = "Foreground service not detected yet.";
+        }
+        bgLine += "\n" + keepLine;
         bgSub.setText(bgLine);
         allowBgBtn.setVisibility(exempt ? View.GONE : View.VISIBLE);
 
@@ -648,11 +700,13 @@ public class MainActivity extends Activity {
         // WP2 C1 (F046): a manager.state older than 45 s, a run/stopped or run/user-stopped
         // marker, or the terminal stopped state (ACTION_STOP / ctl stop-all) is not live: the
         // screen shows Stopped/offline and zero PIDs instead of stale "running" values.
-        boolean stopMarker = new File(run, "stopped").exists() || new File(run, "user-stopped").exists();
+        boolean stopMarker = new File(run, "stopped").exists() || userStopped;
         long updated = st.optLong("updated", 0);
-        long nowS = System.currentTimeMillis() / 1000;
+        // WP2 C2 fix round 2: freshness on its own, independent of the stop markers, so a fresh
+        // pending/blocked migration state still renders its card while run/stopped exists.
+        boolean stateFresh = updated > 0 && nowS >= updated && nowS - updated <= SyncPolicy.STATE_MAX_AGE_SECS;
         boolean live = SyncPolicy.stateLive(updated, nowS, stopMarker || st.optBoolean("stopped", false));
-        boolean stateStale = !(updated > 0 && nowS >= updated && nowS - updated <= SyncPolicy.STATE_MAX_AGE_SECS);
+        boolean stateStale = !stateFresh;
         int z0dPid = live ? st.optInt("z0d_pid", 0) : 0;
         int voterPid = live ? st.optInt("voter_pid", 0) : 0;
         int dashPid = live ? st.optInt("dashboard_pid", 0) : 0;
@@ -685,23 +739,46 @@ public class MainActivity extends Activity {
                 : SyncPolicy.known(reported) ? reported
                 : SyncPolicy.evaluate(running, rpcOk, height, replaying, lowStop, peersOut, tipAge, tipStalled, progStalled);
 
+        // WP2 C2 (F032): while the v3 migration is pending or blocked the service is alive and
+        // retrying; the node card explains the update instead of "Node stopped — tap Start".
+        // WP2 C2 fix round 2: decided from the state's own freshness/pending/stopped fields, not
+        // from `live` (false whenever run/stopped exists), so the blocked reason the notification
+        // points to still renders while the node is stopped by the owner's run/stopped marker.
+        boolean migPending = stateFresh && !st.optBoolean("stopped", false) && st.optBoolean("migration_pending", false);
+        boolean migBlocked = migPending && st.optBoolean("migration_blocked", false);
+        String migWhy = optStr(st, "migration_reason", "");
+        if (migWhy.isEmpty()) migWhy = optStr(st, "migration_note", "");
+
         // ---- header + node card (process status, not a sync claim) ----
         // WP2 C1 (review): the low-storage hold stops z0d, so the D1 state is "paused" while
         // running is false; the header/node card then show a low-storage wording, never
         // "z0d is not running. Tap Start node service below."
         boolean pausedHold = !running && SyncPolicy.PAUSED.equals(syncState);
-        headerDot.setTextColor(running ? (rpcOk ? EMER : AMBER) : (pausedHold ? AMBER : RED));
-        headerStatus.setText(running ? (rpcOk ? "Online" : "Starting") : (pausedHold ? "Paused" : "Stopped"));
-        nodeValue.setText(running ? (rpcOk ? "Running" : "Node starting…") : (pausedHold ? "Paused — low storage" : "Node stopped"));
-        nodeValue.setTextColor(running ? (rpcOk ? EMER : AMBER) : (pausedHold ? AMBER : RED));
-        String nodeLine1;
-        if (!live) nodeLine1 = stopMarker ? "The node is stopped." : "No fresh state from the node service (state is stale) — the service may have been stopped by Android.";
-        else if (pausedHold) nodeLine1 = "Low-storage stop is active: the node paused to protect your data. Free space to at least 8 GB (it resumes automatically) or tap Start node service.";
-        else if (!running) nodeLine1 = "z0d is not running. Tap Start node service below.";
-        else if (rpcOk) nodeLine1 = "z0d RPC responding" + (peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") + (peersOut != null ? " (" + peersOut + " outbound)" : "") : "");
-        else nodeLine1 = "z0d process is up — waiting for the loopback RPC.";
-        String nodeLine2 = "Watchdog restarts: " + (live ? String.valueOf(restarts) : "—") + (stateStale && !stopMarker ? " · state is stale" : "");
-        nodeSub.setText(nodeLine1 + "\n" + nodeLine2);
+        if (migPending) {
+            headerDot.setTextColor(migBlocked ? RED : AMBER);
+            headerStatus.setText(migBlocked ? "Update blocked" : "Updating");
+            nodeValue.setText(migBlocked ? "Update blocked" : "Updating app files…");
+            nodeValue.setTextColor(migBlocked ? RED : AMBER);
+            String migLine1 = (migBlocked ? "The update did not run and nothing was changed: " : "Waiting: ")
+                    + (migWhy.isEmpty() ? "the app is preparing its bundled files" : migWhy);
+            String migLine2 = migBlocked ? "The node stays stopped until this is resolved. See docs/MIGRATION_V3.md."
+                    : "The node starts automatically when this finishes (retried every few seconds).";
+            nodeSub.setText(migLine1 + "\n" + migLine2);
+        } else {
+            headerDot.setTextColor(running ? (rpcOk ? EMER : AMBER) : (pausedHold ? AMBER : RED));
+            headerStatus.setText(running ? (rpcOk ? "Online" : "Starting") : (pausedHold ? "Paused" : "Stopped"));
+            nodeValue.setText(running ? (rpcOk ? "Running" : "Node starting…") : (pausedHold ? "Paused — low storage" : "Node stopped"));
+            nodeValue.setTextColor(running ? (rpcOk ? EMER : AMBER) : (pausedHold ? AMBER : RED));
+            String nodeLine1;
+            if (!live) nodeLine1 = stopMarker ? "The node is stopped." : "No fresh state from the node service (state is stale) — the service may have been stopped by Android.";
+            else if (pausedHold) nodeLine1 = "Low-storage stop is active: the node paused to protect your data. Free space to at least 8 GB (it resumes automatically) or tap Start node service.";
+            else if (!running) nodeLine1 = "z0d is not running. Tap Start node service below.";
+            else if (rpcOk) nodeLine1 = "z0d RPC responding" + (peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") + (peersOut != null ? " (" + peersOut + " outbound)" : "") : "");
+            else nodeLine1 = "z0d process is up — waiting for the loopback RPC.";
+            // WP2 C2 (F080/F104): the restart counter is since service start (monotonic per instance).
+            String nodeLine2 = "Watchdog restarts: " + (live ? String.valueOf(restarts) : "—") + " (since service start)" + (stateStale && !stopMarker ? " · state is stale" : "");
+            nodeSub.setText(nodeLine1 + "\n" + nodeLine2);
+        }
 
         // ---- synchronisation card: the one D1 state (WP2 C1) ----
         // The first replay after a core update (replay_kind first_after_update from
@@ -733,6 +810,14 @@ public class MainActivity extends Activity {
         else if (SyncPolicy.UNKNOWN.equals(syncState)) syncSubTxt += "\nThe stall report (tip age / lanes) is unavailable right now — sync state unknown.";
         else if (SyncPolicy.CATCHING_UP.equals(syncState)) syncSubTxt += "\nInitial sync or catch-up in progress — storage estimates are calculated after synchronisation.";
         syncSub.setText(syncSubTxt);
+        if (migPending) {
+            // WP2 C2 (F032): the sync card reports the update, never a stale offline node
+            syncValue.setText(migBlocked ? "Update blocked" : "Updating…");
+            syncValue.setTextColor(migBlocked ? RED : AMBER);
+            syncSub.setText(migBlocked
+                    ? "The update did not run and nothing was changed. The node stays stopped until this is resolved (see the Node card and docs/MIGRATION_V3.md)."
+                    : "Updating app files — the node starts automatically when this finishes.");
+        }
 
         // ---- storage card ----
         double freeMb = sg != null && sg.has("available_mb") && !sg.isNull("available_mb") ? sg.optDouble("available_mb", -1) : st.optDouble("free_mb", -1);
@@ -751,7 +836,12 @@ public class MainActivity extends Activity {
         storageValue.setText(freeMb >= 0 ? fmtMb(freeMb) + " free" : "—");
         storageValue.setTextColor(FG);
         String storageSubTxt;
-        if (SyncPolicy.REPLAYING.equals(syncState)) {
+        if (migPending) {
+            // WP2 C2 review (G7): the storage card follows the migration card ("Updating app
+            // files…" / "Update blocked") instead of claiming an initial synchronisation.
+            storageSubTxt = migBlocked ? "Update blocked — nothing was changed; estimates appear after the update."
+                    : "Updating app files — estimates appear after the update.";
+        } else if (SyncPolicy.REPLAYING.equals(syncState)) {
             storageSubTxt = "first_after_update".equals(replayKind)
                     ? "First replay of the stored chain after the core update — estimates appear after it finishes."
                     : "Replaying saved blocks — estimates appear after the replay finishes.";
@@ -766,7 +856,10 @@ public class MainActivity extends Activity {
         if (logicalMb >= 0 && allocMb >= 0) storageRows[2].setText(fmtMb(Math.max(0, logicalMb - allocMb))); // actual space reclaimed
         else storageRows[2].setText("—");
         String growthTxt, lifeTxt;
-        if (syncing) {
+        if (migPending) {
+            growthTxt = migBlocked ? "Update blocked" : "Updating app files";
+            lifeTxt = growthTxt;
+        } else if (syncing) {
             growthTxt = "Calculating after synchronisation";
             lifeTxt = "Calculating after synchronisation";
         } else if (!running) {
@@ -846,6 +939,12 @@ public class MainActivity extends Activity {
                 String rkTxt = "first_after_update".equals(replayKind) ? "first after core update" : "restart".equals(replayKind) ? "restart replay" : "in progress";
                 sb.append("Replay: ").append(rkTxt).append(st.optInt("replay_percent", -1) >= 0 ? " (" + st.optInt("replay_percent", -1) + "%)" : "").append('\n');
             }
+            // WP2 C2 (F034): the raw miner guard state (paused reason/detail/rate limit) when
+            // reported. WP2 C2 review (G7): only from a live manager.state - a stale or stopped
+            // state never shows an old miner state as current.
+            JSONObject mj = st.optJSONObject("miner_state");
+            if (live && mj != null && mj.length() > 0) sb.append("Miner state: ").append(mj.toString()).append('\n');
+            else sb.append("Miner state: — (not running / stale state ignored)\n");
         }
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" · Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
