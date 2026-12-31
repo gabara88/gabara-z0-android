@@ -17,8 +17,9 @@ param(
 #
 # With -PublishDir the curated README set is written from the same captures: PNG screenshots are
 # copied, WebP images (attestations.webp) are re-encoded in the page via a canvas
-# toDataURL('image/webp'). The supplied banner docs/images/gabara/gabara-android.png and the
-# animated docs/images/gabara/wallet-eye.gif are not produced here (kept as supplied).
+# toDataURL('image/webp'). The supplied banner docs/images/gabara/gabara-android.png is not
+# produced here; the animated docs/images/gabara/wallet-eye.gif (the Eclipse eye) is produced by
+# tests/ui/capture_eye_gif.ps1 from the real dashboard eye component.
 # -Only <regex> captures just the matching shot names (e.g. -Only 'overview|wallet').
 $ErrorActionPreference = "Stop"
 $root = (Get-Location).Path

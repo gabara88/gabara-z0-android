@@ -2025,6 +2025,28 @@ has "$DA" 'private static final long CLIP_CLEAR_MS = 45_000L;' "G10: the sensiti
 body_has "$DA" 'public void copySensitive(final String text, final String label)' 'postDelayed(() -> clearSensitiveClip(false), CLIP_CLEAR_MS)' "G10: copySensitive schedules the 45 s clipboard clear"
 # G11: API.md transport claim (WP4 #19).
 has "$APIMD" 'A parse failure is answered with HTTP `400` only on routes that map it' "G11: API.md states the parse-failure 400 rule"
+# Eclipse eye (v3.1.0 visual refinement): the circular wallet eye is replaced by the locally drawn
+# Eclipse eye; the confirmed-state mapping, the SVG fallback, themes/layout and the no-network rule
+# are pinned.
+EYE="$ROOT/dashboard/src/gabara-wallet-eye.js"
+has "$EYE" 'function makeEye(surface,s=0.75){' "eye: Eclipse canvas renderer is present in gabara-wallet-eye.js"
+has "$EYE" 'function mountClassic(host) {' "eye: the earlier SVG indicator is kept as mountClassic (fallback)"
+has "$EYE" 'return mountClassic(host);' "eye: mount falls back to the SVG indicator if Canvas fails"
+has "$EYE" 'eye.show(next === "unlocked", !!animate && flip);' "eye: the Canvas eye opens only for the confirmed unlocked state"
+has "$EYE" 'const next = document.hidden ? "unknown" : state;' "eye: a hidden page maps to unknown (closed)"
+has "$EYE" 'document.addEventListener("visibilitychange", onHidden);' "eye: visibilitychange closes the eye while hidden"
+has "$EYE" 'window.matchMedia("(prefers-reduced-motion: reduce)")' "eye: respects prefers-reduced-motion"
+lacks "$EYE" 'fetch(' "eye: the eye component performs no network fetch"
+lacks "$EYE" 'XMLHttpRequest' "eye: the eye component uses no XMLHttpRequest"
+lacks "$EYE" 'new Image(' "eye: the eye component loads no image files"
+has "$CSSC" '.hero-ring .inner .gabara-iris{display:block;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:120%;max-width:none;height:auto;pointer-events:none}' "eye: canvas badge CSS keeps the eye clear of neighbours and non-interactive"
+has "$CSSC" '.hero-ring{width:104px;height:104px;flex:0 0 auto;display:grid;place-items:center;position:relative;pointer-events:none}' "eye: the 104 px badge slot is kept in Dark and Light"
+lacks "$CSSC" 'conic-gradient(from 210deg,#34d399' "eye: the old conic-gradient ring was removed"
+lacks "$CSSC" '[data-theme="light"] .hero-ring .inner{background:#000000' "eye: the old light-theme black disc rule was removed"
+has "$ROOT/tests/ui/selftest.js" 'canvas.gabara-iris' "eye: the UI self-test inspects the rendered Canvas eye"
+has "$ROOT/tests/ui/selftest.js" 'const renderedEye = canvas => {' "eye: the UI self-test samples rendered eye pixels"
+has "$UG" 'Eclipse eye' "eye: the user guide describes the Eclipse eye"
+has "$ROOT/tests/ui/capture_eye_gif.ps1" 'gabara-wallet-eye.js' "eye: capture_eye_gif.ps1 drives the real eye component for the README animation"
 
 echo
 echo "Android hardening contract: $PASS passed, $FAIL failed"

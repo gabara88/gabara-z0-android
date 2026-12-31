@@ -3497,8 +3497,9 @@ function tickClock() {
   if (el) el.textContent = fmtTime(Date.now() / 1000);
 }
 
-/* ---- Wallet spending-status eye (decorative SVG ornament; supplied component, bundled locally) ----
-   Only the confirmed spending-unlock state is passed to the ornament. It stays closed for
+/* ---- Wallet spending-status eye (decorative Eclipse eye drawn locally on Canvas; the earlier
+   SVG indicator is the component's fallback when Canvas is unavailable) ----
+   Only the confirmed spending-unlock state is passed to the eye. It stays closed for
    locked / attest-only / unknown / disconnected and opens only after /api/status confirms
    wallet.unlocked === true for a full local wallet. No keys, balances, passphrases, tokens or
    API calls live in the component. */

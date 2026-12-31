@@ -470,23 +470,29 @@
     // decorative and only receives the confirmed spending state string.
     const eyeParts = () => {
       const host = q("#view [data-wallet-eye-host]");
-      const svg = host ? host.querySelector("svg") : null;
-      return {
-        host,
-        svg,
-        mark: svg ? svg.querySelector('path[stroke="#ffffff"]') : null,
-        body: svg ? svg.querySelector("g") : null,
-        label: q("#view [data-wallet-eye-label]"),
-      };
+      return {host, canvas: host && host.querySelector("canvas.gabara-iris"),
+              label: q("#view [data-wallet-eye-label]")};
     };
-    const eyeClosed = () => {
-      const e = eyeParts();
-      return !!(e.host && e.svg && e.mark && e.body && parseFloat(e.mark.getAttribute("opacity") || "1") > 0.95 && e.body.getAttribute("visibility") === "hidden");
+    // Inspect real rendered pixels, independently of the wallet state string.
+    // A blank canvas, a stuck iris or a hidden ornament must fail these tests.
+    const renderedEye = canvas => {
+      if (!canvas || !canvas.width || !canvas.height || !canvas.getBoundingClientRect().width ||
+          getComputedStyle(canvas).visibility !== "visible") return "missing";
+      const ctx = canvas.getContext("2d");
+      const sample = (x,y) => ctx.getImageData(Math.round(x*canvas.width/560),
+                                                Math.round(y*canvas.height/320),1,1).data;
+      const pupil = sample(280,158), white = sample(154,158);
+      if (pupil[3] > 240 && pupil[1] < 35 && white[3] > 235 && white[1] > 110) return "open";
+      if (pupil[3] > 130 && pupil[1] > 40 && white[3] < 215 && white[1] < 105) {
+        for (let y=192; y<=205; y++) {
+          const edge = sample(275,y);
+          if (edge[3] > 210 && edge[1] > 135) return "closed";
+        }
+      }
+      return "transition";
     };
-    const eyeOpen = () => {
-      const e = eyeParts();
-      return !!(e.host && e.svg && e.mark && e.body && parseFloat(e.mark.getAttribute("opacity") || "0") < 0.05 && e.body.getAttribute("visibility") === "visible");
-    };
+    const eyeClosed = () => renderedEye(eyeParts().canvas) === "closed";
+    const eyeOpen = () => renderedEye(eyeParts().canvas) === "open";
     const _origRaf = window.requestAnimationFrame;
     const _origCaf = window.cancelAnimationFrame;
     let _rafCalls = 0;
@@ -508,17 +514,26 @@
     await setState("full");
     click(nav("Overview"));
     await sleep(350);
-    await until(() => eyeParts().host && eyeParts().svg, 3000);
+    await until(() => eyeParts().host && eyeParts().canvas, 3000);
     await until(eyeOpen, 2500);
     await sleep(500);
     let ep = eyeParts();
     let ringEl = q("#view .hero-ring");
-    step("eye: Verified Holdings ring mounts the decorative eye host with solid black interior and original turquoise rim", !!ep.host && ep.host.closest(".hero-ring") === ringEl && ringEl.querySelector(".inner") === ep.host && !/Z0/.test(txt(ringEl)) && getComputedStyle(ep.host).backgroundColor === "rgb(0, 0, 0)" && getComputedStyle(ringEl).backgroundImage.indexOf("conic-gradient") >= 0 && Math.round(ringEl.getBoundingClientRect().width) === 104 && Math.abs(ep.host.getBoundingClientRect().width - ep.host.getBoundingClientRect().height) < 1 && Math.round(ep.host.getBoundingClientRect().width) === 96 && getComputedStyle(ep.svg).display === "block" && ep.svg.getAttribute("aria-hidden") === "true" && ep.svg.getAttribute("pointer-events") === "none" && getComputedStyle(ep.svg).pointerEvents === "none" && !ep.host.hasAttribute("onclick") && !!ep.label && ep.label !== ep.host && !ep.host.contains(ep.label) && ep.label.className === "sr-only" && !!ep.svg.querySelector('circle[fill="#000000"]'), JSON.stringify({ ring: ringEl ? Math.round(ringEl.getBoundingClientRect().width) : 0, host: ep.host ? Math.round(ep.host.getBoundingClientRect().width) : 0, bg: ep.host ? getComputedStyle(ep.host).backgroundColor : "" }));
-    step("eye: unlocked wallet renders the eye open without animation, white G faded, separate accessible label", !!ep.host && ep.host.dataset.eyeState === "unlocked" && eyeOpen() && /Wallet unlocked — spending session open, eye open/.test(txt(ep.label)) && ep.svg.querySelectorAll('path[stroke="#ffffff"]').length === 1);
+    step("eye: decorative Eclipse eye fits the existing badge slot without a disc", !!ep.host &&
+      ep.host.closest(".hero-ring") === ringEl && ringEl.querySelector(".inner") === ep.host &&
+      !/Z0/.test(txt(ringEl)) && !ep.host.querySelector("svg") && getComputedStyle(ringEl).backgroundImage === "none" &&
+      getComputedStyle(ep.host).backgroundColor === "rgba(0, 0, 0, 0)" &&
+      Math.round(ringEl.getBoundingClientRect().width) === 104 && Math.round(ep.host.getBoundingClientRect().height) === 104 &&
+      Math.round(ep.host.getBoundingClientRect().width) === 104 && getComputedStyle(ep.canvas).display === "block" &&
+      ep.canvas.getAttribute("aria-hidden") === "true" && getComputedStyle(ep.canvas).pointerEvents === "none" &&
+      !ep.host.hasAttribute("onclick") && !ep.canvas.hasAttribute("onclick") && !!ep.label && !ep.host.contains(ep.label) &&
+      ep.label.className === "sr-only" && ep.label.getAttribute("role") === "status");
+    step("eye: unlocked wallet shows the iris with a separate accessible label", !!ep.host &&
+      ep.host.dataset.eyeState === "unlocked" && eyeOpen() && /Wallet unlocked — spending session open, eye open/.test(txt(ep.label)));
     const host0 = ep.host;
     z.openTab("wallet");
     await sleep(400);
-    step("eye: navigating between hero pages keeps the same mounted host and a single SVG", q("#view [data-wallet-eye-host]") === host0 && qa("#view [data-wallet-eye-host] svg").length === 1 && eyeOpen());
+    step("eye: navigating between hero pages keeps the same mounted host and a single canvas", q("#view [data-wallet-eye-host]") === host0 && qa("#view [data-wallet-eye-host] canvas.gabara-iris").length === 1 && eyeOpen());
     z.openTab("overview");
     await sleep(300);
     // locked state (manual lock / auto-lock / locked start)
@@ -526,7 +541,9 @@
     await sleep(700);
     await until(eyeClosed, 2000);
     ep = eyeParts();
-    step("eye: locked wallet closes the eye and restores the white G above the closed lids", ep.host.dataset.eyeState === "locked" && eyeClosed() && /Wallet locked — spending locked, eye closed/.test(txt(ep.label)) && /Wallet locked/.test(txt(q("#view .hero-verified"))), JSON.stringify({ state: ep.host.dataset.eyeState, mark: ep.mark && ep.mark.getAttribute("opacity"), body: ep.body && ep.body.getAttribute("visibility") }));
+    step("eye: locked wallet shows closed lids and the locked label", ep.host.dataset.eyeState === "locked" &&
+      eyeClosed() && /Wallet locked — spending locked, eye closed/.test(txt(ep.label)) &&
+      /Wallet locked/.test(txt(q("#view .hero-verified"))), JSON.stringify({state:ep.host.dataset.eyeState, drawn:renderedEye(ep.canvas)}));
     // failed unlock keeps the eye closed; successful unlock opens it
     z.openUnlockModal();
     await until(() => q("#umPass"), 2000);
@@ -622,7 +639,7 @@
     _rafCalls = 0;
     z.openTab("overview");
     await sleep(200);
-    step("eye: fresh mount uses the confirmed unlocked state immediately without animation", eyeOpen() && q("#view [data-wallet-eye-host]").dataset.eyeState === "unlocked" && qa("#view [data-wallet-eye-host] svg").length === 1 && _rafCalls === 0, "raf=" + _rafCalls);
+    step("eye: fresh mount uses the confirmed unlocked state immediately without animation", eyeOpen() && q("#view [data-wallet-eye-host]").dataset.eyeState === "unlocked" && qa("#view [data-wallet-eye-host] canvas.gabara-iris").length === 1 && _rafCalls === 0, "raf=" + _rafCalls);
     // performance profile with animations disabled: transitions snap, no rAF
     const _realFetchStatus0 = window.fetch;
     window.fetch = async (u, o) => {
@@ -654,14 +671,13 @@
     const _cRaf = _rafCalls;
     const _testEye = window.GabaraWalletEye.mount(_tmpHost);
     _testEye.setState("unlocked", true);
-    const _tmpBody = _tmpHost.querySelector("g");
-    const _snapped = !!(_tmpBody && _tmpBody.getAttribute("visibility") === "visible");
+    const _snapped = renderedEye(_tmpHost.querySelector("canvas.gabara-iris")) === "open";
     const _noRaf = _rafCalls === _cRaf;
     _testEye.destroy();
-    const _destroyed = !_tmpHost.querySelector("svg");
+    const _destroyed = !_tmpHost.querySelector("canvas,svg");
     window.matchMedia = _origMM;
     _tmpHost.remove();
-    step("eye: prefers-reduced-motion snaps open without rAF and destroy() removes the SVG", _snapped && _noRaf && _destroyed);
+    step("eye: prefers-reduced-motion snaps open without rAF and destroy() removes the canvas", _snapped && _noRaf && _destroyed);
     const _pure = z.walletEyeStateFor(false, { wallet: { mode: "full", wallet_exists: true, unlocked: true } }) === "unknown" && z.walletEyeStateFor(true, null) === "unknown" && z.walletEyeStateFor(true, { wallet: { mode: "voting-only" } }) === "locked" && z.walletEyeStateFor(true, { wallet: { mode: "full", wallet_exists: true, unlocked: false, staking_locked: true } }) === "attest-only" && z.walletEyeStateFor(true, { wallet: { mode: "full", wallet_exists: true, unlocked: false } }) === "locked" && z.walletEyeStateFor(true, { wallet: { mode: "full", wallet_exists: true, unlocked: true } }) === "unlocked";
     step("eye: state mapping keeps unknown/disconnected/expired/locked/attest-only closed and only full unlocked open", _pure);
     window.requestAnimationFrame = _origRaf;

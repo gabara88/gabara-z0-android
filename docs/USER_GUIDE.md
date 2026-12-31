@@ -20,7 +20,7 @@ a sub-page to its tab and from any tab to Overview, and only leaves the app at O
 
 | Section | What you do there |
 |---|---|
-| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the turquoise ring beside the balance holds the **wallet status eye** (open only while the spending session is confirmed unlocked; closed with the white G when locked, disconnected or attestation-only); quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
+| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the **wallet status eye** (the illustrated Eclipse eye) beside the balance shows the spending state (open only while the spending session is confirmed unlocked; closed when locked, disconnected or attestation-only); quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
 | **Wallet** | Unlock / Lock; balance; Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New subaddress |
 | **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring. **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
 | **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
@@ -29,17 +29,20 @@ a sub-page to its tab and from any tab to Overview, and only leaves the app at O
 | **System** | **Resources**: CPU, RAM, available memory, battery temperature/charge, storage usage, service uptime, network interruptions, restarts — charts + values; the CPU card and chart label the source: on Android the app measures the **z0d CPU (one core = 100 %)**, on a desktop the device CPU (all cores), and "source not reported" when neither reading exists right now; values above 100 % are shown and the chart axis scales from the plotted history values, never clipped (even when the live source is not reported). Android-unavailable metrics are labelled. **Services**: centralised controls. **Diagnostics & Logs**: searchable log viewer (file, level, text, limit). **Device**: detected hardware, per-feature compatibility verdicts, storage sizing and the manufacturer background-reliability guide |
 | **Settings** | Wallet security (wallet mode, auto-lock, Device Lock & Saved Passphrase), Access & security (token, device-lock dashboard protection, Stop all services), Staking automation, Node, Storage, Mining, Appearance, Alerts, Updates, Backup & recovery, Advanced (setup wizard), Performance, About |
 
-**Wallet status eye (rc10.2):** the large ring on the Verified Holdings card shows a decorative
-animated eye instead of the old "Z0" letters. It rests closed with a white "G" above the eyelid
-when spending is locked, unknown or disconnected (including while automatic attestations run
-with only the restricted staking key — restricted staking continues while the eye stays closed).
-It opens only after the dashboard confirms `wallet.unlocked` is true for a full spending session,
-closes on manual or automatic lock, and respects reduced-motion and the Performance → Reduce
-animations setting. It is not clickable, has no access to keys/balances/passphrases/tokens and
-uses no external images or network resources; a separate screen-reader label states the wallet
-status. Initial page loads and returning from the background show the confirmed state without
-replaying an old animation. The standalone preview/demo page and captured frames are local
-developer artefacts only and are not shipped in the APK.
+**Wallet status eye (Eclipse eye, v3.1.0):** the Verified Holdings and Wallet cards show the
+illustrated Eclipse eye in the wallet badge slot, replacing the earlier circular ring and "G"
+disc. It rests closed with the eyelids shut when spending is locked, unknown or disconnected
+(including while automatic attestations run with only the restricted staking key — restricted
+staking continues while the eye stays closed). It opens only after the dashboard confirms
+`wallet.unlocked` is true for a full spending session, closes on manual or automatic lock, and
+respects reduced-motion and the Performance → Reduce animations setting. It is drawn locally on
+a Canvas (no image files, no external images or network resources; the earlier SVG indicator is
+kept as the fallback if Canvas is unavailable), is not clickable and has no access to
+keys/balances/passphrases/tokens; a separate screen-reader label states the wallet status. It
+animates only on a genuine lock/unlock change — no frames run while idle — and initial page
+loads and returns from the background show the confirmed state without replaying an old
+animation. The standalone preview/demo page and captured frames are local developer artefacts
+only and are not shipped in the APK.
 
 **Gabara Storage Saver:** the product name for this app's storage optimisation (proof pruning
 plus the bounded statements cache). It is Gabara's own feature layered on the official z0 node's

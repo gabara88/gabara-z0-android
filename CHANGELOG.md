@@ -11,6 +11,31 @@ mentioned in older entries below was superseded by the v3.0.0 release.
 
 ## [Unreleased]
 
+- **Eclipse wallet eye (visual refinement; replacement of the circular wallet eye only):**
+  - `dashboard/src/gabara-wallet-eye.js` now draws the supplied **Eclipse eye** locally on a
+    2D Canvas (`makeEye`, procedural pigment/lashes cached across navigation) inside the same
+    wallet badge slot on Overview and Wallet; the earlier SVG indicator is kept as `mountClassic`
+    and used automatically when Canvas is unavailable. The `mount(host)` / `setState(state,
+    animate)` / `destroy()` contract, the separate screen-reader label (`role="status"`) and the
+    confirmed spending-state mapping in `ui.js` are unchanged: the eye opens only when
+    `/api/status` confirms `wallet.unlocked === true` for a full local wallet, and stays closed
+    for locked, attestation-only (restricted staking), unknown, disconnected and hidden states
+    (including after a failed unlock and until the refreshed status returns from the background).
+  - No continuous animation: a transition renders frames only while it runs (about 0.38 s
+    opening, 0.26 s closing) and snaps without `requestAnimationFrame` for reduced motion, the
+    Performance → Reduce animations setting and non lock/unlock states. The eye is not clickable
+    and has no wallet access. Dark and Light themes, all layouts and colours are unchanged; only
+    the old ring/conic-gradient badge and black disc CSS were replaced (`ui.css` `.hero-ring`
+    rules). No new themes, buttons, permissions, assets or services.
+  - `tests/ui/selftest.js` eye checks now inspect rendered canvas pixels (open iris, closed lids,
+    transition) and the new badge geometry; the state-mapping, rapid-change, idle-rAF, return-
+    from-background, reduced-motion and teardown steps are kept. The tracked self-test report is
+    regenerated (547/547).
+  - Published screenshots regenerated with the Eclipse eye (`tests/ui/capture_v310.ps1`), and
+    `docs/images/gabara/wallet-eye.gif` is replaced by a new animated demonstration of the
+    Eclipse eye produced from the real component (`tests/ui/capture_eye_gif.ps1`). Eye docs
+    updated (`docs/USER_GUIDE.md`, `docs/RELEASE_NOTES-v3.1.0.md`).
+
 - **GitHub presentation refresh (README, banner, screenshots):**
   - **README.md** merged with the supplied front-page redesign: banner
     `docs/images/gabara/gabara-android.png`, the latest published release (v3.0.3) as the
@@ -42,7 +67,8 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     `settings-appearance.png`, `storage-saver.png`, `system-resources.png`,
     `system-services.png`, `tablet-device.png` and `attestations.webp` (canvas
     `toDataURL('image/webp')`); the supplied banner is kept with its Inkscape `tEXt` chunk
-    stripped and `wallet-eye.gif` is kept unchanged. The regenerated captures use synthetic
+    stripped and `wallet-eye.gif` was kept unchanged at that stage (later replaced by the
+    Eclipse-eye demonstration, see the entry above). The regenerated captures use synthetic
     fixture data only and the PNG/WebP files carry no descriptive metadata. README image tables
     updated (Wallet, Rewards, Mining, Node &
     Storage, Storage Saver, Services, Security, Updates, phone/tablet, light theme); README

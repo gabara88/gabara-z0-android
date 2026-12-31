@@ -334,7 +334,7 @@ not in the repository.
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive)
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                          # 1454 Android source-contract checks
+bash tests/host/test_android_hardening.sh                          # 1472 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
@@ -348,9 +348,10 @@ bash tests/ui/api_smoke.sh               # 392 checks against the real host dash
 bash tests/ui/update_sim_test.sh         # 97 checks: isolated update flow + simulated newer releases (incl. 4b version selection and 6 concurrent runs / source change)
 # self-test (547 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_v310.ps1 (screenshots\v3.1.0; -PublishDir docs\images\gabara refreshes the curated
-# README set), capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; git-ignored local
-# folders — the full capture set is not published; only the small curated set of screens on the
-# README main page is)
+# README set), capture_eye_gif.ps1 (the animated Eclipse-eye README demonstration,
+# docs\images\gabara\wallet-eye.gif), capture_rc11.ps1 and capture_screens.ps1 (headless Chrome;
+# git-ignored local folders — the full capture set is not published; only the small curated set
+# of screens on the README main page is)
 ```
 
 The z0 patch tests (`prune`, `prune_finality`, `prune_reorg`, `statements_cache`, `stripped_sync`,
@@ -410,7 +411,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 (cd dashboard && cargo test --locked)                           # 130 tests on Windows (134 on unix expected; unix not run here)
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                       # 1454 Android source-contract checks
+bash tests/host/test_android_hardening.sh                       # 1472 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
 bash tests/host/test_update_health.sh                           # 20 checks

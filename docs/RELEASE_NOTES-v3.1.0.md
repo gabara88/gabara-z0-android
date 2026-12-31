@@ -187,6 +187,14 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
   the new tenth patch `patches/upstream-wallet-claim-binding-pairing.patch` makes the staking
   daemon load the paired voter's keys at start / before every step and binds the first claim
   binding to the voter's weekly key.
+- **Wallet status eye — Eclipse eye.** The decorative wallet eye in the Verified Holdings and
+  Wallet cards is the illustrated Eclipse eye, drawn locally on a Canvas inside the same badge
+  slot; the earlier SVG indicator is kept as the fallback when Canvas is unavailable. It opens
+  only for the confirmed full spending unlock and stays closed when locked, disconnected,
+  unknown or while restricted staking runs (attestation-only). A transition renders only while
+  it runs (about 0.38 s opening, 0.26 s closing) and snaps for reduced motion / Reduce
+  animations; no frames run while idle. Dark and Light themes, layouts, colours and the separate
+  screen-reader label are unchanged; the eye is not clickable and has no wallet access.
 
 ## Update tooling, documentation and CI (WP4)
 
@@ -297,7 +305,7 @@ Executed on the Windows build host (fictitious fixtures, synthetic wallets, no d
   clean-exit integration test is Unix-only and was not run on the Windows host) and
   cross-compiles for `aarch64-linux-android` (the Windows-only code is not compiled into the
   Android binary); the ten-patch `native/z0` stack is unchanged.
-- Android hardening source-contract checks 1454; API smoke 392; UI self-test 547/547; update
+- Android hardening source-contract checks 1472 (1454 + 18 Eclipse-eye pins); API smoke 392; UI self-test 547/547; update
   simulation 97; `test_update_android.sh` 217; update-health 20; v2.2.0 updater compatibility 44;
   `bash -n` over the shell scripts.
 - Native tests on a clean copy of `native/z0` with the ten patches (`run_native_tests.sh`):
