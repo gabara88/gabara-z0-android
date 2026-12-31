@@ -393,14 +393,28 @@
     await until(() => qa("#overlay .modal .lrow").length === before, 2500);
     step("wallet: delete contact asks confirmation and removes it", qa("#overlay .modal .lrow").length === before, qa("#overlay .modal .lrow").length);
     await closeTop();
-    // backup (sensitive job)
+    // backup (sensitive job): no generic Copy/Download; the secure clipboard bridge only (TEST 20)
+    const prevNativeBk = window.Z0Native;
+    window.__sens = null;
+    try {
+      window.Z0Native = Object.assign({}, prevNativeBk || {}, { copySensitive: function (t, l) { window.__sens = { t: String(t), l: String(l) }; } });
+    } catch (e) {}
     click(anyBtn(q("#view"), "Backup", true));
     await until(() => q("#cfYes"), 2500);
     step("wallet: backup confirm dialog warns output is shown once", /shown once/i.test(mtext()) || /shown once/.test(mtext()));
     click(q("#cfYes"));
     await waitJobDone(6000);
-    step("wallet: backup job shows sensitive-output warning + copy/download", /Export backup.*complete/.test(mtext()) && /sensitive output is shown once/i.test(mtext()), mtext().slice(0, 140));
+    const bkBtns = Array.from(document.querySelectorAll("#overlay .modal-foot button"));
+    const bkCopySec = bkBtns.find((b) => /Copy securely/.test(b.textContent));
+    step("wallet: backup job shows sensitive-output warning + secure copy (no generic Copy/Download)", /Export backup.*complete/.test(mtext()) && /sensitive output is shown once/i.test(mtext()) && !!bkCopySec && !bkBtns.some((b) => /Download/.test(b.textContent)) && !bkBtns.some((b) => /\bCopy\b/.test(b.textContent) && !/Copy securely/.test(b.textContent)), bkBtns.map((b) => b.textContent.trim()).join(" | "));
+    const bkOut = ((q("#jobOut") || {}).textContent) || "";
+    window.__copied = null;
+    if (bkCopySec) bkCopySec.click();
+    await sleep(180);
+    step("wallet: 'Copy securely' calls Z0Native.copySensitive with the output text and job label (no generic clipboard)", !!window.__sens && window.__sens.t === bkOut && bkOut.length > 0 && /Export backup/.test(window.__sens.l) && window.__copied == null, JSON.stringify(window.__sens || {}).slice(0, 160));
+    step("wallet: sensitive job dialog has no button calling copyText or download", !bkBtns.some((b) => /copyText\(|download\(/.test(b.getAttribute("onclick") || "")), bkBtns.map((b) => b.getAttribute("onclick") || "").join(" | ").slice(0, 200));
     await closeTop();
+    window.Z0Native = prevNativeBk;
     step("wallet: backend received backup command", await hasAction("cmd:backup"));
     // lock spending, then unlock from the wallet panel
     click(q("#view .status-chip") || q("#topbar .status-chip"));
@@ -937,7 +951,8 @@
     step("voting: pairing state shown as paired", /Wallet pairing/.test(vv) && /paired with a voter/.test(vv));
     click(btn(q("#view"), "Show pairing code"));
     await until(() => /Voter pairing code/.test(mtext()), 2500);
-    step("voting: pairing code modal with copy button", /z0voter-fixture-pairing-code/.test(mtext()) && !!btn(modal(), "Copy code"));
+    const pairCopy = btn(modal(), "Copy securely");
+    step("voting: pairing code modal with secure copy button (sensitive clipboard helper)", /z0voter-fixture-pairing-code/.test(mtext()) && !!pairCopy && /copySensitiveText/.test(pairCopy.getAttribute("onclick") || "") && !btn(modal(), "Copy code"));
     await closeTop();
 
     // network
@@ -1581,6 +1596,239 @@
     step("settings/backup: backup/phrase/view-key controls", /Backup &amp; Recovery|Backup & Recovery/.test(bkv) && !!anyBtn(q("#view"), "Export backup + recovery key") && !!anyBtn(q("#view"), "Show recovery phrase"));
     step("settings/backup: full app backup card explains contents, encryption and restore gating", /Full App Backup \(device migration\)/.test(bkv) && /Voter key and vote journal|voter key and vote journal/.test(bkv) && /PBKDF2-HMAC-SHA256 \+ AES-256-GCM/.test(bkv) && /only on a fresh installation|fresh installation/.test(bkv));
     step("settings/backup: export/restore buttons are disabled in a browser (in-app only)", !!q("#bkExport") && q("#bkExport").disabled === true && !!q("#bkImport") && q("#bkImport").disabled === true);
+    // TEST 20: sensitive phrase / view-key dialogs — secure clipboard only, no generic Copy/Download
+    {
+      const prevN = window.Z0Native;
+      window.__sens = null;
+      try { window.Z0Native = Object.assign({}, prevN || {}, { copySensitive: function (t, l) { window.__sens = { t: String(t), l: String(l) }; } }); } catch (e) {}
+      click(anyBtn(q("#view"), "Show recovery phrase"));
+      await until(() => q("#cfYes"), 2500);
+      click(q("#cfYes"));
+      await waitJobDone(6000);
+      const mb = Array.from(document.querySelectorAll("#overlay .modal-foot button"));
+      const phOut = ((q("#jobOut") || {}).textContent) || "";
+      const phCopy = mb.find((b) => /Copy securely/.test(b.textContent));
+      window.__copied = null;
+      if (phCopy) phCopy.click();
+      await sleep(150);
+      step("settings/backup: recovery phrase dialog is sensitive: no generic Copy/Download, Copy securely uses copySensitive", /sensitive output is shown once/i.test(mtext()) && !!phCopy && !mb.some((b) => /Download/.test(b.textContent)) && !mb.some((b) => /copyText\(|download\(/.test(b.getAttribute("onclick") || "")) && !!window.__sens && window.__sens.t === phOut && window.__sens.t.length > 10 && window.__sens.l === "Recovery phrase" && window.__copied == null, mb.map((b) => b.textContent.trim()).join(" | "));
+      await closeTop();
+      window.__sens = null;
+      click(anyBtn(q("#view"), "Export view key", true));
+      await until(() => q("#cfYes"), 2500);
+      click(q("#cfYes"));
+      await waitJobDone(6000);
+      const mb2 = Array.from(document.querySelectorAll("#overlay .modal-foot button"));
+      const vkOut = ((q("#jobOut") || {}).textContent) || "";
+      const vkCopy = mb2.find((b) => /Copy securely/.test(b.textContent));
+      window.__copied = null;
+      if (vkCopy) vkCopy.click();
+      await sleep(150);
+      step("settings/backup: view key dialog has no Download button and 'Copy securely' uses copySensitive", /View key.*complete/.test(mtext()) && !!vkCopy && !mb2.some((b) => /Download/.test(b.textContent)) && !mb2.some((b) => /copyText\(|download\(/.test(b.getAttribute("onclick") || "")) && !!window.__sens && window.__sens.t === vkOut && window.__sens.t.length > 10 && window.__sens.l === "View key" && window.__copied == null, mb2.map((b) => b.textContent.trim()).join(" | "));
+      await closeTop();
+      window.Z0Native = prevN;
+    }
+    // TEST 20b (F15): browser fallback for 'Copy securely' — an armed two-click confirm on the
+    // SAME button; the one-time output dialog is never replaced by a confirmation modal.
+    {
+      const hadNative = window.Z0Native;
+      if (window.Z0Native && window.Z0Native.copySensitive) {
+        window.Z0Native = Object.assign({}, window.Z0Native);
+        delete window.Z0Native.copySensitive;
+      }
+      window.__copied = null;
+      click(anyBtn(q("#view"), "Show recovery phrase"));
+      await until(() => q("#cfYes"), 2500);
+      click(q("#cfYes"));
+      await waitJobDone(6000);
+      const out1 = ((q("#jobOut") || {}).textContent) || "";
+      const modalNode = modal();
+      const b1 = Array.from(document.querySelectorAll("#overlay .modal-foot button")).find((b) => /Copy securely/.test(b.textContent));
+      if (b1) b1.click();
+      await sleep(150);
+      const b1b = Array.from(document.querySelectorAll("#overlay .modal-foot button")).find((b) => /Click again to copy/.test(b.textContent));
+      step("TEST 20b: browser 'Copy securely' first click arms the same button and keeps the one-time output dialog", !!b1 && !!b1b && !!modalNode && modal() === modalNode && ((q("#jobOut") || {}).textContent) === out1 && out1.length > 10 && window.__copied == null && /general system clipboard/.test(txt("#toasts")), (b1b ? b1b.textContent : "no armed button") + " | " + out1.slice(0, 40));
+      if (b1b) b1b.click();
+      await sleep(250);
+      const b1c = Array.from(document.querySelectorAll("#overlay .modal-foot button")).find((b) => /Copy securely/.test(b.textContent));
+      step("TEST 20b: second click within 8 s copies to the general clipboard, restores the button and keeps the dialog", window.__copied === out1 && ((q("#jobOut") || {}).textContent) === out1 && !!b1c && /Copied to the general clipboard/.test(txt("#toasts")), String((window.__copied || "").length) + " | " + (b1c ? "restored" : "label not restored"));
+      await closeTop();
+      window.Z0Native = hadNative;
+    }
+    // TEST 21: export modal UI gate (12 characters, unlock-first, fresh re-auth, native bridge)
+    {
+      const prevN = window.Z0Native;
+      const prevPerm = S.perm;
+      window.__exp = [];
+      try {
+        window.Z0Native = Object.assign({}, prevN || {}, {
+          permissionStatus: () => JSON.stringify({ notifications: true, notification_required: true, battery_exempt: true, device_secure: true, abi_supported: true, sdk: 36, fresh_for_restore: false, restore_pending: false, restore_previous_dir: "" }),
+          exportAppBackup: function (p) { window.__exp.push(String(p)); },
+          importAppBackup: function () {},
+          hasSealed: () => false,
+          deviceSecure: () => true,
+        });
+      } catch (e) {}
+      S.perm = fetchPermStatus();
+      renderView(true);
+      await sleep(150);
+      openExportBackupModal();
+      await sleep(120);
+      const expModal = mtext();
+      step("TEST 21: export modal asks for at least 12 characters and warns about content, screen lock and the old device", /at least 12 characters/.test(expModal) && /voter private key/.test(expModal) && /encrypted wallet file/.test(expModal) && /staking state/.test(expModal) && /screen lock/.test(expModal) && /confirm your wallet passphrase/i.test(expModal) && /stop all services on the old device/.test(expModal) && /wipe\/uninstall/.test(expModal) && /tokens/.test(expModal) && /P2P identity/.test(expModal) && /LAN voter address/.test(expModal), expModal.slice(0, 220));
+      setVal("bkPass", "12345678");
+      await exportAppBackup();
+      const err8 = txt("#bkErr");
+      setVal("bkPass", "12345678901");
+      await exportAppBackup();
+      const err11 = txt("#bkErr");
+      step("TEST 21: 8- and 11-character passphrases are refused with 'at least 12' and never call the native bridge", /at least 12 characters/.test(err8) && /at least 12 characters/.test(err11) && window.__exp.length === 0, err8 + " | " + err11);
+      closeOverlay();
+      // Locked signing wallet: unlock-first message, no bridge call.
+      await setState("locked");
+      z.openTab("settings", "backup");
+      await sleep(200);
+      openExportBackupModal();
+      await sleep(100);
+      setVal("bkPass", "correct-horse-battery");
+      await exportAppBackup();
+      const errLocked = txt("#bkErr");
+      step("TEST 21: locked full wallet shows the unlock-first message and does not call the bridge", /Unlock the wallet first, then confirm your wallet passphrase to export the full app backup\./.test(errLocked) && window.__exp.length === 0, errLocked);
+      closeOverlay();
+      // Unlocked full wallet with fresh_secs_left 0: the passphrase re-auth modal opens FIRST.
+      await setState("stale");
+      S.freshUntil = 0;
+      z.openTab("settings", "backup");
+      await sleep(200);
+      openExportBackupModal();
+      await sleep(100);
+      setVal("bkPass", "correct-horse-battery");
+      const expPromise = exportAppBackup();
+      const reauthShown = await until(() => /Confirm it's you/.test(mtext()), 2500);
+      step("TEST 21: unlocked full wallet with fresh_secs_left 0 opens the re-auth modal first (no bridge call yet)", reauthShown && /Confirm your wallet passphrase to export the app backup\./.test(mtext()) && window.__exp.length === 0, mtext().slice(0, 140));
+      setVal("reauthPass", "password123");
+      click(q("#reauthGo"));
+      await until(() => window.__exp.length === 1, 5000);
+      await expPromise;
+      step("TEST 21: after the fresh passphrase confirmation the export calls Z0Native.exportAppBackup(pass)", window.__exp.length === 1 && window.__exp[0] === "correct-horse-battery" && (await hasAction("auth:fresh")), JSON.stringify(window.__exp));
+      // A fresh window registered by the user in the web UI: direct native call, no modal.
+      await setState("full");
+      S.freshUntil = 0;
+      z.openTab("settings", "backup");
+      await sleep(200);
+      openExportBackupModal();
+      await sleep(100);
+      setVal("bkPass", "123456789012");
+      await exportAppBackup();
+      await sleep(100);
+      step("TEST 21: a fresh window calls the native bridge directly with a 12+ character passphrase", window.__exp.length === 2 && window.__exp[1] === "123456789012" && !q("#overlay .modal"), JSON.stringify(window.__exp));
+      // F2: voting-only with a wallet file on disk is not a signing wallet: export must not
+      // dead-end on the unlock-first message; the native bridge is called directly.
+      await setState("votingonlywallet");
+      S.freshUntil = 0;
+      z.openTab("settings", "backup");
+      await sleep(200);
+      openExportBackupModal();
+      await sleep(100);
+      setVal("bkPass", "123456789012");
+      await exportAppBackup();
+      await sleep(100);
+      const errVo = txt("#bkErr");
+      step("TEST 21: voting-only mode with a wallet file does not dead-end unlock-first (calls the bridge)", window.__exp.length === 3 && window.__exp[2] === "123456789012" && !/Unlock the wallet first/.test(errVo) && !q("#overlay .modal"), JSON.stringify(window.__exp) + " | " + errVo);
+      window.Z0Native = prevN;
+      S.perm = prevPerm;
+    }
+    // TEST 21b (F17): offline voter key request — not secret: normal Copy + Download buttons.
+    {
+      await setState("full");
+      const prevDL = window.download;
+      window.__dl = null;
+      window.download = function (name, text) { window.__dl = { name: String(name), text: String(text) }; };
+      window.__copied = null;
+      await voterRequest();
+      await sleep(200);
+      const vrBtns = Array.from(document.querySelectorAll("#overlay .modal-foot button"));
+      const vrDl = vrBtns.find((b) => /Download/.test(b.textContent));
+      const vrCopy = vrBtns.find((b) => /Copy/.test(b.textContent) && !/Copy securely/.test(b.textContent));
+      const vrSec = vrBtns.find((b) => /Copy securely/.test(b.textContent));
+      const vrOut = ((q("#jobOut") || {}).textContent) || "";
+      if (vrDl) vrDl.click();
+      if (vrCopy) vrCopy.click();
+      await sleep(200);
+      step("TEST 21b: offline voter key request offers Download (voter-key-request.txt) and a normal Copy, not only Copy securely", (await hasAction("cmd:voter-request")) && /Offline key request/.test(mtext()) && /complete/.test(mtext()) && !!vrDl && !!vrCopy && !vrSec && /voter-key-request\.txt/.test(vrDl.getAttribute("onclick") || "") && !!window.__dl && window.__dl.name === "voter-key-request.txt" && window.__dl.text === vrOut && vrOut.length > 0 && window.__copied === vrOut, vrBtns.map((b) => b.textContent.trim()).join(" | ") + " | dl=" + JSON.stringify(window.__dl && window.__dl.name) + " copied=" + (window.__copied === vrOut) + " out=" + vrOut.length);
+      window.download = prevDL;
+      await closeTop();
+    }
+    // TEST 22: restore modal warnings and the restored-installation activation card
+    {
+      const prevN = window.Z0Native;
+      const prevPerm = S.perm;
+      window.__act = 0;
+      try {
+        window.Z0Native = Object.assign({}, prevN || {}, {
+          permissionStatus: () => JSON.stringify({ notifications: true, notification_required: true, battery_exempt: true, device_secure: true, abi_supported: true, sdk: 36, fresh_for_restore: false, restore_pending: true, restore_previous_dir: "run/previous-device/restore-20260101-120000" }),
+          activateRestoredSigning: function () { window.__act++; },
+          exportAppBackup: function () {},
+          importAppBackup: function () {},
+          hasSealed: () => false,
+          deviceSecure: () => true,
+        });
+      } catch (e) {}
+      await setState("restoredpending");
+      z.openTab("settings", "backup");
+      await sleep(250);
+      S.perm = fetchPermStatus();
+      renderView(true);
+      await sleep(180);
+      const bkvPending = txt("#view");
+      step("TEST 22: restored-pending card shows 'Restored from backup — signing locked' with #bkActivate and disables restore", /Restored from backup — signing locked/.test(bkvPending) && !!q("#bkActivate") && !!q("#bkImport") && q("#bkImport").disabled === true && /run\/previous-device\/restore-20260101-120000/.test(bkvPending) && /only on a fresh installation \(existing wallet, used voter identity or pending restore found\)/.test(bkvPending), bkvPending.slice(0, 200));
+      openImportBackupModal();
+      await sleep(120);
+      const impTxt = mtext();
+      step("TEST 22: restore modal warns about preserved run/previous-device journals, locked signing and stopping/wiping the old device", /run\/previous-device\//.test(impTxt) && /Signing stays locked after a restore/.test(impTxt) && /Never activate signing while the old device\/installation still runs/.test(impTxt) && /wipe\/uninstall/.test(impTxt) && /Not transferred/.test(impTxt) && /LAN voter address \(run\/voter\.addr\)/.test(impTxt) && /tokens/.test(impTxt) && /P2P identity/.test(impTxt) && /at least 8 characters/.test(impTxt) && /devices/.test(impTxt) && /Recover bonds/.test(impTxt) && !/Only available while no wallet or voter key exists here/.test(impTxt), impTxt.slice(0, 220));
+      closeOverlay();
+      click(q("#bkActivate"));
+      await until(() => /Enable signing after restore/.test(mtext()), 2500);
+      const actTxt = mtext();
+      step("TEST 22: activation modal explains the previous-device archive, retirement confirmation and Recover bonds", /Enable signing after restore/.test(actTxt) && /run\/previous-device\/restore-20260101-120000/.test(actTxt) && /previous device is retired/.test(actTxt) && /Recover bonds/.test(actTxt) && !!q("#bkActivateGo"), actTxt.slice(0, 180));
+      click(q("#bkActivateGo"));
+      const actDisabledAfterClick = !!(q("#bkActivateGo") && q("#bkActivateGo").disabled);
+      await sleep(180);
+      step("TEST 22: confirming the activation modal calls the stubbed Z0Native.activateRestoredSigning", window.__act === 1, String(window.__act));
+      step("TEST 22: the activation button is disabled right after the first click (no double-tap prompt)", actDisabledAfterClick && window.__act === 1, String(actDisabledAfterClick));
+      clearToasts();
+      window.z0NativeCb("restoreActivate", true, "Previous device confirmed retired. Preserved under run/previous-device/restore-20260101-120000.");
+      await sleep(250);
+      step("TEST 22: restoreActivate success callback shows the confirmation toast", /Previous device confirmed retired/.test(txt("#toasts")), txt("#toasts").slice(0, 120));
+      window.z0NativeCb("restoreActivate", false, "Device lock was not confirmed — signing stays locked");
+      await sleep(180);
+      step("TEST 22: restoreActivate failure callback shows the error toast", /Device lock was not confirmed — signing stays locked/.test(txt("#toasts")), txt("#toasts").slice(0, 120));
+      // F18: a failure callback re-enables the button and keeps the activation modal open.
+      clearToasts();
+      click(q("#bkActivate"));
+      await until(() => /Enable signing after restore/.test(mtext()), 2500);
+      window.__act = 0;
+      click(q("#bkActivateGo"));
+      const disarmed1 = !!(q("#bkActivateGo") && q("#bkActivateGo").disabled);
+      window.z0NativeCb("restoreActivate", false, "Activation failed");
+      await sleep(150);
+      step("TEST 22: activation failure re-enables #bkActivateGo and keeps the modal open", disarmed1 && !!q("#bkActivateGo") && q("#bkActivateGo").disabled === false && window.__act === 1 && /Activation failed/.test(txt("#toasts")), String(q("#bkActivateGo") ? q("#bkActivateGo").disabled : "missing"));
+      await closeTop();
+      clearToasts();
+      step("TEST 22: walletState reports restorePending on a restored installation", walletState().restorePending === true);
+      startDaemonFlow();
+      await sleep(150);
+      step("TEST 22: startDaemonFlow refuses on a restored installation with the Backup & recovery message", /Signing is locked on this restored installation/.test(txt("#toasts")) && /Backup & recovery/.test(txt("#toasts")) && !modal(), txt("#toasts").slice(0, 160));
+      clearToasts();
+      window.Z0Native = prevN;
+      S.perm = prevPerm;
+      // F16: /__reset clears the server-side restore_pending flag too (nothing leaks to later steps).
+      await reset();
+      await z.refreshStatus(true);
+      await sleep(150);
+      step("TEST 22: /__reset clears restore_pending (no stale restored-pending state leaks into later steps)", walletState().restorePending === false, String(S.status && S.status.wallet && S.status.wallet.restore_pending));
+      await setState("full");
+    }
     sub("Advanced");
     await sleep(250);
     const advv = txt("#view");
@@ -1690,6 +1938,7 @@
     // first-run setup on a fresh installation (voting-only, no wallet) with a stubbed native bridge
     await setState("fresh");
     await reset();
+    const prevPermFresh = S.perm;
     window.Z0Native = {
       permissionStatus: () => JSON.stringify({ notifications: false, notification_required: true, battery_exempt: false, device_secure: true, abi_supported: true, sdk: 36, fresh_for_restore: true }),
       requestNotifications: () => { window.__permReq = "notif"; },
@@ -1701,7 +1950,7 @@
     z.startWizard(false);
     await until(() => modal() && /Step 1 of 5/.test(mtext()), 2500);
     step("fresh: first-run setup opens automatically on a new installation", /Step 1 of 5 · Welcome/.test(mtext()) && /Get started/.test(mtext()), mtext().slice(0, 240));
-    step("fresh: wizard step 1 offers restoring an existing installation while no wallet or voter is in use", /Restoring an existing installation\?/.test(mtext()) && /Restore from backup/.test(mtext()) && /Available while this installation has no wallet or voter key/.test(mtext()), mtext().slice(-260));
+    step("fresh: wizard step 1 offers restoring an existing installation while no wallet or voter is in use", /Restoring an existing installation\?/.test(mtext()) && /Restore from backup/.test(mtext()) && /Available only while this installation has no existing wallet or used voter identity; journals are kept aside until you confirm the previous device is retired/.test(mtext()), mtext().slice(-300));
     click(btn(modal(), "Get started"));
     await until(() => /Step 2 of 5/.test(mtext()), 2500);
     wv = mtext();
@@ -1787,6 +2036,7 @@
     await sleep(150);
     step("nav: without the native bridge entry the sidebar stays at 8 items (PC browser)", qa("#sideNav .side-link").length === 8);
     delete window.Z0Native;
+    S.perm = prevPermFresh;
     await setState("full");
     click(nav("Overview"));
     await sleep(500);

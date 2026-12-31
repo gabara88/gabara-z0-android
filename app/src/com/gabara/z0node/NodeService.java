@@ -39,6 +39,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -200,6 +201,16 @@ public class NodeService extends Service {
     private volatile String appVersion = "?";
     private volatile String voterAddrLogged = "";
     private long lastSimLogged = -1;
+    // Per-install random host id (run/machine-id, 0600, never backed up), passed to every
+    // child process as Z0_MACHINE_ID so the vote journal binds to this installation
+    // (patches/android-journal-safety.patch).
+    private volatile String machineId = "";
+    // Restore quiescence: the watchdog tick and quiesceForRestore() are mutually exclusive via
+    // SUPERVISE_LOCK + quiescing, so no tick can spawn z0d/z0-dashboard while a restore runs.
+    private static final Object SUPERVISE_LOCK = new Object();
+    private static volatile boolean quiescing = false;
+    private static volatile File sRunDir, sLogFile;
+    private boolean restorePendingLogged = false;
 
     @Override
     public void onCreate() {
@@ -217,17 +228,26 @@ public class NodeService extends Service {
         data.mkdirs();
         logs.mkdirs();
         run.mkdirs();
+        sRunDir = run;
+        sLogFile = new File(logs, "service.log");
+        machineId = ensureMachineId();
         appVersion = readAppVersion();
         writeText(new File(run, "app-version"), appVersion + "\n");
         try {
+            // run/install.json: written on first start; an existing fresh:true entry recorded by
+            // a DIFFERENT app version is an in-place update and is rewritten to fresh:false (an
+            // upgraded installation is never fresh). BackupManager writes fresh:false after a
+            // restore; a missing install.json is treated as fresh by BackupZip.isFreshInstall.
             File inst = new File(run, "install.json");
-            if (!inst.exists()) {
-                JSONObject ij = new JSONObject();
-                ij.put("fresh", freshInstall);
-                ij.put("at", System.currentTimeMillis() / 1000);
-                ij.put("version", appVersion);
-                writeText(inst, ij.toString() + "\n");
+            String cur = null;
+            if (inst.exists()) {
+                try {
+                    cur = new String(readAllBytes(inst), StandardCharsets.UTF_8);
+                } catch (Throwable ignored) {
+                }
             }
+            String next = BackupPolicy.installJsonForStart(cur, !freshInstall, appVersion, System.currentTimeMillis() / 1000);
+            if (next != null) writeText(inst, next + "\n");
         } catch (Throwable ignored) {
         }
 
@@ -815,7 +835,7 @@ public class NodeService extends Service {
             String n = k.getName();
             if (n.endsWith(".v3tmp")) k.delete();
             else if (n.endsWith(".new") && depth >= 0 && !k.isDirectory()) k.delete();
-            else if (k.isDirectory() && !n.equals("voter") && !n.equals("backups") && !n.equals("archive")) deleteTmps(k, depth + 1);
+            else if (k.isDirectory() && !n.equals("voter") && !n.equals("backups") && !n.equals("archive") && !n.equals("previous-device")) deleteTmps(k, depth + 1);
         }
     }
 
@@ -1043,6 +1063,152 @@ public class NodeService extends Service {
         }
     }
 
+    /**
+     * The per-install Android host id: run/machine-id (32 random bytes as 64 hex chars, 0600).
+     * Created once on the first service start; never exported in a backup, so every installation
+     * keeps its own id. Only its domain-separated SHA3 hash reaches the vote journal header.
+     * Returns "" when it cannot be created/read (the node still runs; the journal host binding
+     * falls back to the previous inert behaviour and creation is retried next service start).
+     */
+    private String ensureMachineId() {
+        try {
+            File f = new File(run, "machine-id");
+            String cur = readText(f).trim();
+            if (cur.length() >= 16) {
+                if (!loggedMachineId) {
+                    loggedMachineId = true;
+                    log("machine-id: loaded (" + cur.length() + " chars)");
+                }
+                return cur;
+            }
+            byte[] b = new byte[32];
+            new SecureRandom().nextBytes(b);
+            String id = hex(b);
+            if (!writeTextAtomic(f, id + "\n")) {
+                log("machine-id: could not write run/machine-id");
+                return "";
+            }
+            try {
+                f.setReadable(false, false);
+                f.setReadable(true, true);
+                f.setWritable(false, false);
+                f.setWritable(true, true);
+            } catch (Throwable ignored) {
+            }
+            loggedMachineId = true;
+            log("machine-id: created (" + id.length() + " chars, run/machine-id 0600)");
+            return id;
+        } catch (Throwable t) {
+            log("machine-id: " + t);
+            return "";
+        }
+    }
+
+    private boolean loggedMachineId = false;
+
+    /** Write run/ctl atomically (the dashboard/restore restart requests). */
+    static void writeCtl(String cmd) {
+        try {
+            File runDir = sRunDir;
+            if (runDir == null) return;
+            if (!runDir.isDirectory()) runDir.mkdirs();
+            File ctl = new File(runDir, "ctl");
+            File tmp = new File(runDir, "ctl.tmp");
+            try (FileOutputStream os = new FileOutputStream(tmp)) {
+                os.write(cmd.getBytes(StandardCharsets.UTF_8));
+                os.getFD().sync();
+            }
+            if (!tmp.renameTo(ctl)) {
+                ctl.delete();
+                tmp.renameTo(ctl);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Stop everything for a restore: refuse while a wallet operation runs, take the watchdog
+     * lock so no tick can spawn a process meanwhile, SIGTERM z0-updater/z0-dashboard/z0-miner/
+     * z0d once and z0-voter once z0d is gone (or after 12 s), and wait up to 45 s. Returns null
+     * when every service is gone (the caller MUST call {@link #resumeAfterRestore} in a finally
+     * block); otherwise returns the user-facing error and restarts services itself.
+     */
+    static String quiesceForRestore() {
+        String[] walletProcs = {"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"};
+        for (String w : walletProcs) {
+            if (!pidsOf(w).isEmpty()) return "A wallet operation is running — wait for it to finish before restoring. Nothing was changed.";
+        }
+        quiescing = true;
+        try {
+            synchronized (SUPERVISE_LOCK) {
+                // waits for an in-flight tick to finish; quiescing blocks the next one
+            }
+            long start = SystemClock.elapsedRealtime();
+            long deadline = start + 45_000L;
+            boolean signalled = false;
+            java.util.Set<Integer> voterKilled = new java.util.HashSet<>();
+            while (SystemClock.elapsedRealtime() < deadline) {
+                for (String w : walletProcs) {
+                    if (!pidsOf(w).isEmpty()) {
+                        resumeAfterRestore(true);
+                        return "A wallet operation started while restoring — nothing was changed. Wait for it to finish and try again.";
+                    }
+                }
+                List<Integer> z = pidsOf("z0d");
+                if (!signalled) {
+                    signalled = true;
+                    for (int p : pidsOf("z0-updater")) kill(p);
+                    for (int p : pidsOf("z0-dashboard")) kill(p);
+                    for (int p : pidsOf("z0-miner")) kill(p);
+                    for (int p : z) kill(p); // SIGTERM = z0d's graceful stop
+                    slog("restore: stopping services (z0d " + z + ")");
+                }
+                if (z.isEmpty() || SystemClock.elapsedRealtime() - start > 12_000L) {
+                    for (int p : pidsOf("z0-voter")) {
+                        if (voterKilled.add(p)) kill(p);
+                    }
+                }
+                if (pidsOf("z0-updater").isEmpty() && pidsOf("z0-dashboard").isEmpty() && pidsOf("z0-miner").isEmpty()
+                        && pidsOf("z0d").isEmpty() && pidsOf("z0-voter").isEmpty()) {
+                    slog("restore: services stopped");
+                    return null;
+                }
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+            slog("restore: services did not stop in time");
+            resumeAfterRestore(true);
+            return "The running services did not stop in time — nothing was restored. Try again.";
+        } catch (Throwable t) {
+            resumeAfterRestore(true);
+            return "Could not stop the running services — nothing was restored. Try again. (" + t + ")";
+        }
+    }
+
+    /** End restore quiescence; with restart (the normal case) request a node restart. */
+    static void resumeAfterRestore(boolean restart) {
+        try {
+            if (restart) writeCtl("restart");
+        } finally {
+            quiescing = false;
+        }
+    }
+
+    /** Log line from a static method (uses the service log file captured in onCreate). */
+    private static void slog(String msg) {
+        try {
+            File f = sLogFile;
+            if (f == null) return;
+            try (FileOutputStream os = new FileOutputStream(f, true)) {
+                os.write((stamp() + " " + msg + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private boolean canRestart(List<Long> stamps, int max, long windowMs) {
         long now = SystemClock.elapsedRealtime();
         while (!stamps.isEmpty() && now - stamps.get(0) > windowMs) stamps.remove(0);
@@ -1057,6 +1223,9 @@ public class NodeService extends Service {
         Collections.addAll(cmd, args);
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(data);
+        // Per-install host id for the vote/journal binding (z0d, dashboard and their children
+        // z0-voter, z0-wallet, z0-wallet-rpc and the staking daemon inherit it).
+        if (!machineId.isEmpty()) pb.environment().put("Z0_MACHINE_ID", machineId);
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
         return pb.start();
@@ -1177,6 +1346,8 @@ public class NodeService extends Service {
     }
 
     private void tick(int n) {
+        synchronized (SUPERVISE_LOCK) {
+        if (quiescing) return; // a restore is quiescing the services: spawn nothing
         // adopt whatever survived a service restart
         int z0d = pidsOf("z0d").isEmpty() ? 0 : pidsOf("z0d").get(0);
         long now = SystemClock.elapsedRealtime();
@@ -1264,6 +1435,17 @@ public class NodeService extends Service {
             }
         }
 
+        // --- restored installation waiting for activation: z0-voter must not run --------
+        // While run/restore.pending.json exists the restored keys must not sign votes: z0d is
+        // started without --voter and any z0-voter process is stopped.
+        final boolean restorePending = new File(run, "restore.pending.json").isFile();
+        if (restorePending) {
+            for (int p : pidsOf("z0-voter")) {
+                log("restore pending: stopping z0-voter pid " + p);
+                kill(p);
+            }
+        }
+
         // --- ensure z0d (unless stopped from the dashboard: run/stopped) ---
         if (z0d == 0) {
             firstSeenZ0d = 0;
@@ -1291,7 +1473,13 @@ public class NodeService extends Service {
                 rotateIfBig(new File(logs, "z0d.log"), 4L * 1024 * 1024);
                 List<String> a = new ArrayList<>();
                 a.add("--network"); a.add("main");
-                a.add("--voter"); a.add(voterAddr());
+                if (!restorePending) {
+                    restorePendingLogged = false;
+                    a.add("--voter"); a.add(voterAddr());
+                } else if (!restorePendingLogged) {
+                    restorePendingLogged = true;
+                    log("restore pending: z0-voter stays stopped until signing is activated (Settings -> Backup & recovery)");
+                }
                 Collections.addAll(a, SEEDS);
                 a.add("--max-inbound"); a.add("16");
                 a.add("--advertise"); a.add("auto");
@@ -1478,6 +1666,7 @@ public class NodeService extends Service {
             if (!lowWarn.isEmpty()) txt += " · LOW STORAGE < " + lowWarn;
             updateNotification(txt);
             writeState(stateRpcOk, stateHeight, stateThermal, stateBatTemp, stateFreeMb);
+        }
         }
     }
 

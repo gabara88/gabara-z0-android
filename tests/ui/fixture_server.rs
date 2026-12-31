@@ -226,6 +226,9 @@ struct St {
     // (drop the stale queued entry, queue cleared, no bond) or `resume_existing` (create the
     // queued bond anyway).
     stake_ambig: bool,
+    /// WP1 D5: a restored installation waiting for activation (run/restore.pending.json):
+    /// status reports restore_pending true and the staking daemon start is refused.
+    restore_pending: bool,
 }
 fn fixture_token(n: u8) -> String {
     // 64 hex chars (256-bit shape) — clearly a test value, never the real device token.
@@ -287,6 +290,7 @@ impl St {
             replay: None,
             stake_queue: false,
             stake_ambig: false,
+            restore_pending: false,
         }
     }
     fn apply_state(&mut self, name: &str) {
@@ -302,6 +306,7 @@ impl St {
         self.replay = None;
         self.stake_queue = false;
         self.stake_ambig = false;
+        self.restore_pending = false;
         self.addr_contacts = ADDR_DEFAULT.into();
         self.miner_cfg = "{}".into();
         self.perf = PERF_DEFAULT_VALUE.into();
@@ -321,6 +326,11 @@ impl St {
             }
             "voting-only" => {
                 *w = Wallet { mode: "voting-only".into(), exists: false, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: false, watch: false, fresh: 0 };
+            }
+            "votingonlywallet" => {
+                // WP1 F2: full→voting-only keeps the encrypted wallet file on disk (exists) but
+                // voting-only cannot be unlocked; export must not dead-end on unlock-first.
+                *w = Wallet { mode: "voting-only".into(), exists: true, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: true, watch: false, fresh: 0 };
             }
             "external" => {
                 *w = Wallet { mode: "external".into(), exists: false, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: false, watch: true, fresh: 0 };
@@ -362,6 +372,15 @@ impl St {
                 *w = Wallet { mode: "full".into(), exists: true, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: true, watch: false, fresh: 0 };
                 self.sync_error = true;
                 self.sync_extra = "histlocked";
+            }
+            "stale" => {
+                // WP1 export gate: full wallet unlocked but the fresh passphrase window expired.
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: false, staking_locked: false, pairing: true, watch: false, fresh: 0 };
+            }
+            "restoredpending" => {
+                // WP1 D5: restored installation waiting for activation (run/restore.pending.json).
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: true, watch: false, fresh: 0 };
+                self.restore_pending = true;
             }
             _ => {}
         }
@@ -408,7 +427,7 @@ fn status_json(st: &St) -> String {
         }
     };
     rep(&mut s, "\"mode\":\"full\"", &format!("\"mode\":\"{}\"", w.mode));
-    rep(&mut s, "\"wallet_exists\":true", &format!("\"wallet_exists\":{}", w.exists));
+    rep(&mut s, "\"wallet_exists\":true", &format!("\"wallet_exists\":{},\"restore_pending\":{}", w.exists, st.restore_pending));
     rep(&mut s, "\"has_voter_pairing\":true", &format!("\"has_voter_pairing\":{}", w.pairing));
     rep(&mut s, "\"unlocked\":true", &format!("\"unlocked\":{}", w.unlocked));
     rep(&mut s, "\"rpc_running\":true", &format!("\"rpc_running\":{}", w.rpc));
@@ -1309,7 +1328,9 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 g.actions.push("daemon:stop".into());
                 respond(&mut s, "200 OK", "application/json", "{\"ok\":true,\"daemon_running\":false}");
             } else if action == "start" {
-                if !consent {
+                if g.restore_pending {
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"this installation was restored from a backup: signing is locked until you confirm the previous device is retired (Settings → Backup & recovery)\"}");
+                } else if !consent {
                     respond(&mut s, "200 OK", "application/json", "{\"error\":\"starting automatic attestations needs explicit consent (consent:true): the daemon signs attestations for your bonds while it runs\"}");
                 } else if !g.w.unlocked {
                     respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked: unlock it first\"}");
@@ -1442,6 +1463,14 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             let mut g = st.lock().unwrap();
             let dry = requested;
+            // WP1 F14: a restored, not-yet-activated installation refuses the staking daemon
+            // command itself (no daemon_starting window is opened, no job is created).
+            if cmd == "staking-daemon" && g.restore_pending {
+                drop(g);
+                let e = "this installation was restored from a backup: signing is locked until you confirm the previous device is retired (Settings → Backup & recovery)";
+                respond(&mut s, "200 OK", "application/json", &format!("{{\"error\":{}}}", jstr(e)));
+                return;
+            }
             let resume = jbool_field(&body, "resume").unwrap_or(false);
             let reconcile_existing = jbool_field(&body, "reconcile_existing").unwrap_or(false);
             let resume_existing = jbool_field(&body, "resume_existing").unwrap_or(false);
@@ -1600,6 +1629,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.daemon_starting = false;
             g.stake_queue = false;
             g.stake_ambig = false;
+            g.restore_pending = false;
             respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
         }
         ("GET", "/__log") => {
@@ -1647,6 +1677,9 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(v) = q.get("stakeambig") {
                 g.stake_ambig = v == "1";
+            }
+            if let Some(v) = q.get("restorepending") {
+                g.restore_pending = v == "1";
             }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";

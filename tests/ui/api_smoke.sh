@@ -69,7 +69,7 @@ if grep -qE 'https?://(cdn|fonts|unpkg|googleapis)' "$BASE/app.html"; then bad "
 # 5. status shape (new fields for v7)
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status.json"
 ST="$(cat "$BASE/status.json")"
-for f in '"staking_locked":false' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"error_active":' '"error_age_secs":' '"node_catching_up":' '"daemon_starting":false' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880'; do
+for f in '"staking_locked":false' '"restore_pending":' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"error_active":' '"error_age_secs":' '"node_catching_up":' '"daemon_starting":false' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880'; do
   contains "$ST" "$f" "status includes $f"
 done
 
@@ -112,6 +112,19 @@ curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status4.json"
 contains "$(cat "$BASE/status4.json")" '"state":"waiting"' "fresh installation reports Waiting for initial sync"
 contains "$(cat "$BASE/status4.json")" '"switch_on":true' "fresh installation reports the switch ON by default"
 contains "$(cat "$BASE/status4.json")" '"auto":true' "fresh installation records auto activation armed"
+# 6b-bis. D5 restored-installation lock: run/restore.pending.json is reported by /api/status and
+# blocks the staking daemon start (the restored keys must not sign until activation).
+contains "$(cat "$BASE/status4.json")" '"restore_pending":false' "status reports restore_pending false without a pending restore"
+printf '{"v":1,"updated":%s,"previous_device_dir":"run/previous-device/restore-x","activation_required":true}\n' "$NOWS" > "$BASE/run/restore.pending.json"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_pending.json"
+contains "$(cat "$BASE/status_pending.json")" '"restore_pending":true' "status reports restore_pending true while run/restore.pending.json exists"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon" -o "$BASE/r.json"
+contains "$(cat "$BASE/r.json")" 'restored from a backup' "staking daemon start is refused on a restored, not-yet-activated installation"
+contains "$(cat "$BASE/r.json")" 'Backup & recovery' "restore-pending refusal points to Settings → Backup & recovery"
+contains "$(cat "$BASE/r.json")" 'signing is locked' "restore-pending refusal says signing is locked"
+rm -f "$BASE/run/restore.pending.json"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_nopending.json"
+contains "$(cat "$BASE/status_nopending.json")" '"restore_pending":false' "status reports restore_pending false again after the marker is removed"
 # v3.0.0: explicit storage retention profile endpoint (one-day = 2,880 blocks + 256 MiB cache)
 code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"profile":"bogus"}' -o "$BASE/profbad.json" -w '%{http_code}' "$URL/api/storage/profile"); check 400 "$code" "storage profile endpoint rejects an unknown profile"
 code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"profile":"one-day"}' -o "$BASE/prof.json" -w '%{http_code}' "$URL/api/storage/profile"); check 200 "$code" "storage profile one-day returns 200"

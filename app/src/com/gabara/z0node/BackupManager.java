@@ -12,23 +12,40 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
+import java.nio.file.Files;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
  * Android glue for the encrypted "full app backup" (export to / restore from a file chosen with
  * the system file picker). The archive builder and the encryption are pure Java
- * (BackupZip / BackupCrypto). Restore is offered only on a fresh installation (or one whose
- * voter identity was auto-created and never used — see BackupZip.isFreshInstall); it restores
- * the files, applies the normal upgrade rules to a restored z0d.json, marks the installation
- * non-fresh, restarts the node so the restored RPC token, p2p identity, voter identity and
- * configuration take effect, and restarts the dashboard so it picks up the restored access token.
+ * (BackupZip / BackupCrypto), the gate policy is BackupPolicy.
+ *
+ * Export: the passphrase must be at least 12 characters, the device must have a secure lock
+ * (confirmed through the system Keyguard prompt by DashboardActivity), and when a full-mode
+ * signing wallet exists the local dashboard status must confirm the wallet is unlocked with a
+ * fresh passphrase confirmation (a voting-only or external wallet file needs the Keyguard
+ * confirmation only); the gate is re-checked here after the file picker.
+ *
+ * Restore is offered only on a fresh installation (see BackupZip.isFreshInstall — no wallet,
+ * no used voter identity, no pending restore, install.json fresh:true). The archive is
+ * decrypted and validated BEFORE the running services are touched; the service is then
+ * quiesced (z0d / z0-voter / z0-dashboard / miner / updater stopped under the watchdog lock),
+ * freshness is re-checked immediately before any write, and BackupZip.applyRestore preserves
+ * the previous device's signing journals/keystore (run/previous-device) and locks signing until
+ * the owner confirms through the device credential (BackupZip.activateRestore).
  */
 final class BackupManager {
     private BackupManager() {
     }
 
     private static final long MAX_BACKUP_FILE_BYTES = 96L * 1024L * 1024L;
+    static final String RESTORE_UNAVAILABLE = "Restore is only available on a fresh installation (no existing wallet, used voter identity or pending restore was found on this device).";
+    private static final String CHANGED = "The installation changed while the backup was being opened — nothing was restored.";
 
     static File base(Context c) {
         return new File(c.getFilesDir(), "z0");
@@ -38,7 +55,79 @@ final class BackupManager {
         return BackupZip.isFreshInstall(base(c));
     }
 
+    /** Wallet state for the export gate (direct wallet detection + loopback dashboard status). */
+    static final class ExportState {
+        boolean walletExists;
+        /** Unknown until the dashboard reports its mode (fail closed: treated as signing). */
+        String mode = "";
+        boolean unlocked;
+        long freshSecsLeft;
+        boolean known;
+    }
+
+    static ExportState exportState(Context ctx) {
+        ExportState st = new ExportState();
+        File b = base(ctx);
+        // Fail closed: the concrete wallet path is checked first, and a data/wallet directory
+        // that cannot be listed counts as wallet-present.
+        if (new File(b, "data/wallet/z0-wallet.json").exists()) st.walletExists = true;
+        File wdir = new File(b, "data/wallet");
+        File[] wf = wdir.listFiles();
+        if (wf == null && wdir.isDirectory()) st.walletExists = true;
+        if (wf != null) {
+            for (File f : wf) {
+                if (f.getName().startsWith("z0-wallet.")) {
+                    st.walletExists = true;
+                    break;
+                }
+            }
+        }
+        HttpURLConnection c = null;
+        try {
+            File tokf = new File(b, "run/dashboard-token");
+            if (!tokf.isFile()) return st;
+            String tok = new String(Files.readAllBytes(tokf.toPath()), StandardCharsets.UTF_8).trim();
+            if (tok.isEmpty()) return st;
+            c = (HttpURLConnection) new URL("http://127.0.0.1:8080/api/status").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(2000);
+            c.setRequestProperty("Cookie", "z0dash=" + tok);
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", "gabara-z0-node");
+            if (c.getResponseCode() / 100 != 2) return st;
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int r;
+                while ((r = in.read(buf)) > 0) {
+                    bo.write(buf, 0, r);
+                    if (bo.size() > 4 * 1024 * 1024) return st;
+                }
+            }
+            JSONObject o = new JSONObject(new String(bo.toByteArray(), StandardCharsets.UTF_8));
+            JSONObject w = o.optJSONObject("wallet");
+            if (w == null) return st;
+            st.mode = w.optString("mode", "voting-only");
+            st.walletExists = st.walletExists || w.optBoolean("wallet_exists", false);
+            st.unlocked = w.optBoolean("unlocked", false);
+            st.freshSecsLeft = w.optLong("fresh_secs_left", 0);
+            st.known = true;
+        } catch (Throwable t) {
+            st.known = false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return st;
+    }
+
     static String exportTo(Context ctx, Uri uri, String passphrase) throws Exception {
+        String problem = BackupCrypto.passphraseProblem(passphrase);
+        if (problem != null) throw new IllegalArgumentException(problem);
+        // Re-check the gate after the file picker (the fresh window may have expired while the
+        // system dialog was open; the Keyguard prompt was already confirmed by the activity).
+        ExportState st = exportState(ctx);
+        String err = BackupPolicy.exportGateError(WalletVault.deviceSecure(ctx), true, st.walletExists, st.known, st.mode, st.unlocked, st.freshSecsLeft);
+        if (err != null) throw new IllegalArgumentException(err);
         ByteArrayOutputStream zip = new ByteArrayOutputStream();
         int n = BackupZip.create(base(ctx), zip);
         byte[] sealed = BackupCrypto.seal(zip.toByteArray(), passphrase);
@@ -54,8 +143,10 @@ final class BackupManager {
     static String importFrom(Context ctx, Uri uri, String passphrase) throws Exception {
         File b = base(ctx);
         if (!BackupZip.isFreshInstall(b)) {
-            throw new IllegalArgumentException("Restore is only available on a fresh installation (a wallet or voter key already exists on this device).");
+            throw new IllegalArgumentException(RESTORE_UNAVAILABLE);
         }
+        // Decrypt and validate BEFORE disturbing the running services: a wrong passphrase or a
+        // bad archive changes nothing.
         InputStream raw = ctx.getContentResolver().openInputStream(uri);
         if (raw == null) throw new IOException("The selected backup file cannot be read.");
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -70,49 +161,52 @@ final class BackupManager {
             }
         }
         byte[] zip = BackupCrypto.open(bo.toByteArray(), passphrase);
-        List<String> restored = BackupZip.restoreWithNames(b, new ByteArrayInputStream(zip));
-        int n = restored.size();
-        // Restoring is never a fresh installation. Backups made before the official release did
-        // not carry install/Storage Saver state: always mark the restored installation as
-        // non-fresh and, when the backup had no Storage Saver decision, write the neutral
-        // "restored" state so automatic Storage Saver never arms itself (the owner keeps the
-        // OFF default until they switch it on). A backup that carries the decision keeps it.
+        BackupZip.RestorePlan plan = BackupZip.readRestorePlan(new ByteArrayInputStream(zip));
+        // Quiesce: stop z0d/z0-voter/z0-dashboard/miner/updater under the watchdog lock; refuse
+        // when a wallet operation is running. On any error the finally block restarts services.
+        String q = NodeService.quiesceForRestore();
+        if (q != null) throw new IOException(q);
         try {
-            File runDir = new File(b, "run");
-            if (!runDir.isDirectory()) runDir.mkdirs();
-            writeAtomic(new File(runDir, "install.json"), "{\"fresh\":false}\n");
-            if (!restored.contains("run/saver.auto.json")) {
-                writeAtomic(new File(runDir, "saver.auto.json"), "{\"v\":1,\"auto\":false,\"user\":\"auto\",\"restored\":true}\n");
+            if (!BackupZip.isFreshInstall(b)) throw new IOException(CHANGED);
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+            BackupZip.RestoreResult rr = BackupZip.applyRestore(b, plan, stamp);
+            int n = rr.total();
+            // Restoring is never a fresh installation. Backups made before the official release
+            // did not carry install/Storage Saver state: always mark the restored installation
+            // as non-fresh and, when the backup had no Storage Saver decision, write the neutral
+            // "restored" state so automatic Storage Saver never arms itself (the owner keeps
+            // the OFF default until they switch it on). A backup that carries the decision keeps it.
+            try {
+                File runDir = new File(b, "run");
+                if (!runDir.isDirectory()) runDir.mkdirs();
+                writeAtomic(new File(runDir, "install.json"), "{\"fresh\":false}\n");
+                if (!rr.has("run/saver.auto.json")) {
+                    writeAtomic(new File(runDir, "saver.auto.json"), "{\"v\":1,\"auto\":false,\"user\":\"auto\",\"restored\":true}\n");
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+            // A restored z0d.json (2.2.0 keys, or another device's settings) goes through the
+            // same upgrade rules as an in-place upgrade.
+            try {
+                applyLegacyConfigRules(b);
+            } catch (Throwable ignored) {
+            }
+            try {
+                // A passphrase sealed by the Android Keystore on the old installation cannot be
+                // unsealed after a reinstall/migration — drop any stale vault file.
+                WalletVault.forget(WalletVault.file(ctx));
+            } catch (Throwable ignored) {
+            }
+            boolean walletRestored = rr.has("data/wallet/z0-wallet.json");
+            if (rr.previousDeviceDir.isEmpty()) {
+                return "Backup restored: " + n + " files. Settings only — the backup carried no wallet, voter identity or signing journal, so signing is not locked. The dashboard/RPC tokens and P2P identity were not transferred.";
+            }
+            return "Backup restored: " + n + " files. The previous device's signing journals and staking keystore are preserved under " + rr.previousDeviceDir
+                    + "; signing stays locked until you confirm the previous device is retired (Settings → Backup & recovery). The dashboard/RPC tokens and P2P identity were not transferred, and the old device's run/voter.addr and device-lock settings were not restored (the voter endpoint stays loopback)."
+                    + (walletRestored ? " After activation, run Recover bonds (Staking → My Bonds) to rebuild the staking keystore, then Start automatic attestations." : "");
+        } finally {
+            NodeService.resumeAfterRestore(true);
         }
-        // A restored z0d.json (2.2.0 keys, or another device's settings) goes through the same
-        // upgrade rules as an in-place upgrade: an archive or explicit profile is kept, a custom
-        // depth without the legacy flag becomes checkpoint-only, and a 2.2.0 stock config with
-        // no prune keys keeps the 2.2.0 retention (40,320 blocks, proofs only below the
-        // checkpoint) instead of silently falling to the z0 3.0.0 one-day default.
-        try {
-            applyLegacyConfigRules(b);
-        } catch (Throwable ignored) {
-        }
-        try {
-            // A passphrase sealed by the Android Keystore on the old installation cannot be
-            // unsealed after a reinstall/migration — drop any stale vault file.
-            WalletVault.forget(WalletVault.file(ctx));
-        } catch (Throwable ignored) {
-        }
-        // The node and the dashboard still hold the old token, p2p identity and settings in
-        // memory: ask the service for a graceful node restart (the new z0d reads the restored
-        // rpc-token, p2p identity, voter identity and z0d.json) and stop the dashboard so it
-        // starts again with the restored token file.
-        try {
-            File runDir = new File(b, "run");
-            if (!runDir.isDirectory()) runDir.mkdirs();
-            writeAtomic(new File(runDir, "ctl"), "restart");
-        } catch (Throwable ignored) {
-        }
-        for (int pid : NodeService.pidsOf("z0-dashboard")) NodeService.kill(pid);
-        return "Backup restored: " + n + " files. Restarting the node and dashboard with the restored data…";
     }
 
     /** Apply AssetSync.configAction to a restored data/z0d.json (other settings untouched). */

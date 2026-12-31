@@ -26,6 +26,7 @@ Android changes stay in reviewed patches under `patches/` (the upstream snapshot
 - `android-v3-storage.patch` — new on v3.0.0: Android `fallocate` hole punching on whole file-system blocks, the hole-punch probe gate (a store whose file system releases nothing is left whole), freed-byte counting from the bytes actually released, legacy `data/z0d.json` keys (`prune_without_finality`, `statements_cache_mb`) and `--prune-checkpoint-only`.
 - `android-statements-cache.patch` — bounded statements cache (`--statements-cache-mb N`, 256 MiB in the Storage Saver profiles).
 - `android-v3-storage-tests.patch` — punching-gate regression test.
+- `android-journal-safety.patch` — applied last (after the stack above): `Z0_MACHINE_ID` host binding for the vote journal (Android per-install `run/machine-id`; only the hash is written), the never-aged `ever_issued` marker in `voter.json` (`Option<bool>`: absent = legacy unknown, kept absent on save; `false` = identity created by this build; `true` = used, seeded from a legacy file's non-empty `issued`/`counted` lists), and `StakeHistory::create_new_with_barrier` (staking journal HEADER + restore barrier in one fsynced write, plus a barrier added when reopening a barrier-less journal); both staking-journal paths honour the third-party node limit/admits refusal. Companion: `patches/android-journal-safety.md`. No consensus/network change.
 
 The v2.0.0 patches `android-prune-punch.patch` and `android-prune-hardening.patch` are
 retired: upstream v3.0.0 now carries digest-form pruning, journal recovery and digest-form

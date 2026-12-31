@@ -37,9 +37,9 @@ updater. Everything runs as the app's own Linux user (uid of
 | Component | Source | Role |
 |---|---|---|
 | `z0d` | `native/z0` + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | official node (z0 v2.0.0, patched): P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
-| `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file), watcher over `z0d.log` |
+| `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file) bound to this installation's `run/machine-id` via `Z0_MACHINE_ID`, `voter.json` with the never-aged `ever_issued` marker, watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
-| `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite |
+| `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` + `patches/android-journal-safety.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite; the staking journal (`z0-wallet.json.stakesign`) is created with its restore barrier in one fsynced write and a barrier-less journal gets a barrier on reopen |
 | `z0-miner` | `native/z0-Miner` (CPU build) | optional pool miner (`z0-pool/1`), started by `NodeService` only when `run/miner.want` + `run/miner.json` exist and thermal/battery/charging guards allow; off by default |
 | `pa2-prover`, `sa2-prover` | `native/z0/circuits/*/pqzk` | payment/stake proving binaries used by `z0-wallet`/`z0-wallet-rpc` (`Z0_PA2_PROVER`/`Z0_SA2_PROVER`, prover slot `run/prover.slot`) |
 | `z0-updater` | `dashboard/updater/` | checks GitHub release Atom feeds for z0 / z0-Miner / z0-Wallet every 6 h → `run/updates.json`; `--app` reads the Gabara app release from `run/app-update-source.txt` (a missing file means the default repository `gabara88/gabara-z0-android`; an empty file means cleared) → `run/app-updates.json`, run every 12 h by `NodeService` |
@@ -216,7 +216,7 @@ records the user's ON/OFF decision (ON/Seven days/One day replace an owner-manag
 once via the one-shot claim; OFF switches a Storage Saver-managed configuration to the 2.2.0
 stock retention profile and restarts once if the running node still differs; a custom/archive
 configuration is kept unchanged and never restarted for); `run/storage-saver.json` is the
-compact copy for the native startup screen. `NodeService` writes `run/install.json` once and no longer fabricates a 6,500 MB/day
+compact copy for the native startup screen. `NodeService` writes `run/install.json` on first start and rewrites an existing `fresh:true` entry to `fresh:false` when the app version changes (in-place update: upgraded installations are never fresh; `BackupManager` writes `fresh:false` after a restore; a missing file is treated as fresh) and no longer fabricates a 6,500 MB/day
 growth fallback; `MainActivity` renders status cards, and `app/res/` supplies the adaptive
 launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 
@@ -239,6 +239,18 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   (`z0-node`, `z0-ledger`).
 - `patches/android-statements-cache.patch` adds the bounded statements cache
   (`--statements-cache-mb N` / `statements_cache_mb`; off by default) to `z0-node` (`z0d`).
+- `patches/android-journal-safety.patch` (applied last, after the storage/wallet stack; companion
+  [`patches/android-journal-safety.md`](../patches/android-journal-safety.md)) adds to the
+  `z0-wallet` crate: `vote_duty::machine_id()` reads `Z0_MACHINE_ID` first (Android per-install
+  host id `run/machine-id`; only its SHA3 hash goes into the journal `host` field, otherwise the
+  upstream chain is unchanged), the `voter.json` `ever_issued` marker (`Option<bool>`:
+  `Some(true)` once a key was issued — set on the first key issue or seeded from a legacy
+  `voter.json`'s non-empty `issued`/`counted` lists — never cleared by ageing/pruning;
+  `Some(false)` for an identity created by this build; `None` = legacy file, unknown, kept
+  absent on save), and
+  `StakeHistory::create_new_with_barrier` (HEADER + restore-barrier record in ONE fsynced write)
+  used by the staking daemon's creation path, plus a barrier added before signing when a
+  reopened journal has none. No consensus, ledger, network, RPC or prover rule changes.
 - `patches/upstream-wallet-rpc-owner-binder.patch` attaches the payment suite's d2 owner binder
   in `z0-wallet-rpc`; `patches/upstream-wallet-dry-run-safety.patch` makes every wallet dry-run
   preview read-only on disk and side-effect free (send/send_many/consolidate/stake/unstake/
@@ -273,3 +285,26 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   logged; the optional Keystore vault stores ciphertext only and requires the device lock to
   unseal.
 - Tokens and keys live in app-private files; see [SECURITY.md](SECURITY.md).
+- Encrypted app backup (Android): the export gate is pure-Java policy (`BackupPolicy`) evaluated
+  in the native bridge (`DashboardActivity`) and re-checked in `BackupManager` after the picker:
+  device lock + Keyguard confirmation, 12-character passphrase minimum for new exports, and for
+  a full-mode signing wallet an unlocked wallet with a fresh passphrase window (voting-only and
+  external wallet files need the Keyguard confirmation only; the wallet state is read off the
+  UI thread; the pre-Keyguard and post-Keyguard gates are separate); `BackupZip` holds the
+  allowlist (no tokens, P2P identity, `run/voter.addr`, `run/app-lock.json` or `run/machine-id`)
+  and the freshness rules (install.json fresh:true — rewritten fresh:false on an in-place app
+  update; legacy voter.json without `ever_issued` only with a floor-less single header line;
+  data/voter/* is signing state; every archive entry read through a 128 MiB decompressed cap).
+  Restore is two-phase (`readRestorePlan` → `NodeService.quiesceForRestore`
+  under the watchdog lock → `applyRestore`), quarantines journals/staking keystore/LAN pairing
+  (the pairing file's own address, or `run/voter.addr` in older backups) under
+  `run/previous-device/restore-<stamp>/backup/` (this device's own voter identity
+  `voter.key`/`voter.json`, journals, lock files and wallet journals under `.../local/`), plants
+  `run/restore.pending.json` before any live file and requires a device-credential activation
+  (`activateRestore`) before signing; while the marker exists `NodeService` starts `z0d` without
+  `--voter`, stops any `z0-voter`, and the dashboard (`wallet.rs`) reports `restore_pending` and
+  refuses the staking daemon (both the daemon action and the `staking-daemon` command, without
+  leaving `daemon_starting` set). One-time sensitive job outputs use the native
+  `copySensitive` clipboard helper (`EXTRA_IS_SENSITIVE` on Android 13+, cleared after 45 s; on
+  pause only when readable, otherwise the 45 s timer clears it) instead of generic
+  Copy/Download; the browser fallback is an armed two-click confirm on the same button.

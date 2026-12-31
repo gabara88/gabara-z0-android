@@ -494,6 +494,56 @@ async function withFresh(fn, reason) {
 }
 
 /* clipboard / download / menus */
+/* One-time sensitive output (recovery phrase, wallet backup, view key, voter pairing code):
+   in the Android app it goes through Z0Native.copySensitive (EXTRA_IS_SENSITIVE on Android 13+,
+   cleared after 45 s and when the app leaves the foreground). In a normal browser the general
+   clipboard is used only after an armed two-click confirmation on the SAME button (the first
+   click arms it for 8 s and warns; the second click copies), so the one-time output dialog is
+   never replaced by a confirmation modal. */
+let sensitiveCopyArm = null; // { text, until, btn, orig, timer }
+function disarmSensitiveCopy() {
+  const a = sensitiveCopyArm;
+  if (!a) return;
+  sensitiveCopyArm = null;
+  try {
+    clearTimeout(a.timer);
+  } catch (e) {}
+  try {
+    if (a.btn && a.btn.isConnected !== false) a.btn.innerHTML = a.orig;
+  } catch (e) {}
+}
+function copySensitiveText(text, label, btn) {
+  const t = String(text == null ? "" : text);
+  const lbl = label || "Z0 sensitive output";
+  if (nativeHas("copySensitive")) {
+    try {
+      Z0Native.copySensitive(t, lbl);
+      return;
+    } catch (e) {
+      toast("Secure copy failed", "bad");
+      return;
+    }
+  }
+  const b = btn && btn.tagName === "BUTTON" && btn.isConnected !== false ? btn : null;
+  const now = Date.now();
+  if (sensitiveCopyArm && sensitiveCopyArm.until > now && sensitiveCopyArm.text === t && (!b || sensitiveCopyArm.btn === b)) {
+    disarmSensitiveCopy();
+    copyText(t, "Copied to the general clipboard — clear it after pasting");
+    return;
+  }
+  disarmSensitiveCopy();
+  if (!b) {
+    toast("Copy securely needs the dialog button — use Copy securely in the dialog", "bad");
+    return;
+  }
+  const orig = b.innerHTML;
+  b.textContent = "Click again to copy (general clipboard)";
+  const timer = setTimeout(() => {
+    if (sensitiveCopyArm && sensitiveCopyArm.btn === b) disarmSensitiveCopy();
+  }, 8000);
+  sensitiveCopyArm = { text: t, until: now + 8000, btn: b, orig, timer };
+  toast("This copies sensitive output to the general system clipboard where other apps may read it. Click the button again within 8 seconds to copy. Clear it after pasting.", "info", 3600);
+}
 function copyText(t, okMsg) {
   t = String(t == null ? "" : t);
   const done = () => toast(okMsg || "Copied to clipboard", "ok", 1800);
@@ -637,6 +687,28 @@ window.z0NativeCb = function (op, ok, data) {
       if (el) el.textContent = S.appUpdateDl.msg;
     }
     toast(data || (ok ? "Backup restored" : "Restore failed"), ok ? "ok" : "bad", 4000);
+    if (ok) {
+      // The restored installation may now be waiting for activation: refresh the native
+      // permission status and the wallet status so the restored-pending card appears.
+      S.perm = fetchPermStatus();
+      refreshStatus(true).then(() => renderView(true));
+    }
+  } else if (op === "clip") {
+    toast(data || (ok ? "Copied" : "Copy failed"), ok ? "ok" : "bad", 3200);
+  } else if (op === "restoreActivate") {
+    if (ok) {
+      try {
+        closeOverlay();
+      } catch (e) {}
+      S.perm = fetchPermStatus();
+      toast(data || "Signing enabled", "ok", 6000);
+      refreshStatus(true).then(() => renderView(true));
+    } else {
+      // Re-enable the activation button (disabled on click to stop double taps).
+      const b = document.getElementById("bkActivateGo");
+      if (b) b.disabled = false;
+      toast(data || "Activation failed", "bad", 4200);
+    }
   }
 };
 function deviceUnseal() {
@@ -951,17 +1023,37 @@ async function installAppUpdate() {
   }
 }
 /* Backup & migration (Settings → Backup & recovery / first-time setup) — in-app only. */
-function exportAppBackup() {
+async function exportAppBackup() {
   if (!nativeHas("exportAppBackup")) {
     toast("Full app backups are available inside the Gabara Z0 Node app", "bad");
     return;
   }
   const pass = ($("bkPass") || {}).value || "";
-  if (pass.length < 8) {
-    if ($("bkErr")) $("bkErr").textContent = "Use a backup passphrase of at least 8 characters.";
+  const prob = pass.length < 12 ? "Use a backup passphrase of at least 12 characters." : "";
+  if (prob) {
+    if ($("bkErr")) $("bkErr").textContent = prob;
     return;
   }
-  closeOverlay();
+  if ($("bkErr")) $("bkErr").textContent = "";
+  const ws = walletState();
+  // Only a full-mode signing wallet needs the unlocked fresh passphrase window; voting-only and
+  // external wallet files are not signing wallets (the dashboard cannot unlock them), and an
+  // unknown mode with a wallet file fails closed as signing (mirrors BackupPolicy).
+  const signing = ws.exists && ws.mode !== "external" && ws.mode !== "voting-only";
+  if (signing && !ws.unlocked) {
+    if ($("bkErr")) $("bkErr").textContent = "Unlock the wallet first, then confirm your wallet passphrase to export the full app backup.";
+    return;
+  }
+  const freshLeft = num(ws.wl.fresh_secs_left, 0);
+  if (ws.exists && ws.unlocked && freshLeft <= 1 && !(S.freshUntil && S.freshUntil > Date.now() / 1000)) {
+    closeOverlay();
+    const ok = await reauth("Confirm your wallet passphrase to export the app backup.");
+    if (!ok) {
+      toast("Passphrase confirmation cancelled — nothing was exported", "info");
+      return;
+    }
+    await refreshStatus(false);
+  } else closeOverlay();
   try {
     Z0Native.exportAppBackup(pass);
   } catch (e) {
@@ -987,12 +1079,13 @@ function importAppBackup() {
 }
 function openExportBackupModal() {
   openOverlay(
-    `${modalHead("Export app backup", "download", "An encrypted backup of the essentials: wallet file and staking key, voter key and vote journal, dashboard token, settings and address book.")}
+    `${modalHead("Export app backup", "download", "An encrypted backup of the essentials: wallet file and staking keystore, voter key and vote journal, staking state, settings and address book.")}
      <div class="modal-body">
-       <div class="banner warn">${icon("shield")}<div class="bn-body"><b>The backup contains sensitive key material</b> (your signing voter key, the encrypted wallet file and the dashboard token). It is encrypted with the passphrase below (PBKDF2 + AES-256-GCM). Store it somewhere safe.</div></div>
-       <div class="field mt12"><label for="bkPass">Backup passphrase (at least 8 characters — not stored, never sent anywhere)</label><input id="bkPass" class="input" type="password" autocomplete="new-password"></div>
+       <div class="banner warn">${icon("shield")}<div class="bn-body"><b>The backup contains sensitive key material</b> (your voter private key, the encrypted wallet file, the staking keystore and staking state). It is encrypted with the passphrase below (PBKDF2 + AES-256-GCM). Store it somewhere safe.</div></div>
+       <div class="banner info mt8">${icon("info")}<div class="bn-body">Android asks for your screen lock; when the wallet is unlocked you confirm your wallet passphrase too. After restoring on another device: stop all services on the old device and wipe/uninstall this app before activating signing there.</div></div>
+       <div class="field mt12"><label for="bkPass">Backup passphrase (at least 12 characters — not stored, never sent anywhere)</label><input id="bkPass" class="input" type="password" autocomplete="new-password"></div>
        <div class="note" id="bkErr" style="color:var(--red);min-height:18px"></div>
-       <div class="note">The blockchain database (~tens of GB) is not included; the app re-syncs it from peers (60 GB or more of free internal storage recommended — requirements grow as the blockchain grows). Progress:</div>
+       <div class="note">Not included: the dashboard/RPC tokens, the P2P identity, the LAN voter address (run/voter.addr), the device-lock setting and the blockchain database (~tens of GB, re-synced from peers; 60 GB or more of free internal storage recommended). Progress:</div>
        <div id="bkProg" class="note">${S.appUpdateDl && S.appUpdateDl.kind === "backup" ? esc(S.appUpdateDl.msg || "") : "Not started."}</div>
      </div>
      <div class="modal-foot"><button class="btn btn-ghost" onclick="closeOverlay()">Cancel</button><button class="btn btn-primary" onclick="exportAppBackup()">${icon("download")}Choose location &amp; export</button></div>`,
@@ -1003,14 +1096,55 @@ function openImportBackupModal() {
   openOverlay(
     `${modalHead("Restore app backup", "upload", "For a fresh installation (new device, or after moving from the test-signed build to the release-signed build).")}
      <div class="modal-body">
-       <div class="banner info">${icon("info")}<div class="bn-body">Restoring replaces the wallet file, voter key/vote journal, dashboard token and settings on this fresh installation with the ones in the backup. Only available while no wallet or voter key exists here.</div></div>
-       <div class="field mt12"><label for="brPass">Backup passphrase</label><input id="brPass" class="input" type="password" autocomplete="off"></div>
+       <div class="banner warn">${icon("shield")}<div class="bn-body"><b>Signing stays locked after a restore.</b> The restored anti-double-sign journals and staking keystore are NOT activated: they are preserved under <code>run/previous-device/</code> (with this device's own journal) and signing stays locked until you confirm the previous device is retired in Settings → Backup &amp; recovery.</div></div>
+       <div class="banner bad mt8">${icon("alert")}<div class="bn-body"><b>Never activate signing while the old device/installation still runs</b> — two signers with the same keys can lose funds or forfeit bonds. Stop the old device first and wipe/uninstall this app there (or reinstall on this same device).</div></div>
+       <div class="rows tight mt8">
+         ${krow("Restored live", "Wallet file, voter key, settings, address book")}
+         ${krow("Kept aside (preserved, not active)", "Vote and staking journals, staking keystore — under <code>run/previous-device/</code>")}
+         ${krow("Not transferred", "LAN voter address (run/voter.addr), device-lock settings, dashboard/RPC tokens and P2P identity — re-pair the wallet after moving devices")}
+       </div>
+       <div class="note mt8">After activation, run <b>Recover bonds</b> (Staking → My Bonds) to rebuild the staking keystore, then Start automatic attestations. The backup passphrase of older backups may be at least 8 characters.</div>
+       <div class="field mt12"><label for="brPass">Backup passphrase (at least 8 characters)</label><input id="brPass" class="input" type="password" autocomplete="off"></div>
        <div class="note" id="brErr" style="color:var(--red);min-height:18px"></div>
        <div class="note">Status: <span id="brProg">${esc((S.appUpdateDl && S.appUpdateDl.kind === "restore" && S.appUpdateDl.msg) || "not started")}</span></div>
      </div>
      <div class="modal-foot"><button class="btn btn-ghost" onclick="closeOverlay()">Cancel</button><button class="btn btn-primary" onclick="importAppBackup()">${icon("upload")}Choose backup file &amp; restore</button></div>`,
     "narrow"
   );
+}
+function openActivateRestoreModal() {
+  const p = S.perm && typeof S.perm === "object" ? S.perm : {};
+  const prevDir = p.restore_previous_dir ? String(p.restore_previous_dir) : "run/previous-device/";
+  openOverlay(
+    `${modalHead("Enable signing after restore", "shield", "Confirm that the previous device or installation is retired.")}
+     <div class="modal-body">
+       <div class="banner bad">${icon("alert")}<div class="bn-body"><b>Only continue if the old device is stopped and this app's data there is wiped or uninstalled</b> (or this is the same device reinstalled). Two signers with the same keys can lose funds or forfeit bonds.</div></div>
+       <div class="rows tight mt8">
+         ${krow("Preserved previous-device archive", `<span class="mono tiny">${esc(prevDir)}</span>`)}
+         ${krow("What happens", "Signing is unlocked on this device and fresh journals (vote journal, staking journal with a restore barrier) are created on the next start. The previous journals and staking keystore stay preserved — nothing is deleted.")}
+         ${krow("After activation", "If a wallet was restored, run <b>Recover bonds</b> (Staking → My Bonds) to rebuild the staking keystore, then Start automatic attestations.")}
+       </div>
+       <div class="note mt8">Android asks for your screen lock before signing is enabled.</div>
+     </div>
+     <div class="modal-foot"><button class="btn btn-ghost" onclick="closeOverlay()">Cancel</button><button class="btn btn-primary" id="bkActivateGo" onclick="activateRestoredSigning()">${icon("shield")}Confirm the previous device is retired</button></div>`,
+    "wide"
+  );
+}
+function activateRestoredSigning() {
+  if (!nativeHas("activateRestoredSigning")) {
+    toast("Activation is available inside the Gabara Z0 Node app", "bad");
+    return;
+  }
+  // Disable immediately: a second tap while the device-credential prompt is open would queue a
+  // second prompt (the native side also ignores re-entry). Re-enabled on failure below.
+  const b = document.getElementById("bkActivateGo");
+  if (b) b.disabled = true;
+  try {
+    Z0Native.activateRestoredSigning();
+  } catch (e) {
+    if (b) b.disabled = false;
+    toast("Activation could not start", "bad");
+  }
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -1658,9 +1792,14 @@ function opFootHtml(op) {
     return `<span class="note" style="flex:1;min-width:180px">You can close this dialog, switch pages or refresh the browser — the operation keeps running and its progress stays in the operation card.</span><button class="btn btn-ghost" onclick="closeOverlay()">Hide (runs in background)</button>`;
   }
   let btns = "";
-  if (op.out) btns += `<button class="btn btn-soft" onclick="copyText((document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("copy")}Copy</button>`;
-  const dl = op.meta && op.meta.download;
-  if (dl && op.out) btns += `<button class="btn btn-blue" onclick="download(${JSON.stringify(dl)}, (document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("download")}Download</button>`;
+  if (op.sensitive) {
+    // Sensitive one-time output: no generic Copy and no Download; secure clipboard only.
+    if (op.out) btns += `<button class="btn btn-soft" onclick="copySensitiveText((document.getElementById('jobOut')||{textContent:''}).textContent, ${JSON.stringify(opTitle(op) || op.name || "Z0 sensitive output").replace(/"/g, "&quot;")}, this)">${icon("shield-plain")}Copy securely</button>`;
+  } else {
+    if (op.out) btns += `<button class="btn btn-soft" onclick="copyText((document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("copy")}Copy</button>`;
+    const dl = op.meta && op.meta.download;
+    if (dl && op.out) btns += `<button class="btn btn-blue" onclick="download(${JSON.stringify(dl).replace(/"/g, "&quot;")}, (document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("download")}Download</button>`;
+  }
   btns += `<button class="btn btn-ghost" onclick="closeOverlay()">Close</button>`;
   return btns;
 }
@@ -2072,10 +2211,15 @@ async function runJob(payload, opt) {
   }
   if (last.out) body += `<pre class="code tall" id="jobOut">${esc(last.out)}</pre>`;
   if (last.err && last.err.trim()) body += `<div class="banner ${ok ? "info" : "bad"}" style="margin-top:8px">${icon(ok ? "info" : "alert")}<div class="bn-body">${esc(last.err)}</div></div>`;
-  if (last.sensitive) body += `<div class="banner warn" style="margin-top:8px">${icon("shield")}<div class="bn-body">This sensitive output is shown once and then cleared from the dashboard. Write it down or save it now.</div></div>`;
+  if (last.sensitive) body += `<div class="banner warn" style="margin-top:8px">${icon("shield")}<div class="bn-body">This sensitive output is shown once and then cleared from the dashboard. Write it down or save it now. Use <b>Copy securely</b> — it clears the clipboard after 45 seconds.</div></div>`;
   let btns = `<button class="btn btn-ghost" onclick="closeOverlay()">Close</button>`;
-  if (last.out) btns = `<button class="btn btn-soft" onclick="copyText((document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("copy")}Copy</button>` + btns;
-  if (opt.download && last.out) btns = `<button class="btn btn-blue" onclick="download(${JSON.stringify(opt.download)}, (document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("download")}Download</button>` + btns;
+  if (last.sensitive) {
+    // Sensitive output: no generic Copy and no Download; only the secure clipboard helper.
+    if (last.out) btns = `<button class="btn btn-soft" onclick="copySensitiveText((document.getElementById('jobOut')||{textContent:''}).textContent, ${JSON.stringify(title).replace(/"/g, "&quot;")}, this)">${icon("shield-plain")}Copy securely</button>` + btns;
+  } else {
+    if (last.out) btns = `<button class="btn btn-soft" onclick="copyText((document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("copy")}Copy</button>` + btns;
+    if (opt.download && last.out) btns = `<button class="btn btn-blue" onclick="download(${JSON.stringify(opt.download).replace(/"/g, "&quot;")}, (document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("download")}Download</button>` + btns;
+  }
   openOverlay(`${modalHead(title + (ok ? " · complete" : " · failed"), ok ? "check-circle" : "alert")}<div id="jobBody">${body}</div><div class="modal-foot">${btns}</div>`);
   overlayOnClose = null;
   if (opt.onDone) opt.onDone(last);
@@ -2105,6 +2249,7 @@ function walletState() {
     busyProgress: wl.busy_progress || "",
     daemonPaused: wl.daemon_paused === true,
     rpc: !!wl.rpc_running,
+    restorePending: wl.restore_pending === true || (!!S.perm && S.perm.restore_pending === true),
   };
 }
 /* While the staking daemon is temporarily paused for a wallet signing job it is neither running
@@ -4053,7 +4198,7 @@ async function doShowPhrase() {
 async function doExportViewKey(full) {
   const ok = await confirmDlg({ title: "Export view key", icon: "eye", body: "The view key is secret: it reveals this wallet's incoming payments" + (full ? " (with --full also spends and subaddresses)" : "") + ". Store it like a backup. Shown once. Continue?", confirmText: "Export view key", danger: true });
   if (!ok) return;
-  await runJob({ cmd: "export-view-key", args: { full: !!full } }, { title: "View key" + (full ? " (full)" : ""), icon: "eye", hint: "Deriving the view key…", download: "view-key.txt", action: "export the view key" });
+  await runJob({ cmd: "export-view-key", args: { full: !!full } }, { title: "View key" + (full ? " (full)" : ""), icon: "eye", hint: "Deriving the view key…", action: "export the view key" });
 }
 function openRecoverModal() {
   const ws = walletState();
@@ -4323,10 +4468,10 @@ function stakingOverview() {
       </div>
       <div class="note mt8">The official <code>z0-wallet staking-daemon</code> attests and claims for every active bond in each epoch window and registers weekly/per-period voting keys. It runs with restricted signing: only the staking keystore key stays in memory (<b>attest, not spend</b>); the dashboard locks spending and wipes the passphrase when it starts.</div>
       <div class="rowf mt12">
-        <button class="btn btn-primary" onclick="startDaemonFlow()" ${ws.staking || ws.starting || ws.mode !== "full" || ws.busy ? "disabled" : ""}>${icon("play")}Start automatic attestations</button>
+        <button class="btn btn-primary" onclick="startDaemonFlow()" ${ws.staking || ws.starting || ws.mode !== "full" || ws.busy || ws.restorePending ? "disabled" : ""}>${icon("play")}Start automatic attestations</button>
         <button class="btn btn-ghost" onclick="stopDaemonFlow()" ${!ws.staking ? "disabled" : ""}>${icon("square")}Stop daemon</button>
       </div>
-      ${ws.mode !== "full" ? `<div class="note mt8">Automatic attestations need wallet mode <b>full</b>.</div>` : !ws.unlocked && !ws.staking ? `<div class="note mt8">Unlock the wallet first (spending session); starting the daemon then locks spending again.</div>` : ""}
+      ${ws.restorePending ? `<div class="note mt8"><b>Restored from backup — signing locked:</b> confirm the previous device is retired in Settings → Backup & recovery before starting automatic attestations.</div>` : ws.mode !== "full" ? `<div class="note mt8">Automatic attestations need wallet mode <b>full</b>.</div>` : !ws.unlocked && !ws.staking ? `<div class="note mt8">Unlock the wallet first (spending session); starting the daemon then locks spending again.</div>` : ""}
     </div>
   </div>`;
 
@@ -4610,6 +4755,10 @@ function stopDaemonFlow() {
 }
 function startDaemonFlow() {
   const ws = walletState();
+  if (ws.restorePending) {
+    toast("Signing is locked on this restored installation — confirm the previous device is retired in Settings → Backup & recovery first.", "bad");
+    return;
+  }
   if (ws.mode !== "full") {
     toast("Automatic attestations need wallet mode full", "bad");
     return;
@@ -5089,7 +5238,7 @@ async function showVoterCode() {
   try {
     const r = await postJ("/api/wallet/cmd", { cmd: "voter-code", args: {} });
     if (r && r.code) {
-      openOverlay(`${modalHead("Voter pairing code", "key", "Contains the pairing secret for this tablet's voter. Enter it only in your own wallet (on this device or a trusted PC). It is not logged.")}<div class="modal-body"><pre class="code" id="voterCode">${esc(r.code)}</pre></div><div class="modal-foot"><button class="btn btn-soft" onclick="copyText(document.getElementById('voterCode').textContent)">${icon("copy")}Copy code</button><button class="btn btn-ghost" onclick="closeOverlay()">Close</button></div>`, "wide");
+      openOverlay(`${modalHead("Voter pairing code", "key", "Contains the pairing secret for this tablet's voter. Enter it only in your own wallet (on this device or a trusted PC). It is not logged.")}<div class="modal-body"><pre class="code" id="voterCode">${esc(r.code)}</pre></div><div class="modal-foot"><button class="btn btn-soft" onclick="copySensitiveText(document.getElementById('voterCode').textContent, 'Voter pairing code', this)">${icon("shield-plain")}Copy securely</button><button class="btn btn-ghost" onclick="closeOverlay()">Close</button></div>`, "wide");
     } else if (r && r.error) toast(r.error, "bad");
   } catch (e) {
     toast(e.message, "bad");
@@ -6198,7 +6347,7 @@ function systemServices() {
   let html = `<div class="card"><div class="card-h"><div class="card-ic">${icon("power")}</div><h2>Service Controls</h2></div>
     <div class="grid g2" style="gap:12px">
       <div><h3 style="font-size:13px;margin:0 0 8px">Node &amp; voter</h3><div class="rowf"><button class="btn btn-primary" onclick="ctl('start')" ${n.running ? "disabled" : ""}>${icon("play")}Start</button><button class="btn btn-ghost" onclick="ctl('restart','Restart the node and voter?')">${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('stop','Stop the node and voter?', true)" ${!n.running ? "disabled" : ""}>${icon("square")}Stop</button></div><div class="note mt6">Starts or stops z0d and its voter child; the wallet and staking daemon are separate.</div></div>
-      <div><h3 style="font-size:13px;margin:0 0 8px">Wallet &amp; staking</h3><div class="rowf">${ws.unlocked ? `<button class="btn btn-ghost" onclick="doLockSpending()">${icon("lock")}Lock spending${ws.staking ? " (keep staking)" : ""}</button>` : `<button class="btn btn-primary" onclick="openUnlockModal()">${icon("unlock")}Unlock wallet</button>`}${ws.staking ? `<button class="btn btn-ghost" onclick="stopDaemonFlow()">${icon("square")}Stop staking daemon</button>` : `<button class="btn btn-ghost" onclick="startDaemonFlow()" ${ws.mode !== "full" || !ws.unlocked ? "disabled" : ""}>${icon("layers")}Start staking daemon</button>`}</div><div class="note mt6">Restricted signing: the staking daemon never holds spending keys. Auto-lock applies to spending only.</div></div>
+      <div><h3 style="font-size:13px;margin:0 0 8px">Wallet &amp; staking</h3><div class="rowf">${ws.unlocked ? `<button class="btn btn-ghost" onclick="doLockSpending()">${icon("lock")}Lock spending${ws.staking ? " (keep staking)" : ""}</button>` : `<button class="btn btn-primary" onclick="openUnlockModal()">${icon("unlock")}Unlock wallet</button>`}${ws.staking ? `<button class="btn btn-ghost" onclick="stopDaemonFlow()">${icon("square")}Stop staking daemon</button>` : `<button class="btn btn-ghost" onclick="startDaemonFlow()" ${ws.mode !== "full" || !ws.unlocked || ws.restorePending ? "disabled" : ""}>${icon("layers")}Start staking daemon</button>`}</div>${ws.restorePending ? `<div class="note mt6"><b>Restored from backup — signing locked:</b> confirm the previous device is retired in Settings → Backup &amp; recovery first.</div>` : ""}<div class="note mt6">Restricted signing: the staking daemon never holds spending keys. Auto-lock applies to spending only.</div></div>
       <div><h3 style="font-size:13px;margin:0 0 8px">Pool miner</h3><div class="rowf"><button class="btn btn-primary" onclick="ctl('miner-start','Start the pool miner with the saved configuration?')" ${!cfg.address || m.running ? "disabled" : ""}>${icon("play")}Start miner</button><button class="btn btn-ghost" onclick="ctl('miner-restart','Restart the miner?')" ${!cfg.address ? "disabled" : ""}>${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('miner-stop','Stop the miner?', true)" ${!m.running ? "disabled" : ""}>${icon("square")}Stop miner</button></div><div class="note mt6">Optional; paused automatically on thermal/battery limits. Configure on the Mining page.</div></div>
       <div><h3 style="font-size:13px;margin:0 0 8px">Dashboard</h3><div class="rows tight">${krow("Dashboard PIDs", fmtN(y.dashboard_pids))}${krow("Dashboard uptime", fmtDur(y.dashboard_uptime_secs))}${krow("Keeper watchdog", s.keeper_alive ? `<span class="ok">running</span>` : `<span class="bad">NOT running</span>`)}${krow("App build", esc(String(s.app_version || "—")))}${nativeHas("openNodeScreen") ? `<div class="rowf mt8"><button class="btn btn-soft btn-sm" onclick="openNodeScreen()">${icon("cpu")}Open node screen</button></div>` : ""}</div></div>
     </div>
@@ -6350,7 +6499,8 @@ function settingsStaking() {
   return `<div class="card"><div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Staking Automation (explicit opt-in)</h2><span class="sp"></span>${daemonChip()}</div>
     <div class="note">Automatic attestations are <b>opt-in</b>: the official <code>z0-wallet staking-daemon</code> only starts when you confirm it from Staking &amp; Voting (or here). It signs attestations and claims for active bonds while this device is online and the daemon runs.</div>
     <div class="rows tight mt12">${krow("Daemon", ws.staking ? `<span class="ok">running</span> · ${fmtDur(ws.wl.daemon_uptime_secs)}` : `<span class="mut">stopped</span>`)}${krow("Signing scope", "restricted staking key only — attest and claim, not spend")}${krow("Spending while daemon runs", ws.staking && !ws.unlocked ? `<span class="chip blue">${icon("lock")}locked (passphrase wiped)</span>` : ws.unlocked ? "unlocked (you unlocked the spending session)" : "locked")}${krow("Idle auto-lock", ws.wl.lock_minutes ? ws.wl.lock_minutes + " min · applies to the spending session only" : "off")}</div>
-    <div class="rowf mt12"><button class="btn btn-primary" onclick="startDaemonFlow()" ${ws.staking || ws.starting || ws.mode !== "full" || !ws.unlocked || ws.busy ? "disabled" : ""}>${icon("play")}Start automatic attestations</button><button class="btn btn-ghost" onclick="stopDaemonFlow()" ${!ws.staking ? "disabled" : ""}>${icon("square")}Stop daemon</button><button class="btn btn-ghost" onclick="openTab('staking','overview')">${icon("layers")}Open Staking &amp; Voting</button></div>
+    <div class="rowf mt12"><button class="btn btn-primary" onclick="startDaemonFlow()" ${ws.staking || ws.starting || ws.mode !== "full" || !ws.unlocked || ws.busy || ws.restorePending ? "disabled" : ""}>${icon("play")}Start automatic attestations</button><button class="btn btn-ghost" onclick="stopDaemonFlow()" ${!ws.staking ? "disabled" : ""}>${icon("square")}Stop daemon</button><button class="btn btn-ghost" onclick="openTab('staking','overview')">${icon("layers")}Open Staking &amp; Voting</button></div>
+    ${ws.restorePending ? `<div class="note mt8"><b>Restored from backup — signing locked:</b> confirm the previous device is retired in Settings → Backup &amp; recovery before starting automatic attestations.</div>` : ""}
     <div class="banner warn mt12">${icon("alert")}<div class="bn-body"><b>Never run the same staking keys on two machines.</b> Keep the PC wallet closed while the tablet daemon runs: two signers can sign different checkpoints for the same epoch and the bond is forfeited.</div></div>
   </div>`;
 }
@@ -6582,8 +6732,9 @@ function settingsBackup() {
     <div class="rowf mt12"><button class="btn btn-soft" onclick="openRecoverModal()">${icon("shield")}Recovery options &amp; guidance</button></div>
   </div>
   <div class="card mt16"><div class="card-h"><div class="card-ic blue">${icon("upload")}</div><h2>Full App Backup (device migration)</h2><span class="sp"></span><span class="chip neutral">In the Android app</span></div>
-    <div class="rows tight">${krow("What is included", "Wallet file + staking keystore, voter key and vote journal, dashboard token, wallet mode / auto-lock / miner settings, address book, update source, Storage Saver state, app-lock and performance settings")}${krow("Not included", "Blockchain database (<code>data/blocks.z0</code>, tens of GB) — the node re-syncs from peers (60 GB or more of free internal storage recommended; requirements grow as the blockchain grows); logs; the passphrase sealed by the Android Keystore (it cannot leave the device)")}${krow("Encryption", "PBKDF2-HMAC-SHA256 + AES-256-GCM with your backup passphrase — the passphrase is never stored")}${krow("Restore availability", fresh === true ? `<span class="ok">fresh installation — restore available</span>` : fresh === false ? `<span class="mut">only on a fresh installation (existing wallet or voter data found)</span>` : `<span class="mut">available on a fresh installation only (checked inside the app)</span>`)}</div>
-    <div class="rowf mt12"><button class="btn btn-primary" id="bkExport" onclick="openExportBackupModal()" ${inApp ? "" : "disabled title=\"Available inside the Gabara Z0 Node app\""}>${icon("download")}Export app backup</button><button class="btn btn-ghost" id="bkImport" onclick="openImportBackupModal()" ${inApp && fresh !== false ? "" : "disabled"}>${icon("upload")}Restore app backup</button></div>
+    <div class="rows tight">${krow("What is included", "Wallet file + staking keystore, voter key and vote journal, wallet mode / auto-lock / miner settings, address book, update source, Storage Saver state and performance settings")}${krow("Not included", "Dashboard/RPC tokens and the P2P identity; the LAN voter address (run/voter.addr); device-lock settings (run/app-lock.json — the default ON applies after a restore); the per-install host id (run/machine-id); the blockchain database (<code>data/blocks.z0</code>, tens of GB, re-synced from peers; 60 GB or more of free internal storage recommended); logs; the passphrase sealed by the Android Keystore (it cannot leave the device)")}${krow("Encryption", "PBKDF2-HMAC-SHA256 + AES-256-GCM with your backup passphrase (at least 12 characters) — the passphrase is never stored")}${krow("Restore", "Available only on a fresh installation (no existing wallet, used voter identity or pending restore). Restored journals and staking keystore are kept aside under <code>run/previous-device/</code> and signing stays locked until you confirm the previous device is retired.")}${krow("Restore availability", fresh === true ? `<span class="ok">fresh installation — restore available</span>` : fresh === false ? `<span class="mut">only on a fresh installation (existing wallet, used voter identity or pending restore found)</span>` : `<span class="mut">available on a fresh installation only (checked inside the app)</span>`)}</div>
+    ${ws.restorePending ? `<div class="banner warn mt12" id="bkRestorePending">${icon("shield")}<div class="bn-body"><b>Restored from backup — signing locked until you confirm the previous device is retired.</b><div class="note mt6">Preserved previous-device archive: <span class="mono tiny">${esc(String((p && p.restore_previous_dir) || "run/previous-device/"))}</span>. Voting and staking stay locked on this installation until you confirm; the preserved journals are never deleted, and fresh journals are created on the next start.</div></div></div><div class="rowf mt8"><button class="btn btn-primary" id="bkActivate" onclick="openActivateRestoreModal()">${icon("shield")}Confirm the previous device is retired…</button></div>` : ""}
+    <div class="rowf mt12"><button class="btn btn-primary" id="bkExport" onclick="openExportBackupModal()" ${inApp ? "" : "disabled title=\"Available inside the Gabara Z0 Node app\""}>${icon("download")}Export app backup</button><button class="btn btn-ghost" id="bkImport" onclick="openImportBackupModal()" ${inApp && fresh !== false && !ws.restorePending ? "" : "disabled"}>${icon("upload")}Restore app backup</button></div>
     <div class="note mt8">Used for moving to a new device or from the test-signed build to the release-signed build. Same-signing app updates keep all app data automatically.</div>
   </div>`;
 }
@@ -7140,7 +7291,7 @@ function renderWizard() {
       ${freeGb != null && freeGb < 60 ? `<div class="banner warn mt8">${icon("drive")}<div class="bn-body">Free storage is ${freeGb.toFixed(1)} GB. An unpruned node keeps the whole chain on this device and keeps growing. 60 GB or more of free internal storage is recommended for an unpruned node — requirements grow as the blockchain grows. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full synchronisation; the app warns below 30 / 20 / 10 / 5 GB and stops the node gracefully below 5 GB (resuming above 8 GB).</div></div>` : `<div class="note mt8">An unpruned node stores the whole chain on this device and keeps growing. 60 GB or more of free internal storage is recommended for an unpruned node — requirements grow as the blockchain grows. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full synchronisation (older proofs beyond 20,160 blocks may be pruned; no network finality needed). It can be switched off at any time in Settings → Storage. The app warns below 30 / 20 / 10 / 5 GB free and stops gracefully below 5 GB (resuming above 8 GB). The mainnet network bundle (genesis, suites, epoch roots) is inside the APK; only normal peer syncing uses the network.</div>`}
     </div>`;
     if (nativeHas("importAppBackup") && fresh !== false) {
-      body += `<div class="card mt12"><div class="card-h"><div class="card-ic">${icon("upload")}</div><h2>Restoring an existing installation?</h2></div><div class="note">Moving from another device, or from the test-signed build to the release-signed build? Restore the encrypted app backup (wallet, voter key and vote journal, dashboard token, settings). Available while this installation has no wallet or voter key.</div><div class="rowf mt12"><button class="btn btn-soft" onclick="openImportBackupModal();overlayOnClose=()=>setTimeout(()=>{if(S.wizard.open)renderWizard()},0)">${icon("upload")}Restore from backup…</button></div></div>`;
+      body += `<div class="card mt12"><div class="card-h"><div class="card-ic">${icon("upload")}</div><h2>Restoring an existing installation?</h2></div><div class="note">Moving from another device, or from the test-signed build to the release-signed build? Restore the encrypted app backup (wallet, voter key and vote journal, settings). Available only while this installation has no existing wallet or used voter identity; journals are kept aside until you confirm the previous device is retired.</div><div class="rowf mt12"><button class="btn btn-soft" onclick="openImportBackupModal();overlayOnClose=()=>setTimeout(()=>{if(S.wizard.open)renderWizard()},0)">${icon("upload")}Restore from backup…</button></div></div>`;
     }
     body += `<div class="modal-foot"><button class="btn btn-ghost" id="wizSkipBtn" onclick="wizSkip()">Skip setup</button><span class="sp"></span><button class="btn btn-primary" id="wizStartBtn" onclick="wizNext()" ${abiOk === false ? "disabled" : ""}>Get started ${icon("chev-right")}</button></div>`;
   } else if (step === 1) {

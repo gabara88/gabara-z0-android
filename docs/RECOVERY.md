@@ -39,7 +39,11 @@ this voter and should be backed up.
 
 > These `adb run-as` commands need the debuggable test-signed/sideload build (`dist/apk/z0node.apk`). The
 > non-debuggable release-signed APK refuses `run-as`; on it, use **Settings → Backup & recovery →
-> Export app backup** (it includes the voter key and vote journal).
+> Export app backup** (it includes the voter key and vote journal). The export needs a passphrase
+> of at least 12 characters, the Android screen lock (Keyguard) and — when a full-mode signing
+> wallet is unlocked — a fresh wallet passphrase confirmation. Per-installation credentials are never in
+> the archive: the dashboard/RPC tokens, the P2P identity, `run/voter.addr`, `run/app-lock.json`
+> and `run/machine-id` are excluded. See §5b for restoring it.
 
 ```bash
 # on the PC, into a private folder that never goes into any repository
@@ -130,14 +134,83 @@ adb push z0node-backup-YYYYMMDD.tar /data/local/tmp/z0bak.tar
 adb shell run-as com.gabara.z0node sh -c 'tar -xf /data/local/tmp/z0bak.tar files/z0/data/voter files/z0/data/genesis.json'
 adb shell run-as com.gabara.z0node sh -c 'chmod 600 files/z0/data/voter/voter.key files/z0/data/voter/votes files/z0/data/voter/voter.json'
 adb shell run-as com.gabara.z0node sha256sum files/z0/data/voter/voter.key     # compare with the backup hash
+# move the old vote journal aside: it carries the old device's host hash (a new or reinstalled
+# installation has a new run/machine-id), so the voter would refuse it as "made on another machine"
+adb shell run-as com.gabara.z0node mv files/z0/data/voter/votes files/z0/data/voter/votes.old
 adb shell run-as com.gabara.z0node sh -c 'echo start > files/z0/run/ctl'
 ```
+
+The `mv` step is needed for any vote journal written by this build (it carries the `host` hash of
+the device that wrote it), including a same-tablet uninstall/reinstall, because `run/machine-id`
+is regenerated on every fresh installation. The `run-as` commands need the debuggable
+test-signed/sideload build; the non-debuggable release-signed APK refuses `run-as` (use Settings
+→ Backup & recovery, or clear the app data).
 
 The running voter holds the vote-journal lock (`flock(2)` on `votes.lock`) for as long as it
 runs; the kernel releases it when the voter exits or crashes, so no lock owner file exists to go
 stale. A leftover `votes.lock.owner` from v3.0.3 or older is ignored (it can be deleted). Do not
 restore `run/` from another device (it contains the old dashboard token and state files); the
 app recreates them.
+
+**Vote-journal host binding (journal-safety patch).** On Android the voter journal is bound to
+the installation's random host id (`run/machine-id`, passed to the processes as
+`Z0_MACHINE_ID`; the header carries only its SHA3 hash as `host`). A journal copied to another
+device/installation is refused with *"was made on another machine; a copy must not vote"* and
+left unchanged — moving it aside starts a new installation (the next registration votes). A
+journal from v3.0.3 or older has no `host` field: the first open binds it (on whichever device
+opens it first).
+`voter.json` also records `ever_issued` once a key was issued; that marker survives ageing and
+pruning and is what lets the app tell a never-used auto-created voter from a used one. A legacy
+`voter.json` without the field is treated as used on its first open when its `issued`/`counted`
+lists are non-empty; with empty lists it stays unknown and is accepted only with a floor-less
+single header line.
+
+## 5b. Restoring the full app backup (new device, reinstall or test-signed → release)
+
+Use **Settings → Backup & recovery → Restore app backup** on a **fresh installation** only: the
+app requires `run/install.json` `fresh:true`, no wallet file (`z0-wallet.*`), a pristine
+never-used voter identity (`voter.key` + `voter.json` with empty `issued`/`counted` and
+`ever_issued:false`, and a vote journal that is exactly one valid `z0-vote-journal` v1 header
+line) and no pending restore. A legacy `voter.json` without `ever_issued` is accepted only with
+a floor-less single header line (a journal with a floor could belong to an aged-out used voter).
+An in-place app update rewrites an existing `run/install.json` `fresh:true` entry to
+`fresh:false` (upgraded installations are never fresh); a missing `install.json` is treated as
+fresh (the first start before the service wrote it). Upgraded installs (`fresh:false`) or a
+used voter cannot restore in place — uninstall and reinstall first.
+
+What happens, in order:
+
+1. The archive is decrypted and validated **before anything is stopped** (a wrong passphrase or
+   bad archive changes nothing).
+2. The services (`z0d`, `z0-voter`, `z0-dashboard`, miner, updater) are stopped under the
+   watchdog lock; the restore is refused if a wallet operation is running. Freshness is
+   re-checked immediately before writing.
+3. This device's own voter identity (`voter.key`/`voter.json`), vote journal (`data/voter/votes`,
+   lock files), journals, lock files and any wallet journals are **moved, never deleted**, to
+   `run/previous-device/restore-<stamp>/local/`. The backup's
+   anti-double-sign journals (vote/staking journals, registrations, staking log), its staking
+   keystore and a LAN pairing (the pairing file's own address, or `run/voter.addr` in older
+   backups) are written **verbatim** to `run/previous-device/restore-<stamp>/backup/` — not to
+   live paths; a quarantined LAN pairing must be re-paired.
+4. `run/restore.pending.json` is written **before** any live file. While it exists, `z0d` starts
+   without `--voter` (and any `z0-voter` is stopped) and the dashboard refuses to start the
+   staking daemon: the restored installation **cannot sign votes or attestations**.
+5. The wallet file, voter key, settings and address book are restored live. Tokens, P2P
+   identity, `run/voter.addr` and `run/app-lock.json` are not transferred (the dashboard token
+   of the fresh install stays valid; the voter endpoint stays loopback; device-lock protection
+   defaults to ON). Re-pair the wallet after moving devices.
+
+**Activation (D5).** Only when the old device is stopped and its app data wiped/uninstalled (or
+this is the same device reinstalled) confirm in **Settings → Backup & recovery → Confirm the
+previous device is retired**. The Android device credential is required; the app writes
+`recovery.json` into the preserved archive, removes `run/restore.pending.json` and restarts the
+node, which then creates fresh journals (the vote journal gets a new random installation id
+bound to this device's `run/machine-id`; the staking journal is created with a restore barrier
+at the current epoch). Never activate while the old device/installation still runs: two signers
+with the same keys can lose funds or forfeit bonds. Never roll back or delete the preserved
+journals. After activation, if a wallet was restored, run **Recover bonds** (Staking → My Bonds)
+to rebuild the staking keystore — it is rebuilt with `created_here=false`, keeping the restore
+barrier at the current epoch — then **Start automatic attestations**.
 
 ## 5a. Wallet backup, restore and recovery (v2.1.0-rc1; UI updated in v2.2.0-rc1)
 

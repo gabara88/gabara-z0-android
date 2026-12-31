@@ -190,10 +190,22 @@ rc7):
   installer confirmation are required; equal/older versions and differently signed builds are
   refused; installation is blocked while a wallet operation is running; wallet, voter key and
   journal, chain data, settings and Storage Saver settings are preserved by the in-place update.
-- **Settings → Backup & recovery → Full App Backup:** encrypted export/restore of wallet, voter
-  key/journal, token and settings (including update source, app-lock and Storage Saver state)
-  for moving devices or migrating to the release-signed build
-  (restore only on a fresh installation).
+- **Settings → Backup & recovery → Full App Backup:** encrypted export/restore of the wallet,
+  voter key and journals, staking keystore and settings (including update source and Storage
+  Saver state) for moving devices or migrating to the release-signed build. The export needs a
+  passphrase of at least 12 characters (older 8+ character backups still restore), the Android
+  screen lock, and — while a full-mode signing wallet is unlocked — a fresh wallet passphrase
+  confirmation (a voting-only or external wallet file needs the screen lock only). Not
+  included: the dashboard/RPC tokens, P2P identity, `run/voter.addr` (LAN voter address),
+  `run/app-lock.json` (device-lock setting) and `run/machine-id`. Restore is offered only on a
+  fresh installation (no existing wallet, used voter identity or pending restore; an in-place
+  app update marks the installation as not fresh). Restored journals, the staking keystore and
+  a LAN pairing (the pairing file's own address, or `run/voter.addr` in older backups) are kept
+  aside under `run/previous-device/` and signing stays locked until you confirm the previous
+  device is retired (Settings → Backup & recovery; device lock required) — never activate while
+  the old device still runs; a quarantined LAN pairing must be re-paired. After activation run
+  **Recover bonds** (Staking → My Bonds) if a wallet was restored, then Start automatic
+  attestations.
 
 ## The app screen
 
@@ -287,8 +299,14 @@ Settings → **Wallet mode** (switching locks the wallet and stops the staking d
 Auto-lock: the unlocked wallet locks after N minutes without wallet activity (Settings →
 **Automatic wallet lock**, default 15, 0 = never, max 240). Locking wipes the passphrase from the
 dashboard and stops `z0-wallet-rpc`; the node and voter keep running. The passphrase is never
-written in plaintext. Sensitive outputs (recovery phrase, backup + recovery key, view key) are
-shown once in the job dialog and cleared.
+written in plaintext. Sensitive outputs (recovery phrase, backup + recovery key, view key,
+voter pairing code) are shown once in the job dialog and cleared. Their dialog has no generic
+Copy or Download button: **Copy securely** uses the Android clipboard with the sensitive flag
+(Android 13+ hides the preview) and clears the clipboard after 45 seconds, and when you leave
+the app if the clipboard is still readable (Android 10+ blocks background clipboard reads, so
+the 45-second timer finishes the job); in a desktop browser the button arms on the first click
+("Click again to copy (general clipboard)") and copies to the general clipboard on the second
+click within 8 seconds, keeping the output dialog open.
 
 ### Staking
 
@@ -387,9 +405,12 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 |---|---|
 | `run/voter.addr` | optional voter endpoint `host:port` (default `127.0.0.1:39771`, loopback only). Set the tablet's LAN address only if you really need to pair a wallet over Wi-Fi; see `config/voter.addr.example`. |
 | `data/z0d.json` | optional `z0d` configuration. **Not created by NodeService; since v2.2.0 the dashboard writes the Gabara Storage Saver keys here when the user turns the switch ON or automatic mode verifies a fresh installation (other keys preserved, atomic write). Since the v3.1.0 safety patch Storage Saver only edits storage keys that match its recorded fingerprint: an `archive: true`, custom-depth or hand-edited configuration is never rewritten or restarted for automatically; only an explicit, confirmed ON / retention-profile choice in the app replaces an owner-managed configuration once (a one-shot claim), and that is the only way `archive` is switched off.** Keys accepted by upstream `z0d`: `archive`, `prune_depth`, `peers`, `seeds`, `proxy`, `dandelion`, `discovery`, `outbound`, `advertise`, `upnp`. Gabara's Android patches add the Gabara Storage Saver keys `prune_without_finality` and `statements_cache_mb`; the Storage Saver profile is `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}`. Examples: `config/z0d.prune.json.example` (`{"prune_depth": 20160}`), `config/z0d.rc9-storage.json.example` and `config/z0d.archive.json.example` (`{"archive": true}`). Unknown keys are rejected by `z0d`. See [PRUNING.md](PRUNING.md). |
-| `run/install.json` | v2.2.0: written once by NodeService — `{"fresh":bool,"at":…,"version":"…"}`; `fresh` is true only when `files/z0` did not exist at the first service start. Existing installations stay `fresh:false` (automatic Storage Saver never arms itself there). |
+| `run/install.json` | v2.2.0: written by NodeService at the first service start — `{"fresh":bool,"at":…,"version":"…"}`; `fresh` is true only when `files/z0` did not exist then. An in-place app update rewrites an existing `fresh:true` entry to `fresh:false` (upgraded installations are never fresh; automatic Storage Saver never arms itself there), and a restore writes `fresh:false`. A missing `install.json` is treated as fresh (first start before the service wrote it). |
 | `run/saver.auto.json` | Storage Saver decision state: `v` (2 since v3.1.0; a v1 file without the last two fields is a legacy state), `auto`, `user` (`on`/`off`/`auto`), `verify_since`/`verify_height`/`verify_last_at`, `verified_at`, `attempts`/`attempt_last_at`, `activated_at`, `error`/`error_at`, `initialized_at`, `profile_depth`, `fingerprint` (the storage keys Storage Saver wrote in `data/z0d.json`; absent or empty for a legacy state) and `claim` (one-shot fingerprint of an owner-managed configuration that an explicit, confirmed ON/profile choice may replace once). Kept across reboots and updates; a user `off` is never overridden, and an `Owner`-managed configuration (archive, custom keys, hand edit) is never rewritten or restarted for. |
 | `run/storage-saver.json` | v2.2.0 compact Storage Saver state (`state`, `label`, `sub`, `detail`, `switch_on`, `auto`, `user`, `updated`, `chain_height`) written by the dashboard for the native startup screen. |
+| `run/machine-id` | random per-installation host id (64 hex, 0600, never backed up), passed to the processes as `Z0_MACHINE_ID`; the vote journal is bound to it (only its hash is written into the journal header). Deleting it changes the host id: the existing vote journal is then refused as made on another machine and voting stops until the journal is moved aside (or the app data is cleared); the release-signed APK refuses `run-as`. |
+| `run/restore.pending.json` | present after an app-backup restore until the owner confirms the previous device is retired (Settings → Backup & recovery). While it exists `z0d` runs without `--voter`, `z0-voter` is stopped and the staking daemon is refused. |
+| `run/previous-device/restore-<stamp>/` | the preserved previous-device archive: `local/` (this device's own voter identity `voter.key`/`voter.json`, journals, lock files and wallet journals moved aside before the restore), `backup/` (restored journals, staking keystore, LAN pairing — the pairing file's own address or `run/voter.addr` in older backups — kept aside, never active, must be re-paired) and, after activation, `recovery.json`. Never deleted by the app. |
 | `run/ctl` | control file written by the dashboard (`start`, `stop`, `restart`, `miner-start`, `miner-stop`, `miner-restart`); the service consumes it within 2 s. |
 | `run/stopped` | present while the node was stopped on purpose; removed by `start`/`restart`. |
 | `run/storage.sim-mb` | **acceptance-test only**: simulated free space in MB (see below). |

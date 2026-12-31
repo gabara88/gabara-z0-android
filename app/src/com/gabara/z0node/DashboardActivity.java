@@ -3,6 +3,9 @@ package com.gabara.z0node;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -13,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.TypedValue;
@@ -69,6 +73,8 @@ public class DashboardActivity extends Activity {
     private static final int REQ_NOTIF = 106;
     private static final int REQ_BACKUP_EXPORT = 107;
     private static final int REQ_BACKUP_IMPORT = 108;
+    private static final int REQ_BACKUP_EXPORT_CRED = 109;
+    private static final int REQ_RESTORE_ACTIVATE = 110;
     /** Intent extra: the native Node screen asks this activity to reload its WebView page. */
     public static final String EXTRA_RELOAD = "z0_reload";
     private static final int BG = 0xFF070B14;
@@ -86,10 +92,16 @@ public class DashboardActivity extends Activity {
     private boolean locked = false;
     private boolean destroyed = false;
     private boolean pendingUnseal = false;
+    private boolean restoreActivateInFlight = false;
     private String pendingScanField = null;
     private String pendingBackupPass = null;
     private int loadRetries = 0;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    // Sensitive clipboard: one-time outputs are copied with EXTRA_IS_SENSITIVE (Android 13+)
+    // and cleared after 45 s or when the app leaves the foreground.
+    private static final long CLIP_CLEAR_MS = 45_000L;
+    private final Handler clipHandler = new Handler(Looper.getMainLooper());
+    private String sensitiveClipText;
 
     private final BroadcastReceiver screenRx = new BroadcastReceiver() {
         @Override
@@ -442,8 +454,59 @@ public class DashboardActivity extends Activity {
         }
     }
 
+    /**
+     * Clear the clipboard when it still holds our sensitive output (never an unrelated copy).
+     *
+     * - readable and equals ours: clear it and drop the pending text + timer;
+     * - readable and different: the secret is no longer on the clipboard; drop both;
+     * - unreadable and onPause == false (the 45 s timer fired): clear it and drop both;
+     * - unreadable and onPause == true: Android 10+ denies clipboard reads to a non-focused
+     *   app, so keep the text and the 45 s timer armed — the timer clears it later even while
+     *   the app is in the background (onDestroy calls this with onPause == false).
+     */
+    private void clearSensitiveClip(boolean onPause) {
+        String mine = sensitiveClipText;
+        if (mine == null) return;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            String first = null;
+            boolean readable = false;
+            try {
+                if (cm != null && cm.hasPrimaryClip()) {
+                    ClipData cur = cm.getPrimaryClip();
+                    if (cur != null && cur.getItemCount() > 0 && cur.getItemAt(0) != null) {
+                        CharSequence cs = cur.getItemAt(0).coerceToText(this);
+                        if (cs != null) {
+                            first = cs.toString();
+                            readable = true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (readable) {
+                if (mine.equals(first) && cm != null) cm.clearPrimaryClip();
+                dropSensitiveClip();
+            } else if (!onPause) {
+                if (cm != null) cm.clearPrimaryClip();
+                dropSensitiveClip();
+            }
+            // Unreadable while pausing: keep sensitiveClipText and the timer armed.
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void dropSensitiveClip() {
+        sensitiveClipText = null;
+        try {
+            if (clipHandler != null) clipHandler.removeCallbacksAndMessages(null);
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     protected void onPause() {
+        clearSensitiveClip(true);
         pauseWeb();
         // When the screen turns off / the device locks the activity is paused while the keyguard
         // is showing: engage the native lock screen so the dashboard is not visible on resume.
@@ -574,6 +637,8 @@ public class DashboardActivity extends Activity {
                 o.put("device_secure", WalletVault.deviceSecure(DashboardActivity.this));
                 o.put("abi_supported", NodeService.abiSupported());
                 o.put("fresh_for_restore", BackupManager.isFresh(DashboardActivity.this));
+                o.put("restore_pending", BackupZip.restorePending(BackupManager.base(DashboardActivity.this)));
+                o.put("restore_previous_dir", BackupZip.restorePreviousDir(BackupManager.base(DashboardActivity.this)));
             } catch (Throwable t) {
                 try {
                     o.put("error", shortErr(t));
@@ -710,27 +775,46 @@ public class DashboardActivity extends Activity {
 
         @JavascriptInterface
         public void exportAppBackup(final String pass) {
-            runOnUiThread(() -> {
-                pendingBackupPass = pass == null ? "" : pass;
-                String stamp = new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
-                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType("application/octet-stream");
-                i.putExtra(Intent.EXTRA_TITLE, "gabara-z0-node-backup-" + stamp + ".z0backup");
-                try {
-                    startActivityForResult(i, REQ_BACKUP_EXPORT);
-                } catch (Throwable t) {
-                    pendingBackupPass = null;
-                    cb("backup", false, "File picker is not available: " + shortErr(t));
-                }
-            });
+            // Native gate (Java-side so page JS cannot skip it): passphrase length, then device
+            // lock + wallet state (exportState reads the local dashboard over HTTP, so it runs
+            // on a worker thread, never on the UI thread), then the system Keyguard prompt, then
+            // a fresh re-check before the file picker opens.
+            String p = BackupCrypto.passphraseProblem(pass);
+            if (p != null) {
+                cb("backup", false, p);
+                return;
+            }
+            new Thread(() -> {
+                final BackupManager.ExportState st = BackupManager.exportState(DashboardActivity.this);
+                runOnUiThread(() -> {
+                    String err = BackupPolicy.exportPrePromptError(WalletVault.deviceSecure(DashboardActivity.this), st.walletExists, st.known, st.mode, st.unlocked, st.freshSecsLeft);
+                    if (err != null) {
+                        cb("backup", false, err);
+                        return;
+                    }
+                    pendingBackupPass = pass;
+                    KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                    Intent i = km == null ? null : km.createConfirmDeviceCredentialIntent("Export app backup", "Confirm your screen lock to export your voter key, wallet and backup");
+                    if (i == null) {
+                        pendingBackupPass = null;
+                        cb("backup", false, "Device lock confirmation is not available on this device.");
+                        return;
+                    }
+                    try {
+                        startActivityForResult(i, REQ_BACKUP_EXPORT_CRED);
+                    } catch (Throwable t) {
+                        pendingBackupPass = null;
+                        cb("backup", false, shortErr(t));
+                    }
+                });
+            }, "z0-backup-gate").start();
         }
 
         @JavascriptInterface
         public void importAppBackup(final String pass) {
             runOnUiThread(() -> {
                 if (!BackupManager.isFresh(DashboardActivity.this)) {
-                    cb("backupImport", false, "Restore is only available on a fresh installation (a wallet or voter key already exists on this device).");
+                    cb("backupImport", false, BackupManager.RESTORE_UNAVAILABLE);
                     return;
                 }
                 pendingBackupPass = pass == null ? "" : pass;
@@ -744,6 +828,82 @@ public class DashboardActivity extends Activity {
                     cb("backupImport", false, "File picker is not available: " + shortErr(t));
                 }
             });
+        }
+
+        /** Owner confirmation that the previous device is retired: device credential -> activation. */
+        @JavascriptInterface
+        public void activateRestoredSigning() {
+            runOnUiThread(() -> {
+                // A second tap while the device-credential prompt / activation is in flight is
+                // ignored (it could otherwise queue a second prompt and report a contradictory
+                // failure after signing was enabled).
+                if (restoreActivateInFlight) return;
+                if (!BackupZip.restorePending(BackupManager.base(DashboardActivity.this))) {
+                    cb("restoreActivate", false, "No restored installation is waiting for activation.");
+                    return;
+                }
+                if (!WalletVault.deviceSecure(DashboardActivity.this)) {
+                    cb("restoreActivate", false, "Set a device PIN, pattern, password or biometric in Android Settings first — activation enables signing with the restored keys.");
+                    return;
+                }
+                KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                Intent i = km == null ? null : km.createConfirmDeviceCredentialIntent("Enable signing after restore", "Confirm your screen lock to confirm the previous device is retired and enable signing on this device");
+                if (i == null) {
+                    cb("restoreActivate", false, "Device lock confirmation is not available on this device.");
+                    return;
+                }
+                restoreActivateInFlight = true;
+                try {
+                    startActivityForResult(i, REQ_RESTORE_ACTIVATE);
+                } catch (Throwable t) {
+                    restoreActivateInFlight = false;
+                    cb("restoreActivate", false, shortErr(t));
+                }
+            });
+        }
+
+        /** Copy a one-time sensitive output with EXTRA_IS_SENSITIVE and a 45 s auto-clear. */
+        @JavascriptInterface
+        public void copySensitive(final String text, final String label) {
+            runOnUiThread(() -> {
+                try {
+                    String t = text == null ? "" : text;
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm == null) {
+                        cb("clip", false, "Clipboard is not available on this device.");
+                        return;
+                    }
+                    String lbl = label == null || label.isEmpty() ? "Z0 sensitive output" : label;
+                    ClipData clip = ClipData.newPlainText(lbl, t);
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        PersistableBundle ex = new PersistableBundle();
+                        ex.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                        clip.getDescription().setExtras(ex);
+                    }
+                    cm.setPrimaryClip(clip);
+                    sensitiveClipText = t;
+                    clipHandler.removeCallbacksAndMessages(null);
+                    clipHandler.postDelayed(() -> clearSensitiveClip(false), CLIP_CLEAR_MS);
+                    cb("clip", true, "Copied — the clipboard will be cleared in 45 seconds (and when you leave the app).");
+                } catch (Throwable t) {
+                    cb("clip", false, shortErr(t));
+                }
+            });
+        }
+    }
+
+    /** Launch the SAF "create document" picker for an export already cleared by the gate. */
+    private void launchBackupCreateDocument() {
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/octet-stream");
+        i.putExtra(Intent.EXTRA_TITLE, "gabara-z0-node-backup-" + stamp + ".z0backup");
+        try {
+            startActivityForResult(i, REQ_BACKUP_EXPORT);
+        } catch (Throwable t) {
+            pendingBackupPass = null;
+            cb("backup", false, "File picker is not available: " + shortErr(t));
         }
     }
 
@@ -836,6 +996,46 @@ public class DashboardActivity extends Activity {
             } else {
                 cb("token", false, "Device lock was not confirmed");
             }
+        } else if (requestCode == REQ_BACKUP_EXPORT_CRED) {
+            if (resultCode != RESULT_OK) {
+                pendingBackupPass = null;
+                cb("backup", false, "Backup cancelled — device lock was not confirmed");
+                return;
+            }
+            // Re-check the gate: the fresh passphrase window may have expired while the
+            // Keyguard prompt was open. exportState reads the local dashboard over HTTP, so it
+            // runs on a worker thread and the gate result is applied on the UI thread.
+            new Thread(() -> {
+                final BackupManager.ExportState st = BackupManager.exportState(DashboardActivity.this);
+                runOnUiThread(() -> {
+                    String err = BackupPolicy.exportGateError(WalletVault.deviceSecure(DashboardActivity.this), true, st.walletExists, st.known, st.mode, st.unlocked, st.freshSecsLeft);
+                    if (err != null) {
+                        pendingBackupPass = null;
+                        cb("backup", false, err);
+                        return;
+                    }
+                    launchBackupCreateDocument();
+                });
+            }, "z0-backup-gate").start();
+        } else if (requestCode == REQ_RESTORE_ACTIVATE) {
+            if (resultCode != RESULT_OK) {
+                restoreActivateInFlight = false;
+                cb("restoreActivate", false, "Device lock was not confirmed — signing stays locked");
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    String msg = BackupZip.activateRestore(BackupManager.base(DashboardActivity.this), System.currentTimeMillis() / 1000L);
+                    NodeService.writeCtl("restart");
+                    cb("restoreActivate", true, msg);
+                } catch (Throwable t) {
+                    cb("restoreActivate", false, shortErr(t));
+                } finally {
+                    runOnUiThread(() -> {
+                        restoreActivateInFlight = false;
+                    });
+                }
+            }, "z0-restore-activate").start();
         } else if (requestCode == REQ_BACKUP_EXPORT) {
             final String pass = pendingBackupPass;
             pendingBackupPass = null;
@@ -860,10 +1060,17 @@ public class DashboardActivity extends Activity {
                 new Thread(() -> {
                     try {
                         String msg = BackupManager.importFrom(DashboardActivity.this, uri, pass);
-                        // The node restarts and the dashboard starts again with the restored
-                        // token: wait until it answers, then point this WebView at the restored
-                        // origin with the restored cookie.
-                        waitForDashboard(15000);
+                        // The tokens are not restored: the fresh installation keeps its own
+                        // dashboard token. Make sure the node service runs (it may have been
+                        // stopped by the user), wait for the dashboard, then reload the page
+                        // with the local token.
+                        try {
+                            Intent svc = new Intent(DashboardActivity.this, NodeService.class);
+                            svc.setAction(NodeService.ACTION_START);
+                            startForegroundService(svc);
+                        } catch (Throwable ignored) {
+                        }
+                        waitForDashboard(30000);
                         Thread.sleep(250);
                         String t = readToken();
                         if (!t.isEmpty()) {
@@ -958,6 +1165,12 @@ public class DashboardActivity extends Activity {
     protected void onDestroy() {
         destroyed = true;
         ui.removeCallbacksAndMessages(null);
+        clearSensitiveClip(false);
+        try {
+            if (clipHandler != null) clipHandler.removeCallbacksAndMessages(null);
+        } catch (Throwable ignored) {
+        }
+        sensitiveClipText = null;
         try {
             unregisterReceiver(screenRx);
         } catch (Throwable ignored) {

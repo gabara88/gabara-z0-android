@@ -7,9 +7,13 @@
 #                  + patches/android-statements-cache.patch (bounded statements cache,
 #                  --statements-cache-mb N; off by default)
 #                  + patches/android-v3-storage-tests.patch (punching-gate regression test)
-#   z0-voter       finality voter (from the z0 repo, with patches/android-lock-fallbacks.patch)
+#   z0-voter       finality voter (from the z0 repo, with patches/android-lock-fallbacks.patch
+#                  + patches/android-journal-safety.patch: Z0_MACHINE_ID host binding for the vote
+#                  journal, never-aged ever_issued marker in voter.json)
 #   z0-wallet, z0-wallet-rpc   official wallet CLI + hot-wallet JSON-RPC (bundled, app v2.1+;
-#                  same z0-wallet crate with patches/android-lock-fallbacks.patch)
+#                  same z0-wallet crate with patches/android-lock-fallbacks.patch
+#                  + patches/android-journal-safety.patch: atomic create_new_with_barrier staking
+#                  journal, barrier added on reopening a barrier-less journal)
 #                  + patches/upstream-wallet-rpc-owner-binder.patch (RC10: attach the d2 owner
 #                  binder when the RPC opens a hot wallet, so incoming payments alongside
 #                  staking claim notes are received; upstream-compatible, separate patch)
@@ -137,6 +141,12 @@ if [ "$STACK_APPLIED" = "1" ]; then
 else
   for p in "${STACK_PATCHES[@]}"; do apply_patch "$ROOT/native/z0" "$ROOT/patches/$p"; done
 fi
+# Journal safety (Android host id for the vote journal, never-aged voter ever_issued marker,
+# staking journal created with its restore barrier in one fsynced write, barrier on reopen).
+# Applied AFTER the stack and OUTSIDE the STACK_PATCHES/STACK_APPLIED shortcut (which is keyed
+# on the last stack patch) so it also reaches trees that already carry the old stack;
+# apply_patch is idempotent (reverse-check).
+apply_patch "$ROOT/native/z0" "$ROOT/patches/android-journal-safety.patch"
 
 echo "== z0d (z0 node v3.0.1, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2

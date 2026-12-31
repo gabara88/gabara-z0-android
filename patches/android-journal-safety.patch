@@ -1,0 +1,520 @@
+diff --git a/crates/z0-wallet/src/stake_daemon.rs b/crates/z0-wallet/src/stake_daemon.rs
+index 6de78e1..3ec3f0b 100644
+--- a/crates/z0-wallet/src/stake_daemon.rs
++++ b/crates/z0-wallet/src/stake_daemon.rs
+@@ -414,24 +414,43 @@ impl StakingDaemon {
+             }
+             None
+         };
++        // A third-party node is held to the chain this wallet has checked, for a reopened journal
++        // as well as a new one: refuse a node ahead of the wallet before any journal or barrier
++        // record is written.
++        let limit = node_limit(rpc, cfg.checked_height.map(|h| (h, Instant::now())));
++        if let Some(l) = limit {
++            if !admits(&l, &info)? {
++                return Err(WalletError::Refused(AHEAD_OF_WALLET.into()));
++            }
++        }
+         let history = match opened {
+-            Some(h) => h,
+-            None => {
+-                let limit = node_limit(rpc, cfg.checked_height.map(|h| (h, Instant::now())));
+-                if let Some(l) = limit {
+-                    if !admits(&l, &info)? {
+-                        return Err(WalletError::Refused(AHEAD_OF_WALLET.into()));
++            Some(mut h) => {
++                // A journal that exists without a restore barrier (an interrupted creation or an
++                // older journal): add one before any signing, at the current epoch (lowered only
++                // for a first journal whose bonds were all created here and never signed) and
++                // never below the epoch of the chain the wallet has checked.
++                if h.barrier(&chain).is_none() {
++                    let mut barrier = Self::barrier_epoch(rpc, &info)?.max(limit.map_or(0, |l| l.epoch_of(l.checked + 1)));
++                    if log.tip().is_none() {
++                        let ks = read_keystore(wallet_path, &key, &chain).unwrap_or_default();
++                        barrier = first_journal_barrier(&ks, barrier);
+                     }
++                    h.add_barrier(chain, barrier).map_err(history_err)?;
++                    report.note = format!("anti-double-sign journal opened without a restore barrier; barrier added at epoch {barrier}");
+                 }
++                h
++            }
++            None => {
+                 let mut barrier = Self::barrier_epoch(rpc, &info)?.max(limit.map_or(0, |l| l.epoch_of(l.checked + 1)));
+-                let mut h = StakeHistory::create_new(&jp).map_err(history_err)?;
+                 if log.tip().is_none() {
+                     // The first journal of this installation (no daemon log either): bonds that
+                     // `stake` created here have never signed, so their first epochs stay open.
+                     let ks = read_keystore(wallet_path, &key, &chain).unwrap_or_default();
+                     barrier = first_journal_barrier(&ks, barrier);
+                 }
+-                h.add_barrier(chain, barrier).map_err(history_err)?;
++                // HEADER and the restore barrier record are written in one fsynced write: a
++                // crash can no longer leave a journal without its barrier.
++                let h = StakeHistory::create_new_with_barrier(&jp, chain, barrier).map_err(history_err)?;
+                 log.barrier = Some(barrier);
+                 report.new_journal = true;
+                 report.barrier = Some(barrier);
+@@ -1888,6 +1907,29 @@ mod tests {
+         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+     }
+ 
++    /// F13: reopening a journal without a restore barrier against a third-party node that is
++    /// ahead of the chain this wallet has checked is refused like the creation path — no barrier
++    /// record is written and the journal is left header-only.
++    #[test]
++    fn a_public_node_cannot_barrier_a_reopened_journal_past_the_chain() {
++        let path = wallet_path("reopen-limit");
++        let rules = crate::headers::LightRules::from_params(&z0_node::NetworkParams::dev(1)).unwrap();
++        let jp = journal_path(&path);
++        drop(StakeHistory::create_new(&jp).unwrap());
++        let mut node = Fake { third_party: true, height: 20 * L + 70, rules: Some(rules), ..Fake::default() };
++        let start = |node: &mut Fake, checked: u64| {
++            let cfg = DaemonConfig { checked_height: Some(checked), ..DaemonConfig::default() };
++            StakingDaemon::start_with_rng(&path, Zeroizing::new([9; 32]), CHAIN, node, cfg, || 0.0)
++        };
++        let err = start(&mut node, 20 * L - 200).err().unwrap().to_string();
++        assert!(err.contains(AHEAD_OF_WALLET), "{err}");
++        let h = StakeHistory::open_self_anchored(&jp).unwrap();
++        assert_eq!(h.barrier(&CHAIN), None, "the refused start wrote no barrier record");
++        assert_eq!(h.len(), 0, "the journal is left header-only");
++        drop(h);
++        let _ = std::fs::remove_dir_all(path.parent().unwrap());
++    }
++
+     fn wallet_path(tag: &str) -> PathBuf {
+         let d = std::env::temp_dir().join(format!("z0-stake-daemon-{tag}-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&d);
+diff --git a/crates/z0-wallet/src/stake_history.rs b/crates/z0-wallet/src/stake_history.rs
+index 0317af1..c399adb 100644
+--- a/crates/z0-wallet/src/stake_history.rs
++++ b/crates/z0-wallet/src/stake_history.rs
+@@ -195,6 +195,43 @@ impl StakeHistory {
+         })
+     }
+ 
++    /// Provision a new history whose first record is the restore barrier for `chain` at `epoch`:
++    /// HEADER and the barrier record are written together in ONE fsynced write, so there is no
++    /// window in which a journal exists without its barrier (a crash before this write leaves
++    /// nothing; after it the barrier is durable). As [`create_new`](Self::create_new) it refuses
++    /// any existing path and is not a recovery API.
++    pub fn create_new_with_barrier(path: &Path, chain: ChainId, epoch: u64) -> Result<Self, HistoryError> {
++        supported()?;
++        let mut options = OpenOptions::new();
++        options.read(true).write(true).create_new(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            options.mode(0o600);
++        }
++        let mut file = options.open(path)?;
++        lock(&file)?;
++        // Same reservation key and binding as add_barrier().
++        let key = ReservationKey { chain_id: chain, duty_id: BARRIER_DUTY, epoch, bond_commitment: [0; 64] };
++        let binding = SigningBinding { vote_nullifier: barrier_marker(&chain, epoch), checkpoint_id: [0; 64], authorization_message: [0; 64] };
++        let payload = encode(key, binding);
++        let next = advance(HistoryTip::empty(), &payload);
++        let mut buf = Vec::with_capacity(HEADER.len() + RECORD_BYTES);
++        buf.extend_from_slice(HEADER);
++        buf.extend_from_slice(&payload);
++        buf.extend_from_slice(&next.digest);
++        file.write_all(&buf)?;
++        file.sync_all()?;
++        sync_parent(path)?;
++        let mut reservations = BTreeMap::new();
++        reservations.insert(key, binding);
++        let mut votes = BTreeMap::new();
++        votes.insert(vote_identity(key, binding.vote_nullifier), key);
++        let mut barriers = BTreeMap::new();
++        barriers.insert(chain, epoch);
++        Ok(Self { file, reservations, votes, barriers, tip: next, poisoned: false })
++    }
++
+     /// Open an existing journal WITHOUT an independently trusted tip ("self-anchored"): every
+     /// complete record is checked and kept, damage is refused exactly as in [`open`](Self::open),
+     /// but a rollback to an older complete copy of the file cannot be detected here. The wallet
+diff --git a/crates/z0-wallet/src/vote_duty.rs b/crates/z0-wallet/src/vote_duty.rs
+index 09ccd00..f4b6f3a 100644
+--- a/crates/z0-wallet/src/vote_duty.rs
++++ b/crates/z0-wallet/src/vote_duty.rs
+@@ -82,14 +82,22 @@ const JOURNAL_VERSION: u32 = 1;
+ const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
+ const BOND_DOMAIN: &[u8] = b"z0.wallet.vote-journal-bond.v1";
+ 
+-/// This machine's id, hashed: `/etc/machine-id` (or the D-Bus copy), else the computer name.
+-/// None when there is neither; the journal is then not bound.
++/// This machine's id, hashed: `Z0_MACHINE_ID` when the environment sets a non-empty value (the
++/// per-install id the Android app keeps in `run/machine-id` and passes to its processes), else
++/// `/etc/machine-id` (or the D-Bus copy), else the computer name. None when there is neither;
++/// the journal is then not bound.
+ pub fn machine_id() -> Option<[u8; 32]> {
+-    let id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+-        .iter()
+-        .filter_map(|p| std::fs::read_to_string(p).ok())
++    let id = std::env::var("Z0_MACHINE_ID")
++        .ok()
+         .map(|s| s.trim().to_string())
+-        .find(|s| !s.is_empty())
++        .filter(|s| !s.is_empty())
++        .or_else(|| {
++            ["/etc/machine-id", "/var/lib/dbus/machine-id"]
++                .iter()
++                .filter_map(|p| std::fs::read_to_string(p).ok())
++                .map(|s| s.trim().to_string())
++                .find(|s| !s.is_empty())
++        })
+         .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))?;
+     let mut h = Sha3_256::new();
+     h.update(HOST_DOMAIN);
+diff --git a/crates/z0-wallet/src/voter.rs b/crates/z0-wallet/src/voter.rs
+index 777d945..5a2b87b 100644
+--- a/crates/z0-wallet/src/voter.rs
++++ b/crates/z0-wallet/src/voter.rs
+@@ -653,6 +653,14 @@ pub const MAX_KEYS_PER_WEEK: usize = 256;
+ struct VoterState {
+     chain_id: String,
+     issued: Vec<(String, u64)>,
++    /// Never cleared: `Some(true)` once this voter issued a key (or when an older voter.json
++    /// lists issued/counted keys), so an identity whose `issued`/`counted` lists were later aged
++    /// out (pruned) is still known to have been used. `Some(false)` for a brand-new identity
++    /// created by this binary; `None` for a legacy (pre-field) voter.json with empty lists —
++    /// unknown, and kept absent from the file on save. `serde(default)` keeps a voter.json
++    /// written before this field loadable, `skip_serializing_if` keeps unknown unknown.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    ever_issued: Option<bool>,
+     /// Keys given out per (pairing id, week); requests from files without a pairing count as "".
+     #[serde(default)]
+     counted: Vec<(String, u64, usize)>,
+@@ -667,15 +675,19 @@ pub struct Voter {
+     journal: VoteJournal,
+     issued: BTreeSet<([u8; 32], u64)>,
+     counted: std::collections::BTreeMap<(String, u64), usize>,
++    /// `Some(true)` once this voter has issued at least one key (never reset, survives
++    /// ageing/pruning); `Some(false)` for an identity created by this binary; `None` for an
++    /// unknown legacy identity.
++    ever_issued: Option<bool>,
+ }
+ 
+ impl Voter {
+     /// Open the voter in `dir` for `chain`; the first open pins the chain.
+     pub fn open(dir: &Path, chain: Option<ChainId>) -> Result<Self, WalletError> {
+         let key = VoterKey::open(&dir.join("voter.key"))?;
+-        let state: VoterState = match std::fs::read(dir.join("voter.json")) {
+-            Ok(b) => serde_json::from_slice(&b).map_err(|e| bad(format!("voter.json: {e}")))?,
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => VoterState::default(),
++        let (state, existed): (VoterState, bool) = match std::fs::read(dir.join("voter.json")) {
++            Ok(b) => (serde_json::from_slice(&b).map_err(|e| bad(format!("voter.json: {e}")))?, true),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (VoterState::default(), false),
+             Err(e) => return Err(e.into()),
+         };
+         let pinned: Option<ChainId> = match state.chain_id.as_str() {
+@@ -687,14 +699,25 @@ impl Voter {
+             (Some(p), _) | (None, Some(p)) => p,
+             (None, None) => return Err(WalletError::Refused("run the voter against its node once first".into())),
+         };
+-        let issued = state
++        let issued: BTreeSet<([u8; 32], u64)> = state
+             .issued
+             .iter()
+             .map(|(b, w)| hex::decode(b).ok().and_then(|v| v.try_into().ok()).map(|b| (b, *w)).ok_or_else(|| bad("voter.json: issued")))
+             .collect::<Result<_, _>>()?;
+-        let counted = state.counted.iter().map(|(p, w, n)| ((p.clone(), *w), *n)).collect();
++        let counted: std::collections::BTreeMap<(String, u64), usize> = state.counted.iter().map(|(p, w, n)| ((p.clone(), *w), *n)).collect();
++        // Marker contract: Some(true) once a key was issued (never cleared, survives
++        // ageing/pruning); Some(false) for a brand-new identity created by this binary; None =
++        // a legacy (pre-field) voter.json — unknown, kept absent on save. A legacy file whose
++        // issued/counted lists are non-empty is seeded as used (Some(true)).
++        let had_keys = !issued.is_empty() || !counted.is_empty();
++        let ever_issued = match state.ever_issued {
++            Some(v) => Some(v),
++            None if had_keys => Some(true),
++            None if existed => None,
++            None => Some(false),
++        };
+         let journal = VoteJournal::open_or_create(&dir.join("votes"), chain)?;
+-        let v = Self { dir: dir.to_path_buf(), chain, key, journal, issued, counted };
++        let v = Self { dir: dir.to_path_buf(), chain, key, journal, issued, counted, ever_issued };
+         v.save()?;
+         Ok(v)
+     }
+@@ -711,6 +734,7 @@ impl Voter {
+         let state = VoterState {
+             chain_id: hex::encode(self.chain),
+             issued: self.issued.iter().map(|(b, w)| (hex::encode(b), *w)).collect(),
++            ever_issued: self.ever_issued,
+             counted: self.counted.iter().map(|((p, w), n)| (p.clone(), *w, *n)).collect(),
+         };
+         crate::store::write_private(&self.dir.join("voter.json"), &serde_json::to_vec_pretty(&state).expect("state serializes"))
+@@ -765,6 +789,8 @@ impl Voter {
+         if !new.is_empty() {
+             self.counted.insert(slot, used + new.len());
+             self.issued.extend(new);
++            // First key issue: remember forever (pruning issued/counted never clears it).
++            self.ever_issued = Some(true);
+             self.save()?;
+         }
+         Ok(a)
+@@ -1265,4 +1291,98 @@ mod tests {
+         assert_eq!(p.open(&chain, &v.fingerprint().unwrap(), &a).unwrap().len(), MAX_BONDS_PER_REQUEST);
+         std::fs::remove_dir_all(&dir).ok();
+     }
++
++    fn ever_tmp(tag: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("z0-voter-ever-{tag}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    fn ever_disk(dir: &Path) -> Value {
++        serde_json::from_slice(&std::fs::read(dir.join("voter.json")).unwrap()).unwrap()
++    }
++
++    /// ever_issued (Android restore freshness, F007/G18/F1/F10/F20): the marker is three-state.
++    /// `None` = legacy (pre-field) voter.json, unknown; `Some(false)` = brand-new identity
++    /// created by this binary; `Some(true)` = a key was issued, never cleared by ageing/pruning.
++    #[test]
++    fn ever_issued_marks_a_used_voter_and_survives_ageing() {
++        let chain = [5u8; 32];
++        // (a) Brand-new identity: Voter::open with no voter.json -> Some(false) and written.
++        let dir = ever_tmp("new");
++        VoterKey::create(&dir.join("voter.key")).unwrap();
++        assert!(!dir.join("voter.json").exists());
++        let mut v = Voter::open(&dir, Some(chain)).unwrap();
++        assert_eq!(v.ever_issued, Some(false));
++        assert_eq!(ever_disk(&dir)["ever_issued"], json!(false));
++        // (b) Answering a key request sets the marker in memory and on disk; ageing/pruning
++        // empties issued/counted (as step() does for old weeks) and it survives save+reopen.
++        let p = PendingRequest::new(&chain, 4, &[[1u8; 32], [2u8; 32]]).unwrap();
++        v.answer(&p.request, Some(4)).unwrap();
++        assert_eq!(v.ever_issued, Some(true));
++        let after = ever_disk(&dir);
++        assert_eq!(after["ever_issued"], json!(true));
++        assert_eq!(after["issued"].as_array().map(|a| a.len()), Some(2));
++        assert_eq!(after["counted"].as_array().map(|a| a.len()), Some(1));
++        v.issued.clear();
++        v.counted.clear();
++        v.save().unwrap();
++        drop(v);
++        let v = Voter::open(&dir, Some(chain)).unwrap();
++        assert_eq!(v.ever_issued, Some(true));
++        let reopened = ever_disk(&dir);
++        assert_eq!(reopened["ever_issued"], json!(true));
++        assert_eq!(reopened["issued"].as_array().map(|a| a.len()), Some(0));
++        assert_eq!(reopened["counted"].as_array().map(|a| a.len()), Some(0));
++        std::fs::remove_dir_all(&dir).ok();
++
++        // (c) Legacy voter.json without the field and empty lists -> None (unknown) and the file
++        // is rewritten WITHOUT the field (unknown stays unknown).
++        let dir = ever_tmp("legacy-empty");
++        VoterKey::create(&dir.join("voter.key")).unwrap();
++        std::fs::write(dir.join("voter.json"), format!("{{\"chain_id\":\"{}\",\"issued\":[],\"counted\":[]}}", hex::encode(chain))).unwrap();
++        let v = Voter::open(&dir, Some(chain)).unwrap();
++        assert_eq!(v.ever_issued, None);
++        let disk = ever_disk(&dir);
++        assert!(disk.get("ever_issued").is_none(), "legacy unknown marker stays absent: {disk}");
++        drop(v);
++        std::fs::remove_dir_all(&dir).ok();
++
++        // (d) Legacy voter.json with a non-empty issued list -> Some(true) on disk, and it stays
++        // true after the lists age out.
++        let dir = ever_tmp("legacy-issued");
++        VoterKey::create(&dir.join("voter.key")).unwrap();
++        std::fs::write(
++            dir.join("voter.json"),
++            format!("{{\"chain_id\":\"{}\",\"issued\":[[\"{}\",4]],\"counted\":[]}}", hex::encode(chain), hex::encode([1u8; 32])),
++        )
++        .unwrap();
++        let mut v = Voter::open(&dir, Some(chain)).unwrap();
++        assert_eq!(v.ever_issued, Some(true));
++        assert_eq!(ever_disk(&dir)["ever_issued"], json!(true));
++        v.issued.clear();
++        v.counted.clear();
++        v.save().unwrap();
++        drop(v);
++        let v = Voter::open(&dir, Some(chain)).unwrap();
++        assert_eq!(v.ever_issued, Some(true), "seeded legacy marker survives ageing");
++        assert_eq!(ever_disk(&dir)["ever_issued"], json!(true));
++        drop(v);
++        std::fs::remove_dir_all(&dir).ok();
++
++        // (e) Legacy voter.json with only counted non-empty -> Some(true).
++        let dir = ever_tmp("legacy-counted");
++        VoterKey::create(&dir.join("voter.key")).unwrap();
++        std::fs::write(
++            dir.join("voter.json"),
++            format!("{{\"chain_id\":\"{}\",\"issued\":[],\"counted\":[[\"\",4,1]]}}", hex::encode(chain)),
++        )
++        .unwrap();
++        let v = Voter::open(&dir, Some(chain)).unwrap();
++        assert_eq!(v.ever_issued, Some(true));
++        assert_eq!(ever_disk(&dir)["ever_issued"], json!(true));
++        drop(v);
++        std::fs::remove_dir_all(&dir).ok();
++    }
+ }
+diff --git a/crates/z0-wallet/tests/stake_journal.rs b/crates/z0-wallet/tests/stake_journal.rs
+index 5c83596..84b07c2 100644
+--- a/crates/z0-wallet/tests/stake_journal.rs
++++ b/crates/z0-wallet/tests/stake_journal.rs
+@@ -16,6 +16,9 @@ const CHAIN: [u8; 32] = [0x42; 32];
+ const OTHER: [u8; 32] = [0x43; 32];
+ const DUTY: [u8; 32] = [0x07; 32];
+ static NEXT: AtomicU64 = AtomicU64::new(0);
++/// `b"Z0-STAKE-HISTORY-v1\n"` and one record (32+32+8+64+64+64+64 payload bytes + 32 digest).
++const HEADER_LEN: usize = 20;
++const RECORD_LEN: usize = 360;
+ 
+ struct Tmp(PathBuf);
+ 
+@@ -107,6 +110,69 @@ fn self_anchored_open_refuses_damage_like_the_anchored_one() {
+     assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Corrupt)), "partial record");
+ }
+ 
++/// F143: a staking journal that exists without a restore barrier (header only: created before
++/// its barrier was durable, or an older journal) is barriered on the next daemon start BEFORE
++/// anything can sign, at the node's current epoch. The old code opened it as it was and left
++/// StartReport.barrier / history.barrier(&CHAIN) at None.
++#[test]
++fn a_staking_journal_killed_before_its_barrier_is_barriered_on_reopen() {
++    let t = Tmp::new();
++    let w = t.wallet();
++    let jp = journal_path(&w);
++    drop(StakeHistory::create_new(&jp).unwrap());
++    assert_eq!(std::fs::metadata(&jp).unwrap().len() as usize, HEADER_LEN, "header only, no barrier record");
++    assert_eq!(StakeHistory::open_self_anchored(&jp).unwrap().barrier(&CHAIN), None);
++    let mut node = FakeNode { height: 20 * 1440 + 5, genesis_time: far_future() };
++    let (d, s) = start(&w, &mut node).unwrap();
++    assert!(!s.new_journal, "the existing journal is kept: {}", s.note);
++    assert!(s.note.contains("without a restore barrier"), "{}", s.note);
++    assert_eq!(s.barrier, Some(20));
++    drop(d);
++    let log = read_daemon_log(&w, &[9; 32], &CHAIN).unwrap();
++    assert_eq!(log.barrier, Some(20));
++    let mut h = StakeHistory::open_self_anchored(&jp).unwrap();
++    assert_eq!(h.barrier(&CHAIN), Some(20));
++    assert_eq!(h.len(), 1, "one barrier record, no reservation");
++    assert!(matches!(reserve(&mut h, key(CHAIN, 20, 1), 0xE1), Err(HistoryError::BelowBarrier)));
++    assert!(matches!(reserve(&mut h, key(CHAIN, 19, 1), 0xE1), Err(HistoryError::BelowBarrier)));
++    reserve(&mut h, key(CHAIN, 21, 1), 0xE2).unwrap();
++    // A normal restart afterwards keeps the barrier and adds nothing.
++    drop(h);
++    let (d, s) = start(&w, &mut node).unwrap();
++    assert_eq!(s.barrier, Some(20));
++    assert_eq!(s.note, "anti-double-sign journal opened (2 records)");
++    drop(d);
++}
++
++/// F143: the creation path writes HEADER and the restore barrier record together in one
++/// fsynced write (file size HEADER + one record, barrier and tip entries == 1 immediately), and
++/// refuses an existing path exactly like create_new.
++#[test]
++fn create_new_with_barrier_writes_header_and_barrier_in_one_file() {
++    let t = Tmp::new();
++    let p = t.0.join("journal");
++    let h = StakeHistory::create_new_with_barrier(&p, CHAIN, 20).unwrap();
++    assert_eq!(h.barrier(&CHAIN), Some(20));
++    assert_eq!(h.len(), 1);
++    assert_eq!(h.tip().entries, 1);
++    assert_eq!(h.barrier(&OTHER), None);
++    drop(h);
++    assert_eq!(std::fs::metadata(&p).unwrap().len() as usize, HEADER_LEN + RECORD_LEN);
++    // An existing path is refused like create_new (no truncation, file untouched).
++    assert!(matches!(StakeHistory::create_new_with_barrier(&p, CHAIN, 21), Err(HistoryError::Io(_))));
++    assert_eq!(std::fs::metadata(&p).unwrap().len() as usize, HEADER_LEN + RECORD_LEN);
++    let mut h = StakeHistory::open_self_anchored(&p).unwrap();
++    assert_eq!(h.barrier(&CHAIN), Some(20));
++    assert_eq!(h.len(), 1);
++    assert!(matches!(reserve(&mut h, key(CHAIN, 20, 1), 0xB1), Err(HistoryError::BelowBarrier)));
++    reserve(&mut h, key(CHAIN, 21, 1), 0xB2).unwrap();
++    reserve(&mut h, key(OTHER, 20, 1), 0xB3).unwrap();
++    drop(h);
++    let h = StakeHistory::open_self_anchored(&p).unwrap();
++    assert_eq!((h.barrier(&CHAIN), h.len()), (Some(20), 3));
++    assert_eq!(h.reservation(&key(CHAIN, 21, 1)).unwrap().checkpoint_id(), [0xB2; 64]);
++}
++
+ /// Just enough of z0d for the daemon's start: staking info and genesis time.
+ struct FakeNode {
+     height: u64,
+diff --git a/crates/z0-wallet/tests/vote_duty.rs b/crates/z0-wallet/tests/vote_duty.rs
+index 3d15b94..bf98a39 100644
+--- a/crates/z0-wallet/tests/vote_duty.rs
++++ b/crates/z0-wallet/tests/vote_duty.rs
+@@ -3,6 +3,8 @@
+ //! refused, and two installations paired with the same bond never both vote (only the
+ //! registered installation's key votes).
+ 
++use std::process::Command;
++
+ use serde_json::{json, Value};
+ use z0_ledger::finality::{key_id, VoteLink};
+ use z0_wallet::node::NodeRpc;
+@@ -183,3 +185,68 @@ fn only_the_registered_installation_votes() {
+     assert_eq!(node.submitted.len(), 1);
+     std::fs::remove_dir_all(&d).ok();
+ }
++
++/// F071/F008: the Android app passes its per-install id as Z0_MACHINE_ID. The machine_id()
++/// helper uses it first (ahead of /etc/machine-id / COMPUTERNAME), so a z0-voter process binds
++/// its vote journal to that id: the same id reopens the journal, another id is refused with
++/// "made on another machine" and the journal is left unchanged. Only the hash of the id is
++/// written to the header, never the raw value.
++fn voter_answer(voter: &std::path::Path, dir: &std::path::Path, machine: &str, tag: &str, bond: [u8; 32]) -> std::process::Output {
++    let p = z0_wallet::voter::PendingRequest::new(&CHAIN, 4, &[bond]).unwrap();
++    let req = dir.join(format!("req-{tag}.json"));
++    let out = dir.join(format!("out-{tag}.json"));
++    std::fs::write(&req, serde_json::to_vec(&p.request).unwrap()).unwrap();
++    Command::new(voter).arg("--dir").arg(dir).args(["answer"]).arg(&req).arg(&out).env("Z0_MACHINE_ID", machine).output().unwrap()
++}
++
++fn voter_init(voter: &std::path::Path, dir: &std::path::Path, machine: &str) {
++    let init = Command::new(voter).arg("--dir").arg(dir).args(["init", "--address", "127.0.0.1:39771"]).env("Z0_MACHINE_ID", machine).output().unwrap();
++    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
++    // Pin the chain as a first `run` against z0d would.
++    std::fs::write(dir.join("voter.json"), format!("{{\"chain_id\":\"{}\",\"issued\":[],\"counted\":[]}}", hex::encode(CHAIN))).unwrap();
++}
++
++fn journal_host(votes: &std::path::Path) -> String {
++    let text = std::fs::read_to_string(votes).unwrap();
++    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
++    let host = header.get("host").and_then(Value::as_str).expect("the journal header carries a host binding").to_string();
++    assert_eq!(host.len(), 64, "{host}");
++    assert!(host.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)), "{host}");
++    host
++}
++
++#[test]
++fn z0_machine_id_binds_the_vote_journal_to_a_device_and_refuses_a_copy() {
++    let d = tmp("machineid");
++    let voter = std::path::Path::new(env!("CARGO_BIN_EXE_z0-voter"));
++    let a = "host-A-0123456789abcdef0123456789abcdef";
++    let b = "host-B-fedcba9876543210fedcba9876543210";
++    voter_init(voter, &d, a);
++    // First process with Z0_MACHINE_ID=A creates the journal: the header carries host=hash(A).
++    let r = voter_answer(voter, &d, a, "a1", [1u8; 32]);
++    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
++    let host_a = journal_host(&d.join("votes"));
++    let text = std::fs::read_to_string(d.join("votes")).unwrap();
++    assert!(!text.contains(a), "only the hash of the id is written, never the raw id");
++    // The same installation (same Z0_MACHINE_ID) reopens the journal and answers another bond.
++    let r = voter_answer(voter, &d, a, "a2", [2u8; 32]);
++    assert!(r.status.success(), "same Z0_MACHINE_ID reopens the journal: {}", String::from_utf8_lossy(&r.stderr));
++    assert_eq!(std::fs::read_to_string(&d.join("votes")).unwrap(), text, "the bound journal is not rewritten");
++    // A second process with a different Z0_MACHINE_ID (another device) is refused and the
++    // journal is left byte-identical.
++    let before = std::fs::read(d.join("votes")).unwrap();
++    let r = voter_answer(voter, &d, b, "b1", [3u8; 32]);
++    assert!(!r.status.success(), "a journal copied to another device must not vote");
++    let err = String::from_utf8_lossy(&r.stderr);
++    assert!(err.contains("made on another machine"), "{err}");
++    assert_eq!(std::fs::read(d.join("votes")).unwrap(), before, "the refused journal is left as it was");
++    // Another id hashes to a different host (a new installation starts its own journal).
++    let d2 = tmp("machineid2");
++    voter_init(voter, &d2, b);
++    let r = voter_answer(voter, &d2, b, "b2", [4u8; 32]);
++    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
++    let host_b = journal_host(&d2.join("votes"));
++    assert_ne!(host_a, host_b);
++    std::fs::remove_dir_all(&d).ok();
++    std::fs::remove_dir_all(&d2).ok();
++}

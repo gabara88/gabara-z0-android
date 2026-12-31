@@ -85,6 +85,71 @@ history; dates are the year-month of the local build.
     (18 tests on the Windows host, 20 on unix); new CI job `wallet-lock-tests` (Ubuntu host
     runs the same `cfg(unix)` flock code as Android) and an android-build `cargo test --no-run`
     compile step for `aarch64-linux-android`; update-health 20 checks.
+  - Encrypted backup export/restore and journal safety (F006, F007, F008+F070, F137+F071,
+    F039/F136, F138, F139, F143, F095): the export passphrase minimum is **12 characters**
+    (`BackupCrypto.passphraseProblem`; restore keeps accepting legacy 8-character backups).
+    `BackupPolicy` (new pure-Java policy) holds the export gate and file classification:
+    device lock + confirmed Android Keyguard prompt, and when a full-mode signing wallet exists
+    an unlocked wallet with a fresh passphrase window re-checked by `BackupManager` after the
+    picker (voting-only and external wallet files need the Keyguard confirmation only; an
+    unknown mode with a wallet fails closed as signing); the gate runs in Java
+    (`DashboardActivity.exportAppBackup` / `REQ_BACKUP_EXPORT_CRED`), so page JavaScript cannot
+    skip it; the pre-Keyguard gate and the post-Keyguard re-check are separate predicates, and
+    the wallet state is read off the UI thread. The archive no longer carries
+    the dashboard/RPC tokens, the P2P identity, `run/voter.addr`, `run/app-lock.json` or
+    `run/machine-id` (12 allowlisted files in the base fixture). Restore is two-phase:
+    `BackupZip.readRestorePlan` decrypts/validates before anything is stopped (every entry read
+    through a 128 MiB decompressed-size cap; the pairing file's own address also drives the LAN
+    quarantine), `NodeService.quiesceForRestore()` stops
+    `z0d`/`z0-voter`/`z0-dashboard`/miner/updater under
+    the watchdog lock (refusing while a wallet operation runs), freshness is re-checked
+    immediately before writing (`BackupZip.applyRestore`), and D5 preserves signing history:
+    this device's own voter identity (`voter.key`/`voter.json`), journals/locks and wallet
+    journals move to `run/previous-device/restore-<stamp>/local/`, the restored
+    vote/staking journals, staking keystore and a LAN pairing (the pairing file's own address,
+    or `run/voter.addr` in older backups) are written verbatim to
+    `.../backup/` (not live, to be re-paired), `run/restore.pending.json` is written before any
+    live file, and
+    while it exists `NodeService` starts `z0d` without `--voter` and stops any `z0-voter` while
+    the dashboard (`wallet.rs`) reports `restore_pending` and refuses the staking daemon (the
+    daemon action and the `staking-daemon` command, without leaving `daemon_starting` set).
+    `BackupZip.activateRestore` (device-credential confirmation via
+    `Z0Native.activateRestoredSigning`, double-tap guarded in the UI and the activity) writes
+    `recovery.json`, removes the marker and restarts
+    the node; settings-only backups restore with no activation lock. Freshness is strict:
+    `run/install.json` fresh:true (an in-place app update rewrites an existing fresh:true entry
+    to fresh:false when the app version changes; a missing install.json is treated as fresh),
+    no `z0-wallet.*` file, pristine `voter.key`+`voter.json`
+    with `ever_issued:false` (a legacy voter.json without the field: non-empty issued/counted
+    is treated as used on first open; empty lists stay unknown and need a floor-less header
+    only) and a serde-exact
+    single-line `z0-vote-journal` v1 header (0-byte/whitespace/malformed rejected).
+    `data/voter/*` is signing state (activation-gated, preserved locally). Sensitive
+    one-time job outputs (backup, recovery phrase, view key, voter pairing code) lose the
+    generic Copy/Download buttons and use **Copy securely** → `Z0Native.copySensitive`
+    (`ClipboardManager`, `EXTRA_IS_SENSITIVE` on Android 13+, cleared after 45 s and when
+    leaving the app if the clipboard is still readable, otherwise the 45 s timer clears it;
+    browser fallback is an armed two-click confirm on the same button, keeping the dialog).
+    The offline voter key request is not secret: it keeps the normal Copy and Download
+    (`voter-key-request.txt`) buttons. UI: updated export/restore modal warnings, restored-pending
+    card with activation modal, daemon buttons disabled while restored-pending. New native
+    patch `patches/android-journal-safety.patch` (+ companion `patches/android-journal-safety.md`,
+    520 lines, applied last after `android-v3-storage-tests` in `scripts/build_android.sh` and
+    appended to both CI patch loops): `vote_duty::machine_id()` reads `Z0_MACHINE_ID` first
+    (per-install `run/machine-id`, only its hash in the journal header), `voter.rs` adds the
+    never-aged `ever_issued` marker (`Option<bool>`: absent/null = legacy unknown kept absent
+    on save, `false` = identity created by this build, `true` = used; seeded from a legacy
+    voter.json's non-empty issued/counted lists; set on first key issue, survives ageing),
+    `StakeHistory::create_new_with_barrier` writes HEADER + restore barrier in one fsynced write
+    and the staking daemon adds a barrier when reopening a barrier-less journal, with the
+    third-party node limit/admits refusal hoisted before both paths; regression
+    tests `tests/vote_duty.rs` (`Z0_MACHINE_ID` against the spawned `z0-voter`) and
+    `tests/stake_journal.rs` (F143). Tests: Java helpers 86 → **280** checks (`BackupPolicy`
+    added to `run_java_tests.sh`), dashboard Rust 73 → **74** (Windows; 79 on unix), API smoke
+    228 → **235**, UI self-test 353 → **378**, native host tests (`vote_duty` 6, `stake_journal`
+    8, `voter::` 10, plus the new `ever_issued` cases and the `stake_daemon` reopen-limit test)
+    green; docs updated (SECURITY, RECOVERY §5b, USER_GUIDE, DATABASE_RECOVERY,
+    ARCHITECTURE, MIGRATION_V3, BUILD_GUIDE, README, tests/ui/README).
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

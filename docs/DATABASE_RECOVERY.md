@@ -17,7 +17,15 @@ described in [RECOVERY.md](RECOVERY.md) and never mix them into a database resto
 2. Never delete a healthy database because of a transient error; read the message first.
 3. Never roll back the voter journal (`voter/votes`) or restore an older `voter/` next to a
    newer one — double-voting/slashing risk. Restore keys only from a backup taken at the same or
-   a newer time.
+   a newer time. The in-app app-backup restore (Settings → Backup & recovery) enforces this: it
+   never writes a restored journal or staking keystore live — they are preserved under
+   `run/previous-device/restore-<stamp>/backup/` together with this device's own moved-aside
+   journal under `.../local/`, `run/restore.pending.json` locks signing (no `--voter`, staking
+   daemon refused) until the owner confirms the previous device is retired, and activation then
+   starts fresh journals (the staking journal with a restore barrier at the current epoch; the
+   vote journal bound to this device's `run/machine-id`). Never copy journals between devices
+   by hand either: a journal bound to another `Z0_MACHINE_ID` is refused ("made on another
+   machine"). See [RECOVERY.md](RECOVERY.md) §5b.
 4. Restoring an older database makes the node re-sync from that height. With proof pruning
    enabled, old proofs that were pruned are **gone forever** unless a backup taken before
    pruning still contains them.

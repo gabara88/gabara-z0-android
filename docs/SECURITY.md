@@ -12,7 +12,7 @@ describes the threat model, the key handling and the protections in the source.
 |---|---|
 | Spending keys / wallet file | Official `z0-wallet` encryption (Argon2id + AES-256-GCM); passphrase never stored in plaintext, never logged, never returned by status; memory-only while the spending session is unlocked; zeroized on lock; fresh re-authentication (120 s) before signing, export or daemon start |
 | Staking hot key (restricted signer) | The official `staking-daemon` uses a restricted keystore key that can attest but not spend; starting it requires explicit consent and a fresh passphrase; the bridge then stops `z0-wallet-rpc` and wipes the passphrase |
-| Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API |
+| Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API. The journal header binds it to this installation's random host id (`run/machine-id`, passed as `Z0_MACHINE_ID`; only the SHA3 hash is written): a journal that carries a host is refused on another device; a journal written before this build has no host and is bound by whichever device opens it first — let the source device open the journal once before copying/exporting, and never copy `data/voter` to a second signer. `voter.json` carries a never-aged `ever_issued` marker once a key was issued; a legacy `voter.json` without the field is treated as used when its `issued`/`counted` lists are non-empty, and as unknown (accepted only with a floor-less single header line) when they are empty, so an aged-out identity never looks unused |
 | Dashboard/RPC/wallet-RPC tokens | Random tokens in app-private files (0600): 256-bit dashboard token, 192-bit node RPC token (upstream z0d), 128-bit wallet-RPC token; session cookies are hashed in memory/disk; tokens are never printed by the UI, logs or APIs |
 | Paired wallet / voter pairing secret | App-private files; pairing output is shown once during pairing and not re-exposed |
 | Chain database | App-private storage; pruning is irreversible and only acts on old whole blocks as configured |
@@ -65,6 +65,12 @@ the source and test with an empty wallet before relying on it for significant fu
 - **Fresh authentication.** Sensitive operations (send/transfer/consolidate, stake/unstake/withdraw,
   claim rewards, backup, show recovery phrase, export view key, voter pairing, starting the
   staking daemon) require a passphrase confirmation within the last 120 s (`POST /api/auth/fresh`).
+  The full-app backup export is gated too (D7): a 12-character passphrase minimum, the Android
+  system screen-lock (Keyguard) prompt, and — when a full-mode signing wallet exists — the
+  wallet unlocked with a fresh passphrase confirmation (a voting-only or external wallet file
+  needs the Keyguard confirmation only; an unknown mode with a wallet file fails closed as
+  signing); the gate is evaluated in Java (the native bridge), the wallet state is read off the
+  UI thread, and the gate is re-checked after the file picker before writing.
   The CLI `consolidate` needs the same confirmation as the RPC method. Dry-run previews never
   submit anything and never write the wallet file, staking keystore, claim keys or stake queue
   (the preview mode is derived only from the `--dry-run` flag actually handed to `z0-wallet` for
@@ -108,6 +114,8 @@ the source and test with an empty wallet before relying on it for significant fu
 | `run/dashboard-sessions.json` | SHA-256 hashes of sessions | 0600 |
 | `data/p2p-identity` | node P2P identity key | app-private |
 | `run/install.json`, `run/saver.auto.json` | Storage Saver fresh-install flag and decision state (no secrets) | app-private |
+| `run/machine-id` | random per-install host id (64 hex) for the vote-journal binding (`Z0_MACHINE_ID`); not backed up | 0600 |
+| `run/restore.pending.json`, `run/previous-device/` | restored-installation lock marker and the preserved previous-device journals/keystore (never deleted) | app-private |
 | `data/z0d.json` | optional node/storage profile | app-private |
 
 Never commit any of these to a repository, paste them into an issue or include them in a
@@ -133,9 +141,35 @@ screenshot. Logs redact tokens; the dashboard does not write tokens to logs or U
   active. An in-place update preserves wallet, voter, chain, settings and Storage Saver data.
   Future releases follow `2.2.1` → `2.2.2` → `2.3.0`.
 - **Encrypted app backup:** PBKDF2-HMAC-SHA256 + AES-256-GCM archive of an allowlist (wallet,
-  staking keystore, voter key/journal, token, settings; 64 MB cap; chain DB/logs excluded).
-  Restore is offered on a fresh installation only. Wallet recovery phrase and view-key export
-  are separate, fresh-authenticated one-time outputs; delete exported files after use.
+  staking keystore, voter key/journal, settings; 64 MB cap; chain DB/logs excluded). Export
+  requires a passphrase of at least 12 characters (older 8-character backups still restore), the
+  confirmed Android device credential (Keyguard) and — for a full-mode signing wallet — an
+  unlocked wallet with a fresh passphrase confirmation. Per-installation credentials are never
+  transferred: the
+  dashboard/RPC tokens and the P2P identity are excluded, as are `run/voter.addr` (the voter
+  endpoint stays loopback), `run/app-lock.json` and `run/machine-id`. Restore is offered only
+  on a fresh installation (`run/install.json` fresh:true, no wallet files, a pristine never-used
+  voter identity with a serde-exact header-only vote journal and no pending restore). An
+  in-place app update rewrites an existing `run/install.json` fresh:true entry to fresh:false
+  (upgraded installations are never fresh); a missing `install.json` is treated as fresh (first
+  start before the service wrote it). A legacy `voter.json` without `ever_issued` is accepted
+  only with empty lists and a floor-less single header line (non-empty lists are treated as
+  used on first open); the archive is decrypted and validated before any service is touched
+  (every entry is read through a 128 MiB decompressed-size cap), the services are stopped
+  under the watchdog lock, and freshness is re-checked immediately before writing. Restored
+  anti-double-sign journals, the staking keystore and a LAN pairing (the pairing file's own
+  address, or `run/voter.addr` in older backups) are NOT activated: they are preserved under
+  `run/previous-device/restore-<stamp>/backup/` (this device's own voter identity
+  `voter.key`/`voter.json`, journals, lock files and wallet journals under `.../local/`), and a
+  quarantined LAN pairing must be re-paired; `run/restore.pending.json` is written before any
+  live file, and while it exists `z0d` starts without `--voter`, any `z0-voter` is stopped and
+  the dashboard refuses to start the staking daemon. Only an explicit owner confirmation through
+  the device credential writes `recovery.json` into the archive, removes the marker and unlocks
+  signing; journals are never deleted. Wallet recovery phrase and view-key exports are separate,
+  fresh-authenticated one-time outputs; their in-app "Copy securely" action uses a sensitive
+  clipboard entry (`EXTRA_IS_SENSITIVE` on Android 13+) cleared after 45 s, and when leaving
+  the app if the clipboard is still readable (Android 10+ blocks reads in the background, so
+  the 45 s timer finishes the clear). Delete exported files after use.
 
 ## Storage Saver safety (v2.2.0)
 

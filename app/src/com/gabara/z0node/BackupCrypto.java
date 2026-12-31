@@ -17,6 +17,10 @@ import javax.crypto.spec.SecretKeySpec;
  * Format: "Z0BK1" (5 bytes magic) | salt (16) | IV (12) | AES-256-GCM ciphertext + 128-bit tag.
  * Key = PBKDF2-HMAC-SHA256(passphrase, salt, 210000 iterations, 256 bits). The magic is bound
  * as additional authenticated data. The passphrase is never stored or logged.
+ *
+ * New backups require a passphrase of at least 12 characters ({@link #MIN_PASSPHRASE}).
+ * Restore compatibility is kept: {@link #open} only requires a non-empty passphrase so backups
+ * sealed earlier with the old 8-character minimum still open.
  */
 final class BackupCrypto {
     private static final byte[] MAGIC = "Z0BK1".getBytes(StandardCharsets.US_ASCII);
@@ -25,14 +29,22 @@ final class BackupCrypto {
     private static final int ITERATIONS = 210_000;
     private static final int KEY_BITS = 256;
     private static final int TAG_BITS = 128;
-    private static final int MIN_PASSPHRASE = 8;
+    /** Minimum passphrase length for NEW backups (restore keeps accepting older 8-char ones). */
+    static final int MIN_PASSPHRASE = 12;
 
     private BackupCrypto() {
     }
 
+    /** Null when {@code pass} may be used for a new backup, else the user-facing reason. */
+    static String passphraseProblem(String pass) {
+        if (pass == null || pass.length() < MIN_PASSPHRASE) return "Use a backup passphrase of at least 12 characters.";
+        return null;
+    }
+
     static byte[] seal(byte[] plain, String passphrase) throws Exception {
         if (plain == null) throw new IllegalArgumentException("nothing to encrypt");
-        if (passphrase == null || passphrase.length() < MIN_PASSPHRASE) throw new IllegalArgumentException("backup passphrase must be at least 8 characters");
+        String problem = passphraseProblem(passphrase);
+        if (problem != null) throw new IllegalArgumentException(problem);
         SecureRandom rnd = new SecureRandom();
         byte[] salt = new byte[SALT_LEN];
         byte[] iv = new byte[IV_LEN];

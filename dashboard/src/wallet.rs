@@ -65,6 +65,10 @@ const RPC_PORT: u16 = 9940;
 const PASS_ENV: &str = "Z0_WALLET_PASSPHRASE";
 const PHRASE_ENV: &str = "Z0_RESTORE_PHRASE";
 const MAX_JOB_OUT: usize = 24_000;
+/// D5: a restored installation must not sign staking attestations until the owner confirmed
+/// that the previous device is retired (run/restore.pending.json is removed by the native
+/// activation through the Android device credential).
+const RESTORE_PENDING_MSG: &str = "this installation was restored from a backup: signing is locked until you confirm the previous device is retired (Settings → Backup & recovery)";
 /// A wallet balance whose scan height is this many blocks behind the node tip is stale
 /// (10 blocks × 30 s ≈ 5 minutes of blocks).
 const STALE_LAG_BLOCKS: u64 = 10;
@@ -1107,6 +1111,12 @@ impl WalletMon {
     fn wallet_export_dir(&self) -> PathBuf {
         self.root.join("data/wallet/export")
     }
+    /// True while a restored installation waits for the owner's activation confirmation
+    /// (run/restore.pending.json planted by the app's backup restore).
+    fn restore_pending(&self) -> bool {
+        self.root.join("run/restore.pending.json").is_file()
+    }
+
     pub fn wallet_exists(&self) -> bool {
         self.wallet_path().exists()
     }
@@ -2360,6 +2370,10 @@ impl WalletMon {
                 sensitive = true;
             }
             "voter-request" => {
+                // The offline key request is not secret: it is a public key request (pairing id,
+                // bond commitments, MAC) meant to be carried to the voter as a file; the secret
+                // stays in the pairing file. No fresh-auth/one-time-output handling: the result
+                // keeps the normal Copy and Download buttons (voter-key-request.txt).
                 args.push("voter-request".into());
                 args.extend(node_args.iter().cloned());
                 let f = self.root.join(format!("run/voter-request-{}.txt", now()));
@@ -2367,7 +2381,6 @@ impl WalletMon {
                 args.push(f.to_string_lossy().into());
                 clean.push(f.clone());
                 post = Post::ReadFile(f);
-                sensitive = true;
             }
             "voter-import" => {
                 let ans = sarg("answer").unwrap_or_default();
@@ -2380,6 +2393,12 @@ impl WalletMon {
                 args.extend(["voter-import".into(), f.to_string_lossy().into()]);
             }
             "staking-daemon" => {
+                // Refuse a restored, not-yet-activated installation BEFORE consent/fresh auth or
+                // any state change: marking daemon_starting and then failing in start_daemon
+                // would wedge every wallet operation until the dashboard restarts.
+                if self.restore_pending() {
+                    return Err(RESTORE_PENDING_MSG.into());
+                }
                 // long-lived daemon (not a job); it signs attestations unattended, so the caller
                 // must pass explicit consent in the request args
                 if !barg("consent") {
@@ -2513,6 +2532,16 @@ impl WalletMon {
     /// has opened the wallet and its anti-double-sign journal. The daemon then keeps only the
     /// staking keystore key K_s in memory; its caller locks the spending session afterwards.
     fn start_daemon(&self, args: &[String], pass: &[u8], gen: u64, _was_rpc: bool) -> Result<String, String> {
+        if self.restore_pending() {
+            // Clear the start window under the state lock: the cmd arm and the auto-resume path
+            // set daemon_starting before calling here, and this refusal must not leave it set
+            // (every other error path inside the lock below clears it too).
+            {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                st.daemon_starting = false;
+            }
+            return Err(RESTORE_PENDING_MSG.into());
+        }
         let (mut child, log, log_start) = {
             let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
             if self.daemon_alive(&mut st) {
@@ -2654,6 +2683,9 @@ impl WalletMon {
                 Ok("{\"ok\":true,\"daemon_running\":false}".into())
             }
             "start" => {
+                if self.restore_pending() {
+                    return Err(RESTORE_PENDING_MSG.into());
+                }
                 if self.mode() != "full" {
                     return Err("automatic attestations need wallet mode full".into());
                 }
@@ -2882,6 +2914,7 @@ impl WalletMon {
         let obj = J::Obj(vec![
             ("mode".into(), J::Str(mode)),
             ("wallet_exists".into(), J::Bool(self.wallet_exists())),
+            ("restore_pending".into(), J::Bool(self.restore_pending())),
             ("has_voter_pairing".into(), J::Bool(self.root.join("data/wallet/z0-wallet.voter").exists() || self.root.join("data/wallet/z0-wallet.json.voter").exists())),
             ("unlocked".into(), J::Bool(unlocked)),
             ("rpc_running".into(), J::Bool(rpc_running)),
@@ -3115,6 +3148,66 @@ mod tests {
         assert!(w.set_mode("bogus").is_err());
         assert!(w.set_mode("external").is_ok());
         assert_eq!(w.mode(), "external");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// D5: a restored installation (run/restore.pending.json present) reports restore_pending
+    /// and never starts the staking daemon — neither through start_daemon (the only spawner)
+    /// nor through the daemon start action — until the owner activates signing.
+    #[test]
+    fn restored_installation_refuses_the_staking_daemon_and_reports_restore_pending() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-restorepending-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("restore_pending").and_then(|v| v.b()), Some(false));
+        fs::write(dir.join("run/restore.pending.json"), "{\"v\":1,\"activation_required\":true}\n").unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("restore_pending").and_then(|v| v.b()), Some(true));
+        let gen = w.st.lock().unwrap().generation;
+        let err = w.start_daemon(&w.daemon_args(), b"password123", gen, false).unwrap_err();
+        assert!(err.contains("restored from a backup"), "{err}");
+        assert!(err.contains("Backup & recovery"), "{err}");
+        {
+            let st = w.st.lock().unwrap();
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none(), "no staking daemon was spawned on a restored installation");
+        }
+        let err = w.daemon_action(&crate::parse_json(r#"{"action":"start","consent":true}"#).unwrap()).unwrap_err();
+        assert!(err.contains("restored from a backup") && err.contains("Backup & recovery"), "{err}");
+        // F14: the cmd arm itself refuses a restored installation with an unlocked fresh
+        // session, BEFORE marking daemon_starting: the refusal must not wedge the wallet.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.fresh_until = now() + FRESH_SECS;
+            st.last_activity = now();
+        }
+        let err = w.cmd(&crate::parse_json(r#"{"cmd":"staking-daemon","args":{"consent":true}}"#).unwrap()).unwrap_err();
+        assert!(err.contains("restored from a backup") && err.contains("Backup & recovery"), "{err}");
+        {
+            let st = w.st.lock().unwrap();
+            assert!(!st.daemon_starting, "the refused staking-daemon cmd must not leave daemon_starting set");
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none(), "no staking daemon was spawned by the refused cmd");
+        }
+        // A following wallet command is not refused with "the staking daemon is starting".
+        let next = w.cmd(&crate::parse_json(r#"{"cmd":"bonds","args":{}}"#).unwrap());
+        assert!(!matches!(&next, Err(e) if e.contains("staking daemon is starting")), "wallet wedged after the refused start: {next:?}");
+        // start_daemon's restore-pending refusal also clears a start window marked by a caller
+        // (e.g. the paused-daemon auto-resume path) under the state lock.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.daemon_starting = true;
+        }
+        let gen2 = w.st.lock().unwrap().generation;
+        let err = w.start_daemon(&w.daemon_args(), b"password123", gen2, false).unwrap_err();
+        assert!(err.contains("restored from a backup"), "{err}");
+        assert!(!w.st.lock().unwrap().daemon_starting, "start_daemon clears daemon_starting on the restore-pending refusal");
+        // Without the pending marker the report returns to false (activation removes it).
+        fs::remove_file(dir.join("run/restore.pending.json")).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("restore_pending").and_then(|v| v.b()), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
 
