@@ -32,6 +32,43 @@ history; dates are the year-month of the local build.
     `z0-wallet-rpc`; passphrase copies are wiped (`SecretBytes`).
   - Seventh patch `patches/upstream-wallet-rpc-flush-save.patch`: an explicit `refresh` RPC saves
     the wallet file unconditionally; `stop_rpc` waits for that answer before stopping the server.
+  - Consolidation preview/fresh-auth and dry-run bridge: the dashboard wallet bridge derives a
+    job's preview mode only from the `--dry-run` flag it hands to `z0-wallet` (send, stake,
+    unstake, consolidate), refuses `dry_run: true` on every command without a CLI preview mode
+    (withdraw, claim-rewards, recover-bonds, voter-*, backup, …, and every other command:
+    create, create-watch, restore, voter-code and staking-daemon included) at the very top of
+    `cmd()`, before any job, daemon start or temporary file is created, instead of running it
+    for real marked as a preview, and requires fresh authentication for the CLI `consolidate`
+    like the RPC method.
+  - Side-effect-free previews (`patches/upstream-wallet-dry-run-safety.patch` extended): every
+    `--dry-run` path is read-only on disk — send/send_many skip their wallet saves and load the
+    address book read-only, `consolidate` skips its pre-save, `stake`/`unstake` use
+    `refresh_bonds_preview` (no keystore prune) and skip recovery/claim-key top-up/save, and
+    `stake --dry-run` without an amount now previews the queue instead of running it. (A wallet
+    file from before v3 is still upgraded once to the current format on its first open, as by
+    any other command; after that previews never write the wallet.)
+  - Unfinished stake queue: `z0-wallet stake` gains `--resume`, `--reconcile-existing` and
+    `--resume-existing` (`recover-bonds` gains `--reconcile-existing`); a new `--amount` or
+    single `--denomination` is refused while the queue is non-empty unless `--resume` is passed
+    (preview and real); a resume whose queued entry matches a live bond already in the wallet
+    (a stale queue left by an older build that recovered the bond) is refused unless
+    `--reconcile-existing` (drop the stale entry, one per existing bond, then resume the rest)
+    or `--resume-existing` (create the queued bond anyway) is passed, in preview and for real;
+    `bonds` and `stake` print the `pending stake queue:` line; `recover-bonds` /
+    `find_bonds_elsewhere` drop one queued entry per newly recovered registry bond of the same
+    denomination (`recover_bonds_reconciling_queue`, saved with the recovery). UI: **Unfinished
+    stake** banner in My Bonds and the Stake Z0 dialog, **Resume pending stake (dry run
+    preview)** button after a refused preview, resume preview/confirm flow (`resume: true`) with
+    in-flight button lock and a preview generation guard; an ambiguous resume offers **Drop
+    stale queued entries (existing bonds kept)** and **Create the queued bond(s) anyway**;
+    `parseBonds` marks a valid bond list (including a valid empty `no bonds` list) so the
+    banner clears when the queue is emptied. Tests: 10 new CLI regression tests in
+    `tests/stake_dry_run.rs` (19 total: file hashes, no submit RPC, queue refusal/resume/
+    recovery, single-denomination refusal, the resolution flags, unstake keystore, send_many,
+    legacy address book, `bonds` queue line, synthetic `getunbond`/configurable registry fake
+    node), 2 new `stake.rs` + 1 `address_book.rs` unit tests, 6 cross-platform + 2 `cfg(unix)`
+    dashboard Rust tests (73 on the Windows host, 78 on unix), 20 new UI self-test steps (353
+    total).
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

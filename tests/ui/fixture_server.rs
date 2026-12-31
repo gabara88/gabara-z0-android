@@ -218,6 +218,14 @@ struct St {
     saver: Option<String>,
     // v3.0.0 first-replay progress fixture ("&replay=N"): core_replay_active true, percent N.
     replay: Option<u64>,
+    // WP1: an unfinished stake queue in the wallet (`&stakequeue=1`): `bonds` lists it, a new
+    // stake without `resume` is refused, and a real resume job clears it.
+    stake_queue: bool,
+    // WP1 review fix: with `stakequeue=1`, the wallet also holds bond #0 of 100 Z0
+    // (`&stakeambig=1`): a resume is refused as ambiguous unless it picks `reconcile_existing`
+    // (drop the stale queued entry, queue cleared, no bond) or `resume_existing` (create the
+    // queued bond anyway).
+    stake_ambig: bool,
 }
 fn fixture_token(n: u8) -> String {
     // 64 hex chars (256-bit shape) — clearly a test value, never the real device token.
@@ -277,6 +285,8 @@ impl St {
             fake_daemon_paused: false,
             saver: None,
             replay: None,
+            stake_queue: false,
+            stake_ambig: false,
         }
     }
     fn apply_state(&mut self, name: &str) {
@@ -290,6 +300,8 @@ impl St {
         self.daemon_starting = false;
         self.saver = None;
         self.replay = None;
+        self.stake_queue = false;
+        self.stake_ambig = false;
         self.addr_contacts = ADDR_DEFAULT.into();
         self.miner_cfg = "{}".into();
         self.perf = PERF_DEFAULT_VALUE.into();
@@ -831,7 +843,7 @@ fn qr_svg(text: &str) -> String {
     )
 }
 
-fn demo_cmd_output(cmd: &str, args: &str) -> (String, bool) {
+fn demo_cmd_output(cmd: &str, args: &str, ambig: bool) -> (String, bool) {
     let dry = jbool_field(args, "dry_run").unwrap_or(false);
     match cmd {
         "send" => {
@@ -842,12 +854,32 @@ fn demo_cmd_output(cmd: &str, args: &str) -> (String, bool) {
             }
         }
         "stake" => {
-            if dry {
-                if args.contains("400") {
+            let resume = args.contains("\"resume\":true");
+            let reconcile = args.contains("\"reconcile_existing\":true");
+            let resume_existing = args.contains("\"resume_existing\":true");
+            if resume && ambig && reconcile {
+                // The queued entry is treated as the bond already in the wallet: nothing left.
+                if dry {
+                    ("dry run: would remove 1 queued stake item(s) that match bond(s) already in this wallet: #0 100.00000000 Z0\nnothing left in the stake queue: 1 queued item(s) would be removed\ndry run: nothing created".into(), false)
+                } else {
+                    ("reconciled 1 queued stake item(s) with bond(s) already in this wallet: #0 100.00000000 Z0\nnothing left in the stake queue: 1 queued bond(s) were already created as bond #0 (100.00000000 Z0)".into(), false)
+                }
+            } else if resume && ambig && resume_existing {
+                if dry {
+                    ("note: the wallet already holds bond(s) #0 100.00000000 Z0; creating the queued bond(s) anyway (--resume-existing)\nresuming the stake queue: 1 bond(s) left\n100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0\ndry run: nothing created".into(), false)
+                } else {
+                    ("note: the wallet already holds bond(s) #0 100.00000000 Z0; creating the queued bond(s) anyway (--resume-existing)\n100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0\n1 bond(s) submitted (fixture)".into(), false)
+                }
+            } else if dry {
+                if resume {
+                    ("resuming the stake queue: 1 bond(s) left\n100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0\ndry run: nothing created".into(), false)
+                } else if args.contains("400") {
                     ("note: preview (dry run, fixture)\n400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\nbond #8..#11 created in epoch 16, attest from epoch 17 (height 48960)\nnothing was proven or submitted".into(), false)
                 } else {
                     ("note: preview (dry run, fixture)\nstake plan: 1 bond of 100.00000000 Z0 (max 16 bonds), fee 0.0004 Z0\nbond #8 created in epoch 16, attests from epoch 17 (height 48960)\nnothing was proven or submitted".into(), false)
                 }
+            } else if resume {
+                ("100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0\n1 bond(s) submitted (fixture)".into(), false)
             } else if args.contains("400") {
                 ("400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\n4 bond(s) submitted (fixture)".into(), false)
             } else {
@@ -873,14 +905,26 @@ fn demo_cmd_output(cmd: &str, args: &str) -> (String, bool) {
     }
 }
 
-fn job_json(payload: &str, id: u64) -> String {
+/// `z0-wallet bonds` output; with an unfinished stake queue the CLI prints the pending line.
+fn bonds_txt(queue: bool) -> String {
+    let mut s = BONDS_TXT.to_string();
+    if queue {
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str("pending stake queue: 1 bond(s) not created yet: 1 x 100.00000000 Z0\n");
+    }
+    s
+}
+
+fn job_json(payload: &str, id: u64, queue: bool, ambig: bool) -> String {
     let cmd = jstr_field(payload, "cmd").unwrap_or_default();
     let args = payload.split("\"args\":").nth(1).unwrap_or("{}").trim_end_matches('}').to_string();
     let dry = jbool_field(payload, "dry_run").unwrap_or(false);
     let (out, sensitive) = if cmd == "bonds" {
-        (BONDS_TXT.to_string(), false)
+        (bonds_txt(queue), false)
     } else {
-        demo_cmd_output(&cmd, &args)
+        demo_cmd_output(&cmd, &args, ambig)
     };
     let err = if !dry && cmd == "send" {
         "note: main and test proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25\nproving with pa2-prover for payment suite 4 (keys match the node's pinned manifest)\n  proving... 1m30s (~42%)\nproof: 128 bytes in 90 s"
@@ -1105,7 +1149,8 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             respond(&mut s, "200 OK", "application/json", &j);
         }
         ("GET", "/api/wallet/bonds") => {
-            let j = format!("{{\"at\":{},\"out\":{}}}", now() - 120, jstr(BONDS_TXT));
+            let out = bonds_txt(st.lock().unwrap().stake_queue);
+            let j = format!("{{\"at\":{},\"out\":{}}}", now() - 120, jstr(&out));
             respond(&mut s, "200 OK", "application/json", &j);
         }
         ("GET", "/api/wallet/logs") => {
@@ -1380,15 +1425,30 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
         }
         ("POST", "/api/wallet/cmd") => {
             let cmd = jstr_field(&body, "cmd").unwrap_or_default();
+            // Mirrors the dashboard bridge: `dry` only exists for the CLI commands with a real
+            // `--dry-run` mode; a preview requested for ANY other command (including voter-code,
+            // create, create-watch, restore and staking-daemon) is refused before anything runs.
+            let requested = jbool_field(&body, "dry_run").unwrap_or(false);
+            let cli_dry = matches!(cmd.as_str(), "send" | "stake" | "unstake" | "consolidate");
+            if requested && !cli_dry {
+                let e = format!("{cmd} has no dry-run preview; remove dry_run to run it for real");
+                respond(&mut s, "200 OK", "application/json", &format!("{{\"error\":{}}}", jstr(&e)));
+                return;
+            }
             if cmd == "voter-code" {
                 st.lock().unwrap().actions.push("cmd:voter-code".into());
                 respond(&mut s, "200 OK", "application/json", "{\"code\":\"z0voter-fixture-pairing-code-0123456789abcdef\"}");
                 return;
             }
             let mut g = st.lock().unwrap();
-            let dry = jbool_field(&body, "dry_run").unwrap_or(false);
+            let dry = requested;
+            let resume = jbool_field(&body, "resume").unwrap_or(false);
+            let reconcile_existing = jbool_field(&body, "reconcile_existing").unwrap_or(false);
+            let resume_existing = jbool_field(&body, "resume_existing").unwrap_or(false);
+            // Value-moving commands (including consolidate) need a fresh passphrase confirmation
+            // unless the job really runs with --dry-run.
             let sensitive = match cmd.as_str() {
-                "send" | "stake" | "unstake" => !dry,
+                "send" | "stake" | "unstake" | "consolidate" => !dry,
                 "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import" => true,
                 _ => false,
             };
@@ -1397,9 +1457,52 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 respond(&mut s, "200 OK", "application/json", "{\"error\":\"reauth required: confirm your wallet passphrase to continue\"}");
                 return;
             }
+            // Stake rules mirror the dashboard bridge + the patched CLI: the queue-resolution
+            // flags need resume and exclude each other; resume cannot be combined with a single
+            // denomination; a new stake (amount OR denomination) is refused while the unfinished
+            // stake queue is not empty; a resume without a queue is refused; and a queued entry
+            // that matches a live bond already in the wallet (stakeambig) is refused until the
+            // caller picks reconcile_existing or resume_existing.
+            if cmd == "stake" {
+                let denom = jstr_field(&body, "denomination").map(|d| !d.trim().is_empty()).unwrap_or(false);
+                let amount = jstr_field(&body, "amount").map(|d| !d.trim().is_empty()).unwrap_or(false);
+                let bad = if reconcile_existing && resume_existing {
+                    Some("reconcile_existing and resume_existing cannot be used together".to_string())
+                } else if (reconcile_existing || resume_existing) && !resume {
+                    Some("reconcile_existing and resume_existing require resume".to_string())
+                } else if resume && denom {
+                    Some("resume applies to an amount stake, not a single denomination".to_string())
+                } else if g.stake_queue && !resume {
+                    Some(if denom {
+                        "the stake queue still holds 1 bond(s) from an unfinished stake (1 x 100.00000000 Z0); resume them first with --resume (stake --resume). A single-denomination stake cannot be combined with resume; finish the queue first".to_string()
+                    } else {
+                        "the stake queue still holds 1 bond(s) from an unfinished stake (1 x 100.00000000 Z0); resume them first with --resume (stake --resume), or resume and add this stake together (stake --resume --amount X); queued bonds whose submitted bond is recovered from the registry are removed when you resume".to_string()
+                    })
+                } else if resume && !amount && !denom && !g.stake_queue {
+                    Some("pass --amount or --denomination (no stake queue to resume)".to_string())
+                } else if g.stake_queue && resume && g.stake_ambig && !reconcile_existing && !resume_existing {
+                    Some("the wallet already holds bond(s) of a queued denomination: #0 100.00000000 Z0 (registered). If the interrupted stake created it, drop the stale queued entry with `stake --resume --reconcile-existing` (or `recover-bonds --reconcile-existing`); to create the queued bond(s) anyway, pass `stake --resume --resume-existing`.".to_string())
+                } else {
+                    None
+                };
+                if let Some(e) = bad {
+                    respond(&mut s, "200 OK", "application/json", &format!("{{\"error\":{}}}", jstr(&e)));
+                    return;
+                }
+            }
             let id = g.next_job;
             g.next_job += 1;
-            g.actions.push(format!("cmd:{cmd}{}", if dry { ":dry" } else { "" }));
+            if cmd == "stake" && resume {
+                let how = if reconcile_existing { ":reconcile" } else if resume_existing { ":existing" } else { "" };
+                g.actions.push(format!("cmd:stake:resume{how}{}", if dry { ":dry" } else { "" }));
+                if !dry {
+                    // The real resume creates (or drops) the queued entry; the ambiguous-bond
+                    // fixture flag stays so the job's own output matches the resolution picked.
+                    g.stake_queue = false;
+                }
+            } else {
+                g.actions.push(format!("cmd:{cmd}{}", if dry { ":dry" } else { "" }));
+            }
             g.jobs.insert(id, body.clone());
             respond(&mut s, "200 OK", "application/json", &format!("{{\"id\":{id}}}"));
         }
@@ -1479,7 +1582,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                     return;
                 }
             }
-            let j = job_json(&payload, id);
+            let j = job_json(&payload, id, g.stake_queue, g.stake_ambig);
             drop(g);
             respond(&mut s, "200 OK", "application/json", &j);
         }
@@ -1495,6 +1598,8 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.rpc_fail = false;
             g.rpc_locked = false;
             g.daemon_starting = false;
+            g.stake_queue = false;
+            g.stake_ambig = false;
             respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
         }
         ("GET", "/__log") => {
@@ -1536,6 +1641,12 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(r) = q.get("replay") {
                 g.replay = r.parse::<u64>().ok().filter(|v| *v > 0 && *v < 100);
+            }
+            if let Some(v) = q.get("stakequeue") {
+                g.stake_queue = v == "1";
+            }
+            if let Some(v) = q.get("stakeambig") {
+                g.stake_ambig = v == "1";
             }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";

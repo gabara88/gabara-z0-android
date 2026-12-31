@@ -217,6 +217,9 @@ const S = {
   reauthPending: false,
   alertsShown: {},
   freshUntil: 0,
+  // Generation of the Stake Z0 dialog: bumped on open, close and every preview start so an
+  // in-flight preview never writes into a dialog that was closed or reopened meanwhile.
+  stakeGen: 0,
 };
 const PREF_COOKIE = "z0ui";
 
@@ -369,6 +372,7 @@ function openOverlay(html, cls) {
   }
 }
 function closeOverlay(keep) {
+  S.stakeGen = (S.stakeGen || 0) + 1;
   const o = $("overlay");
   if (!o) return;
   if (!keep && typeof overlayOnClose === "function") {
@@ -2202,7 +2206,7 @@ function proverReadinessHtml(ws) {
 }
 function parseBonds(text) {
   if (!text) return null;
-  const out = { count: 0, list: [], total: 0, active: 0, pending: 0, unbonding: 0, exited: 0, claimed: 0, claims: 0, missed: 0, header: null, raw: text, height: null, epoch: null, estSum: 0 };
+  const out = { count: 0, list: [], total: 0, active: 0, pending: 0, unbonding: 0, exited: 0, claimed: 0, claims: 0, missed: 0, header: null, raw: text, height: null, epoch: null, estSum: 0, queueCount: 0, queueText: "", queueLine: "", queue: [], valid: false };
   const hre = /height\s+(\d+)\s+epoch\s+(\d+);\s+window\s+(\d+)\.\.(\d+)\s+\((open|not open yet)\);\s+eligible weight\s+([\d,\.]+)\s+Z0/;
   for (const line of String(text).split("\n")) {
     let m = line.match(hre);
@@ -2210,6 +2214,23 @@ function parseBonds(text) {
       out.header = { height: +m[1], epoch: +m[2], winFirst: +m[3], winLast: +m[4], winOpen: m[5] === "open", eligible: parseZ0(m[6]) };
       out.height = out.header.height;
       out.epoch = out.header.epoch;
+      continue;
+    }
+    // Unfinished stake queue (`pending stake queue: N bond(s) not created yet: 2 x 100.00000000 Z0`):
+    // listed apart from the bonds; it does not count as a bond or a bonded amount.
+    m = line.match(/^pending stake queue:\s+(\d+)\s+bond\(s\)(?:\s+not created yet)?:\s*(.*)$/);
+    if (m) {
+      out.queueCount = +m[1];
+      out.queueText = m[2].trim();
+      out.queueLine = line.trim();
+      out.queue = [];
+      const qre = /(\d+)\s*x\s*([0-9.]+)\s*Z0/g;
+      let g;
+      while ((g = qre.exec(out.queueText))) {
+        const n = Math.min(64, +g[1]);
+        const a = parseFloat(g[2]);
+        if (isFinite(a) && n > 0) for (let i = 0; i < n; i++) out.queue.push(a);
+      }
       continue;
     }
     m = line.match(/^#\s*(\d+)\s+([\d,\.]+)\s+Z0\s+(open|term)\b(.*)$/);
@@ -2271,6 +2292,11 @@ function parseBonds(text) {
     out.missed += b.missed;
     if (b.est) out.estSum += b.est;
   }
+  // A real `z0-wallet bonds` output always carries the header line (`height N epoch E; window
+  // ...; eligible weight ... Z0`), or a bond / pending-queue line, or `no bonds`. Anything else
+  // is not a bond list: `valid` lets a valid EMPTY list (0 bonds, 0 queued) replace an older
+  // queue-only S.bonds so the Unfinished stake banner clears when the queue is emptied.
+  out.valid = !!(out.header || out.count || out.queueCount || /^\s*no bonds\s*$/m.test(String(text)));
   return out;
 }
 async function ensureBonds(force) {
@@ -2284,7 +2310,7 @@ async function ensureBonds(force) {
       const c = await getJ("/api/wallet/bonds");
       if (c && c.out) {
         const parsed = parseBonds(c.out);
-        if (parsed && parsed.count) {
+        if (parsed && parsed.valid) {
           S.bonds = parsed;
           S.bondsAt = num(c.at) || 0;
           S.bondsSource = "cache";
@@ -2308,7 +2334,7 @@ async function ensureBonds(force) {
       const j = await quietJob({ cmd: "bonds", args: {} });
       if (j && j.exit === 0 && j.out) {
         const parsed = parseBonds(j.out);
-        if (parsed && parsed.count) {
+        if (parsed && parsed.valid) {
           S.bonds = parsed;
           S.bondsAt = now;
           S.bondsSource = "live";
@@ -4375,6 +4401,9 @@ function stakingBonds() {
   </div>`;
   html += `<div class="rowf mt16"><button class="btn btn-primary" onclick="openStakeModal()" ${ws.watchOnly ? "disabled title=\"Watch-only wallets cannot stake\"" : (!ws.unlocked ? "title=\"Unlock the wallet to stake\"" : "")}>${icon("plus")}Stake Z0</button><button class="btn btn-ghost" onclick="openManageBonds()" ${ws.watchOnly ? "disabled title=\"Watch-only wallets cannot stake\"" : (!ws.unlocked ? "title=\"Unlock the wallet to stake\"" : "")}>${icon("sliders")}Unstake / withdraw / recover…</button><button class="btn btn-ghost" onclick="ensureBonds(true)" ${S.bondsLoading ? "disabled" : ""}>${icon("refresh")}Refresh bonds${S.bondsLoading ? " …" : ""}</button><span class="sp"></span>${bonds ? `<span class="note">${bonds.header ? "height " + fmtN(bonds.header.height) + " · epoch " + bonds.header.epoch + " · eligible " + fmtZ0(bonds.header.eligible, 2) : ""}${S.bondsAt ? " · updated " + fmtAgo(S.bondsAt) : ""}</span>` : ""}</div>`;
   if (S.bondsErr) html += `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(S.bondsErr)}</div></div>`;
+  // An unfinished stake (the wallet's persisted stake queue) is shown even when there are no
+  // bonds yet: the CLI refuses a new stake until the queued bonds are created.
+  if (bonds && bonds.queueCount) html += `<div class="banner warn mt12">${icon("alert")}<div class="bn-body"><b>Unfinished stake:</b> ${esc(bonds.queueLine)} — a new stake is refused until these are created. Open <b>Stake Z0</b> and choose <b>Resume pending stake</b>.</div></div>`;
   if (!bonds) {
     html += `<div class="card mt12">${S.bondsLoading ? `<div class="loading"><span class="spinner"></span>Loading bonds from the official wallet…</div>` : `<div class="empty">${icon("box")}<b>No bond data yet</b><span>${ws.unlocked ? "Refresh to load your bonds, or create your first bond with Stake Z0." : "Unlock the wallet to load your bonds."}</span></div>`}</div>`;
   } else if (!bonds.count) {
@@ -4703,12 +4732,27 @@ function stakeFormArgs() {
 function stakePreviewMatches() {
   const p = S.stakePreview;
   if (!p || !p.ok || !p.args) return false;
+  // A resume preview depends only on the explicit resume of the pending stake queue.
+  if (p.mode === "resume") return !!(p.args && p.args.resume === true);
   const cur = stakeFormArgs();
   if (p.mode !== cur.mode) return false;
   const ka = Object.keys(p.args).filter((k) => k !== "dry_run").sort();
   const kb = Object.keys(cur.args).filter((k) => k !== "dry_run").sort();
   if (ka.join(",") !== kb.join(",")) return false;
   return ka.every((k) => String(p.args[k]) === String(cur.args[k]));
+}
+/* One-line summary of a preview that resumes the pending stake queue: plain resume,
+   --reconcile-existing (stale queued entries that match a bond already in the wallet dropped)
+   or --resume-existing (another bond of the queued amount(s) created anyway). */
+function stakeResumeReadyText(p) {
+  const a = (p && p.args) || {};
+  if (a.reconcile_existing) {
+    return /nothing left in the stake queue/i.test((p && p.out) || "")
+      ? "Preview ready (reconcile the pending stake queue) — drops the stale queued entries that match an existing bond; nothing left to create."
+      : "Preview ready (reconcile the pending stake queue) — drops the stale queued entries that match an existing bond and creates only the remaining queued bond(s) shown below.";
+  }
+  if (a.resume_existing) return "Preview ready (resume the pending stake queue) — creates another bond of the queued amount(s) even though a bond of that amount already exists.";
+  return "Preview ready (resume the pending stake queue) — creates exactly the queued bond(s) shown below.";
 }
 function stakeConfirmInfo(ws) {
   if (!ws || !ws.unlocked) return { disabled: true, reason: "Wallet locked — unlock it to stake. The spendable balance shown is a cached snapshot.", title: "Unlock the wallet first" };
@@ -4719,10 +4763,17 @@ function stakeConfirmInfo(ws) {
   if (!p) return { disabled: true, reason: "Run Preview (dry run) first. Confirm & stake stays disabled until the preview succeeds so no bond can be created blindly.", title: "Preview required" };
   if (!p.ok) return { disabled: true, reason: "Preview failed: " + (p.err || "check the amount/denomination") + " Fix the input and run Preview again.", title: "Preview failed" };
   if (!stakePreviewMatches()) return { disabled: true, reason: "The stake inputs changed since the preview — run Preview (dry run) again before confirming.", title: "Preview is out of date" };
+  const resume = p.mode === "resume";
+  const rtext = resume ? stakeResumeReadyText(p) : "";
+  const cleanOnly = resume && /nothing left to create/.test(rtext);
+  const ra = (p && p.args) || {};
   return {
     disabled: false,
-    reason: (p.mode === "denom" ? "Preview ready (single denomination: one existing note of exactly the bond amount + fee is required; the preview never creates a bond)." : "Preview ready.") + " Confirm & stake asks you to confirm the irreversible bond creation; if the 2-minute passphrase window has expired you will be asked to re-enter your passphrase (or use device lock).",
-    title: "Create the previewed bond(s)",
+    reason: (resume ? rtext : p.mode === "denom" ? "Preview ready (single denomination: one existing note of exactly the bond amount + fee is required; the preview never creates a bond)." : "Preview ready.") +
+      (cleanOnly
+        ? " Confirm & stake removes the stale queued entries (the existing bond is kept; no bond is created and no proof is generated)."
+        : " Confirm & stake asks you to confirm the irreversible bond creation; if the 2-minute passphrase window has expired you will be asked to re-enter your passphrase (or use device lock)."),
+    title: resume ? (cleanOnly ? "Clean up the pending stake queue" : ra.reconcile_existing ? "Reconcile the pending stake queue" : ra.resume_existing ? "Resume and create another bond" : "Resume the pending stake queue") : "Create the previewed bond(s)",
   };
 }
 function refreshStakeState() {
@@ -4752,6 +4803,7 @@ function showStakePreviewError(msg) {
 }
 function openStakeModal() {
   if (!requireUnlockedFor("stake")) return;
+  S.stakeGen = (S.stakeGen || 0) + 1;
   const ws = walletState();
   if (S.stakePreview && S.stakePreview.ok && !stakePreviewMatches()) {
     S.stakePreview = null;
@@ -4767,6 +4819,7 @@ function openStakeModal() {
        <div class="rowf mb12"><button class="chip chip-btn ${mode === "amount" ? "on" : ""}" onclick="S.forms['st.mode']='amount';S.stakePreview=null;openStakeModal()">Amount</button><button class="chip chip-btn ${mode === "denom" ? "on" : ""}" onclick="S.forms['st.mode']='denom';S.stakePreview=null;openStakeModal()">Single denomination</button></div>
        ${mode === "amount" ? `<div class="frow"><div class="field"><label for="st.amount">Amount to stake (Z0)</label><input id="st.amount" class="input" inputmode="decimal" oninput="S.forms['st.amount']=this.value;onStakeInput()" value="${esc(S.forms["st.amount"] || "")}" placeholder="e.g. 100"></div><div class="field"><label for="st.maxb">Max bonds (1–16)</label><input id="st.maxb" class="input" inputmode="numeric" oninput="S.forms['st.maxb']=this.value;onStakeInput()" value="${esc(S.forms["st.maxb"] || "16")}"></div></div>` : `<div class="frow"><div class="field"><label for="st.denom">Denomination</label><select id="st.denom" class="select" onchange="S.forms['st.denom']=this.value;onStakeInput()"><option value="100" ${(S.forms["st.denom"] || "100") === "100" ? "selected" : ""}>100 Z0</option><option value="1000" ${S.forms["st.denom"] === "1000" ? "selected" : ""}>1,000 Z0</option><option value="10000" ${S.forms["st.denom"] === "10000" ? "selected" : ""}>10,000 Z0</option><option value="100000" ${S.forms["st.denom"] === "100000" ? "selected" : ""}>100,000 Z0</option></select></div><div class="note" style="align-self:end;padding-bottom:10px">Needs one existing note of exactly the denomination plus the fee. Preview (dry run) checks this and never creates or broadcasts a bond.</div></div>`}
        <div class="banner warn mt12">${icon("alert")}<div class="bn-body">Funds leave your available balance and are locked in the bond(s). Unbonding exits 7 epochs after the request epoch and cannot be cancelled. Estimated rewards vary with participation — no return is promised.</div></div>
+       ${S.bonds && S.bonds.queueCount ? `<div class="banner warn mt12">${icon("alert")}<div class="bn-body"><b>Unfinished stake:</b> ${esc(S.bonds.queueLine)} — a new stake is refused until these are created; choose <b>Resume pending stake</b> below after Preview.</div></div>` : ""}
        <div id="stakePreviewBox" class="mt12">${p ? stakePreviewHtml(p) : `<div class="note">No preview yet — choose the amount or single denomination, then choose Preview (dry run).</div>`}</div>
        <div class="note mt8" id="stakeConfirmNote">${esc(info.reason)}</div>
      </div>
@@ -4776,7 +4829,74 @@ function openStakeModal() {
 }
 function stakePreviewHtml(p) {
   const locked = !p.ok && /wallet is locked|unlock/i.test(p.err || "");
-  return `${p.ok ? `<div class="banner ok">${icon("check-circle")}<div class="bn-body"><b>Preview ready</b> — nothing has been proven or submitted. Review the planned bond(s) and fee, then <b>Confirm &amp; stake</b>. The proof is generated with <code>sa2-prover</code> and may take several minutes; the staking daemon is paused while a signed operation runs and restarted afterwards.${p.mode === "denom" ? " Single-denomination dry runs only validate the existing exact note; they never create a bond." : ""}</div></div>` : `<div class="banner bad">${icon("alert")}<div class="bn-body"><b>Preview failed</b> — ${esc(p.err || "Preview failed")}${locked ? `<div class="mt8"><button class="btn btn-soft btn-sm" onclick="closeOverlay();openUnlockModal()">${icon("unlock")}Unlock wallet</button></div>` : ""}</div></div>`}${p.out ? `<pre class="code" style="max-height:220px">${esc(p.out)}</pre>` : ""}`;
+  // A preview refused because the wallet still holds an unfinished stake queue offers the
+  // explicit resume preview (never offered again for a failed resume preview).
+  const resume = !p.ok && p.mode !== "resume" && /stake queue/i.test(p.err || "");
+  // A resume refused because a queued entry matches a live bond already in the wallet (a legacy
+  // drifted queue): offer the two explicit resolutions instead of guessing which bond it is.
+  const ambig = !p.ok && p.mode === "resume" && /already holds bond/i.test(p.err || "");
+  const ambigHtml = ambig
+    ? `<div class="note mt8">Choose how to resolve the queue: <b>Drop stale queued entries</b> treats the queued entries that match the bond already in the wallet as already created, removes them (the existing bond is kept) and previews the rest; <b>Create the queued bond(s) anyway</b> keeps the queue and creates another bond of the queued amount(s) even though one already exists.</div><div class="mt8"><button class="btn btn-soft btn-sm" id="stakeReconcileBtn" onclick="previewStakeResume('reconcile')">${icon("rotate-ccw")}Drop stale queued entries (existing bonds kept)</button> <button class="btn btn-soft btn-sm" id="stakeExistingBtn" onclick="previewStakeResume('existing')">${icon("layers")}Create the queued bond(s) anyway</button></div>`
+    : "";
+  let ready;
+  if (p.mode === "resume") {
+    const text = stakeResumeReadyText(p);
+    ready = /nothing left to create/.test(text)
+      ? `<b>${esc(text)}</b> Nothing has been changed yet: <b>Confirm &amp; stake</b> removes the stale queued entries (the existing bond is kept; no bond is created and no proof is generated).`
+      : `<b>${esc(text)}</b> Nothing has been proven or submitted yet. Review the plan, then <b>Confirm &amp; stake</b>. The proof is generated with <code>sa2-prover</code> and may take several minutes; the staking daemon is paused while a signed operation runs and restarted afterwards.`;
+  } else {
+    ready = `<b>Preview ready</b> — nothing has been proven or submitted. Review the planned bond(s) and fee, then <b>Confirm &amp; stake</b>. The proof is generated with <code>sa2-prover</code> and may take several minutes; the staking daemon is paused while a signed operation runs and restarted afterwards.${p.mode === "denom" ? " Single-denomination dry runs only validate the existing exact note; they never create a bond." : ""}`;
+  }
+  return `${p.ok ? `<div class="banner ok">${icon("check-circle")}<div class="bn-body">${ready}</div></div>` : `<div class="banner bad">${icon("alert")}<div class="bn-body"><b>Preview failed</b> — ${esc(p.err || "Preview failed")}${locked ? `<div class="mt8"><button class="btn btn-soft btn-sm" onclick="closeOverlay();openUnlockModal()">${icon("unlock")}Unlock wallet</button></div>` : ""}${resume ? `<div class="mt8"><button class="btn btn-soft btn-sm" id="stakeResumeBtn" onclick="previewStakeResume()">${icon("rotate-ccw")}Resume pending stake (dry run preview)</button></div>` : ""}${ambigHtml}</div></div>`}${p.out ? `<pre class="code" style="max-height:220px">${esc(p.out)}</pre>` : ""}`;
+}
+/* Resume the persisted unfinished stake queue as a dry-run preview. `kind`: undefined = plain
+   resume; "reconcile" = reconcile_existing (drop queued entries that match a bond already in the
+   wallet, then resume the rest); "existing" = resume_existing (create the queued bond(s) anyway).
+   dry_run is added by this preview call only, never by the confirm action. Like
+   previewStakeModal, the buttons are disabled and the preview box shows a spinner while the job
+   runs, and the result is dropped if the dialog was closed or reopened meanwhile (S.stakeGen). */
+async function previewStakeResume(kind) {
+  const how = kind === "reconcile" ? "reconcile" : kind === "existing" ? "existing" : "resume";
+  const args = { resume: true, dry_run: true };
+  if (how === "reconcile") args.reconcile_existing = true;
+  if (how === "existing") args.resume_existing = true;
+  S.stakePreviewStale = false;
+  const gen = (S.stakeGen = (S.stakeGen || 0) + 1);
+  const box = $("stakePreviewBox");
+  const btn = $("stakePrevBtn");
+  const go = $("stakeGoBtn");
+  if (go) go.disabled = true;
+  if (btn) btn.disabled = true;
+  if (box) box.innerHTML = `<div class="loading"><span class="spinner"></span>${how === "reconcile" ? "Checking the queued stake entries against the bonds already in this wallet (dry run — nothing changed or created)…" : "Planning the queued bond(s) (dry run — nothing created or submitted)…"}</div>`;
+  const j = await quietJob({ cmd: "stake", args });
+  await refreshWalletIdle(5000);
+  // Closed or reopened while the preview ran: never write into another form.
+  if ((S.stakeGen || 0) !== gen) return;
+  const box2 = $("stakePreviewBox");
+  if (!box2) return;
+  const a = { resume: true };
+  if (how === "reconcile") a.reconcile_existing = true;
+  if (how === "existing") a.resume_existing = true;
+  S.stakePreview = j && j.exit === 0 ? { ok: true, mode: "resume", args: a, out: j.out || "" } : { ok: false, mode: "resume", err: (j && (j.err || j.out)) || "Preview failed" };
+  box2.innerHTML = stakePreviewHtml(S.stakePreview);
+  if (btn) btn.disabled = false;
+  refreshStakeState();
+}
+/* Bond amounts listed on the CLI's `pending stake queue: ... will be created first: ...` line. */
+function pendingAmountsFrom(text) {
+  const out = [];
+  for (const line of String(text || "").split("\n")) {
+    const m = line.match(/^pending stake queue:.*?:\s*(.*)$/);
+    if (!m) continue;
+    const re = /(\d+)\s*x\s*([0-9.]+)\s*Z0/g;
+    let g;
+    while ((g = re.exec(m[1]))) {
+      const n = Math.min(64, +g[1]);
+      const a = parseFloat(g[2]);
+      if (isFinite(a) && n > 0) for (let i = 0; i < n; i++) out.push(a);
+    }
+  }
+  return out;
 }
 async function previewStakeModal() {
   S.stakePreviewStale = false;
@@ -4799,16 +4919,21 @@ async function previewStakeModal() {
   const box = $("stakePreviewBox");
   const btn = $("stakePrevBtn");
   const go = $("stakeGoBtn");
+  const gen = (S.stakeGen = (S.stakeGen || 0) + 1);
   if (go) go.disabled = true;
   if (box) box.innerHTML = `<div class="loading"><span class="spinner"></span>Planning bonds and checking available notes (dry run — nothing created or submitted)…</div>`;
   if (btn) btn.disabled = true;
   const j = await quietJob({ cmd: "stake", args });
-  S.stakePreview = j && j.exit === 0 ? { ok: true, mode, args, out: j.out || "" } : { ok: false, mode, err: (j && (j.err || j.out)) || "Preview failed" };
   // Refresh status after the preview: the server clears the busy flag before reporting the job
   // complete, and this removes any stale busy_job the browser polled during the preview so a
   // successful preview enables Confirm immediately (no close/reopen needed).
   await refreshWalletIdle(5000);
-  if (box) box.innerHTML = stakePreviewHtml(S.stakePreview);
+  // Closed or reopened (or another preview started) while this ran: drop the result.
+  if ((S.stakeGen || 0) !== gen) return;
+  const box2 = $("stakePreviewBox");
+  if (!box2) return;
+  S.stakePreview = j && j.exit === 0 ? { ok: true, mode, args, out: j.out || "" } : { ok: false, mode, err: (j && (j.err || j.out)) || "Preview failed" };
+  box2.innerHTML = stakePreviewHtml(S.stakePreview);
   if (btn) btn.disabled = false;
   refreshStakeState();
 }
@@ -4825,22 +4950,39 @@ async function confirmStakeModal() {
     }
     const p = S.stakePreview;
     const denom = p.mode === "denom";
+    const resume = p.mode === "resume";
+    const pa = p.args || {};
+    const reconcile = resume && !!pa.reconcile_existing;
+    const existing = resume && !!pa.resume_existing;
+    const nothingLeft = reconcile && /nothing left in the stake queue/i.test(p.out || "");
     const ok = await confirmDlg({
-      title: "Confirm stake",
+      title: nothingLeft ? "Confirm stale queue cleanup" : reconcile ? "Confirm reconcile of the pending stake" : existing ? "Confirm resume (another bond of the same amount)" : resume ? "Confirm resume of the pending stake" : "Confirm stake",
       icon: "layers",
       danger: true,
-      confirmText: denom ? "Create bond now" : "Stake now",
-      body: `<div>Create the bond(s) shown in the preview with the official staking command? <b>Funds leave your available balance</b> and are locked; activation is at the next epoch; unbonding exits 7 epochs after the request epoch and cannot be cancelled.${denom ? " Single denomination uses one existing note of exactly the bond amount plus fee and cannot be undone." : ""}</div><pre class="code" style="max-height:130px">${esc(p.out || "")}</pre>`,
+      confirmText: nothingLeft ? "Remove stale queued entries" : reconcile ? "Reconcile and create bond(s)" : resume ? "Resume and create bond(s)" : denom ? "Create bond now" : "Stake now",
+      body: `<div>${
+        nothingLeft
+          ? "Remove the stale queued stake entries that match a bond already in this wallet? The existing bond is kept; <b>no bond is created</b> and nothing is submitted or proven — only the wallet's stake queue is saved without those entries."
+          : existing
+            ? "Resume the unfinished stake queue and create the queued bond(s) shown in the preview even though a bond of that amount <b>already exists</b> in this wallet? This creates <b>another bond of the queued amount(s)</b>. <b>Funds leave your available balance</b> and are locked; activation is at the next epoch; unbonding exits 7 epochs after the request epoch and cannot be cancelled."
+            : reconcile
+              ? "Reconcile the unfinished stake queue: the queued entries that match a bond already in the wallet are removed (the existing bond is kept) and only the remaining queued bond(s) shown in the preview are created with the official staking command? <b>Funds leave your available balance</b> and are locked; activation is at the next epoch; unbonding exits 7 epochs after the request epoch and cannot be cancelled."
+              : `${resume ? "Resume the unfinished stake queue and create the queued bond(s) shown in the preview with the official staking command? " : "Create the bond(s) shown in the preview with the official staking command? "}<b>Funds leave your available balance</b> and are locked; activation is at the next epoch; unbonding exits 7 epochs after the request epoch and cannot be cancelled.${denom ? " Single denomination uses one existing note of exactly the bond amount plus fee and cannot be undone." : ""}`
+      }</div><pre class="code" style="max-height:130px">${esc(p.out || "")}</pre>`,
     });
     if (!ok) return;
     const args = Object.assign({}, p.args);
     delete args.dry_run;
-    const planAmounts = opPlanAmountsFromText(p.out || "");
-    const bondsTotal = planAmounts.length || (String(p.out || "").match(/in\s+(\d+)\s+bond\(s\)/) ? +RegExp.$1 : null);
+    const planAmounts = pendingAmountsFrom(p.out || "").concat(opPlanAmountsFromText(p.out || ""));
+    const bondsTotal = resume ? planAmounts.length : planAmounts.length || (String(p.out || "").match(/in\s+(\d+)\s+bond\(s\)/) ? +RegExp.$1 : null);
     const j = await runJob({ cmd: "stake", args }, {
-      title: "Stake",
+      title: nothingLeft ? "Clean up pending stake" : resume ? "Resume pending stake" : "Stake",
       icon: "layers",
-      hint: "Proving and submitting the bond transaction(s). The staking daemon is paused while this runs and restarted automatically afterwards; progress stays visible in the operation card if you close this window.",
+      hint: nothingLeft
+        ? "Removing the stale queued stake entries. The staking daemon is paused while this runs and restarted automatically afterwards; progress stays visible in the operation card if you close this window."
+        : resume
+          ? "Resuming the pending stake queue: proving and submitting the queued bond transaction(s). The staking daemon is paused while this runs and restarted automatically afterwards; progress stays visible in the operation card if you close this window."
+          : "Proving and submitting the bond transaction(s). The staking daemon is paused while this runs and restarted automatically afterwards; progress stays visible in the operation card if you close this window.",
       action: "stake",
       meta: { planAmounts, bondsTotal, bondDenom: planAmounts.length ? planAmounts[0] : null },
     });

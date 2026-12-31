@@ -756,6 +756,122 @@
     step("stake: no duplicate submission (exactly one real stake command)", stakeSubmits === 1, "count=" + stakeSubmits);
     step("stake: balances, transactions and bonds refreshed automatically after completion", newStakeActs.includes("rpc:get_balance") && newStakeActs.includes("rpc:get_transfers") && newStakeActs.some((x) => x === "cmd:bonds"), newStakeActs.join(","));
     step("daemon: paused flag clears after completion (no auto-start when it was stopped before)", S.status && S.status.wallet && S.status.wallet.daemon_paused !== true);
+    // WP1: unfinished stake queue — banner in My Bonds, refusal of a new amount, explicit resume
+    // dry-run preview and confirmed resume (fixture records cmd:stake:resume:dry / cmd:stake:resume).
+    z.openTab("staking", "bonds");
+    await fetch("/__state?stakequeue=1");
+    await until(() => !S.bondsLoading, 3000);
+    await z.ensureBonds(true);
+    await sleep(250);
+    const actBeforeQueue = (await actions()).length;
+    step("bonds: unfinished stake banner shows the pending queue", /Unfinished stake/.test(txt("#view")) && /pending stake queue: 1 bond\(s\) not created yet: 1 x 100\.00000000 Z0/.test(txt("#view")) && qa("#view .bond").length === 5, JSON.stringify({ q: S.bonds && S.bonds.queueCount, ql: S.bonds && S.bonds.queueLine, n: qa("#view .bond").length, b: /Unfinished stake/.test(txt("#view")), p: /pending stake queue/.test(txt("#view")) }));
+    click(btn(q("#view"), "Stake Z0"));
+    await until(() => modal() && /Stake Z0/.test(mtext()), 2500);
+    setVal("st.amount", "100");
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview failed|Preview ready/.test(mtext()), 5000);
+    await until(() => !!q("#stakeGoBtn") && q("#stakeGoBtn").disabled, 2000);
+    step("stake: leftover queue refuses a new amount preview", /Preview failed/.test(mtext()) && /stake queue still holds 1 bond\(s\)/.test(mtext()), mtext().slice(0, 240));
+    step("stake: refused preview keeps Confirm disabled and offers Resume pending stake", !!q("#stakeGoBtn") && q("#stakeGoBtn").disabled && !!q("#stakeResumeBtn") && /Resume pending stake/.test(txt(q("#stakeResumeBtn"))), txt("#stakePreviewBox").slice(0, 200));
+    click(q("#stakeResumeBtn"));
+    await until(() => /Preview ready/.test(mtext()), 5000);
+    step("stake: resume preview lists the queued bond", /Preview ready \(resume the pending stake queue\)/.test(mtext()) && /resuming the stake queue: 1 bond\(s\) left/.test(mtext()) && /in 1 bond\(s\): 1 x 100\.00000000 Z0/.test(mtext()), mtext().slice(0, 260));
+    await until(() => !!q("#stakeGoBtn") && !q("#stakeGoBtn").disabled, 3000);
+    step("stake: resume preview enables confirm and drops the Resume button", !!q("#stakeGoBtn") && !q("#stakeGoBtn").disabled && !q("#stakeResumeBtn") && /resume the pending stake queue/.test(txt("#stakeConfirmNote")), txt("#stakeConfirmNote").slice(0, 160));
+    click(q("#stakeGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    step("stake: resume confirm warns it creates the queued bond(s)", /queued bond/.test(mtext()) && /Resume the unfinished stake queue/.test(mtext()), mtext().slice(0, 200));
+    click(q("#cfYes"));
+    await waitJobDone(9000);
+    await closeTop();
+    await sleep(250);
+    const actsQueue = (await actions()).slice(actBeforeQueue);
+    step("stake: resume preview job recorded as a resume dry run", actsQueue.includes("cmd:stake:resume:dry"), actsQueue.slice(0, 8).join(","));
+    step("stake: resume job recorded as resume (not a new amount stake)", actsQueue.includes("cmd:stake:resume") && !actsQueue.includes("cmd:stake") && !actsQueue.includes("cmd:stake:dry"), actsQueue.join(","));
+    await sleep(300);
+    await until(() => !S.bondsLoading, 4000);
+    await z.ensureBonds(true);
+    await sleep(300);
+    step("bonds: unfinished stake banner clears after the resumed stake and bonds refresh", !/Unfinished stake/.test(txt("#view")) && !/pending stake queue:/.test(txt("#view")) && qa("#view .bond").length === 5 && S.bonds && S.bonds.queueCount === 0, txt("#view").slice(0, 160));
+    // WP1 review fix: parseBonds flags a valid bond list (header / bond / pending-queue line /
+    // "no bonds"), so a valid EMPTY list (0 bonds, 0 queued) replaces a queue-only S.bonds.
+    {
+      const hdr = "height 47546 epoch 16; window 46140..48959 (open); eligible weight 0.00000000 Z0";
+      const empty = parseBonds(hdr + "\nno bonds\n");
+      const qonly = parseBonds(hdr + "\npending stake queue: 1 bond(s) not created yet: 1 x 100.00000000 Z0\n");
+      const junk = parseBonds("command failed: something else\n");
+      step("bonds: a valid empty list (0 bonds, no queue) parses as valid so a queue-only banner can clear", !!empty && empty.valid === true && empty.count === 0 && empty.queueCount === 0 && !!qonly && qonly.valid === true && qonly.queueCount === 1 && !!junk && junk.valid === false, JSON.stringify({ e: empty && empty.valid, q: qonly && qonly.queueCount, j: junk && junk.valid }));
+    }
+    // WP1 review fix: legacy drifted queue — the wallet holds bond #0 of 100 Z0 and the queue
+    // still lists 100 Z0 (stakeambig=1). A plain resume is refused as ambiguous and the dialog
+    // offers two explicit resolutions (create the queued bond(s) anyway / drop the stale entry).
+    await fetch("/__state?stakequeue=1&stakeambig=1");
+    await sleep(120);
+    await z.ensureBonds(true);
+    await sleep(200);
+    const actBeforeAmbig = (await actions()).length;
+    click(btn(q("#view"), "Stake Z0"));
+    await until(() => modal() && /Stake Z0/.test(mtext()), 2500);
+    setVal("st.amount", "100");
+    click(btn(modal(), "Preview"));
+    await until(() => /Preview failed|Preview ready/.test(mtext()), 5000);
+    await until(() => !!q("#stakeResumeBtn"), 2500);
+    click(q("#stakeResumeBtn"));
+    await until(() => /already holds bond/i.test(mtext()), 5000);
+    await until(() => !!q("#stakeReconcileBtn") && !!q("#stakeExistingBtn"), 2500);
+    step("stake: resume over a queued entry matching an existing bond is refused as ambiguous", /Preview failed/.test(mtext()) && /already holds bond/i.test(mtext()) && /--reconcile-existing/.test(mtext()) && /--resume-existing/.test(mtext()), mtext().slice(0, 340));
+    step("stake: the ambiguous resume offers both resolutions and keeps Confirm disabled", !!q("#stakeReconcileBtn") && /Drop stale queued entries/.test(txt(q("#stakeReconcileBtn"))) && !!q("#stakeExistingBtn") && /Create the queued bond\(s\) anyway/.test(txt(q("#stakeExistingBtn"))) && !!q("#stakeGoBtn") && q("#stakeGoBtn").disabled, txt("#stakePreviewBox").slice(0, 260));
+    click(q("#stakeExistingBtn"));
+    await until(() => /Preview ready/.test(mtext()), 5000);
+    await until(() => !!q("#stakeGoBtn") && !q("#stakeGoBtn").disabled, 3000);
+    step("stake: 'create anyway' preview warns that a bond of that amount already exists", /creates another bond of the queued amount\(s\) even though a bond of that amount already exists/.test(mtext()) && /resuming the stake queue: 1 bond\(s\) left/.test(mtext()) && /another bond of the queued amount/.test(txt("#stakeConfirmNote")), mtext().slice(0, 320));
+    click(q("#stakeGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    step("stake: 'create anyway' confirm warns another bond of the queued amount is created", /already exists/.test(mtext()) && /another bond of the queued amount/.test(mtext()) && /Resume and create/.test(txt(q("#cfYes"))), mtext().slice(0, 240));
+    click(q("#cfYes"));
+    await waitJobDone(9000);
+    await closeTop();
+    await sleep(250);
+    const actsAmbig = (await actions()).slice(actBeforeAmbig);
+    step("stake: 'create anyway' is recorded as resume_existing (dry preview and real job)", actsAmbig.includes("cmd:stake:resume:existing:dry") && actsAmbig.includes("cmd:stake:resume:existing") && !actsAmbig.includes("cmd:stake"), actsAmbig.join(","));
+    await until(() => !S.bondsLoading, 4000);
+    await z.ensureBonds(true);
+    await sleep(250);
+    step("stake: after the resolved resume the unfinished-stake banner is gone", !/Unfinished stake/.test(txt("#view")) && S.bonds && !S.bonds.queueCount, txt("#view").slice(0, 140));
+    // Reconcile resolution: drop the stale queued entry — nothing left to create, no bond is made.
+    await fetch("/__state?stakequeue=1&stakeambig=1");
+    await sleep(150);
+    await z.ensureBonds(true);
+    await sleep(200);
+    const actBeforeRecon = (await actions()).length;
+    click(btn(q("#view"), "Stake Z0"));
+    await until(() => modal() && /Stake Z0/.test(mtext()), 2500);
+    setVal("st.amount", "100");
+    click(btn(modal(), "Preview"));
+    await until(() => !!q("#stakeResumeBtn"), 5000);
+    click(q("#stakeResumeBtn"));
+    await until(() => !!q("#stakeReconcileBtn"), 5000);
+    click(q("#stakeReconcileBtn"));
+    await until(() => /Preview ready/.test(mtext()), 5000);
+    await until(() => !!q("#stakeGoBtn") && !q("#stakeGoBtn").disabled, 3000);
+    step("stake: 'drop stale queued entries' preview reports nothing left to create", /drops the stale queued entries that match an existing bond; nothing left to create/.test(mtext()) && /dry run: would remove 1 queued stake item\(s\)/.test(mtext()) && /nothing left in the stake queue/.test(mtext()) && /no bond is created/.test(txt("#stakeConfirmNote")), mtext().slice(0, 320));
+    click(q("#stakeGoBtn"));
+    await until(() => q("#cfYes"), 2500);
+    step("stake: reconcile confirm says no bond is created", /no bond is created/.test(mtext()) && /Remove stale queued entries/.test(txt(q("#cfYes"))), mtext().slice(0, 240));
+    click(q("#cfYes"));
+    await waitJobDone(9000);
+    await closeTop();
+    await sleep(250);
+    const actsRecon = (await actions()).slice(actBeforeRecon);
+    step("stake: reconcile is recorded as resume:reconcile (dry preview and real job)", actsRecon.includes("cmd:stake:resume:reconcile:dry") && actsRecon.includes("cmd:stake:resume:reconcile") && !actsRecon.includes("cmd:stake"), actsRecon.join(","));
+    await until(() => !S.bondsLoading, 4000);
+    await z.ensureBonds(true);
+    await sleep(250);
+    step("stake: after the reconcile the unfinished-stake banner is gone", !/Unfinished stake/.test(txt("#view")) && S.bonds && !S.bonds.queueCount, txt("#view").slice(0, 140));
+    S.stakePreview = null;
+    S.forms["st.mode"] = "amount";
+    await setState("full");
+    await sleep(260);
     // RC10.1: send progress with the genuine upstream prover percentage and device-measured ETA.
     z.openTab("wallet");
     await sleep(200);

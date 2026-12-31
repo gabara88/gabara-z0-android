@@ -171,7 +171,7 @@ config/              example configuration (z0d pruning/archive, voter.addr, sto
                      installed-releases.json)
 tests/host/          pure-Java helper tests (86) + StoragePolicy (57) + AssetSync/ReplayLog (71);
                      update-health (18); published v2.2.0 updater compatibility (44)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 314-step self-test,
+tests/ui/            UI harness: fixture server + fictitious fixtures, 353-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
                      tests/ui/README.md)
@@ -187,7 +187,7 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 48 tests
+(cd dashboard && cargo test --release --locked)          # 73 tests on Windows (78 on unix)
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
 bash tests/host/test_update_health.sh                              # 18 checks
@@ -195,7 +195,7 @@ bash tests/host/test_v220_updater_compat.sh                        # 44 checks (
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (314 steps), API smoke test (189 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (353 steps), API smoke test (228 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

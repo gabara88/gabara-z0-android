@@ -1,8 +1,317 @@
+diff --git a/crates/z0-wallet/src/address_book.rs b/crates/z0-wallet/src/address_book.rs
+index fa7a41b..4376a2d 100644
+--- a/crates/z0-wallet/src/address_book.rs
++++ b/crates/z0-wallet/src/address_book.rs
+@@ -162,13 +162,24 @@ impl AddressBook {
+     /// Load the book next to `wallet_path`, or an empty one if there is none yet. Refuses a
+     /// book for another chain or in another format, and re-checks every capability.
+     pub fn load_or_new(wallet_path: &Path, wallet: &Wallet) -> Result<Self, WalletError> {
++        Self::load(wallet_path, wallet, true)
++    }
++
++    /// As [`AddressBook::load_or_new`], but an older book whose entries are converted to
++    /// addresses is kept in memory only and never written back: the read-only load of a
++    /// dry-run preview.
++    pub fn load_or_new_read_only(wallet_path: &Path, wallet: &Wallet) -> Result<Self, WalletError> {
++        Self::load(wallet_path, wallet, false)
++    }
++
++    fn load(wallet_path: &Path, wallet: &Wallet, persist: bool) -> Result<Self, WalletError> {
+         let path = Self::path_for(wallet_path);
+         if !path.exists() {
+             return Ok(Self::new(wallet));
+         }
+         let bytes = Zeroizing::new(std::fs::read(&path)?);
+         let (book, converted) = Self::parse(&bytes, wallet)?;
+-        if converted {
++        if converted && persist {
+             // Hex entries from before the address format: store them as addresses.
+             book.save(wallet_path, wallet)?;
+         }
+@@ -237,6 +248,16 @@ impl AddressBook {
+         &self.contacts
+     }
+ 
++    /// The book with one contact stored exactly as given (no conversion to an address): only
++    /// for tests that reproduce a book written before the address format (hex capability), which
++    /// [`AddressBook::load_or_new`] converts and [`AddressBook::load_or_new_read_only`] does not
++    /// write back.
++    #[doc(hidden)]
++    pub fn with_stored_contact(mut self, label: &str, capability: &str) -> Self {
++        self.contacts.push(Contact { label: label.to_string(), capability: capability.to_string() });
++        self
++    }
++
+     fn chain(&self) -> [u8; 32] {
+         let mut id = [0u8; 32];
+         if let Ok(b) = hex::decode(&self.chain_id) {
+@@ -484,6 +505,31 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ 
++    /// A dry-run preview loads the book with `load_or_new_read_only`: a legacy hex entry is
++    /// converted in memory and the file is left byte-identical (the real load still rewrites it).
++    #[test]
++    fn read_only_load_never_rewrites_a_legacy_hex_book() {
++        let d = dir("hexro");
++        let wp = d.join("wallet.json");
++        let me = wallet("z0-dev");
++        let friend = wallet("z0-dev");
++        let mut old = AddressBook::new(&me);
++        old.contacts.push(Contact { label: "Hex Friend".into(), capability: friend.capability_hex().into() });
++        let path = AddressBook::path_for(&wp);
++        let before = old.to_bytes(&me).unwrap();
++        std::fs::write(&path, &before).unwrap();
++        let book = AddressBook::load_or_new_read_only(&wp, &me).unwrap();
++        assert_eq!(book.contacts()[0].capability, friend.address(), "the entry is converted in memory");
++        assert_eq!(std::fs::read(&path).unwrap(), before, "the read-only load must not rewrite the book");
++        assert!(AddressBook::parse(&std::fs::read(&path).unwrap(), &me).unwrap().1, "the file still holds the hex entry");
++        // Control: the real load converts the entry and rewrites the book.
++        let book = AddressBook::load_or_new(&wp, &me).unwrap();
++        assert_eq!(book.contacts()[0].capability, friend.address());
++        assert_ne!(std::fs::read(&path).unwrap(), before);
++        assert!(!AddressBook::parse(&std::fs::read(&path).unwrap(), &me).unwrap().1, "nothing left to convert");
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
+     #[test]
+     fn save_and_load_next_to_wallet() {
+         let d = dir("save");
 diff --git a/crates/z0-wallet/src/bin/z0-wallet.rs b/crates/z0-wallet/src/bin/z0-wallet.rs
-index e5114db..3a78506 100644
+index e5114db..6d5fa17 100644
 --- a/crates/z0-wallet/src/bin/z0-wallet.rs
 +++ b/crates/z0-wallet/src/bin/z0-wallet.rs
-@@ -925,7 +925,13 @@ fn send_many(cli: &Cli, node: &NodeOpts, prover: &ProverOpts, destinations: &[(S
+@@ -324,11 +324,13 @@ fn top_up_claim_keys(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys,
+ }
+ 
+ /// Take in the bonds these keys made from another wallet file (another computer): their claims
+-/// are found by a rescan, and the next bond never reuses their index.
+-fn find_bonds_elsewhere(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut z0_wallet::NodeClient) -> Result<(), WalletError> {
+-    let added = stake::recover_bonds(w, keys, rpc, &cli.wallet)?;
++/// are found by a rescan, and the next bond never reuses their index. Returns `(bonds added,
++/// pending stake queue entries dropped)`; at most one queued entry is dropped per recovered
++/// bond of the same denomination (a queued bond that was already submitted before a crash).
++fn find_bonds_elsewhere(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut z0_wallet::NodeClient) -> Result<(usize, usize), WalletError> {
++    let (added, dropped) = stake::recover_bonds_reconciling_queue(w, keys, rpc, &cli.wallet)?;
+     if added == 0 {
+-        return Ok(());
++        return Ok((0, 0));
+     }
+     stake::rebuild_keystore(w, keys, &cli.wallet)?;
+     w.scan_mut().reset();
+@@ -337,9 +339,71 @@ fn find_bonds_elsewhere(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKey
+     stake::refresh_bonds(w, rpc, &cli.wallet)?;
+     w.save(&cli.wallet)?;
+     eprintln!("{added} bond(s) made with these keys elsewhere found in the registry");
+-    Ok(())
++    if dropped > 0 {
++        eprintln!("{dropped} pending stake queue item(s) were already submitted as recovered bond(s) and were removed from the queue");
++    }
++    Ok((added, dropped))
+ }
+ 
++/// Resolve queued stake entries that match a live bond already in the wallet. Such a state is
++/// ambiguous: an interrupted stake of an older wallet build may have recovered the bond from the
++/// registry while its queued entry stayed in the queue (`--reconcile-existing` treats the
++/// matching queued entries as already created and drops them, one per existing bond, then
++/// resumes the rest); alternatively the bond is independent of the queue and the queued bond(s)
++/// are created anyway (`--resume-existing`). Without either the resume is refused, also on a dry
++/// run, so the preview is honest. A dry run never changes the wallet: it reports what would be
++/// removed. Returns the matching bonds and the queue left to resume.
++fn check_or_reconcile_existing(
++    w: &mut Wallet,
++    pending: &[u64],
++    dry_run: bool,
++    reconcile_existing: bool,
++    resume_existing: bool,
++) -> Result<(Vec<(u32, u64)>, Vec<u64>), WalletError> {
++    let existing = stake::live_bonds_matching(w, pending);
++    if existing.is_empty() {
++        return Ok((existing, pending.to_vec()));
++    }
++    let list = existing.iter().map(|(i, d)| format!("#{i} {}", format_amount(*d))).collect::<Vec<_>>().join(", ");
++    if reconcile_existing {
++        let mut probe = pending.to_vec();
++        let mut would = 0;
++        for (_, d) in &existing {
++            if let Some(pos) = probe.iter().position(|q| q == d) {
++                probe.remove(pos);
++                would += 1;
++            }
++        }
++        if dry_run {
++            println!("dry run: would remove {would} queued stake item(s) that match bond(s) already in this wallet: {list}");
++            return Ok((existing, probe));
++        }
++        let dropped = stake::reconcile_queue_with_existing(w, &existing);
++        println!("reconciled {dropped} queued stake item(s) with bond(s) already in this wallet: {list}");
++        let left = w.staking().stake_queue.clone();
++        Ok((existing, left))
++    } else if resume_existing {
++        println!("note: the wallet already holds bond(s) {list}; creating the queued bond(s) anyway (--resume-existing)");
++        Ok((existing, pending.to_vec()))
++    } else {
++        let held = existing
++            .iter()
++            .map(|(i, d)| {
++                let state = match w.staking().bond(*i) {
++                    Some(b) if b.registered_height.is_some() => "registered",
++                    _ => "pending submission",
++                };
++                format!("#{i} {} ({state})", format_amount(*d))
++            })
++            .collect::<Vec<_>>()
++            .join(", ");
++        Err(WalletError::Format(format!(
++            "the wallet already holds bond(s) of a queued denomination: {held}. If the interrupted stake created it, drop the stale queued entry with `stake --resume --reconcile-existing` (or `recover-bonds --reconcile-existing`); to create the queued bond(s) anyway, pass `stake --resume --resume-existing`."
++        )))
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
+ fn stake_amount(
+     cli: &Cli,
+     w: &mut Wallet,
+@@ -350,12 +414,27 @@ fn stake_amount(
+     amount: Option<&str>,
+     max_bonds: usize,
+     dry_run: bool,
++    resume: bool,
++    reconciled: usize,
++    reconcile_existing: bool,
++    resume_existing: bool,
+     term: u64,
+     fee: u64,
+     send_fee: u64,
+ ) -> Result<(), WalletError> {
+     let info = stake::staking_info(rpc)?;
++    let pending = w.staking().stake_queue.clone();
+     if let Some(a) = amount {
++        if !pending.is_empty() && !resume {
++            return Err(WalletError::Format(format!(
++                "the stake queue still holds {} bond(s) from an unfinished stake ({}); resume them first with --resume (stake --resume), or resume and add this stake together (stake --resume --amount {a}); queued bonds whose submitted bond is recovered from the registry are removed when you resume",
++                pending.len(),
++                stake::denominations_text(&pending)
++            )));
++        }
++        // `--resume --amount`: the queued bonds are created first; the queued entries get the
++        // same existing-bond ambiguity check as a plain resume.
++        let pending = if pending.is_empty() { pending } else { check_or_reconcile_existing(w, &pending, dry_run, reconcile_existing, resume_existing)?.1 };
+         let amount = parse_amount(a)?;
+         let (menu, _) = stake::menu_for(info.open_bonds);
+         let plan = stake::plan_stake(amount, &menu, max_bonds)?;
+@@ -372,16 +451,58 @@ fn stake_amount(
+                 println!("lighter: {} in {} bond(s){add}: --amount {}", format_amount(a.staked), a.bonds.len(), a.staked / 100_000_000);
+             }
+         }
++        if !pending.is_empty() {
++            println!("pending stake queue: {} bond(s) will be created first: {}", pending.len(), stake::denominations_text(&pending));
++        }
+         if dry_run {
+             println!("dry run: nothing created");
+             return Ok(());
+         }
+         stake::queue_stake(w, &plan.split.bonds);
+         w.save(&cli.wallet)?;
+-    } else if w.staking().stake_queue.is_empty() {
++    } else if pending.is_empty() {
++        if reconciled > 0 {
++            println!("nothing left in the stake queue: {reconciled} queued bond(s) were already submitted and recovered from the registry");
++            return Ok(());
++        }
+         return Err(WalletError::Format("pass --amount or --denomination (no stake queue to resume)".into()));
+     } else {
+-        println!("resuming the stake queue: {} bond(s) left", w.staking().stake_queue.len());
++        // Resume the queue. A queued entry whose denomination matches a live bond already in
++        // this wallet is ambiguous (see check_or_reconcile_existing): refuse unless the caller
++        // resolves it with --reconcile-existing or --resume-existing, also on a dry run.
++        let (existing, remaining) = check_or_reconcile_existing(w, &pending, dry_run, reconcile_existing, resume_existing)?;
++        if remaining.len() < pending.len() {
++            // --reconcile-existing dropped the stale entries (a dry run only reported them).
++            if dry_run {
++                if remaining.is_empty() {
++                    println!("nothing left in the stake queue: {} queued item(s) would be removed", pending.len());
++                } else {
++                    println!("resuming the remaining stake queue: {} bond(s) left", remaining.len());
++                    println!("{} in {} bond(s): {}", format_amount(remaining.iter().copied().sum::<u64>()), remaining.len(), stake::denominations_text(&remaining));
++                }
++                println!("dry run: nothing created");
++                return Ok(());
++            }
++            // Persist the shortened queue before anything else; run_stake_queue saves again at
++            // the start of its first step.
++            w.save(&cli.wallet)?;
++            if remaining.is_empty() {
++                println!(
++                    "nothing left in the stake queue: {} queued bond(s) were already created as {}",
++                    pending.len() - remaining.len(),
++                    existing.iter().map(|(i, d)| format!("bond #{i} ({})", format_amount(*d))).collect::<Vec<_>>().join(", ")
++                );
++                return Ok(());
++            }
++            println!("resuming the remaining stake queue: {} bond(s) left", remaining.len());
++        } else {
++            println!("resuming the stake queue: {} bond(s) left", remaining.len());
++        }
++        println!("{} in {} bond(s): {}", format_amount(remaining.iter().copied().sum::<u64>()), remaining.len(), stake::denominations_text(&remaining));
++        if dry_run {
++            println!("dry run: nothing created");
++            return Ok(());
++        }
+     }
+     let sp = prover.config();
+     let pay_cfg = prover_config(&pay.with(prover));
+@@ -667,6 +788,21 @@ enum Command {
+         /// One bond of this denomination in Z0 (100 (v3 only), 1000, 10000 or 100000).
+         #[arg(long)]
+         denomination: Option<String>,
++        /// Resume the unfinished stake queue (run `stake` again to resume). A new --amount and a
++        /// single --denomination are refused while the queue is not empty unless --resume is
++        /// given: then the queued bonds are created first and the new bonds after them. A queued
++        /// entry whose denomination matches a live bond already in this wallet is refused unless
++        /// --reconcile-existing or --resume-existing is given too.
++        #[arg(long, conflicts_with = "denomination")]
++        resume: bool,
++        /// With --resume: treat queued entries that match a bond already in this wallet (same
++        /// denomination, live) as already created and drop them, then resume the rest.
++        #[arg(long, requires = "resume", conflicts_with = "resume_existing")]
++        reconcile_existing: bool,
++        /// With --resume: create the queued bond(s) even though this wallet already holds
++        /// bond(s) of the same denomination.
++        #[arg(long, requires = "resume", conflicts_with = "reconcile_existing")]
++        resume_existing: bool,
+         /// Fixed-term chains only: term in epochs (1 epoch is about a day): 30, 90, 180 or 360.
+         #[arg(long, default_value_t = 30)]
+         term: u64,
+@@ -722,6 +858,10 @@ enum Command {
+     RecoverBonds {
+         #[command(flatten)]
+         node: NodeOpts,
++        /// Also drop queued stake entries that match a live bond already in this wallet (a stale
++        /// queued entry left behind when an older build recovered that bond without removing it).
++        #[arg(long)]
++        reconcile_existing: bool,
+     },
+     /// Run the staking daemon in the foreground: attest and claim for every active bond in each
+     /// epoch's window (Ctrl-C stops). The node must stay online; offline only means no reward
+@@ -906,7 +1046,7 @@ fn send_many(cli: &Cli, node: &NodeOpts, prover: &ProverOpts, destinations: &[(S
+     let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+     drop(pass);
+     report_migration(w.migration_notice());
+-    let book = AddressBook::load_or_new(&cli.wallet, &w)?;
++    let book = if dry_run { AddressBook::load_or_new_read_only(&cli.wallet, &w)? } else { AddressBook::load_or_new(&cli.wallet, &w)? };
+     let mut rpc = node.connect()?;
+     let mut payees = Vec::with_capacity(destinations.len());
+     for (to, amount) in destinations {
+@@ -920,15 +1060,25 @@ fn send_many(cli: &Cli, node: &NodeOpts, prover: &ProverOpts, destinations: &[(S
+     z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
+     print_sync(&sync(&mut w, &mut rpc)?);
+     receive(&mut w, &keys, &mut rpc)?;
+-    w.save(&cli.wallet)?;
++    if !dry_run {
++        w.save(&cli.wallet)?;
++    }
+     if let Some(cfg) = cfg.as_ref().filter(|c| c.pa2.is_some()) {
          check_suite(cfg, &mut rpc)?;
      }
      let slot = z0_wallet::prover_slot::ProverSlot { path: prover.prover_slot.clone() };
@@ -16,8 +325,46 @@ index e5114db..3a78506 100644
 +    };
      let prepared = z0_wallet::prepare_send_many(&w, &keys, &mut rpc, &payees, fee, max_inputs, &shapes);
      drop(keys);
-     w.save(&cli.wallet)?;
-@@ -1445,8 +1451,14 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+-    w.save(&cli.wallet)?;
++    if !dry_run {
++        w.save(&cli.wallet)?;
++    }
+     let prepared = prepared?;
+     println!(
+         "payment to {} recipients: {} + fee {}, change {}; {} input(s), {} outputs; reference height {}, anchor height {}",
+@@ -993,7 +1143,10 @@ struct Tidy<'a> {
+ fn consolidate_once(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut z0_wallet::NodeClient, t: &Tidy<'_>) -> Result<(), WalletError> {
+     print_sync(&sync(w, rpc)?);
+     receive(w, keys, rpc)?;
+-    w.save(&cli.wallet)?;
++    // A dry run (no prover config) only reads: never save the scanned state or the witness sets.
++    if t.cfg.is_some() {
++        w.save(&cli.wallet)?;
++    }
+     let bonds: Vec<u64> = stake::menu_for(true).0.iter().map(|d| d.saturating_add(stake::DEFAULT_STAKE_FEE)).collect();
+     let dust = 3 * z0_wallet::FEE_FLOOR.1;
+     let groups = z0_wallet::consolidate::plan_tidy_skipping(w.scan(), t.many, t.merge_inputs, t.max_merges, &|n| n.amount <= dust || bonds.contains(&n.amount));
+@@ -1346,7 +1499,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+             let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+             drop(pass);
+             report_migration(w.migration_notice());
+-            let book = AddressBook::load_or_new(&cli.wallet, &w)?;
++            let book = if *dry_run { AddressBook::load_or_new_read_only(&cli.wallet, &w)? } else { AddressBook::load_or_new(&cli.wallet, &w)? };
+             // `--to self`: this wallet's own address (e.g. to make an exact note for a bond).
+             let request = if z0_wallet::uri::is_uri(to) { Some(z0_wallet::uri::parse(to)?) } else { None };
+             let mut tag = [0u8; 4];
+@@ -1390,7 +1543,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
+             print_sync(&sync(&mut w, &mut rpc)?);
+             receive(&mut w, &keys, &mut rpc)?;
+-            w.save(&cli.wallet)?;
++            if !*dry_run {
++                w.save(&cli.wallet)?;
++            }
+             // The registry burn of a registration comes on top of the fee: print it first.
+             let mut burn = 0;
+             if *register {
+@@ -1445,12 +1600,21 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                  )?;
                  println!("{made} merge(s) final: the payment now fits in {max_inputs} input(s)");
              }
@@ -33,10 +380,77 @@ index e5114db..3a78506 100644
 +            };
              let prepared = z0_wallet::prepare_send_with(&w, &keys, &mut rpc, &req, *max_inputs, &options);
              drop(keys);
-             // The set asked of a public node is kept for the next attempt, failed or not.
-@@ -1541,6 +1553,17 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
-                 return stake_amount(cli, &mut w, &keys, &mut rpc, prover, pay, amount.as_deref(), *max_bonds, *dry_run, *term, fee, parse_fee(send_fee)?);
+-            // The set asked of a public node is kept for the next attempt, failed or not.
+-            w.save(&cli.wallet)?;
++            // The set asked of a public node is kept for the next attempt, failed or not; a dry
++            // run is a read-only preview and never saves it.
++            if !*dry_run {
++                w.save(&cli.wallet)?;
++            }
+             let prepared = prepared?;
+             println!(
+                 "payment to {}: {} + fee {}, change {}; reference height {}, anchor height {}, {} output(s)",
+@@ -1523,7 +1687,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                 std::thread::sleep(std::time::Duration::from_secs((*every).max(10)));
+             }
+         }
+-        Command::Stake { node, prover, pay, amount, max_bonds, dry_run, denomination, term, fee, send_fee } => {
++        Command::Stake { node, prover, pay, amount, max_bonds, dry_run, denomination, resume, reconcile_existing, resume_existing, term, fee, send_fee } => {
+             eprintln!("note: {PROOF_NOTICE}");
+             let pass = passphrase(cli)?;
+             let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+@@ -1533,14 +1697,64 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, pay.pa2_prover.as_deref())?;
+             print_sync(&sync(&mut w, &mut rpc)?);
+             receive(&mut w, &keys, &mut rpc)?;
+-            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
+-            find_bonds_elsewhere(cli, &mut w, &keys, &mut rpc)?;
+-            top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
+-            w.save(&cli.wallet)?;
++            // A dry-run preview is read-only: no keystore prune, no recovered-bond rescan, no
++            // claim-key top-up and no wallet save. Only a real run takes those steps.
++            let reconciled = if *dry_run {
++                stake::refresh_bonds_preview(&mut w, &mut rpc)?;
++                0
++            } else {
++                stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
++                let (_added, dropped) = find_bonds_elsewhere(cli, &mut w, &keys, &mut rpc)?;
++                top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
++                w.save(&cli.wallet)?;
++                dropped
++            };
+             let Some(denomination) = denomination else {
+-                return stake_amount(cli, &mut w, &keys, &mut rpc, prover, pay, amount.as_deref(), *max_bonds, *dry_run, *term, fee, parse_fee(send_fee)?);
++                return stake_amount(
++                    cli,
++                    &mut w,
++                    &keys,
++                    &mut rpc,
++                    prover,
++                    pay,
++                    amount.as_deref(),
++                    *max_bonds,
++                    *dry_run,
++                    *resume,
++                    reconciled,
++                    *reconcile_existing,
++                    *resume_existing,
++                    *term,
++                    fee,
++                    parse_fee(send_fee)?,
++                );
              };
++            // A single-denomination stake cannot be combined with resuming the queue (clap
++            // rejects --resume with --denomination), and a new bond is refused while the
++            // unfinished stake queue is not empty: resume the queue first (preview and real).
++            if !w.staking().stake_queue.is_empty() {
++                let pending = w.staking().stake_queue.clone();
++                return Err(WalletError::Format(format!(
++                    "the stake queue still holds {} bond(s) from an unfinished stake ({}); resume them first with --resume (stake --resume). A single-denomination stake cannot be combined with resume; finish the queue first",
++                    pending.len(),
++                    stake::denominations_text(&pending)
++                )));
++            }
              let d = parse_amount(denomination)?;
 +            if *dry_run {
 +                // `--denomination --dry-run` must never create, prove or submit a bond: check the
@@ -46,13 +460,38 @@ index e5114db..3a78506 100644
 +                println!("fee: {}", format_amount(p.fee));
 +                println!("input: one note of exactly {} (bond denomination + fee), found at height {}", format_amount(p.need), p.note_height);
 +                println!("spendable now: {}; bond earns from epoch {} (height {})", format_amount(p.spendable), p.activation_epoch, p.activation_epoch.saturating_mul(p.epoch_blocks));
++                if let Some(q) = stake::stake_queue_notice(&w) {
++                    println!("{q}");
++                }
 +                println!("dry run: nothing created, proven or submitted");
 +                return Ok(());
 +            }
              let sp = prover.config();
              let created =
                  stake::create_bond_timed(&mut w, &keys, &mut rpc, &cli.wallet, d, *term, fee, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"))?;
-@@ -1646,6 +1669,18 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -1593,6 +1807,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                 if info.context.is_some() { "(open)" } else { "(not open yet)" },
+                 format_amount(info.eligible_weight)
+             );
++            if let Some(q) = stake::stake_queue_notice(&w) {
++                println!("{q}");
++            }
+             let views = stake::bond_views(&w, &info);
+             if views.is_empty() {
+                 println!("no bonds");
+@@ -1641,11 +1858,29 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+             let mut rpc = node.connect()?;
+             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+             sync(&mut w, &mut rpc)?;
+-            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
++            // A dry-run preview refreshes the bond state in memory only: the keystore is never
++            // pruned or rewritten.
++            if *dry_run {
++                stake::refresh_bonds_preview(&mut w, &mut rpc)?;
++            } else {
++                stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
++            }
+             let info = stake::staking_info(&mut rpc)?;
              let sp = prover.config();
              if !info.open_bonds {
                  let bond = bond.ok_or_else(|| WalletError::Format("fixed-term bonds exit one at a time: pass --bond N".into()))?;
@@ -71,8 +510,41 @@ index e5114db..3a78506 100644
                  let id = stake::exit_bond_timed(&mut w, &keys, &mut rpc, bond, parse_fee(fee)?, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"))?;
                  w.save(&cli.wallet)?;
                  println!("exit of bond #{bond} submitted ({}); the principal returns as an ordinary note once mined and final", &id[..16.min(id.len())]);
+@@ -1698,19 +1933,30 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                 println!("bond #{i}: exit submitted ({}); the principal returns as an ordinary note once mined and final", id.map(|id| id[..16.min(id.len())].to_string())?);
+             }
+         }
+-        Command::RecoverBonds { node } => {
++        Command::RecoverBonds { node, reconcile_existing } => {
+             let pass = passphrase(cli)?;
+             let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+             drop(pass);
+             let mut rpc = node.connect()?;
+             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+-            let added = stake::recover_bonds(&mut w, &keys, &mut rpc, &cli.wallet)?;
++            // `--reconcile-existing`: queued entries that match a live bond the wallet held
++            // BEFORE this recovery (an older build recovered the bond and kept the queued entry).
++            let queued = w.staking().stake_queue.clone();
++            let pre_existing = if *reconcile_existing { stake::live_bonds_matching(&w, &queued) } else { Vec::new() };
++            let (added, dropped) = stake::recover_bonds_reconciling_queue(&mut w, &keys, &mut rpc, &cli.wallet)?;
++            let matched = if *reconcile_existing { stake::reconcile_queue_with_existing(&mut w, &pre_existing) } else { 0 };
+             stake::rebuild_keystore(&mut w, &keys, &cli.wallet)?;
+             w.scan_mut().rescan();
+             print_sync(&sync(&mut w, &mut rpc)?);
+             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
+             w.save(&cli.wallet)?;
+             println!("{added} bond(s) recovered; {} in this wallet", w.staking().bonds.len());
++            if dropped > 0 {
++                println!("{dropped} pending stake queue item(s) were already submitted as recovered bond(s) and were removed from the queue");
++            }
++            if *reconcile_existing {
++                println!("{matched} queued stake item(s) matched bond(s) already in the wallet and were removed from the queue");
++            }
+             for i in stake::reused_indices(&w, &keys, &mut rpc)? {
+                 println!("bond #{i}: two bonds were made on this index; they share one vote per epoch and one end tag, and only one of them can be withdrawn");
+             }
 diff --git a/crates/z0-wallet/src/stake.rs b/crates/z0-wallet/src/stake.rs
-index 831a3a5..7dfb35b 100644
+index 831a3a5..8e24040 100644
 --- a/crates/z0-wallet/src/stake.rs
 +++ b/crates/z0-wallet/src/stake.rs
 @@ -818,6 +818,60 @@ pub fn explain_missing(need: u64, spendable: u64, covering: Option<u64>) -> Stri
@@ -136,28 +608,345 @@ index 831a3a5..7dfb35b 100644
  // Timing of stake proofs (prover slot, reference window, epoch boundary)
  
  /// When a stake witness is built and when a finished proof is still worth submitting.
+@@ -1785,6 +1839,63 @@ pub fn clear_stake_queue(wallet: &mut Wallet) {
+     wallet.staking_mut().stake_queue.clear();
+ }
+ 
++/// Bond amounts grouped for display, largest first:
++/// `"2 x 100.00000000 Z0 + 1 x 1000.00000000 Z0"`.
++pub fn denominations_text(bonds: &[u64]) -> String {
++    let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
++    for d in bonds {
++        *counts.entry(*d).or_insert(0) += 1;
++    }
++    counts.iter().rev().map(|(d, n)| format!("{n} x {}", format_amount(*d))).collect::<Vec<_>>().join(" + ")
++}
++
++/// One line describing the unfinished stake queue (`None` when the queue is empty):
++/// `pending stake queue: N bond(s) not created yet: ...` (printed by `bonds` and the CLI).
++pub fn stake_queue_notice(w: &Wallet) -> Option<String> {
++    let q = &w.staking().stake_queue;
++    (!q.is_empty()).then(|| format!("pending stake queue: {} bond(s) not created yet: {}", q.len(), denominations_text(q)))
++}
++
++/// Drop at most one queued entry per recovered bond of the same denomination; the rest of the
++/// queue keeps its order. Returns how many entries were removed.
++pub fn reconcile_stake_queue(wallet: &mut Wallet, recovered: &[u64]) -> usize {
++    let mut n = 0;
++    let st = wallet.staking_mut();
++    for d in recovered {
++        if let Some(pos) = st.stake_queue.iter().position(|q| q == d) {
++            st.stake_queue.remove(pos);
++            n += 1;
++        }
++    }
++    n
++}
++
++/// Live bonds already in the wallet whose denomination is in `queued`, as `(index,
++/// denomination)` sorted by index. A bond is live while it has not exited, was not slashed and
++/// is registered in the registry or has a submitted creation. A queued entry matching one of
++/// these bonds is ambiguous: the bond may be that queued bond already created (an interrupted
++/// stake of a build that recovered the bond but kept its queued entry), or a bond of the same
++/// denomination made some other way.
++pub fn live_bonds_matching(wallet: &Wallet, queued: &[u64]) -> Vec<(u32, u64)> {
++    let mut out: Vec<(u32, u64)> = wallet
++        .staking()
++        .bonds
++        .iter()
++        .filter(|b| b.exited_height.is_none() && !b.slashed && (b.registered_height.is_some() || b.creation.is_some()) && queued.contains(&b.denomination))
++        .map(|b| (b.index, b.denomination))
++        .collect();
++    out.sort_by_key(|(index, _)| *index);
++    out
++}
++
++/// Drop at most one queued entry per existing live bond of the same denomination (the stale
++/// queued entry of a bond already in the wallet); the rest of the queue keeps its order.
++/// Returns how many entries were removed.
++pub fn reconcile_queue_with_existing(wallet: &mut Wallet, existing: &[(u32, u64)]) -> usize {
++    let denominations: Vec<u64> = existing.iter().map(|(_, denomination)| *denomination).collect();
++    reconcile_stake_queue(wallet, &denominations)
++}
++
+ /// Notes a bond's exact note may be built from (4 -> 2 and 4 -> 1 are pinned by every
+ /// payment-air key package). Smaller notes are merged first.
+ pub const BOND_NOTE_INPUTS: usize = 4;
+@@ -1970,9 +2081,21 @@ pub fn exact_supply(scan: &ScanState, need: u64) -> usize {
+ /// with the scan state, exits. The keystore at `path` loses the bonds dropped here and those the
+ /// wallet no longer holds. Returns how many bonds changed.
+ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) -> Result<usize, WalletError> {
++    refresh_bonds_in(wallet, rpc, Some(path))
++}
++
++/// [`refresh_bonds`] for a dry-run preview: refreshes the in-memory bond state only and never
++/// writes (or prunes) the staking keystore.
++pub fn refresh_bonds_preview(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize, WalletError> {
++    refresh_bonds_in(wallet, rpc, None)
++}
++
++fn refresh_bonds_in(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: Option<&Path>) -> Result<usize, WalletError> {
+     let (mut forgotten, mut dropped) = drop_other_chain(wallet, rpc)?;
+     if wallet.staking().bonds.is_empty() {
+-        let _ = prune_keystore(wallet, path, &dropped);
++        if let Some(p) = path {
++            let _ = prune_keystore(wallet, p, &dropped);
++        }
+         return Ok(forgotten);
+     }
+     let registry = get_registry(rpc)?;
+@@ -2060,7 +2183,9 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) ->
+     }
+     wallet.staking_mut().unbonds = unbonds;
+     forgotten += changed;
+-    let _ = prune_keystore(wallet, path, &dropped);
++    if let Some(p) = path {
++        let _ = prune_keystore(wallet, p, &dropped);
++    }
+     Ok(forgotten)
+ }
+ 
+@@ -2263,6 +2388,22 @@ pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn
+     Ok(added)
+ }
+ 
++/// [`recover_bonds`], then drop from the unfinished stake queue at most one entry per bond this
++/// call recovered (the queued bond had already been submitted when the wallet stopped before
++/// saving its removal). Returns `(bonds added, queue entries dropped)`; the caller saves the
++/// wallet so the recovered bonds and the shortened queue persist together. Bonds already in the
++/// wallet before this call never drop a queued entry.
++pub fn recover_bonds_reconciling_queue(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc, path: &Path) -> Result<(usize, usize), WalletError> {
++    let before: Vec<(u32, String)> = wallet.staking().bonds.iter().map(|b| (b.index, b.commitment.clone())).collect();
++    let added = recover_bonds(wallet, keys, rpc, path)?;
++    if added == 0 {
++        return Ok((0, 0));
++    }
++    let recovered: Vec<u64> =
++        wallet.staking().bonds.iter().filter(|b| !before.iter().any(|(i, c)| *i == b.index && *c == b.commitment)).map(|b| b.denomination).collect();
++    Ok((added, reconcile_stake_queue(wallet, &recovered)))
++}
++
+ /// The number of bonds in the node's registry (`getbonds` total): a change means bonds to
+ /// look through with [`recover_bonds_from`].
+ pub fn registry_size(rpc: &mut dyn NodeRpc) -> Result<usize, WalletError> {
+@@ -3188,4 +3329,192 @@ mod tests {
+         assert!(open_file(&key, &chain, b"daemon-log", &sealed).is_err(), "file kind is bound");
+         assert!(open_file(&key, &crate::chain_id_for_network("z0-test"), b"keystore", &sealed).is_err(), "chain is bound");
+     }
++
++    /// Answers `getbonds` with `registry`, an open-bond mainnet-shaped `getstakinginfo` and
++    /// `getunbond` with no unbond request; records every method called.
++    struct RegistryNode {
++        registry: Vec<Value>,
++        calls: Vec<String>,
++    }
++
++    impl RegistryNode {
++        fn new(registry: Vec<Value>) -> Self {
++            Self { registry, calls: Vec::new() }
++        }
++    }
++
++    impl NodeRpc for RegistryNode {
++        fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
++            self.calls.push(method.to_string());
++            match method {
++                "getbonds" => Ok(json!({"bonds": self.registry, "total": self.registry.len(), "slashed": [], "forfeited": []})),
++                "getstakinginfo" => Ok(json!({
++                    "enabled": true, "height": 2, "epoch": 1, "epoch_blocks": 1440, "activation_epochs": 1, "unlock_lag_epochs": 7,
++                    "open_bonds": true, "eligible_weight": 1_000_000_000u64, "next_epoch_eligible_weight": 1_000_000_000u64,
++                    "open_epochs": [{"budget": 1_000_000u64}], "attestation_window": {"epoch": 1, "first_height": 1440, "last_height": 2879},
++                })),
++                "getunbond" => Ok(json!({"requested": false})),
++                other => Err(WalletError::Node(format!("unexpected method {other}"))),
++            }
++        }
++    }
++
++    /// A dry-run preview (unstake) refreshes the bond state in memory and never writes or prunes
++    /// the staking keystore; the real refresh still prunes a stale keystore entry (control).
++    #[test]
++    fn refresh_bonds_preview_never_prunes_the_keystore() {
++        let d = std::env::temp_dir().join(format!("z0-preview-keystore-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        let path = d.join("w.json");
++        let pass = b"correct horse battery";
++        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
++        let keys = w.unlock(pass).unwrap();
++        let chain = w.chain_id();
++        let root = StakeRoot::from_keys(&keys);
++        let owner = keys.authorization_key().public_key();
++        let cd = denominations_for(true)[0].atomic();
++        let entry = |index: u32, commitment: &str, registered: Option<u64>| BondEntry {
++            index,
++            denomination: cd,
++            term_epochs: 0,
++            creation_epoch: 0,
++            activation_epoch: 1,
++            unlock_epoch: OPEN_UNLOCK_EPOCH,
++            commitment: commitment.into(),
++            exit_tag: format!("tag{index}"),
++            unlock_lag_epochs: 7,
++            creation: None,
++            registered_height: registered,
++            exit: None,
++            exited_height: None,
++            slashed: false,
++            ejected: false,
++        };
++        let mine = hex::encode(root.bond(&chain, 0).unwrap().note(chain, w.protocol_version(), &owner, cd, 1, OPEN_UNLOCK_EPOCH).unwrap().commitment());
++        w.staking_mut().bonds = vec![entry(0, &mine, None), entry(1, "bond-1", None)];
++        w.staking_mut().next_index = 2;
++        rebuild_keystore(&mut w, &keys, &path).unwrap();
++        // A stale keystore entry at index 1 (another commitment than the wallet's bond #1).
++        write_keystore_bond(&mut w, &path, &root, &keys, &entry(1, "stale", None), false).unwrap();
++        let key = keystore_key(&mut w).unwrap();
++        let held = || read_keystore(&path, &key, &chain).unwrap().bonds.iter().map(|b| (b.index, b.commitment.clone())).collect::<Vec<_>>();
++        assert_eq!(held(), vec![(0, mine.clone()), (1, "stale".to_string())]);
++        let bytes = std::fs::read(keystore_path(&path)).unwrap();
++        // The node's registry knows bond #0 (registered at height 5), not bond #1.
++        let registry = || vec![json!({"commitment": mine, "height": 5, "open": true, "denomination": cd, "term_epochs": 0, "creation_epoch": 0, "activation_epoch": 1})];
++        let mut node = RegistryNode::new(registry());
++        refresh_bonds_preview(&mut w, &mut node).unwrap();
++        assert_eq!(w.staking().bond(0).unwrap().registered_height, Some(5), "the in-memory bond state is refreshed");
++        assert_eq!(std::fs::read(keystore_path(&path)).unwrap(), bytes, "the preview must not rewrite or prune the keystore");
++        assert_eq!(held(), vec![(0, mine.clone()), (1, "stale".to_string())]);
++        assert!(node.calls.iter().all(|m| m == "getbonds" || m == "getstakinginfo" || m == "getunbond"), "{:?}", node.calls);
++        // Control: the real refresh prunes the stale entry.
++        let mut node = RegistryNode::new(registry());
++        refresh_bonds(&mut w, &mut node, &path).unwrap();
++        assert_eq!(w.staking().bond(0).unwrap().registered_height, Some(5));
++        assert_eq!(held(), vec![(0, mine)]);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    /// Recovering a bond drops at most one queued entry of the same denomination; a recovered
++    /// bond whose denomination is not queued, and a second recovery, drop nothing.
++    #[test]
++    fn recovered_bonds_drop_only_matching_queued_entries() {
++        let d = std::env::temp_dir().join(format!("z0-recover-queue-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        let path = d.join("w.json");
++        let pass = b"correct horse battery";
++        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
++        let keys = w.unlock(pass).unwrap();
++        let chain = w.chain_id();
++        let protocol = w.protocol_version();
++        let root = StakeRoot::from_keys(&keys);
++        let owner = keys.authorization_key().public_key();
++        let menu = denominations_for(true);
++        let (d100, d1000, d10000) = (menu[0].atomic(), menu[1].atomic(), menu[2].atomic());
++        let commitment = |index: u32, denomination: u64| {
++            hex::encode(root.bond(&chain, index).unwrap().note(chain, protocol, &owner, denomination, 1, OPEN_UNLOCK_EPOCH).unwrap().commitment())
++        };
++        let reg_bond = |index: u32, denomination: u64| {
++            json!({"commitment": commitment(index, denomination), "height": 5, "open": true, "denomination": denomination, "term_epochs": 0, "creation_epoch": 0, "activation_epoch": 1})
++        };
++        // Queue [100, 100, 1000]: the registry holds bond #0 of 100 Z0, created by the unfinished
++        // stake before the wallet stopped; recovering it drops exactly one queued 100 Z0.
++        w.staking_mut().stake_queue = vec![d100, d100, d1000];
++        let mut node = RegistryNode::new(vec![reg_bond(0, d100)]);
++        let (added, dropped) = recover_bonds_reconciling_queue(&mut w, &keys, &mut node, &path).unwrap();
++        assert_eq!((added, dropped), (1, 1));
++        assert_eq!(w.staking().bonds.len(), 1);
++        assert_eq!((w.staking().bonds[0].index, w.staking().bonds[0].denomination), (0, d100));
++        assert_eq!(w.staking().next_index, 1);
++        assert_eq!(w.staking().stake_queue, vec![d100, d1000], "one matching queued entry dropped");
++        // Both persisted by the same save: reopen the wallet file.
++        w.save(&path).unwrap();
++        let reopened = Wallet::open(&path, pass).unwrap();
++        assert_eq!((reopened.staking().bonds.len(), reopened.staking().next_index), (1, 1));
++        assert_eq!(reopened.staking().stake_queue, vec![d100, d1000]);
++        // A second recovery of the same registry adds nothing and drops nothing.
++        let mut node = RegistryNode::new(vec![reg_bond(0, d100)]);
++        assert_eq!(recover_bonds_reconciling_queue(&mut w, &keys, &mut node, &path).unwrap(), (0, 0));
++        assert_eq!(w.staking().stake_queue, vec![d100, d1000]);
++        // A recovered bond of a denomination that is not queued drops nothing.
++        let mut node = RegistryNode::new(vec![reg_bond(0, d100), reg_bond(1, d10000)]);
++        let (added, dropped) = recover_bonds_reconciling_queue(&mut w, &keys, &mut node, &path).unwrap();
++        assert_eq!((added, dropped), (1, 0));
++        assert_eq!(w.staking().bonds.iter().map(|b| (b.index, b.denomination)).collect::<Vec<_>>(), vec![(0, d100), (1, d10000)]);
++        assert_eq!(w.staking().next_index, 2);
++        assert_eq!(w.staking().stake_queue, vec![d100, d1000], "a bond whose denomination is not queued drops nothing");
++        // The reconciler: at most one entry per recovered bond, the rest keep their order.
++        w.staking_mut().stake_queue = vec![d100, d1000, d100, d100, d1000];
++        assert_eq!(reconcile_stake_queue(&mut w, &[d100, d100, d10000]), 2);
++        assert_eq!(w.staking().stake_queue, vec![d1000, d100, d1000]);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    /// Queued entries that match a live bond already in the wallet are found by denomination
++    /// (sorted by bond index) and reconciled one queued entry per existing bond; exited, slashed
++    /// and never-registered/never-submitted bonds never match.
++    #[test]
++    fn live_bonds_matching_and_reconcile_queue_with_existing() {
++        let pass = b"correct horse battery";
++        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
++        let menu = denominations_for(true);
++        let (d100, d1000) = (menu[0].atomic(), menu[1].atomic());
++        let entry = |index: u32, denomination: u64, registered: Option<u64>, created_here: bool, exited: Option<u64>, slashed: bool| BondEntry {
++            index,
++            denomination,
++            term_epochs: 0,
++            creation_epoch: 0,
++            activation_epoch: 1,
++            unlock_epoch: OPEN_UNLOCK_EPOCH,
++            commitment: format!("commitment{index}"),
++            exit_tag: format!("tag{index}"),
++            creation: created_here.then(|| StakeSubmission { id: format!("id{index}"), reference_height: 1, fee: 0, created_unix: 0, output: None }),
++            registered_height: registered,
++            exit: None,
++            exited_height: exited,
++            slashed,
++            ejected: false,
++            unlock_lag_epochs: 7,
++        };
++        w.staking_mut().bonds = vec![
++            entry(3, d100, Some(5), false, None, false),  // live, registered
++            entry(1, d1000, None, true, None, false),    // live, submitted creation not yet registered
++            entry(2, d100, Some(5), false, None, true),  // slashed: not live
++            entry(0, d100, Some(5), false, Some(9), false), // exited: not live
++            entry(4, d100, None, false, None, false),    // neither registered nor submitted: not live
++        ];
++        assert_eq!(live_bonds_matching(&w, &[d100, d1000]), vec![(1, d1000), (3, d100)], "sorted by index, live bonds of queued denominations only");
++        assert_eq!(live_bonds_matching(&w, &[d1000]), vec![(1, d1000)]);
++        assert!(live_bonds_matching(&w, &[d100 + 1]).is_empty());
++        // At most one queued entry dropped per existing bond (bond index order), the rest kept.
++        w.staking_mut().stake_queue = vec![d1000, d100, d100, d1000];
++        let existing = live_bonds_matching(&w, &w.staking().stake_queue.clone());
++        assert_eq!(reconcile_queue_with_existing(&mut w, &existing), 2);
++        assert_eq!(w.staking().stake_queue, vec![d100, d1000]);
++        assert_eq!(reconcile_queue_with_existing(&mut w, &[]), 0);
++        assert_eq!(w.staking().stake_queue, vec![d100, d1000]);
++    }
+ }
 diff --git a/crates/z0-wallet/tests/stake_dry_run.rs b/crates/z0-wallet/tests/stake_dry_run.rs
 new file mode 100644
-index 0000000..ba0e93b
+index 0000000..faf7754
 --- /dev/null
 +++ b/crates/z0-wallet/tests/stake_dry_run.rs
-@@ -0,0 +1,183 @@
-+//! `z0-wallet stake --denomination ... --dry-run` must be a true preview: it checks the menu
-+//! and the exact note, prints the plan, and never queues, proves, writes the keystore or submits
-+//! a bond. Regression for the branch that used to fall straight into `create_bond_timed`.
+@@ -0,0 +1,814 @@
++//! Every `--dry-run` preview of `z0-wallet` must be a true preview and read-only on disk: it may
++//! print a plan, but it never writes the wallet file or the staking keystore and never submits
++//! anything. Regression for the stake-denomination branch that used to fall straight into
++//! `create_bond_timed`, for the save preludes that rewrote `z0-wallet.json` during previews, and
++//! for `stake --dry-run` (resume) that ran the stake queue for real.
 +//!
 +//! The CLI spawns against an in-test HTTP node; like upstream's other CLI tests it is unix-only
 +//! (on Windows the child-process loopback connection is not reliable in this sandbox). The
-+//! cross-platform preview logic is covered by `stake_preview.rs`.
++//! cross-platform preview logic is covered by `stake_preview.rs` and the `stake` unit tests.
 +#![cfg(unix)]
 +use std::io::{BufRead, BufReader, Read, Write};
 +use std::net::TcpListener;
-+use std::path::PathBuf;
++use std::path::{Path, PathBuf};
 +use std::process::Command;
 +use std::sync::{Arc, Mutex};
 +
 +use serde_json::{json, Value};
-+use z0_wallet::{KdfParams, Note, NoteRole, Wallet};
++use sha2::{Digest, Sha256};
++use z0_wallet::{KdfParams, Note, NoteRole, Wallet, WalletKeys};
 +
 +const PASS: &str = "stake dry run passphrase";
 +
@@ -174,10 +963,17 @@ index 0000000..ba0e93b
 +    x
 +}
 +
++fn sha(path: &Path) -> String {
++    let mut h = Sha256::new();
++    h.update(std::fs::read(path).unwrap());
++    hex::encode(h.finalize())
++}
++
 +/// A tiny z0d-shaped HTTP node: sync/receive can read the chain, the staking info is open-bond
-+/// mainnet-shaped, the wallet has no bonds in the registry and nothing is spent. Every RPC
-+/// method is recorded so a test can assert that no submit method is ever called.
-+fn fake_node(methods: Arc<Mutex<Vec<String>>>) -> String {
++/// mainnet-shaped (or fixed-term with `open_bonds` false), the registry (`getbonds`) lists
++/// `registry` and no unbond request is on record (`getunbond`). Every RPC method is recorded so a
++/// test can assert that no submit method is ever called.
++fn fake_node(methods: Arc<Mutex<Vec<String>>>, registry: Vec<Value>, open_bonds: bool) -> String {
 +    let l = TcpListener::bind("127.0.0.1:0").unwrap();
 +    let url = format!("http://{}", l.local_addr().unwrap());
 +    let chain_id = hex::encode(z0_wallet::chain_id_for_network("z0-dev"));
@@ -218,12 +1014,12 @@ index 0000000..ba0e93b
 +                .collect();
 +            let answer = match method.as_str() {
 +                "getinfo" => json!({"result": {
-+                    "network": "z0-dev", "chain_id": chain_id, "protocol_version": 1,
++                    "network": "z0-dev", "chain_id": chain_id, "protocol_version": 1, "payments": true,
 +                    "height": 2, "finalized_height": 0, "anchor_height": 2, "note_version": 2,
 +                }}),
 +                "getstakinginfo" => json!({"result": {
 +                    "enabled": true, "height": 2, "epoch": 1, "epoch_blocks": 1440,
-+                    "activation_epochs": 1, "unlock_lag_epochs": 7, "open_bonds": true,
++                    "activation_epochs": 1, "unlock_lag_epochs": 7, "open_bonds": open_bonds,
 +                    "eligible_weight": 1_000_000_000u64, "next_epoch_eligible_weight": 1_000_000_000u64,
 +                    "open_epochs": [{"budget": 1_000_000u64}],
 +                    "attestation_window": {"epoch": 1, "first_height": 1440, "last_height": 2879},
@@ -238,7 +1034,8 @@ index 0000000..ba0e93b
 +                    let n = params["nullifiers"].as_array().map_or(0, |a| a.len());
 +                    json!({"result": {"spent": vec![false; n], "pending": vec![false; n]}})
 +                }
-+                "getbonds" => json!({"result": {"bonds": [], "total": 0, "slashed": [], "forfeited": []}}),
++                "getbonds" => json!({"result": {"bonds": registry.clone(), "total": registry.len(), "slashed": [], "forfeited": []}}),
++                "getunbond" => json!({"result": {"requested": false}}),
 +                other => json!({"error": format!("unexpected method {other}")}),
 +            }
 +            .to_string();
@@ -248,35 +1045,54 @@ index 0000000..ba0e93b
 +    url
 +}
 +
-+fn wallet_with_note(d: &PathBuf, amount: u64) -> PathBuf {
-+    // The CLI runs in its own process, where the test-only weak KDF is refused: use the floor.
++/// A wallet file the CLI can open (real KDF floor: the child process refuses the test-only weak
++/// KDF) with payment notes of `amounts` and their nullifiers known to the scan state.
++fn wallet_with_notes(d: &PathBuf, amounts: &[u64], pass: &str) -> (PathBuf, WalletKeys) {
 +    let kdf = KdfParams { m_cost_kib: 19 * 1024, t_cost: 2, p_cost: 1 };
-+    let mut w = Wallet::create("z0-dev", PASS.as_bytes(), kdf).unwrap();
-+    let commitment = hex::encode([9u8; 64]);
-+    w.scan_mut().notes.push(Note {
-+        height: 2,
-+        block_id: hex::encode(id(2)),
-+        index: 0,
-+        role: NoteRole::Payment,
-+        amount,
-+        commitment: commitment.clone(),
-+        serial: String::new(),
-+        blinding: String::new(),
-+        opening: None,
-+        spent_height: None,
-+        key: None,
-+    });
-+    w.scan_mut().nullifiers.insert(commitment, hex::encode([7u8; 64]));
++    let mut w = Wallet::create("z0-dev", pass.as_bytes(), kdf).unwrap();
++    let keys = w.unlock(pass.as_bytes()).unwrap();
++    for (i, amount) in amounts.iter().enumerate() {
++        let commitment = hex::encode([i as u8 + 9; 64]);
++        w.scan_mut().notes.push(Note {
++            height: 2,
++            block_id: hex::encode(id(2)),
++            index: i as u32,
++            role: NoteRole::Payment,
++            amount: *amount,
++            commitment: commitment.clone(),
++            serial: String::new(),
++            blinding: String::new(),
++            opening: None,
++            spent_height: None,
++            key: None,
++        });
++        w.scan_mut().nullifiers.insert(commitment, hex::encode([i as u8 + 7; 64]));
++    }
 +    let path = d.join("z0-wallet.json");
 +    w.save_new(&path).unwrap();
-+    path
++    (path, keys)
 +}
 +
-+fn run_stake(d: &PathBuf, wallet: &PathBuf, url: &str, denomination: &str) -> std::process::Output {
++fn wallet_with_note(d: &PathBuf, amount: u64) -> PathBuf {
++    wallet_with_notes(d, &[amount], PASS).0
++}
++
++/// Persist an unfinished stake queue in the wallet file.
++fn set_stake_queue(wallet: &Path, queue: &[u64]) {
++    let mut w = Wallet::open(wallet, PASS.as_bytes()).unwrap();
++    w.staking_mut().stake_queue = queue.to_vec();
++    w.save(wallet).unwrap();
++}
++
++fn run(d: &PathBuf, wallet: &Path, url: &str, cmd: &str, args: &[&str]) -> std::process::Output {
 +    let tok = d.join("rpc-token");
 +    std::fs::write(&tok, "test-token").unwrap();
 +    Command::new(env!("CARGO_BIN_EXE_z0-wallet"))
-+        .args(["--wallet", wallet.to_str().unwrap(), "stake", "--node", url, "--token-file", tok.to_str().unwrap(), "--denomination", denomination, "--dry-run"])
++        .arg("--wallet")
++        .arg(wallet)
++        .arg(cmd)
++        .args(["--node", url, "--token-file", tok.to_str().unwrap()])
++        .args(args)
 +        .current_dir(d)
 +        .env("Z0_WALLET_PASSPHRASE", PASS)
 +        .env_remove("Z0_PA2_PROVER")
@@ -287,11 +1103,15 @@ index 0000000..ba0e93b
 +        .unwrap()
 +}
 +
++fn run_stake(d: &PathBuf, wallet: &Path, url: &str, denomination: &str) -> std::process::Output {
++    run(d, wallet, url, "stake", &["--denomination", denomination, "--dry-run"])
++}
++
 +#[test]
 +fn denomination_dry_run_never_creates_or_submits_a_bond() {
 +    let d = dir("ok");
 +    let methods = Arc::new(Mutex::new(Vec::new()));
-+    let url = fake_node(methods.clone());
++    let url = fake_node(methods.clone(), Vec::new(), true);
 +    let wallet = wallet_with_note(&d, 10_000_000_000);
 +    let out = run_stake(&d, &wallet, &url, "100");
 +    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -313,7 +1133,7 @@ index 0000000..ba0e93b
 +fn denomination_dry_run_explains_the_missing_exact_note_without_submitting() {
 +    let d = dir("missing");
 +    let methods = Arc::new(Mutex::new(Vec::new()));
-+    let url = fake_node(methods.clone());
++    let url = fake_node(methods.clone(), Vec::new(), true);
 +    let wallet = wallet_with_note(&d, 15_000_000_000);
 +    let out = run_stake(&d, &wallet, &url, "100");
 +    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -323,6 +1143,603 @@ index 0000000..ba0e93b
 +    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
 +    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
 +    assert!(reopened.staking().bonds.is_empty() && reopened.staking().stake_queue.is_empty());
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn consolidate_dry_run_plans_without_writing_or_submitting() {
++    let d = dir("consolidate");
++    let coin = 100_000_000u64;
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let (wallet, _) = wallet_with_notes(&d, &[5 * coin, 5 * coin, 5 * coin, 5 * coin], PASS);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "consolidate", &["--many", "2", "--max-merges", "1", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("merge 1: 4 notes"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing proven or submitted"), "{stdout}");
++    assert_eq!(sha(&wallet), before, "consolidate --dry-run rewrote the wallet file");
++    assert!(!wallet.with_extension("json.staking").exists(), "dry run wrote the staking keystore");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn stake_and_send_dry_runs_leave_wallet_files_unchanged() {
++    let d = dir("previews");
++    let coin = 100_000_000u64;
++    // One exact 100 Z0 note: the single-denomination preview's input.
++    let (wallet, _) = wallet_with_notes(&d, &[100 * coin], PASS);
++    let keystore = wallet.with_extension("json.staking");
++    let cases: [(&str, &[&str]); 3] =
++        [("stake", &["--amount", "100", "--dry-run"]), ("stake", &["--denomination", "100", "--dry-run"]), ("send", &["--to", "self", "--amount", "1", "--dry-run"])];
++    for (cmd, args) in cases {
++        let methods = Arc::new(Mutex::new(Vec::new()));
++        let url = fake_node(methods.clone(), Vec::new(), true);
++        let before = sha(&wallet);
++        let out = run(&d, &wallet, &url, cmd, args);
++        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++        let what = format!("z0-wallet {cmd} {}", args.join(" "));
++        assert_eq!(sha(&wallet), before, "{what} rewrote the wallet file\nstdout {stdout}\nstderr {stderr}");
++        assert!(!keystore.exists(), "{what} wrote the staking keystore");
++        let called = methods.lock().unwrap().clone();
++        assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "{what} called a submit RPC: {called:?}");
++        if cmd == "stake" {
++            assert!(out.status.success(), "{what}: stdout {stdout}\nstderr {stderr}");
++            assert!(stdout.contains("dry run: nothing created"), "{what}: {stdout}");
++        } else {
++            // The send preview runs past the point where the wallet used to be saved (the fee
++            // floor asks for the node info a second time) and stops at the witness the synthetic
++            // fixture node cannot give.
++            let infos = called.iter().filter(|m| m.as_str() == "getinfo").count();
++            assert!(infos >= 2, "{what} did not reach the witness step past the old save point: {called:?}");
++            assert!(stderr.contains("serial: expected 32-byte hex"), "{what}: {stderr}");
++        }
++    }
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn stake_resume_dry_run_never_runs_the_queue() {
++    let d = dir("resume-dry");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[100 * coin], PASS);
++    set_stake_queue(&wallet, &[100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "stake", &["--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("resuming the stake queue: 1 bond(s) left"), "{stdout}");
++    assert!(stdout.contains("100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created"), "{stdout}");
++    assert_eq!(sha(&wallet), before, "stake --dry-run rewrote the wallet file");
++    assert!(!wallet.with_extension("json.staking").exists(), "stake --dry-run wrote the staking keystore");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert!(reopened.staking().bonds.is_empty(), "stake --dry-run created a bond");
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin], "the queue is untouched");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn stake_preview_reports_leftover_queue_and_refuses_new_amount() {
++    let d = dir("queue-refuse");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[], PASS);
++    set_stake_queue(&wallet, &[100 * coin, 100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "stake", &["--amount", "200", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "a new amount over a leftover queue must be refused: {stdout} {stderr}");
++    assert!(stderr.contains("the stake queue still holds 2 bond(s) from an unfinished stake (2 x 100.00000000 Z0)"), "{stderr}");
++    assert!(stderr.contains("--resume"), "{stderr}");
++    assert!(!stdout.contains("200.00000000 Z0 in"), "no new-stake plan is printed: {stdout}");
++    assert_eq!(sha(&wallet), before, "the refused preview rewrote the wallet file");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 100 * coin], "the queue is unchanged");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn stake_resume_preview_plans_the_queue_without_side_effects() {
++    let d = dir("resume-plan");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[], PASS);
++    set_stake_queue(&wallet, &[100 * coin, 100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("resuming the stake queue: 2 bond(s) left"), "{stdout}");
++    assert!(stdout.contains("200.00000000 Z0 in 2 bond(s): 2 x 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created"), "{stdout}");
++    assert_eq!(sha(&wallet), before, "stake --resume --dry-run rewrote the wallet file");
++    assert!(!wallet.with_extension("json.staking").exists(), "stake --resume --dry-run wrote the staking keystore");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 100 * coin]);
++    assert!(reopened.staking().bonds.is_empty());
++    // `--resume --amount 100 --dry-run`: the queued bonds are planned first, then the new stake.
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--amount", "100", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("pending stake queue: 2 bond(s) will be created first: 2 x 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created"), "{stdout}");
++    assert_eq!(sha(&wallet), before, "stake --resume --amount --dry-run rewrote the wallet file");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 100 * coin]);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn recover_bonds_reconciles_leftover_stake_queue() {
++    let d = dir("recover-queue");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    set_stake_queue(&wallet, &[100 * coin, 100 * coin, 1000 * coin]);
++    let w = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    let (chain, protocol) = (w.chain_id(), w.protocol_version());
++    let owner = keys.authorization_key().public_key();
++    let root = z0_wallet::stake::StakeRoot::from_keys(&keys);
++    let commitment =
++        hex::encode(root.bond(&chain, 0).unwrap().note(chain, protocol, &owner, 100 * coin, 1, z0_stake::OPEN_UNLOCK_EPOCH).unwrap().commitment());
++    // The registry holds the bond the unfinished stake created at index #0 (100 Z0).
++    let registry = vec![json!({
++        "commitment": commitment, "height": 5, "open": true, "denomination": 100 * coin,
++        "term_epochs": 0, "creation_epoch": 0, "activation_epoch": 1,
++    })];
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), registry, true);
++    let out = run(&d, &wallet, &url, "recover-bonds", &[]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("1 bond(s) recovered; 1 in this wallet"), "{stdout}");
++    assert!(stdout.contains("1 pending stake queue item(s) were already submitted as recovered bond(s) and were removed from the queue"), "{stdout}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().bonds.len(), 1, "the registry bond is recovered");
++    assert_eq!((reopened.staking().bonds[0].index, reopened.staking().bonds[0].denomination), (0, 100 * coin));
++    assert_eq!(reopened.staking().next_index, 1);
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 1000 * coin], "exactly one matching queued entry dropped, persisted by the same save");
++    // A second recovery adds nothing and drops nothing.
++    let out = run(&d, &wallet, &url, "recover-bonds", &[]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("0 bond(s) recovered; 1 in this wallet"), "{stdout}");
++    assert!(!stdout.contains("removed from the queue"), "{stdout}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 1000 * coin]);
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// Add one live open-ended bond to the wallet file: `registered` = its registry height (the
++/// fake node's registry must list the returned commitment) or None with `pending_submission`
++/// for a submitted creation not yet registered. Returns the bond commitment (hex).
++fn add_existing_bond(wallet: &Path, keys: &WalletKeys, index: u32, denomination: u64, registered: Option<u64>, pending_submission: bool) -> String {
++    let mut w = Wallet::open(wallet, PASS.as_bytes()).unwrap();
++    let (chain, protocol) = (w.chain_id(), w.protocol_version());
++    let owner = keys.authorization_key().public_key();
++    let root = z0_wallet::stake::StakeRoot::from_keys(keys);
++    let commitment = hex::encode(root.bond(&chain, index).unwrap().note(chain, protocol, &owner, denomination, 1, z0_stake::OPEN_UNLOCK_EPOCH).unwrap().commitment());
++    w.staking_mut().bonds.push(z0_wallet::stake::BondEntry {
++        index,
++        denomination,
++        term_epochs: 0,
++        creation_epoch: 0,
++        activation_epoch: 1,
++        unlock_epoch: z0_stake::OPEN_UNLOCK_EPOCH,
++        commitment: commitment.clone(),
++        exit_tag: format!("tag{index}"),
++        creation: pending_submission.then(|| z0_wallet::stake::StakeSubmission { id: format!("id{index}"), reference_height: 3, fee: 0, created_unix: 0, output: None }),
++        registered_height: registered,
++        exit: None,
++        exited_height: None,
++        slashed: false,
++        ejected: false,
++        unlock_lag_epochs: 7,
++    });
++    w.staking_mut().next_index = w.staking().next_index.max(index + 1);
++    w.save(wallet).unwrap();
++    commitment
++}
++
++fn registry_bond(commitment: &str, denomination: u64) -> Value {
++    json!({
++        "commitment": commitment, "height": 5, "open": true, "denomination": denomination,
++        "term_epochs": 0, "creation_epoch": 0, "activation_epoch": 1,
++    })
++}
++
++/// A single-denomination stake (preview and real) is refused while the unfinished stake queue
++/// is not empty, exactly like a new amount; an empty queue still lets the preview through.
++#[test]
++fn denomination_stake_is_refused_while_the_stake_queue_is_not_empty() {
++    let d = dir("queue-denom");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[100 * coin], PASS);
++    set_stake_queue(&wallet, &[100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let before = sha(&wallet);
++    // Preview: refused before the single-bond plan, nothing submitted, wallet unchanged.
++    let out = run(&d, &wallet, &url, "stake", &["--denomination", "100", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "a single-denomination preview over a leftover queue must be refused: {stdout} {stderr}");
++    assert!(stderr.contains("the stake queue still holds 1 bond(s) from an unfinished stake (1 x 100.00000000 Z0)"), "{stderr}");
++    assert!(stderr.contains("resume them first with --resume (stake --resume)"), "{stderr}");
++    assert!(stderr.contains("single-denomination stake cannot be combined with resume"), "{stderr}");
++    assert!(!stdout.contains("single bond:") && !stdout.contains("dry run: nothing created"), "no single-bond plan is printed: {stdout}");
++    assert_eq!(sha(&wallet), before, "the refused preview rewrote the wallet file");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    // Real run: refused too, no bond is created and nothing is submitted.
++    let out = run(&d, &wallet, &url, "stake", &["--denomination", "100"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "a real single-denomination stake over a leftover queue must be refused: {stdout} {stderr}");
++    assert!(stderr.contains("the stake queue still holds 1 bond(s) from an unfinished stake"), "{stderr}");
++    assert!(stderr.contains("single-denomination stake cannot be combined with resume"), "{stderr}");
++    assert!(!stdout.contains("single bond:") && !stdout.contains("bond #"), "no bond is reported: {stdout}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert!(reopened.staking().bonds.is_empty(), "a refused single-denomination stake created a bond");
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin], "the queue is unchanged");
++    // With the queue empty the same real command gets past the queue refusal (this test has no
++    // prover configured, so it stops at the prover check instead of creating a bond).
++    set_stake_queue(&wallet, &[]);
++    let out = run(&d, &wallet, &url, "stake", &["--denomination", "100"]);
++    let (_stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "without a prover the real stake cannot finish: {stderr}");
++    assert!(!stderr.contains("stake queue still holds"), "an empty queue must not refuse the single-denomination stake: {stderr}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC without a prover: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert!(reopened.staking().bonds.is_empty(), "no prover, no bond");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `--reconcile-existing` / `--resume-existing` need `--resume` and conflict with each other
++/// (clap), and `--resume` still conflicts with `--denomination`; nothing reaches the node.
++#[test]
++fn reconcile_existing_flags_need_resume_and_conflict() {
++    let d = dir("reconcile-clap");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[], PASS);
++    set_stake_queue(&wallet, &[100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let before = sha(&wallet);
++    for args in [
++        vec!["--reconcile-existing", "--dry-run"],
++        vec!["--resume-existing", "--dry-run"],
++        vec!["--resume", "--reconcile-existing", "--resume-existing", "--dry-run"],
++        vec!["--resume", "--denomination", "100", "--dry-run"],
++    ] {
++        let out = run(&d, &wallet, &url, "stake", &args);
++        let stderr = String::from_utf8_lossy(&out.stderr);
++        assert!(!out.status.success(), "clap must reject {}: {stderr}", args.join(" "));
++        assert!(stderr.contains("error:"), "{}: {stderr}", args.join(" "));
++    }
++    assert_eq!(sha(&wallet), before, "a rejected command line never touches the wallet");
++    assert!(methods.lock().unwrap().is_empty(), "a rejected command line never reaches the node");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// An existing live bond whose denomination is still queued (a legacy drifted queue: an older
++/// build recovered the bond but kept the queued entry) refuses a plain resume in preview and
++/// for real, naming both resolutions; no bond is created or submitted.
++#[test]
++fn stake_resume_refuses_when_a_queued_bond_already_exists() {
++    let d = dir("resume-ambig");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    let commitment = add_existing_bond(&wallet, &keys, 0, 100 * coin, Some(5), false);
++    set_stake_queue(&wallet, &[100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), vec![registry_bond(&commitment, 100 * coin)], true);
++    let before = sha(&wallet);
++    for args in [vec!["--resume", "--dry-run"], vec!["--resume", "--amount", "100", "--dry-run"]] {
++        let out = run(&d, &wallet, &url, "stake", &args);
++        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++        assert!(!out.status.success(), "{} must be refused: {stdout} {stderr}", args.join(" "));
++        assert!(stderr.contains("the wallet already holds bond(s) of a queued denomination: #0 100.00000000 Z0 (registered)"), "{stderr}");
++        assert!(stderr.contains("stake --resume --reconcile-existing") && stderr.contains("recover-bonds --reconcile-existing"), "{stderr}");
++        assert!(stderr.contains("stake --resume --resume-existing"), "{stderr}");
++        assert!(!stdout.contains("resuming the stake queue") && !stdout.contains("dry run: nothing created"), "{stdout}");
++        assert_eq!(sha(&wallet), before, "the refused preview rewrote the wallet file");
++    }
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    // Real resume: refused as well; no new bond, the queue is kept, nothing submitted.
++    let out = run(&d, &wallet, &url, "stake", &["--resume"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "a real resume over an ambiguous queued entry must be refused: {stdout} {stderr}");
++    assert!(stderr.contains("the wallet already holds bond(s) of a queued denomination: #0 100.00000000 Z0 (registered)"), "{stderr}");
++    assert!(!stdout.contains("resuming the stake queue"), "{stdout}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().bonds.len(), 1, "no second bond was created");
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin], "the queue is unchanged");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `--resume --resume-existing` keeps the queue and plans (dry run) the queued bond even though
++/// the wallet already holds a bond of that denomination, with an explicit note.
++#[test]
++fn stake_resume_existing_creates_the_queued_bond_anyway() {
++    let d = dir("resume-existing");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    let commitment = add_existing_bond(&wallet, &keys, 0, 100 * coin, Some(5), false);
++    set_stake_queue(&wallet, &[100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), vec![registry_bond(&commitment, 100 * coin)], true);
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--resume-existing", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("note: the wallet already holds bond(s) #0 100.00000000 Z0; creating the queued bond(s) anyway (--resume-existing)"), "{stdout}");
++    assert!(stdout.contains("resuming the stake queue: 1 bond(s) left"), "{stdout}");
++    assert!(stdout.contains("100.00000000 Z0 in 1 bond(s): 1 x 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created"), "{stdout}");
++    assert!(!wallet.with_extension("json.staking").exists(), "the preview wrote the staking keystore");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().bonds.len(), 1, "the dry run created no bond");
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin], "the queue is untouched");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `--resume --reconcile-existing` treats the queued entry as the bond already in the wallet:
++/// the dry run reports the would-be removal and changes nothing; the real run drops the entry,
++/// saves the shortened queue, creates no bond and submits nothing.
++#[test]
++fn stake_resume_reconcile_existing_drops_the_stale_entry() {
++    let d = dir("resume-reconcile");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    let commitment = add_existing_bond(&wallet, &keys, 0, 100 * coin, Some(5), false);
++    set_stake_queue(&wallet, &[100 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), vec![registry_bond(&commitment, 100 * coin)], true);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--reconcile-existing", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("dry run: would remove 1 queued stake item(s) that match bond(s) already in this wallet: #0 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("nothing left in the stake queue"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created"), "{stdout}");
++    assert_eq!(sha(&wallet), before, "the reconcile preview rewrote the wallet file");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin], "the preview removed nothing");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    // Real run: the stale entry is removed and saved, no bond is created.
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--reconcile-existing"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("reconciled 1 queued stake item(s) with bond(s) already in this wallet: #0 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("nothing left in the stake queue: 1 queued bond(s) were already created as bond #0 (100.00000000 Z0)"), "{stdout}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().bonds.len(), 1, "only the existing bond is in the wallet");
++    assert!(reopened.staking().stake_queue.is_empty(), "the stale queued entry was removed and saved");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `recover-bonds --reconcile-existing` drops queued entries that match a live bond already in
++/// the wallet (legacy drift); without the flag the legacy state is left untouched.
++#[test]
++fn recover_bonds_reconcile_existing_drops_stale_queue_entries() {
++    let d = dir("recover-reconcile");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    let commitment = add_existing_bond(&wallet, &keys, 0, 100 * coin, Some(5), false);
++    set_stake_queue(&wallet, &[100 * coin, 100 * coin, 1000 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), vec![registry_bond(&commitment, 100 * coin)], true);
++    // Without the flag: nothing recovered (the bond is already held), the queue is untouched.
++    let out = run(&d, &wallet, &url, "recover-bonds", &[]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("0 bond(s) recovered; 1 in this wallet"), "{stdout}");
++    assert!(!stdout.contains("matched bond(s) already in the wallet"), "{stdout}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 100 * coin, 1000 * coin], "no flag, no removal");
++    // With the flag: one queued entry matching the existing 100 Z0 bond is dropped and saved.
++    let out = run(&d, &wallet, &url, "recover-bonds", &["--reconcile-existing"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("0 bond(s) recovered; 1 in this wallet"), "{stdout}");
++    assert!(stdout.contains("1 queued stake item(s) matched bond(s) already in the wallet and were removed from the queue"), "{stdout}");
++    let mutated = methods.lock().unwrap().clone();
++    assert!(mutated.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {mutated:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().bonds.len(), 1);
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 1000 * coin], "exactly one matching queued entry dropped");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `bonds` prints the unfinished stake queue (`pending stake queue: ...`) while it is non-empty
++/// and the line is gone once the queue is emptied.
++#[test]
++fn bonds_reports_the_pending_stake_queue() {
++    let d = dir("bonds-queue");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[], PASS);
++    set_stake_queue(&wallet, &[100 * coin, 1000 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let out = run(&d, &wallet, &url, "bonds", &[]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("pending stake queue: 2 bond(s) not created yet: 1 x 1000.00000000 Z0 + 1 x 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("no bonds"), "{stdout}");
++    // After the queue is resumed (here: emptied in the wallet) the pending line is gone.
++    set_stake_queue(&wallet, &[]);
++    let out = run(&d, &wallet, &url, "bonds", &[]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(!stdout.contains("pending stake queue"), "{stdout}");
++    assert!(stdout.contains("no bonds"), "{stdout}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `unstake --bond N --dry-run` with a real staking keystore present: the preview prints the
++/// exit plan and leaves both the wallet file and the `.staking` keystore byte-identical.
++#[test]
++fn unstake_dry_run_keeps_the_keystore() {
++    let d = dir("unstake-ro");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    let commitment = add_existing_bond(&wallet, &keys, 0, 100 * coin, Some(5), false);
++    {
++        let mut w = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++        z0_wallet::stake::rebuild_keystore(&mut w, &keys, &wallet).unwrap();
++        w.save(&wallet).unwrap();
++    }
++    let keystore = wallet.with_extension("json.staking");
++    assert!(keystore.exists(), "the fixture has a staking keystore");
++    let kbefore = sha(&keystore);
++    let wbefore = sha(&wallet);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), vec![registry_bond(&commitment, 100 * coin)], true);
++    let out = run(&d, &wallet, &url, "unstake", &["--bond", "0", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("unstake 100.00000000 Z0 in 1 bond(s) (#0)"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing proven or submitted"), "{stdout}");
++    assert_eq!(sha(&keystore), kbefore, "unstake --dry-run rewrote the staking keystore");
++    assert_eq!(sha(&wallet), wbefore, "unstake --dry-run rewrote the wallet file");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `send --to self:1 --to self:2 --dry-run` (send_many) leaves the wallet file byte-identical,
++/// writes no staking keystore and never calls a submit RPC.
++#[test]
++fn send_many_dry_run_leaves_files_unchanged() {
++    let d = dir("send-many");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[100 * coin], PASS);
++    let keystore = wallet.with_extension("json.staking");
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "send", &["--to", "self:1", "--to", "self:2", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert_eq!(sha(&wallet), before, "send_many --dry-run rewrote the wallet file\nstdout {stdout}\nstderr {stderr}");
++    assert!(!keystore.exists(), "send_many --dry-run wrote the staking keystore");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    // Either the synthetic node is enough for the full plan (exit 0) or the preview stops at the
++    // witness the fixture node cannot give; either way it ran past the old wallet save sites and
++    // the old prover-slot wait did not happen (no prover is configured).
++    if out.status.success() {
++        assert!(stdout.contains("dry run: not proving, nothing submitted"), "{stdout}");
++        assert!(stdout.contains("payment to 2 recipients"), "{stdout}");
++    } else {
++        let infos = called.iter().filter(|m| m.as_str() == "getinfo").count();
++        assert!(infos >= 2, "did not reach the witness step past the old save point: {called:?}\nstderr {stderr}");
++        assert!(stderr.contains("serial: expected 32-byte hex"), "{stderr}");
++    }
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A legacy address book (hex entries) is converted in memory by the dry-run load of send and
++/// send_many and is never written back; the real load still rewrites it (control).
++#[test]
++fn legacy_address_book_is_not_rewritten_by_dry_run() {
++    let d = dir("legacy-book");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[100 * coin], PASS);
++    let me = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    let friend = Wallet::create("z0-dev", b"legacy book friend", KdfParams::insecure_for_tests()).unwrap();
++    let book_path = z0_wallet::AddressBook::path_for(&wallet);
++    let legacy = z0_wallet::AddressBook::new(&me).with_stored_contact("Hex Friend", friend.capability_hex());
++    let bytes = legacy.to_bytes(&me).unwrap();
++    std::fs::write(&book_path, &bytes).unwrap();
++    // The read-only load converts the entry in memory and leaves the file as it was.
++    let loaded = z0_wallet::AddressBook::load_or_new_read_only(&wallet, &me).unwrap();
++    assert_eq!(loaded.contacts()[0].capability, friend.address());
++    assert_eq!(std::fs::read(&book_path).unwrap(), bytes, "the read-only load rewrote the legacy address book");
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let wbefore = sha(&wallet);
++    for args in [vec!["--to", "self", "--amount", "1", "--dry-run"], vec!["--to", "self:1", "--to", "self:2", "--dry-run"]] {
++        let out = run(&d, &wallet, &url, "send", &args);
++        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++        let what = format!("z0-wallet send {}", args.join(" "));
++        assert_eq!(std::fs::read(&book_path).unwrap(), bytes, "{what} rewrote the legacy address book\nstdout {stdout}\nstderr {stderr}");
++        assert_eq!(sha(&wallet), wbefore, "{what} rewrote the wallet file");
++        let called = methods.lock().unwrap().clone();
++        assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "{what}: unexpected submit RPC: {called:?}");
++    }
++    // Control: the real load converts the entry on disk and rewrites the book.
++    let real = z0_wallet::AddressBook::load_or_new(&wallet, &me).unwrap();
++    assert_eq!(real.contacts()[0].capability, friend.address());
++    assert_ne!(std::fs::read(&book_path).unwrap(), bytes, "the real load should convert and rewrite the book");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// `--resume --reconcile-existing` with a queue that also holds bonds not matching any existing
++/// bond: the preview reports the removal and the remaining plan; the real run drops and saves
++/// the stale entry first and only then runs the remaining queue.
++#[test]
++fn stake_resume_reconcile_existing_keeps_the_unmatched_queue_entries() {
++    let d = dir("resume-reconcile-left");
++    let coin = 100_000_000u64;
++    let (wallet, keys) = wallet_with_notes(&d, &[], PASS);
++    let commitment = add_existing_bond(&wallet, &keys, 0, 100 * coin, Some(5), false);
++    set_stake_queue(&wallet, &[100 * coin, 1000 * coin]);
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), vec![registry_bond(&commitment, 100 * coin)], true);
++    let before = sha(&wallet);
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--reconcile-existing", "--dry-run"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    assert!(stdout.contains("dry run: would remove 1 queued stake item(s) that match bond(s) already in this wallet: #0 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("resuming the remaining stake queue: 1 bond(s) left"), "{stdout}");
++    assert!(stdout.contains("1000.00000000 Z0 in 1 bond(s): 1 x 1000.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("dry run: nothing created"), "{stdout}");
++    assert_eq!(sha(&wallet), before, "the reconcile preview rewrote the wallet file");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().stake_queue, vec![100 * coin, 1000 * coin], "the preview removed nothing");
++    // Real run: the stale 100 Z0 entry is dropped and saved before the queue runs; this test has
++    // no prover, so the remaining 1000 Z0 bond cannot be created, no bond is created and nothing
++    // is submitted, but the shortened queue persists.
++    let out = run(&d, &wallet, &url, "stake", &["--resume", "--reconcile-existing"]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(!out.status.success(), "no prover is configured in this test: {stdout} {stderr}");
++    assert!(stdout.contains("reconciled 1 queued stake item(s) with bond(s) already in this wallet: #0 100.00000000 Z0"), "{stdout}");
++    assert!(stdout.contains("resuming the remaining stake queue: 1 bond(s) left"), "{stdout}");
++    assert!(stdout.contains("1000.00000000 Z0 in 1 bond(s): 1 x 1000.00000000 Z0"), "{stdout}");
++    let called = methods.lock().unwrap().clone();
++    assert!(called.iter().all(|m| !m.to_lowercase().contains("submit")), "unexpected submit RPC: {called:?}");
++    let reopened = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++    assert_eq!(reopened.staking().bonds.len(), 1, "only the existing bond is in the wallet");
++    assert_eq!(reopened.staking().stake_queue, vec![1000 * coin], "the stale entry was dropped and saved, the rest kept for the next resume");
 +    let _ = std::fs::remove_dir_all(&d);
 +}
 diff --git a/crates/z0-wallet/tests/stake_preview.rs b/crates/z0-wallet/tests/stake_preview.rs

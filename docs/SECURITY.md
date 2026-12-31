@@ -65,8 +65,19 @@ the source and test with an empty wallet before relying on it for significant fu
 - **Fresh authentication.** Sensitive operations (send/transfer/consolidate, stake/unstake/withdraw,
   claim rewards, backup, show recovery phrase, export view key, voter pairing, starting the
   staking daemon) require a passphrase confirmation within the last 120 s (`POST /api/auth/fresh`).
-  Dry-run previews never submit anything; Confirm stays disabled until a matching Preview
-  succeeded.
+  The CLI `consolidate` needs the same confirmation as the RPC method. Dry-run previews never
+  submit anything and never write the wallet file, staking keystore, claim keys or stake queue
+  (the preview mode is derived only from the `--dry-run` flag actually handed to `z0-wallet` for
+  send, stake, unstake and consolidate; a preview requested for any other command — including
+  create, create-watch, restore, voter-code and the staking daemon — is refused before anything
+  runs instead of running for real). Opening a wallet file in the pre-v3 legacy format still
+  performs upstream's one-time file-format upgrade (a brief `.v1.bak` next to the rewritten
+  file) on the first open, previews included; once the wallet is in the current format previews
+  never write it. A new stake (amount or single denomination) is refused while the unfinished
+  stake queue is non-empty unless resume is explicit; a resume whose queued entry matches a live
+  bond already in the wallet (a stale queue left by an older build) is refused unless the caller
+  explicitly drops the stale entry (`--reconcile-existing`) or asks to create the queued bond
+  anyway (`--resume-existing`). Confirm stays disabled until a matching Preview succeeded.
 - **Read-only node RPC proxy.** The dashboard exposes a whitelist of read methods only (no
   explorer or signing methods such as `getblockinfo`).
 - **Device-lock screen.** When the screen turns off or the device locks, a native "Dashboard

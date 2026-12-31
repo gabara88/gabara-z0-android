@@ -146,7 +146,7 @@ What the script does:
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 48 tests
+(cd dashboard && cargo test --release --locked)           # 73 tests on Windows (78 on unix)
 (cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy, AssetSync/ReplayLog)
@@ -156,9 +156,9 @@ bash tests/host/test_update_health.sh                              # 18 checks
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
-bash tests/ui/api_smoke.sh               # 189 checks against the real host dashboard binary
+bash tests/ui/api_smoke.sh               # 228 checks against the real host dashboard binary
 bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
-# self-test (314 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+# self-test (353 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
 # a git-ignored local folder — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -214,19 +214,19 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.0.3)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 48 tests
+(cd dashboard && cargo test --locked)                           # 73 tests on Windows (78 on unix)
 (cd dashboard/updater && cargo test --locked)                   # 4 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
 bash tests/host/test_update_health.sh                           # 18 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 314 steps
-bash tests/ui/api_smoke.sh                                      # 189 checks
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 353 steps
+bash tests/ui/api_smoke.sh                                      # 228 checks
 bash tests/ui/update_sim_test.sh                                # 45 checks
 ```
 
 Upstream and patch tests on the host: `cargo test -p z0-wallet --lib --bins --test stake_dry_run
---test stake_preview --test exchange_rpc --test rpc_refresh_save` (182 lib + binder + dry-run/preview + explicit-refresh-save tests; the last one is added by
+--test stake_preview --test exchange_rpc --test rpc_refresh_save` (188 lib tests on the Windows host, 200 including the 12 unix-only tests, plus the binder, dry-run/preview and explicit-refresh-save tests; the last one is added by
 `patches/upstream-wallet-rpc-flush-save.patch`),
 `cargo test -p z0-node --lib` (store tests that rewrite files fail on a Windows host with
 `PermissionDenied` on pristine v3.0.0 too; unix-only integration tests `tests/prune.rs`,

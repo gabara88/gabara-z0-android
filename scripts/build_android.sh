@@ -13,9 +13,16 @@
 #                  + patches/upstream-wallet-rpc-owner-binder.patch (RC10: attach the d2 owner
 #                  binder when the RPC opens a hot wallet, so incoming payments alongside
 #                  staking claim notes are received; upstream-compatible, separate patch)
-#                  + patches/upstream-wallet-dry-run-safety.patch (RC10: stake --denomination
+#                  + patches/upstream-wallet-dry-run-safety.patch (stake --denomination
 #                  --dry-run is a true preview and never creates/submits a bond; send dry runs do
-#                  not wait on the prover slot; fixed-term unstake dry run is a true preview)
+#                  not wait on the prover slot; fixed-term unstake dry run is a true preview;
+#                  every --dry-run preview is read-only on disk (no wallet/keystore/address-book
+#                  save, no submit; a pre-v3 wallet file is upgraded once on first open as by
+#                  any command); stake --resume, a new --amount or single --denomination over a
+#                  non-empty stake queue is refused unless --resume, `bonds` prints the pending
+#                  queue, recovered registry bonds drop matching queued entries, and a queued
+#                  entry matching a live bond already in the wallet is refused unless
+#                  --reconcile-existing / --resume-existing (recover-bonds: --reconcile-existing))
 #                  + patches/upstream-wallet-rpc-flush-save.patch (an explicit `refresh` RPC
 #                  saves the wallet file unconditionally; background sync keeps the 300 s save
 #                  throttle; + tests/rpc_refresh_save.rs)
@@ -94,10 +101,15 @@ apply_patch() { # apply_patch <dir> <patch-file>
 echo "== patches"
 # Wallet fixes (upstream-compatible, independent of the storage stack below): make
 # z0-wallet-rpc attach the payment suite's d2 owner binder after opening a hot wallet, make
-# every wallet dry-run preview a true no-submit path (stake --denomination --dry-run, send dry
-# run without the prover slot, fixed-term unstake dry run, open-bond unstake preview), and make
-# the explicit `refresh` RPC save the wallet file unconditionally (the background sync keeps its
-# 300 s save throttle; the dashboard's stop_rpc waits for that answer before stopping the server).
+# every wallet dry-run preview a true read-only no-submit path (stake --denomination/--amount/
+# --resume, send/send_many, consolidate, unstake: no wallet file, staking keystore, address
+# book or stake queue write; no prover slot wait for sends), add `stake --resume` with a
+# refusal of a new --amount or single --denomination over an unfinished stake queue (the queue
+# is listed by `bonds` and reconciled with bonds recovered from the registry; a queued entry
+# matching a live bond already in the wallet is refused unless --reconcile-existing or
+# --resume-existing), and make the explicit `refresh` RPC save
+# the wallet file unconditionally (the background sync keeps its 300 s save throttle; the
+# dashboard's stop_rpc waits for that answer before stopping the server).
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-owner-binder.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-dry-run-safety.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-flush-save.patch"

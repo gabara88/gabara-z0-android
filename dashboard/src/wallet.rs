@@ -41,7 +41,12 @@
 //!   never extend the idle timer, so a session left open locks itself after `lock_minutes`.
 //! * fresh authentication: actions that move value, export key material, change the voter
 //!   pairing or start the daemon require the passphrase to be confirmed again within
-//!   `FRESH_SECS`; `unlock` and `fresh_auth` open that window.
+//!   `FRESH_SECS`; `unlock` and `fresh_auth` open that window. The CLI commands that move value
+//!   (send, stake, unstake and consolidate, like the RPC `consolidate`) need it unless the job
+//!   really runs with the CLI's `--dry-run` flag. Dry-run previews are read-only on disk (no
+//!   wallet, staking keystore, claim-key or stake-queue writes, nothing submitted) and do not
+//!   pause the staking daemon; requesting a preview for a command without a CLI dry-run mode is
+//!   refused instead of running the command for real.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -326,12 +331,46 @@ fn rand_hex(base: &Path) -> String {
 /// CLI operations that sign or rewrite staking/voter state. While the staking daemon is
 /// running it is paused for the duration of one of these jobs (and restarted afterwards when
 /// the wallet is still unlocked), so the CLI and the daemon never touch the same wallet side
-/// files at once. Read-only refreshes (`bonds`, `rewards`, `balance`, ...) do not pause it.
+/// files at once. Read-only refreshes (`bonds`, `rewards`, `balance`, ...) and dry-run previews
+/// do not pause it.
 fn pauses_daemon(cmd: &str) -> bool {
     matches!(
         cmd,
         "send" | "consolidate" | "stake" | "unstake" | "withdraw" | "claim-rewards" | "recover-bonds" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import"
     )
+}
+
+/// CLI commands whose official `z0-wallet` subcommand has a real `--dry-run` preview mode. A
+/// request asking for `dry_run` on any other command is refused instead of running for real.
+const DRY_RUN_CLI_CMDS: &[&str] = &["send", "stake", "unstake", "consolidate"];
+
+/// Decide the preview mode of a CLI job from the exact argv handed to the CLI: `--dry-run` is
+/// appended only for the commands that support it, and a requested preview on any other command
+/// is refused. Returns whether the job runs as a dry run; `true` only when the args given to the
+/// CLI contain `--dry-run`.
+fn apply_dry_run_flag(cmd: &str, args: &mut Vec<String>, requested_dry: bool) -> Result<bool, String> {
+    if !requested_dry {
+        return Ok(args.iter().any(|a| a == "--dry-run"));
+    }
+    if !DRY_RUN_CLI_CMDS.contains(&cmd) {
+        return Err(format!("{cmd} has no dry-run preview; remove dry_run to run it for real"));
+    }
+    if !args.iter().any(|a| a == "--dry-run") {
+        args.push("--dry-run".into());
+    }
+    Ok(true)
+}
+
+/// CLI commands that need a fresh passphrase confirmation: the value-moving commands unless the
+/// job really runs as a read-only CLI dry-run preview (then it signs, submits and writes
+/// nothing), key exports, voter pairing and starting the staking daemon. `consolidate` is in the
+/// list like the RPC method of the same name.
+fn cmd_needs_fresh(cmd: &str, dry: bool) -> bool {
+    match cmd {
+        "send" | "stake" | "unstake" | "consolidate" => !dry,
+        "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import" | "staking-daemon" => true,
+        _ => false,
+    }
 }
 
 /// What a finished CLI job must restart, in the order the wallet file allows exactly one writer:
@@ -1902,6 +1941,15 @@ impl WalletMon {
         let sarg = |k: &str| a.get(k).and_then(|v| v.s()).map(|s| s.to_string());
         let barg = |k: &str| a.get(k).and_then(|v| v.b()).unwrap_or(false);
 
+        // A preview (`dry_run: true`) requested for a command without a CLI `--dry-run` mode is
+        // refused before anything runs: no job, no daemon start and no temporary file is created
+        // for a request that would otherwise execute for real marked as a preview. This covers
+        // every command, including the ones handled before the unlocked-session checks
+        // (create, create-watch, restore, voter-code) and the staking daemon start.
+        if barg("dry_run") && !DRY_RUN_CLI_CMDS.contains(&cmd.as_str()) {
+            return Err(format!("{cmd} has no dry-run preview; remove dry_run to run it for real"));
+        }
+
         // ---- operations that create a wallet file (no unlocked session needed) ----
         if cmd == "create" || cmd == "create-watch" {
             if mode == "external" && cmd == "create" {
@@ -2159,7 +2207,18 @@ impl WalletMon {
                 args.extend(node_args.iter().cloned());
                 args.extend(stake_prover_args.iter().cloned());
                 args.extend(pay_args.iter().cloned());
+                // The queue-resolution flags need --resume and exclude each other, exactly like
+                // the CLI's clap constraints: refuse here so no invalid argv is ever spawned.
+                if barg("reconcile_existing") && barg("resume_existing") {
+                    return Err("reconcile_existing and resume_existing cannot be used together".into());
+                }
+                if (barg("reconcile_existing") || barg("resume_existing")) && !barg("resume") {
+                    return Err("reconcile_existing and resume_existing require resume".into());
+                }
                 if let Some(d) = sarg("denomination") {
+                    if barg("resume") {
+                        return Err("resume applies to an amount stake, not a single denomination".into());
+                    }
                     if !valid_amount(&d) {
                         return Err("bad denomination".into());
                     }
@@ -2172,14 +2231,20 @@ impl WalletMon {
                 } else if !barg("resume") {
                     return Err("give an amount (Z0) or a denomination, or resume the queue".into());
                 }
+                if barg("resume") {
+                    args.push("--resume".into());
+                }
+                if barg("reconcile_existing") {
+                    args.push("--reconcile-existing".into());
+                }
+                if barg("resume_existing") {
+                    args.push("--resume-existing".into());
+                }
                 if let Some(n) = sarg("max_bonds") {
                     if !n.chars().all(|c| c.is_ascii_digit()) {
                         return Err("bad max_bonds".into());
                     }
                     args.extend(["--max-bonds".into(), n]);
-                }
-                if barg("dry_run") {
-                    args.push("--dry-run".into());
                 }
             }
             "unstake" => {
@@ -2201,9 +2266,6 @@ impl WalletMon {
                 } else {
                     return Err("choose a bond index, all or an amount".into());
                 }
-                if barg("dry_run") {
-                    args.push("--dry-run".into());
-                }
             }
             "withdraw" => {
                 args.push("withdraw".into());
@@ -2213,6 +2275,9 @@ impl WalletMon {
             "recover-bonds" => {
                 args.push("recover-bonds".into());
                 args.extend(node_args.iter().cloned());
+                if barg("reconcile_existing") {
+                    args.push("--reconcile-existing".into());
+                }
             }
             "bonds" | "rewards" | "claim-rewards" => {
                 args.push(cmd.clone());
@@ -2244,9 +2309,6 @@ impl WalletMon {
                         return Err("bad max_inputs".into());
                     }
                     args.extend(["--max-inputs".into(), mi]);
-                }
-                if barg("dry_run") {
-                    args.push("--dry-run".into());
                 }
             }
             "export-view-key" => {
@@ -2383,20 +2445,33 @@ impl WalletMon {
         }
 
         // Fresh authentication for the actions that move value, expose key material or change the
-        // voter pairing (dry-run previews and read-only commands need none).
-        let dry = barg("dry_run");
-        let needs_fresh = match cmd.as_str() {
-            "send" | "stake" | "unstake" => !dry,
-            "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair"
-            | "voter-setup" | "voter-request" | "voter-import" | "staking-daemon" => true,
-            _ => false,
+        // voter pairing (read-only commands and real CLI dry-run previews need none). `dry` is
+        // derived from the exact argv: `--dry-run` is appended only for the CLI commands that
+        // support it (send, stake, unstake, consolidate); a preview requested on any other
+        // command was already refused at the top of `cmd()`, before any arm ran. Every early
+        // error return from here on removes the temporary files an arm may have written (the
+        // voter pairing/answer files), because the job thread never starts to clean them up.
+        let dry = match apply_dry_run_flag(&cmd, &mut args, barg("dry_run")) {
+            Ok(d) => d,
+            Err(e) => {
+                for p in &clean {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
         };
-        if needs_fresh {
-            Self::require_fresh(&st)?;
+        if cmd_needs_fresh(&cmd, dry) {
+            if let Err(e) = Self::require_fresh(&st) {
+                for p in &clean {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
         }
         // Signing jobs pause a running staking daemon for their duration (and restart it when
         // done) so the CLI and the daemon never write wallet/staking/voter files at the same
-        // time. Dry-run previews only read/validate and do not disturb automatic attestations.
+        // time. Dry-run previews are read-only on disk (wallet, staking keystore, claim keys,
+        // stake queue) and do not disturb automatic attestations.
         let pause_daemon = pauses_daemon(&cmd) && !dry;
         let mut daemon_paused = false;
         if pause_daemon && self.daemon_alive(&mut st) {
@@ -4025,6 +4100,372 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(7900), "the refresh request times out after 8 s ({elapsed:?})");
         assert!(elapsed < Duration::from_millis(11_000), "stop_rpc is bounded by the read timeout + terminate ({elapsed:?})");
         assert!(!pid_alive(pid), "the child is terminated after the timeout");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // WP1 (consolidation preview/fresh-auth, side-effect-free previews, stake queue resume)
+    // ---------------------------------------------------------------------------------------
+
+    /// An unlocked full-mode wallet fixture for CLI bridge tests: `run/` and a wallet file
+    /// exist, the session holds a passphrase and the idle timer is current (so `tick_locked`
+    /// does not auto-lock before `cmd` inspects the fresh window, which starts closed).
+    fn unlocked_wallet_fixture(tag: &str) -> (Arc<WalletMon>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("z0wallet-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+        }
+        (w, dir)
+    }
+
+    /// Re-arm the unlocked session for another `cmd()` call: the finalize of a finished job
+    /// clears the passphrase when wallet-rpc cannot start in the test root. `fresh` reopens
+    /// (or closes) the fresh-auth window.
+    fn rearm_unlocked(w: &Arc<WalletMon>, fresh: bool) {
+        let mut st = w.st.lock().unwrap();
+        st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+        st.last_activity = now();
+        st.fresh_until = if fresh { now() + FRESH_SECS } else { 0 };
+    }
+
+    /// Waits until CLI job `id` reports `running: false` (bounded).
+    fn wait_job(w: &Arc<WalletMon>, id: u64) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            if let Ok(s) = w.job(id) {
+                if crate::parse_json(&s).ok().and_then(|j| j.get("running").and_then(|v| v.b())).is_some_and(|r| !r) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn cmd_job_id(resp: &str) -> u64 {
+        crate::parse_json(resp).unwrap().get("id").and_then(|v| v.f()).unwrap() as u64
+    }
+
+    fn jobs_len(w: &Arc<WalletMon>) -> usize {
+        match crate::parse_json(&w.jobs_list()).unwrap().get("jobs") {
+            Some(J::Arr(a)) => a.len(),
+            _ => 0,
+        }
+    }
+
+    fn job_field(w: &Arc<WalletMon>, id: u64, key: &str) -> J {
+        crate::parse_json(&w.job(id).unwrap()).unwrap().get(key).cloned().unwrap_or(J::Null)
+    }
+
+    /// The dry-run decision comes only from the argv handed to the CLI, and every value-moving
+    /// CLI command (including `consolidate`) needs fresh auth unless it is a real preview.
+    #[test]
+    fn dry_run_flag_helper_and_fresh_table() {
+        for cmd in ["send", "stake", "unstake", "consolidate"] {
+            let mut args: Vec<String> = vec!["--wallet".into(), "w.json".into(), cmd.into()];
+            assert_eq!(apply_dry_run_flag(cmd, &mut args, true), Ok(true));
+            assert_eq!(args.iter().filter(|a| *a == "--dry-run").count(), 1, "{cmd}: exactly one --dry-run");
+            assert_eq!(args.last().map(String::as_str), Some("--dry-run"), "{cmd}: appended at the end");
+            // Asking again never duplicates the flag.
+            assert_eq!(apply_dry_run_flag(cmd, &mut args, true), Ok(true));
+            assert_eq!(args.iter().filter(|a| *a == "--dry-run").count(), 1, "{cmd}");
+        }
+        for cmd in ["withdraw", "claim-rewards", "recover-bonds", "voter-pair", "backup", "show-phrase", "staking-daemon"] {
+            let mut args: Vec<String> = vec![cmd.into()];
+            let e = apply_dry_run_flag(cmd, &mut args, true).unwrap_err();
+            assert!(e.contains("no dry-run preview") && e.contains("remove dry_run to run it for real"), "{e}");
+            assert_eq!(args, vec![cmd.to_string()], "a refused preview leaves the args unchanged");
+        }
+        // Not requested: false (unless the argv already carries the flag) and args untouched.
+        let mut args: Vec<String> = vec!["--wallet".into(), "w.json".into(), "withdraw".into()];
+        let before = args.clone();
+        assert_eq!(apply_dry_run_flag("withdraw", &mut args, false), Ok(false));
+        assert_eq!(apply_dry_run_flag("send", &mut args, false), Ok(false));
+        assert_eq!(args, before);
+        let mut args: Vec<String> = vec!["send".into(), "--dry-run".into()];
+        assert_eq!(apply_dry_run_flag("send", &mut args, true), Ok(true));
+        assert_eq!(args, vec!["send".to_string(), "--dry-run".to_string()]);
+        assert_eq!(apply_dry_run_flag("send", &mut args, false), Ok(true), "derived from the argv only");
+        // Fresh-auth table: consolidate joins the value-moving CLI commands.
+        for cmd in ["send", "stake", "unstake", "consolidate"] {
+            assert!(cmd_needs_fresh(cmd, false), "{cmd} moves value");
+            assert!(!cmd_needs_fresh(cmd, true), "{cmd} preview is read-only");
+        }
+        for cmd in [
+            "withdraw", "claim-rewards", "backup", "show-phrase", "export-view-key", "voter-pair-local", "voter-pair", "voter-unpair", "voter-setup", "voter-request", "voter-import", "staking-daemon",
+        ] {
+            assert!(cmd_needs_fresh(cmd, false) && cmd_needs_fresh(cmd, true), "{cmd} always needs fresh auth");
+        }
+        for cmd in ["recover-bonds", "bonds", "rewards", "balance", "notes", "addresses", "transfers", "pending", "sync", "receive", "new-address"] {
+            assert!(!cmd_needs_fresh(cmd, false) && !cmd_needs_fresh(cmd, true), "{cmd} never needs fresh auth");
+        }
+    }
+
+    /// F019+F037: CLI `consolidate` needs fresh authentication like the RPC method; its dry-run
+    /// preview starts without it and no job exists after a refusal.
+    #[test]
+    fn cli_consolidate_requires_fresh_auth_and_previews_need_none() {
+        let (w, dir) = unlocked_wallet_fixture("consol-fresh");
+        // Fresh window closed: refused with the reauth error, no job created.
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"consolidate","args":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains(REAUTH_MSG), "{e}");
+        assert_eq!(jobs_len(&w), 0, "a refused consolidate created no job");
+        // Fresh window open: the real job starts, not a dry run.
+        rearm_unlocked(&w, true);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"consolidate","args":{}}"#).unwrap()).unwrap());
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(false));
+        assert!(wait_job(&w, id));
+        // Fresh window closed again, preview requested: the dry-run job starts without fresh auth.
+        rearm_unlocked(&w, false);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"consolidate","args":{"dry_run":true}}"#).unwrap()).unwrap());
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
+        assert!(wait_job(&w, id));
+        assert_eq!(jobs_len(&w), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F069: a preview requested for a command without a CLI dry-run mode is refused instead of
+    /// running for real marked as a preview; no job is created.
+    #[test]
+    fn dry_run_without_preview_mode_is_refused() {
+        let (w, dir) = unlocked_wallet_fixture("no-preview");
+        rearm_unlocked(&w, true);
+        for (req, name) in [
+            (r#"{"cmd":"withdraw","args":{"dry_run":true}}"#, "withdraw"),
+            (r#"{"cmd":"claim-rewards","args":{"dry_run":true}}"#, "claim-rewards"),
+            (r#"{"cmd":"recover-bonds","args":{"dry_run":true}}"#, "recover-bonds"),
+            (r#"{"cmd":"voter-pair","args":{"code":"x","dry_run":true}}"#, "voter-pair"),
+        ] {
+            let e = w.cmd(&crate::parse_json(req).unwrap()).unwrap_err();
+            assert!(e.contains(name) && e.contains("has no dry-run preview; remove dry_run to run it for real"), "{name}: {e}");
+            assert_eq!(jobs_len(&w), 0, "{name}: no job was created");
+        }
+        // The same commands without dry_run are still accepted (fresh window is open).
+        rearm_unlocked(&w, true);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"withdraw","args":{}}"#).unwrap()).unwrap());
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(false));
+        assert!(wait_job(&w, id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn run_dir_files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir.join("run")).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        v.retain(|f| f != "wallet.mode");
+        v.sort();
+        v
+    }
+
+    /// Review finding (dry-run bridge): the refusal covers EVERY command, including the ones
+    /// handled before the unlocked-session checks (`create`, `create-watch`, `restore`,
+    /// `voter-code`), the staking daemon start and read-only commands — and it runs before any
+    /// arm, so no job, no daemon, no wallet directory and no temporary/export file is touched.
+    #[test]
+    fn dry_run_on_any_command_without_a_preview_is_refused_before_side_effects() {
+        // A fresh root without a wallet file: create/create-watch/restore would otherwise create
+        // data/wallet, write the view-key/restore temp files and start a job.
+        let dir = std::env::temp_dir().join(format!("z0wallet-nopreview-top-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        for (req, name) in [
+            (r#"{"cmd":"create","args":{"passphrase":"password123","dry_run":true}}"#, "create"),
+            (r#"{"cmd":"create-watch","args":{"view_key":"z0view1x","dry_run":true}}"#, "create-watch"),
+            (r#"{"cmd":"restore","args":{"passphrase":"password123","phrase":"a b c","dry_run":true}}"#, "restore"),
+            (r#"{"cmd":"restore","args":{"passphrase":"password123","backup":"{}","recovery_key":"k","dry_run":true}}"#, "restore"),
+            (r#"{"cmd":"voter-code","args":{"dry_run":true}}"#, "voter-code"),
+        ] {
+            let e = w.cmd(&crate::parse_json(req).unwrap()).unwrap_err();
+            assert_eq!(e, format!("{name} has no dry-run preview; remove dry_run to run it for real"), "{name}");
+            assert_eq!(jobs_len(&w), 0, "{name}: no job was created");
+        }
+        assert!(!dir.join("data/wallet").exists(), "a refused preview must not create the wallet directory");
+        assert!(run_dir_files(&dir).is_empty(), "no temporary file may be written for a refused preview: {:?}", run_dir_files(&dir));
+        let _ = fs::remove_dir_all(&dir);
+
+        // The unlocked-session commands. The arms would start the daemon (and lock the spending
+        // session), write voter pairing/answer files, or delete the previous backup/view-key
+        // export before failing: none of that may happen.
+        let (w, dir) = unlocked_wallet_fixture("nopreview-top");
+        rearm_unlocked(&w, true);
+        fs::create_dir_all(w.wallet_export_dir()).unwrap();
+        fs::write(w.wallet_export_dir().join("wallet-backup.json"), "old-backup").unwrap();
+        fs::write(w.wallet_export_dir().join("view-key.txt"), "old-view-key").unwrap();
+        fs::create_dir_all(dir.join("data/voter")).unwrap();
+        fs::write(dir.join("data/voter/voter.key"), "voter-key").unwrap();
+        for (req, name) in [
+            (r#"{"cmd":"staking-daemon","args":{"consent":true,"dry_run":true}}"#, "staking-daemon"),
+            (r#"{"cmd":"voter-pair-local","args":{"dry_run":true}}"#, "voter-pair-local"),
+            (r#"{"cmd":"voter-request","args":{"dry_run":true}}"#, "voter-request"),
+            (r#"{"cmd":"voter-import","args":{"answer":"x","dry_run":true}}"#, "voter-import"),
+            (r#"{"cmd":"voter-setup","args":{"dry_run":true}}"#, "voter-setup"),
+            (r#"{"cmd":"backup","args":{"dry_run":true}}"#, "backup"),
+            (r#"{"cmd":"export-view-key","args":{"dry_run":true}}"#, "export-view-key"),
+            (r#"{"cmd":"bonds","args":{"dry_run":true}}"#, "bonds"),
+        ] {
+            let e = w.cmd(&crate::parse_json(req).unwrap()).unwrap_err();
+            assert_eq!(e, format!("{name} has no dry-run preview; remove dry_run to run it for real"), "{name}");
+            assert_eq!(jobs_len(&w), 0, "{name}: no job was created");
+        }
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(st.pass.is_some(), "the refused staking-daemon preview must not lock the spending session");
+            assert!(st.daemon_pid.is_none() && st.daemon_started == 0 && !st.daemon_starting, "no daemon may be started for a refused preview");
+            assert!(st.busy.is_none(), "no busy reservation may be left behind");
+        }
+        assert_eq!(fs::read_to_string(w.wallet_export_dir().join("wallet-backup.json")).unwrap(), "old-backup", "backup must not delete the previous export");
+        assert_eq!(fs::read_to_string(w.wallet_export_dir().join("view-key.txt")).unwrap(), "old-view-key", "export-view-key must not delete the previous export");
+        assert!(run_dir_files(&dir).is_empty(), "no temporary file may be written for a refused preview: {:?}", run_dir_files(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding (dry-run bridge): the top-of-command refusal only targets commands without
+    /// a CLI preview mode; `send`, `stake`, `unstake` and `consolidate` with `dry_run: true` get
+    /// past it and reach the normal session checks (here: the locked-wallet error).
+    #[test]
+    fn dry_run_preview_commands_reach_the_session_check() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-nopreview-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        for (req, name) in [
+            (r#"{"cmd":"send","args":{"to":"self","amount":"1","dry_run":true}}"#, "send"),
+            (r#"{"cmd":"stake","args":{"amount":"100","dry_run":true}}"#, "stake"),
+            (r#"{"cmd":"stake","args":{"resume":true,"dry_run":true}}"#, "stake resume"),
+            (r#"{"cmd":"unstake","args":{"bond":"0","dry_run":true}}"#, "unstake"),
+            (r#"{"cmd":"consolidate","args":{"dry_run":true}}"#, "consolidate"),
+        ] {
+            let e = w.cmd(&crate::parse_json(req).unwrap()).unwrap_err();
+            assert_eq!(e, "wallet is locked: unlock it first", "{name}: {e}");
+            assert_eq!(jobs_len(&w), 0, "{name}: no job was created while locked");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding (legacy drifted stake queue): `reconcile_existing` / `resume_existing` are
+    /// refused unless `resume` is true and are mutually exclusive, mirroring the CLI's clap
+    /// constraints, so the dashboard never spawns an invalid command line.
+    #[test]
+    fn stake_queue_resolution_flags_are_validated() {
+        let (w, dir) = unlocked_wallet_fixture("stake-flags");
+        rearm_unlocked(&w, true);
+        for (req, what) in [
+            (r#"{"cmd":"stake","args":{"reconcile_existing":true,"dry_run":true}}"#, "require resume"),
+            (r#"{"cmd":"stake","args":{"resume_existing":true,"dry_run":true}}"#, "require resume"),
+            (r#"{"cmd":"stake","args":{"amount":"100","resume_existing":true,"dry_run":true}}"#, "require resume"),
+            (r#"{"cmd":"stake","args":{"resume":true,"reconcile_existing":true,"resume_existing":true,"dry_run":true}}"#, "cannot be used together"),
+            (r#"{"cmd":"stake","args":{"denomination":"100","resume":true,"reconcile_existing":true,"dry_run":true}}"#, "resume applies to an amount stake"),
+        ] {
+            let e = w.cmd(&crate::parse_json(req).unwrap()).unwrap_err();
+            assert!(e.contains(what), "{req}: {e}");
+            assert_eq!(jobs_len(&w), 0, "{req}: no job was created");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F019: the `--dry-run` flag is actually handed to the CLI for `consolidate`, and the job
+    /// runs without a fresh window.
+    #[cfg(unix)]
+    #[test]
+    fn consolidate_dry_run_forwards_flag_to_cli() {
+        let (w, dir) = unlocked_wallet_fixture("consol-argv");
+        write_sh_stub(&dir, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}/run/argv.txt\"\necho \"dry run: nothing proven or submitted\"\n", dir.display()));
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"consolidate","args":{"dry_run":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id), "the consolidate stub job finishes");
+        let argv: Vec<String> = fs::read_to_string(dir.join("run/argv.txt")).unwrap().lines().map(str::to_string).collect();
+        assert!(argv.iter().any(|a| a == "consolidate"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--dry-run"), "consolidate --dry-run reaches the CLI: {argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
+        let out = job_field(&w, id, "out").s().unwrap_or_default().to_string();
+        assert!(out.contains("dry run: nothing proven or submitted"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F023: `resume` reaches the CLI as `--resume` (with or without `--amount`), and the
+    /// dry-run flag is added only when requested.
+    #[cfg(unix)]
+    #[test]
+    fn stake_resume_and_dry_run_flags_reach_cli() {
+        let (w, dir) = unlocked_wallet_fixture("stake-argv");
+        write_sh_stub(&dir, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}/run/argv.txt\"\necho \"dry run: nothing created\"\n", dir.display()));
+        let argv_now = || -> Vec<String> { fs::read_to_string(dir.join("run/argv.txt")).unwrap().lines().map(str::to_string).collect() };
+        // resume + preview, no fresh window.
+        assert!(now() > w.st.lock().unwrap().fresh_until, "the fixture starts with the fresh window closed");
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"stake","args":{"resume":true,"dry_run":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        assert!(argv.iter().any(|a| a == "stake"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--dry-run"), "{argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
+        // resume only, fresh window open: a real job without --dry-run.
+        rearm_unlocked(&w, true);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"stake","args":{"resume":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--dry-run"), "no --dry-run unless requested: {argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(false));
+        // amount + resume + preview.
+        rearm_unlocked(&w, false);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"stake","args":{"amount":"100","resume":true,"dry_run":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        let pos = |flag: &str| argv.iter().position(|a| a == flag).unwrap_or_else(|| panic!("missing {flag}: {argv:?}"));
+        let p_amt = pos("--amount");
+        assert_eq!(argv.get(p_amt + 1).map(String::as_str), Some("100"), "{argv:?}");
+        assert!(p_amt < pos("--resume") && pos("--resume") < pos("--dry-run"), "{argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
+        assert_eq!(argv.iter().filter(|a| *a == "--resume").count(), 1);
+        // resume + reconcile-existing preview: the chosen resolution flag reaches the CLI.
+        rearm_unlocked(&w, false);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"stake","args":{"resume":true,"reconcile_existing":true,"dry_run":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--reconcile-existing"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--resume-existing"), "only the chosen resolution flag: {argv:?}");
+        assert!(argv.iter().any(|a| a == "--dry-run"), "{argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
+        // resume + resume-existing preview.
+        rearm_unlocked(&w, false);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"stake","args":{"resume":true,"resume_existing":true,"dry_run":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--resume-existing"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--reconcile-existing"), "only the chosen resolution flag: {argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
+        // resume + denomination is refused before any job.
+        rearm_unlocked(&w, false);
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"stake","args":{"denomination":"100","resume":true,"dry_run":true}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("resume applies to an amount stake"), "{e}");
+        // recover-bonds: --reconcile-existing reaches the CLI only when requested.
+        rearm_unlocked(&w, false);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"recover-bonds","args":{"reconcile_existing":true}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        assert!(argv.iter().any(|a| a == "recover-bonds"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--reconcile-existing"), "{argv:?}");
+        assert_eq!(job_field(&w, id, "dry"), J::Bool(false));
+        rearm_unlocked(&w, false);
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"recover-bonds","args":{}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id));
+        let argv = argv_now();
+        assert!(argv.iter().any(|a| a == "recover-bonds"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--reconcile-existing"), "no flag unless requested: {argv:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

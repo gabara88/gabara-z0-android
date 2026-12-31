@@ -236,11 +236,26 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 - `patches/android-statements-cache.patch` adds the bounded statements cache
   (`--statements-cache-mb N` / `statements_cache_mb`; off by default) to `z0-node` (`z0d`).
 - `patches/upstream-wallet-rpc-owner-binder.patch` attaches the payment suite's d2 owner binder
-  in `z0-wallet-rpc`; `patches/upstream-wallet-dry-run-safety.patch` makes wallet dry-runs true
-  previews; `patches/upstream-wallet-rpc-flush-save.patch` makes an explicit `refresh` RPC save
-  the wallet file unconditionally (the 300 s save throttle stays on the background sync) and
-  adds `crates/z0-wallet/tests/rpc_refresh_save.rs` (each of the three has a `.md` companion);
-  the dashboard sends that refresh and waits for its answer before it stops `z0-wallet-rpc`.
+  in `z0-wallet-rpc`; `patches/upstream-wallet-dry-run-safety.patch` makes every wallet dry-run
+  preview read-only on disk and side-effect free (send/send_many/consolidate/stake/unstake/
+  stake-denomination: no wallet file, staking keystore, claim-key, address-book or stake-queue
+  write, no prover-slot wait for sends, no submit; opening a pre-v3 legacy wallet file still runs
+  upstream's one-time v1→v2 file-format upgrade before the preview), adds `stake --resume` and
+  `--reconcile-existing`/`--resume-existing`, refuses a new `--amount` or single `--denomination`
+  over a non-empty stake queue unless `--resume`, refuses an ambiguous resume whose queued entry
+  matches a live bond already in the wallet unless one of the two resolution flags is given
+  (the queue is printed by `bonds` and the `stake` output, and `recover-bonds` / `stake` /
+  `staking-daemon` drop one queued entry per newly recovered registry bond of the same
+  denomination; `recover-bonds --reconcile-existing` drops entries matching bonds already held);
+  `patches/upstream-wallet-rpc-flush-save.patch`
+  makes an explicit `refresh` RPC save the wallet file unconditionally (the 300 s save throttle
+  stays on the background sync) and adds `crates/z0-wallet/tests/rpc_refresh_save.rs` (each of
+  the three has a `.md` companion); the dashboard sends that refresh and waits for its answer
+  before it stops `z0-wallet-rpc`. The dashboard wallet bridge derives a job's dry-run mode only
+  from the `--dry-run` flag it hands to `z0-wallet` (send, stake, unstake, consolidate), refuses
+  `dry_run` requests for any other command before anything runs (no job, daemon start or
+  temporary file), and requires fresh authentication for the CLI `consolidate` like the RPC
+  method.
 - `scripts/build_android.sh` applies the patches (idempotently) and cross-compiles every binary;
   `scripts/build_apk.sh` links the manifest, compiles the Java sources, converts with `d8`,
   aligns and signs the APK (`docs/BUILD_GUIDE.md`).

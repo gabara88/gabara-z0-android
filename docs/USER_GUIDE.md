@@ -86,10 +86,15 @@ still has them. See [PRUNING.md](PRUNING.md).
 idle 12 h / absolute 24 h). **Log out** in the sidebar/topbar ends it. Repeated wrong tokens are
 throttled.
 
-**Fresh authentication:** before a transfer, stake/unstake/withdraw, reward claim, address
-registration, backup, phrase/view-key export, voter pairing change or daemon start, the panel
-asks you to re-enter the wallet passphrase (or use the device-lock unseal) — the confirmation
-lasts 2 minutes. This is in addition to the normal unlock.
+**Fresh authentication:** before a transfer, consolidation of small notes, stake/unstake/withdraw,
+reward claim, address registration, backup, phrase/view-key export, voter pairing change or
+daemon start, the panel asks you to re-enter the wallet passphrase (or use the device-lock unseal)
+— the confirmation lasts 2 minutes. This is in addition to the normal unlock. Dry-run previews
+(send, stake, unstake, consolidate) submit nothing and write no wallet, staking-keystore or
+stake-queue file, so they need no extra confirmation; a preview cannot be requested for any
+command that has no dry-run mode (such a request is refused before anything runs). A wallet file
+from before v3 is upgraded once to the current file format on its first open, previews included;
+after that one-time upgrade previews never write the wallet.
 
 **Starting the staking daemon (restricted signing):** Staking & Voting → **Start automatic
 attestations** → read the consent dialog and confirm → re-authenticate. The official daemon
@@ -267,9 +272,10 @@ Settings → **Wallet mode** (switching locks the wallet and stops the staking d
      **Copy short address**, **Show full QR code** → **Full QR code** view that closes back to
      My address when the QR code or the Hide button is clicked — rc6), **Show QR code**, **QR with amount / label**
      (`z0:` payment request), send (**Preview (dry run)** → **Confirm & send…** → proof +
-     broadcast job with progress; since rc7 the Send Z0 dialog opens with an **Available
-     balance** strip showing the spendable amount (e.g. 12.96787040 Z0); the amount and fee come
-     out of it), **Backup & keys** (export backup + recovery key, show recovery
+     broadcast job with progress; the preview is read-only — it never writes the wallet file or
+     the address book and nothing is submitted; since rc7 the Send Z0 dialog opens with an
+     **Available balance** strip showing the spendable amount (e.g. 12.96787040 Z0); the amount
+     and fee come out of it), **Backup & keys** (export backup + recovery key, show recovery
      phrase, export view key incoming-only/full), subaddresses, transfer history, **Lock wallet**.
    - **Scan QR code** (device test pending) appears under the recipient field in the in-app
      panel; it opens the camera scanner and fills the address (and amount from a `z0:` link).
@@ -291,10 +297,27 @@ shown once in the job dialog and cleared.
 - **Bonds** card: `z0-wallet bonds` output (per-bond amount, claims, missed), parsed totals.
 - **Stake**: the Stake Z0 dialog opens with an **Available balance** strip (since rc7) showing
   the spendable amount — the amount staked plus the fee comes out of it. Choose amount (Z0) or
-  denomination (100 / 1k / 10k / 100k Z0), optional max bonds and
-  resume; **Preview (dry run)** then **Confirm & stake** — proving runs `sa2-prover` and can take
-  minutes. 1-epoch activation, max 16 open bonds, unbond exits after 8 epochs on mainnet (no
-  cancel, no top-up).
+  denomination (100 / 1k / 10k / 100k Z0), optional max bonds; **Preview (dry run)** then
+  **Confirm & stake** — proving runs `sa2-prover` and can take
+  minutes. Dry-run previews are read-only: they never write the wallet file, the staking keystore
+  or the stake queue and never submit anything (a wallet file from before v3 is upgraded once to
+  the current format on its first open, as by any command). 1-epoch activation, max 16 open
+  bonds, unbond exits after 8 epochs on mainnet (no cancel, no top-up).
+- **Unfinished stake (resume)**: when a stake stops before its bonds are all created, the
+  unfinished queue stays in the wallet. **My Bonds** shows an **Unfinished stake** banner with the
+  `pending stake queue: N bond(s) not created yet: ...` line (also shown in the Stake Z0 dialog)
+  and a new stake — an amount or a single denomination — is refused until the queued bonds are
+  created. In the Stake Z0 dialog a refused Preview offers **Resume pending stake (dry run
+  preview)**: it previews the queued bond(s), and **Confirm & stake** then resumes the queue. A
+  queued bond that had already reached the registry (the wallet stopped right after submitting
+  it) is recognised when you resume and removed from the queue, so it is never created twice.
+  If the wallet already holds a live bond of a queued amount (for example a stale queued entry
+  left by an older app version that recovered the bond), the Resume preview says so instead of
+  guessing and offers two explicit choices: **Drop stale queued entries (existing bonds kept)**
+  removes the matching queued entries and creates only the rest (nothing is created when nothing
+  is left), while **Create the queued bond(s) anyway** creates another bond of the queued
+  amount(s). The same choice exists on the CLI as `stake --resume --reconcile-existing` /
+  `stake --resume --resume-existing` and `recover-bonds --reconcile-existing`.
 - **Unstake** all / bond N / amount; **Withdraw** exited bonds; **Recover bonds**.
 - **Staking daemon (auto-attestations)**: the official `z0-wallet staking-daemon` holds only the
   staking key in its own process memory and attests each epoch. **v2.1.0-rc1:** it could only be
