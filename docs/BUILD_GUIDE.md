@@ -9,7 +9,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 | Output | Source | Notes |
 |---|---|---|
 | `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys) and bounded statements cache; `z0d version` reports `3.0.1 (gdb20455)` |
-| `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch` | finality voter, wallet CLI, hot-wallet JSON-RPC |
+| `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch`, both get `patches/upstream-wallet-rpc-flush-save.patch` (explicit `refresh` saves unconditionally) | finality voter, wallet CLI, hot-wallet JSON-RPC |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
 | `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.0.3` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
@@ -20,10 +20,11 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 `db20455d3322b3f36a1eb6140b8a008297058d2a`, z0-Miner v1.0.0, z0-Wallet v3.0.1 desktop
 reference, z0-Voter docs-only snapshot). Do not edit them; put local changes in `patches/`.
 `scripts/build_android.sh` applies the patches to `native/z0` automatically (idempotent) before
-building. `patches/` (unchanged since v3.0.0; they apply to the v3.0.1 tree without
-modification): `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
-`upstream-wallet-dry-run-safety`, `android-v3-storage`, `android-statements-cache`,
-`android-v3-storage-tests` (the 2.2.0 patches `android-prune-punch` and
+building. `patches/` (they apply to the v3.0.1 tree without modification; the three
+`upstream-wallet-*` patches are added by the v3.1.0 safety branch, the other four are unchanged
+since v3.0.0): `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
+`upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`, `android-v3-storage`,
+`android-statements-cache`, `android-v3-storage-tests` (the 2.2.0 patches `android-prune-punch` and
 `android-prune-hardening` were retired: upstream v3 carries journal recovery and
 digest-form replay).
 
@@ -225,11 +226,12 @@ bash tests/ui/update_sim_test.sh                                # 45 checks
 ```
 
 Upstream and patch tests on the host: `cargo test -p z0-wallet --lib --bins --test stake_dry_run
---test stake_preview --test exchange_rpc` (182 lib + binder + dry-run/preview tests),
+--test stake_preview --test exchange_rpc --test rpc_refresh_save` (182 lib + binder + dry-run/preview + explicit-refresh-save tests; the last one is added by
+`patches/upstream-wallet-rpc-flush-save.patch`),
 `cargo test -p z0-node --lib` (store tests that rewrite files fail on a Windows host with
 `PermissionDenied` on pristine v3.0.0 too; unix-only integration tests `tests/prune.rs`,
 `tests/stripped_sync.rs` and `tests/statements_cache.rs` need a Linux/macOS host),
 `cargo test -p z0-node --test statements_cache --test payment_suites`,
 `cargo test -p z0-ledger --lib --test duty_weighted_claims --test weekly_keys --test staking`.
-The CI workflow (`ci.yml`) checks that the six patches apply cleanly in sequence to the pristine
-`native/z0` copy.
+The CI workflow (`ci.yml`) checks that the seven patches apply cleanly in sequence to the
+pristine `native/z0` copy.

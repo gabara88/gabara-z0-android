@@ -33,7 +33,12 @@
 //!   key; every signing operation is refused by the bridge).
 //! * auto-lock: an unlocked spending session locks itself after `run/wallet.lock_minutes`
 //!   (default 15, 0 = never) minutes without wallet activity; this applies while the staking
-//!   daemon runs too (only the spending session is locked, the daemon continues).
+//!   daemon runs too (only the spending session is locked, the daemon continues). Idle counts
+//!   only user actions: unlock, fresh authentication, value-moving or address-creating RPCs
+//!   (`FRESH_RPC_METHODS`, `new_address`/`getnewaddress`), non-read-only CLI commands, job
+//!   start/finalize and daemon start/stop. Read-only RPC polling and automatic or read-only
+//!   CLI jobs (bonds, rewards, addresses, transfers, pending, balance, notes, sync, receive)
+//!   never extend the idle timer, so a session left open locks itself after `lock_minutes`.
 //! * fresh authentication: actions that move value, export key material, change the voter
 //!   pairing or start the daemon require the passphrase to be confirmed again within
 //!   `FRESH_SECS`; `unlock` and `fresh_auth` open that window.
@@ -66,6 +71,20 @@ const SYNC_GRACE_SECS: u64 = 30;
 /// Wallet RPC methods that move value or change what the wallet can spend: they need a recent
 /// passphrase re-confirmation (fresh authentication) before they run.
 const FRESH_RPC_METHODS: &[&str] = &["transfer", "transfer_many", "consolidate", "claim_rewards", "register_address", "register_addresses"];
+/// Wallet RPC methods that count as user activity for the idle auto-lock even though they do
+/// not move value: creating (and deriving) a new address.
+const ACTIVITY_RPC_METHODS: &[&str] = &["new_address", "getnewaddress"];
+/// Whether an RPC method is a user action for the idle auto-lock: value-moving / signing
+/// methods and address creation. Read-only polling never extends the idle timer.
+fn rpc_is_activity(m: &str) -> bool {
+    FRESH_RPC_METHODS.contains(&m) || ACTIVITY_RPC_METHODS.contains(&m)
+}
+/// Whether a CLI command counts as user activity for the idle auto-lock. Automatic / read-only
+/// lookups do not extend the idle timer; every other command (send, stake, new-address,
+/// backup, voter pairing, ...) does.
+fn cli_is_activity(cmd: &str) -> bool {
+    !matches!(cmd, "bonds" | "rewards" | "addresses" | "transfers" | "pending" | "balance" | "notes" | "sync" | "receive")
+}
 /// Lifetime of a fresh passphrase confirmation (seconds).
 pub const FRESH_SECS: u64 = 120;
 /// Error returned by every protected operation until the passphrase is confirmed again; the UI
@@ -107,7 +126,7 @@ const ALL_RPC_METHODS: &[&str] = &[
 ];
 
 struct St {
-    pass: Option<Vec<u8>>,
+    pass: Option<SecretBytes>,
     rpc: Option<Child>,
     rpc_started: u64,
     rpc_prover: bool,
@@ -119,6 +138,9 @@ struct St {
     daemon_pid: Option<u32>,
     daemon_started: u64,
     daemon_starting: bool,
+    /// Set by a manual daemon stop (or a new start) so an in-flight `start_daemon` aborts and
+    /// terminates the child it spawned instead of publishing it.
+    daemon_cancel: bool,
     /// True while a wallet signing job has temporarily paused a previously running staking
     /// daemon (it is restarted automatically when the job completes; a manual stop or a lock
     /// clears this so no daemon is started against the user's wish).
@@ -180,6 +202,28 @@ fn wipe_bytes(v: &mut Vec<u8>) {
         *b = 0;
     }
     v.clear();
+}
+
+/// A passphrase copy held in memory. It wipes itself when dropped and is deliberately not
+/// `Clone`/`Copy`, so every temporary copy of the passphrase is explicitly scoped and wiped.
+struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    fn new(v: Vec<u8>) -> SecretBytes {
+        SecretBytes(v)
+    }
+    fn from_str(s: &str) -> SecretBytes {
+        SecretBytes(s.as_bytes().to_vec())
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
 }
 
 fn now() -> u64 {
@@ -253,16 +297,27 @@ fn exe(base: &Path, name: &str) -> PathBuf {
 }
 
 fn rand_hex(base: &Path) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut buf = [0u8; 16];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    } else {
-        let mut x = now() ^ ((std::process::id() as u64) << 32) ^ (base.as_os_str().len() as u64);
+    let from_urandom = fs::File::open("/dev/urandom").ok().and_then(|mut f| f.read_exact(&mut buf).ok()).is_some();
+    if !from_urandom {
+        // No /dev/urandom (Windows): mix a process-wide counter and the sub-second clock into
+        // the seed so two calls in the same second still differ (unique temp-file names).
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+        let mut x = now()
+            ^ ((std::process::id() as u64) << 32)
+            ^ (base.as_os_str().len() as u64)
+            ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ nanos.rotate_left(17);
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
         for b in buf.iter_mut() {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            *b = x as u8;
+            *b = (x >> 24) as u8;
         }
     }
     crate::hex(&buf)
@@ -273,7 +328,31 @@ fn rand_hex(base: &Path) -> String {
 /// the wallet is still unlocked), so the CLI and the daemon never touch the same wallet side
 /// files at once. Read-only refreshes (`bonds`, `rewards`, `balance`, ...) do not pause it.
 fn pauses_daemon(cmd: &str) -> bool {
-    matches!(cmd, "send" | "consolidate" | "stake" | "unstake" | "withdraw" | "claim-rewards" | "recover-bonds" | "voter-pair-local" | "voter-pair" | "voter-unpair")
+    matches!(
+        cmd,
+        "send" | "consolidate" | "stake" | "unstake" | "withdraw" | "claim-rewards" | "recover-bonds" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import"
+    )
+}
+
+/// What a finished CLI job must restart, in the order the wallet file allows exactly one writer:
+/// first a staking daemon this job paused (its start-up save completes before its ready line),
+/// and only then the hot wallet RPC.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RestartPlan {
+    None,
+    RpcOnly,
+    DaemonThenRpc,
+}
+
+fn finalize_plan(gen_matches: bool, pass_some: bool, restart_daemon: bool, daemon_paused: bool, daemon_alive: bool) -> RestartPlan {
+    if !(gen_matches && pass_some) {
+        return RestartPlan::None;
+    }
+    if restart_daemon && daemon_paused && !daemon_alive {
+        RestartPlan::DaemonThenRpc
+    } else {
+        RestartPlan::RpcOnly
+    }
 }
 
 /// Tail of a file, at most `max` bytes (for live job progress).
@@ -643,7 +722,7 @@ enum Post {
 /// Run one official `z0-wallet` CLI process. `stream` (two paths) makes stdout/stderr go to
 /// files so the dashboard can show live progress while a long job (proving) runs; the files are
 /// only used for non-sensitive jobs.
-fn run_cli(root: &Path, args: &[String], envs: &[(String, String)], post: Post, stream: Option<(&Path, &Path)>) -> (String, String, Option<i32>) {
+fn run_cli(root: &Path, args: &[String], envs: &[(String, SecretBytes)], post: Post, stream: Option<(&Path, &Path)>) -> (String, String, Option<i32>) {
     let bin = exe(root, "z0-wallet");
     let mut cmd = Command::new(&bin);
     cmd.args(args);
@@ -656,7 +735,7 @@ fn run_cli(root: &Path, args: &[String], envs: &[(String, String)], post: Post, 
         }
     }
     for (k, v) in envs {
-        cmd.env(k, v);
+        env_bytes(&mut cmd, k, v.as_slice());
     }
     cmd.stdin(Stdio::null());
     let mut streamed = None;
@@ -883,6 +962,7 @@ impl WalletMon {
                 daemon_pid: adopted,
                 daemon_started: if adopted.is_some() { now() } else { 0 },
                 daemon_starting: false,
+                daemon_cancel: false,
                 daemon_paused: false,
                 fresh_until: 0,
                 busy: None,
@@ -1190,9 +1270,11 @@ impl WalletMon {
         if let Some(mut c) = st.rpc.take() {
             if st.pass.is_some() {
                 let tok = self.rpc_token();
-                // ask the server to sync and save before stopping (best effort, short wait)
-                let _ = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"refresh\",\"params\":{}}", 2000);
-                std::thread::sleep(Duration::from_millis(400));
+                // Ask the server to sync and save now and wait for its answer: the explicit
+                // refresh saves the wallet file unconditionally (patches/upstream-wallet-rpc-flush-save.patch),
+                // so the synced state is on disk before the server is stopped. Best effort: an
+                // unanswered request times out after 8 s and the child is terminated regardless.
+                let _ = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"refresh\",\"params\":{}}", 8000);
             }
             terminate(&mut c);
         }
@@ -1205,9 +1287,8 @@ impl WalletMon {
     /// capability remains in this process. Cached balance/height stay for display.
     fn stop_spending(&self, st: &mut St) {
         self.stop_rpc(st);
-        if let Some(mut p) = st.pass.take() {
-            wipe_bytes(&mut p);
-        }
+        // SecretBytes wipes the passphrase when dropped.
+        let _ = st.pass.take();
         st.generation = st.generation.wrapping_add(1);
         st.fresh_until = 0;
     }
@@ -1262,6 +1343,12 @@ impl WalletMon {
         if st.pass.is_none() || st.busy.is_some() {
             return;
         }
+        // An in-flight staking-daemon start is a user action in progress: do not auto-lock (and
+        // thereby cancel the start through the generation bump) in the middle of it. An explicit
+        // lock() still cancels a pending start.
+        if st.daemon_starting {
+            return;
+        }
         // Auto-lock now applies while the staking daemon runs too: it locks the spending session
         // (wallet-rpc + passphrase) and leaves the restricted attestation daemon running.
         let mins = self.lock_minutes();
@@ -1291,7 +1378,7 @@ impl WalletMon {
         let Some(held) = st.pass.as_ref() else {
             return Err("wallet is locked: unlock it first".into());
         };
-        if !crate::ct_eq_bytes(pass.as_bytes(), held) {
+        if !crate::ct_eq_bytes(pass.as_bytes(), held.as_slice()) {
             st.last_error = "fresh authentication failed (wrong passphrase)".into();
             return Err("passphrase is incorrect".into());
         }
@@ -1355,22 +1442,31 @@ impl WalletMon {
     }
 
     fn ensure_rpc(&self, st: &mut St) -> Result<(), String> {
+        // Never (re)spawn or restart z0-wallet-rpc while a staking daemon start is in flight:
+        // the daemon's start-up save and the hot wallet must not open the wallet file together.
+        if st.daemon_starting {
+            return Err("the staking daemon is starting; try again shortly".into());
+        }
         if self.rpc_alive(st) {
             // a session started while the node had no payment-air suite yet: upgrade it once the
             // node offers one, so transfers work without locking and unlocking again
             if !st.rpc_prover && self.prover_bin("pa2-prover").is_some() && self.pa2_keys_dir().is_some() && self.node_has_pa2_suite() == Some(true) {
-                if let Some(pass) = st.pass.as_ref().cloned() {
+                let pass = st.pass.as_ref().map(|p| SecretBytes::new(p.as_slice().to_vec()));
+                if let Some(pass) = pass {
                     self.stop_rpc(st);
-                    let _ = self.start_rpc(st, &pass);
+                    let _ = self.start_rpc(st, pass.as_slice());
+                    // `pass` is wiped when dropped here.
                 }
             }
             return Ok(());
         }
         let pass = match st.pass.as_ref() {
-            Some(p) => p.clone(),
+            Some(p) => SecretBytes::new(p.as_slice().to_vec()),
             None => return Err("wallet is locked".into()),
         };
-        match self.start_rpc(st, &pass) {
+        let r = self.start_rpc(st, pass.as_slice());
+        drop(pass);
+        match r {
             Ok(()) => Ok(()),
             Err(e) => {
                 st.last_error = e.clone();
@@ -1392,19 +1488,24 @@ impl WalletMon {
         if pass.len() < 8 {
             return Err("passphrase is too short (the wallet needs at least 8 bytes)".into());
         }
-        if !self.wallet_exists() {
-            return Err("no wallet file yet: create or import a wallet first".into());
-        }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
+        if st.daemon_starting {
+            return Err("the staking daemon is starting; wait for it to finish".into());
+        }
         if st.busy.is_some() {
             return Err("a wallet operation is running; wait for it to finish".into());
+        }
+        // Checked under the state lock after the busy checks: while a create/restore job runs
+        // no wallet file exists yet, and the caller learns that the operation is running.
+        if !self.wallet_exists() {
+            return Err("no wallet file yet: create or import a wallet first".into());
         }
         if st.pass.is_some() {
             // Already unlocked: verify the passphrase anyway — this is also how a fresh
             // confirmation works (an unlocked session alone never extends the fresh window).
-            let held = st.pass.as_ref().map(|p| p.clone()).unwrap_or_default();
-            if !crate::ct_eq_bytes(pass.as_bytes(), &held) {
+            let matches = st.pass.as_ref().is_some_and(|held| crate::ct_eq_bytes(pass.as_bytes(), held.as_slice()));
+            if !matches {
                 st.last_error = "wrong passphrase".into();
                 return Err("passphrase is incorrect".into());
             }
@@ -1417,7 +1518,7 @@ impl WalletMon {
         let mut bytes = pass.as_bytes().to_vec();
         match self.start_rpc(&mut st, &bytes) {
             Ok(()) => {
-                st.pass = Some(std::mem::take(&mut bytes));
+                st.pass = Some(SecretBytes::new(std::mem::take(&mut bytes)));
                 st.generation = st.generation.wrapping_add(1);
                 self.touch(&mut st);
                 st.fresh_until = now() + FRESH_SECS;
@@ -1460,6 +1561,9 @@ impl WalletMon {
         }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
+        if st.daemon_starting {
+            return Err("the staking daemon is starting; try again shortly".into());
+        }
         if st.pass.is_none() {
             return Err("wallet is locked".into());
         }
@@ -1470,7 +1574,10 @@ impl WalletMon {
             Self::require_fresh(&st)?;
         }
         self.ensure_rpc(&mut st)?;
-        self.touch(&mut st);
+        // Only user actions extend the idle auto-lock timer; read-only polling does not.
+        if rpc_is_activity(&method) {
+            self.touch(&mut st);
+        }
         let params = req.get("params").cloned().unwrap_or(J::Obj(vec![]));
         let body = J::Obj(vec![("method".into(), J::Str(method.clone())), ("params".into(), params)]).to_json();
         let tok = self.rpc_token();
@@ -1610,64 +1717,92 @@ impl WalletMon {
     /// Run one CLI job. `restart_daemon`: the staking daemon was paused for this job and is
     /// started again after it when the wallet is still unlocked. `stream`: non-sensitive jobs
     /// write stdout/stderr to `run/job-<id>.out|.err` so `job()` can show live progress.
+    /// Returns an error only when the job thread itself could not be created.
     fn spawn_cli_thread(
         self: &Arc<WalletMon>,
         id: u64,
         args: Vec<String>,
-        envs: Vec<(String, String)>,
+        envs: Vec<(String, SecretBytes)>,
         clean: Vec<PathBuf>,
         post: Post,
         resume_gen: Option<u64>,
         restart_daemon: bool,
+        activity: bool,
         stream: bool,
-    ) {
+    ) -> std::io::Result<()> {
         let mon = Arc::clone(self);
-        std::thread::spawn(move || {
+        let clean_fail = clean.clone();
+        let spawned = std::thread::Builder::new().name(format!("wallet-job-{id}")).spawn(move || {
             let files = if stream {
                 Some((mon.root.join(format!("run/job-{id}.out")), mon.root.join(format!("run/job-{id}.err"))))
             } else {
                 None
             };
             let mut out = run_cli(&mon.root, &args, &envs, post, files.as_ref().map(|(a, b)| (a.as_path(), b.as_path())));
+            // The passphrase copies in the child environment are no longer needed: wipe them.
+            drop(envs);
             for p in &clean {
                 let _ = fs::remove_file(p);
             }
-            // Finalize BEFORE marking the job finished: restart the hot wallet RPC and (if it was
-            // paused for this signing job) the staking daemon, then clear the busy lock. The UI
-            // polls `job.running == false` and immediately refreshes /api/status + balances +
-            // bonds; with this order it never observes a just-finished job behind a stale busy
-            // flag or a still-down RPC, and the staking daemon is already back before completion
-            // is reported. The busy flag stays set while finalizing so no second operation (or
-            // duplicate submission) can start in the gap.
-            let mut restart: Option<(Vec<u8>, u64)> = None;
+            // Finalize BEFORE marking the job finished: restart a paused staking daemon first
+            // (its start-up save completes before its ready line) and only then the hot wallet
+            // RPC, so the two never write the wallet file together; then clear the busy lock.
+            // The UI polls `job.running == false` and immediately refreshes /api/status +
+            // balances + bonds; with this order it never observes a just-finished job behind a
+            // stale busy flag or a still-down RPC, and the staking daemon is already back before
+            // completion is reported. The busy flag stays set while finalizing so no second
+            // operation (or duplicate submission) can start in the gap.
+            let mut plan = RestartPlan::None;
+            let mut gen_opt: Option<u64> = None;
+            let mut pass = SecretBytes::new(Vec::new());
             let mut notes: Vec<String> = Vec::new();
             if let Some((_, b)) = &files {
                 append_job_note(b, "dashboard: finalizing — restarting the wallet service and automatic attestations…");
             }
             if let Some(gen) = resume_gen {
                 let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
-                if st.generation == gen && st.pass.is_some() {
-                    if let Err(e) = mon.ensure_rpc(&mut st) {
-                        st.last_error = e.clone();
-                        notes.push(format!("dashboard: wallet service did not restart after the operation: {e}"));
-                        mon.stop_spending(&mut st);
-                    } else if restart_daemon && st.daemon_paused && !mon.daemon_alive(&mut st) {
-                        // Only auto-resume a daemon that this job paused (st.daemon_paused) while
-                        // the wallet is still unlocked in the same generation. A manual stop or a
-                        // locked wallet clears the intent, so the daemon stays stopped.
-                        if let Some(pass) = st.pass.clone() {
-                            restart = Some((pass, gen));
+                // Only auto-resume a daemon that this job paused (st.daemon_paused) while the
+                // wallet is still unlocked in the same generation. A manual stop or a locked
+                // wallet clears the intent, so the daemon stays stopped.
+                let daemon_alive = mon.daemon_alive(&mut st);
+                plan = finalize_plan(st.generation == gen, st.pass.is_some(), restart_daemon, st.daemon_paused, daemon_alive);
+                match plan {
+                    RestartPlan::DaemonThenRpc => {
+                        pass = SecretBytes::new(st.pass.as_ref().map(|p| p.0.clone()).unwrap_or_default());
+                        gen_opt = Some(gen);
+                        // Mark the start window under this lock too, so a manual Stop between
+                        // here and start_daemon's own lock records its cancel and is honoured.
+                        st.daemon_starting = true;
+                        st.daemon_cancel = false;
+                    }
+                    RestartPlan::RpcOnly => {
+                        if let Err(e) = mon.ensure_rpc(&mut st) {
+                            st.last_error = e.clone();
+                            notes.push(format!("dashboard: wallet service did not restart after the operation: {e}"));
+                            mon.stop_spending(&mut st);
+                        }
+                        st.daemon_paused = false;
+                        if activity {
+                            mon.touch(&mut st);
+                        }
+                    }
+                    RestartPlan::None => {
+                        st.daemon_paused = false;
+                        if activity {
+                            mon.touch(&mut st);
                         }
                     }
                 }
-                mon.touch(&mut st);
             }
-            if let Some((pass, gen)) = restart {
+            if plan == RestartPlan::DaemonThenRpc {
+                let gen = gen_opt.unwrap_or(0);
                 if let Some((_, b)) = &files {
                     append_job_note(b, "dashboard: finalizing — restarting automatic attestations…");
                 }
                 let dargs = mon.daemon_args();
-                let started = mon.start_daemon(&dargs, &pass, gen, false);
+                let started = mon.start_daemon(&dargs, pass.as_slice(), gen, false);
+                // Wipe the passphrase copy as soon as the daemon start has returned.
+                drop(pass);
                 let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
                 match started {
                     Ok(_) => {
@@ -1689,11 +1824,16 @@ impl WalletMon {
                         notes.push(format!("dashboard: {msg}"));
                     }
                 }
-                mon.touch(&mut st);
-            } else if resume_gen.is_some() {
-                let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
-                st.daemon_paused = false;
-                mon.touch(&mut st);
+                // The daemon start-up save has completed (its ready line was printed after the
+                // save) or the start failed and left no child: only now may the hot wallet RPC
+                // open the wallet file, under the same generation.
+                if st.generation == gen && st.pass.is_some() {
+                    if let Err(e) = mon.ensure_rpc(&mut st) {
+                        st.last_error = e.clone();
+                        notes.push(format!("dashboard: wallet service did not restart after the operation: {e}"));
+                        mon.stop_spending(&mut st);
+                    }
+                }
             }
             if !notes.is_empty() {
                 if !out.1.is_empty() {
@@ -1701,13 +1841,18 @@ impl WalletMon {
                 }
                 out.1.push_str(&notes.join("\n"));
             }
-            if resume_gen.is_some() {
+            {
                 let mut st = mon.st.lock().unwrap_or_else(|e| e.into_inner());
                 if st.busy == Some(id) {
                     st.busy = None;
                     st.busy_name.clear();
                 }
-                mon.touch(&mut st);
+                // Only jobs that represent a user action extend the idle auto-lock timer; a
+                // finished read-only/automatic job (bonds, rewards, balance, ...) must not keep
+                // an idle unlocked session alive.
+                if resume_gen.is_some() && activity {
+                    mon.touch(&mut st);
+                }
             }
             if let Some((a, b)) = &files {
                 let _ = fs::remove_file(a);
@@ -1715,6 +1860,35 @@ impl WalletMon {
             }
             mon.finish_job(id, out);
         });
+        if let Err(e) = spawned {
+            // The job thread never started: finish the job with the error instead of leaving a
+            // ghost "running" job, release the busy reservation and any paused-daemon intent,
+            // and remove the temporary files (the passphrase copies in `envs` were dropped with
+            // the closure and wiped by SecretBytes::drop).
+            self.finish_job(id, (String::new(), format!("cannot start the wallet job: {e}"), None));
+            {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy == Some(id) {
+                    st.busy = None;
+                    st.busy_name.clear();
+                }
+                st.daemon_paused = false;
+            }
+            for p in &clean_fail {
+                let _ = fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Clear the busy reservation of `id` (a job thread that could not be created).
+    fn clear_busy(&self, id: u64) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.busy == Some(id) {
+            st.busy = None;
+            st.busy_name.clear();
+        }
     }
 
     /// Start one official wallet CLI operation as a background job. Returns `{"id":N}`.
@@ -1743,16 +1917,57 @@ impl WalletMon {
             if pass.len() < 8 {
                 return Err("passphrase must be at least 8 characters".into());
             }
-            {
-                let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-                if st.busy.is_some() || st.pass.is_some() {
-                    return Err("lock the wallet before creating a new wallet file".into());
-                }
-                if st.rpc.is_some() {
-                    return Err("wallet service is busy".into());
-                }
-            }
+            // Fallible, file-system preparation happens BEFORE the busy reservation so a refusal
+            // or a failed write never leaves the busy flag set.
+            let mut clean: Vec<PathBuf> = vec![];
             let wallet = self.wallet_path();
+            let birthday = self.node_height().unwrap_or(0);
+            let (name, sensitive, stream, args): (&str, bool, bool, Vec<String>) = if cmd == "create" {
+                let args = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create".into(), "--network".into(), self.node_network(), "--birthday".into(), birthday.to_string()];
+                ("create", true, false, args)
+            } else {
+                let vk = sarg("view_key").unwrap_or_default();
+                if vk.trim().is_empty() {
+                    return Err("paste the view key exported from the signing wallet".into());
+                }
+                let _ = fs::create_dir_all(self.root.join("run"));
+                // Unique per request: a concurrent request refused by the busy reservation below
+                // cleans up only its own temp file, never the one of the running job.
+                let tmp = self.root.join(format!("run/viewkey-{}-{}.txt", now(), rand_hex(&self.root)));
+                fs::write(&tmp, vk.trim()).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                }
+                let args = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create-watch".into(), "--view-key".into(), tmp.to_string_lossy().into(), "--birthday".into(), birthday.to_string()];
+                clean.push(tmp);
+                ("create-watch", false, true, args)
+            };
+            let envs = vec![(PASS_ENV.to_string(), SecretBytes::from_str(&pass))];
+            // ONE lock: re-check every precondition atomically (a concurrent create/restore can
+            // no longer slip between the check and the reservation) and reserve the busy slot.
+            let (id, refusal) = {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy.is_some() || st.pass.is_some() {
+                    (0, Some("lock the wallet before creating a new wallet file".to_string()))
+                } else if st.rpc.is_some() {
+                    (0, Some("wallet service is busy".to_string()))
+                } else if self.wallet_exists() {
+                    (0, Some("a wallet file already exists (remove data/wallet/z0-wallet.json first if you really want a new one)".to_string()))
+                } else {
+                    let id = self.new_job(name, sensitive, false);
+                    st.busy = Some(id);
+                    st.busy_name = name.to_string();
+                    (id, None)
+                }
+            };
+            if let Some(e) = refusal {
+                for p in &clean {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
             if let Some(d) = wallet.parent() {
                 let _ = fs::create_dir_all(d);
                 #[cfg(unix)]
@@ -1761,28 +1976,13 @@ impl WalletMon {
                     let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
                 }
             }
-            let envs = vec![(PASS_ENV.to_string(), pass)];
-            let birthday = self.node_height().unwrap_or(0);
-            if cmd == "create" {
-                let args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create".into(), "--network".into(), self.node_network(), "--birthday".into(), birthday.to_string()];
-                let id = self.new_job("create", true, false);
-                self.spawn_cli_thread(id, args, envs, vec![], Post::None, None, false, false);
-                return Ok(format!("{{\"id\":{id}}}"));
+            if let Err(e) = self.spawn_cli_thread(id, args, envs, clean.clone(), Post::None, None, false, true, stream) {
+                self.clear_busy(id);
+                for p in &clean {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(format!("cannot start the wallet job: {e}"));
             }
-            let vk = sarg("view_key").unwrap_or_default();
-            if vk.trim().is_empty() {
-                return Err("paste the view key exported from the signing wallet".into());
-            }
-            let tmp = self.root.join(format!("run/viewkey-{}.txt", now()));
-            fs::write(&tmp, vk.trim()).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            }
-            let args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create-watch".into(), "--view-key".into(), tmp.to_string_lossy().into(), "--birthday".into(), birthday.to_string()];
-            let id = self.new_job("create-watch", false, false);
-            self.spawn_cli_thread(id, args, envs, vec![tmp], Post::None, None, false, true);
             return Ok(format!("{{\"id\":{id}}}"));
         }
         if cmd == "restore" {
@@ -1796,18 +1996,9 @@ impl WalletMon {
             if pass.len() < 8 {
                 return Err("passphrase must be at least 8 characters".into());
             }
-            {
-                let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-                if st.busy.is_some() || st.pass.is_some() {
-                    return Err("lock the wallet before restoring into a new wallet file".into());
-                }
-            }
             let wallet = self.wallet_path();
-            if let Some(d) = wallet.parent() {
-                let _ = fs::create_dir_all(d);
-            }
             let mut args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "restore".into()];
-            let mut envs: Vec<(String, String)> = vec![(PASS_ENV.to_string(), pass)];
+            let mut envs: Vec<(String, SecretBytes)> = vec![(PASS_ENV.to_string(), SecretBytes::from_str(&pass))];
             let mut clean: Vec<PathBuf> = vec![];
             let birthday: u64 = sarg("birthday").unwrap_or_else(|| "0".into()).parse().unwrap_or(0);
             args.extend(["--network".into(), self.node_network(), "--birthday".into(), birthday.to_string()]);
@@ -1817,13 +2008,19 @@ impl WalletMon {
                     return Err(format!("the recovery phrase must be 24 words (got {words})"));
                 }
                 args.extend(["--phrase-env".into(), PHRASE_ENV.into()]);
-                envs.push((PHRASE_ENV.to_string(), phrase.trim().to_string()));
+                envs.push((PHRASE_ENV.to_string(), SecretBytes::from_str(phrase.trim())));
             } else if let (Some(bk), Some(rk)) = (sarg("backup"), sarg("recovery_key")) {
-                let ts = now();
+                let _ = fs::create_dir_all(self.root.join("run"));
+                // Unique per request: a concurrent request refused by the busy reservation below
+                // cleans up only its own temp files, never those of the running job.
+                let ts = format!("{}-{}", now(), rand_hex(&self.root));
                 let b = self.root.join(format!("run/restore-{ts}.json"));
                 let k = self.root.join(format!("run/restore-{ts}.key"));
                 fs::write(&b, bk).map_err(|e| e.to_string())?;
-                fs::write(&k, rk.trim()).map_err(|e| e.to_string())?;
+                if let Err(e) = fs::write(&k, rk.trim()) {
+                    let _ = fs::remove_file(&b);
+                    return Err(e.to_string());
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1835,8 +2032,38 @@ impl WalletMon {
             } else {
                 return Err("give the 24-word recovery phrase, or the backup file and its recovery key".into());
             }
-            let id = self.new_job("restore", true, false);
-            self.spawn_cli_thread(id, args, envs, clean, Post::None, None, false, false);
+            // ONE lock: re-check every precondition atomically and reserve the busy slot.
+            let (id, refusal) = {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy.is_some() || st.pass.is_some() {
+                    (0, Some("lock the wallet before restoring into a new wallet file".to_string()))
+                } else if st.rpc.is_some() {
+                    (0, Some("wallet service is busy".to_string()))
+                } else if self.wallet_exists() {
+                    (0, Some("a wallet file already exists".to_string()))
+                } else {
+                    let id = self.new_job("restore", true, false);
+                    st.busy = Some(id);
+                    st.busy_name = "restore".to_string();
+                    (id, None)
+                }
+            };
+            if let Some(e) = refusal {
+                for p in &clean {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
+            if let Some(d) = wallet.parent() {
+                let _ = fs::create_dir_all(d);
+            }
+            if let Err(e) = self.spawn_cli_thread(id, args, envs, clean.clone(), Post::None, None, false, true, false) {
+                self.clear_busy(id);
+                for p in &clean {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(format!("cannot start the wallet job: {e}"));
+            }
             return Ok(format!("{{\"id\":{id}}}"));
         }
 
@@ -1867,11 +2094,14 @@ impl WalletMon {
             let what = if st.busy_name.is_empty() { "a wallet operation" } else { st.busy_name.as_str() };
             return Err(format!("another wallet operation is already running ({what}); wait for it to finish and try again"));
         }
-        let mut pass_bytes = st.pass.as_ref().cloned().unwrap_or_default();
-        let pass_string = String::from_utf8_lossy(&pass_bytes).to_string();
+        if st.daemon_starting {
+            return Err("the staking daemon is starting; wait for it to finish and try again".into());
+        }
+        // One owned passphrase copy for this request (wiped when dropped); it moves into the
+        // child environment of the job or is used for the daemon start.
+        let secret = SecretBytes::new(st.pass.as_ref().map(|p| p.as_slice().to_vec()).unwrap_or_default());
         let wallet = self.wallet_path();
         let mut args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into()];
-        let envs: Vec<(String, String)> = vec![(PASS_ENV.to_string(), pass_string)];
         let mut clean: Vec<PathBuf> = vec![];
         let mut post = Post::None;
         let mut sensitive = false;
@@ -2112,10 +2342,13 @@ impl WalletMon {
                 let mut dargs: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "--passphrase-env".into(), PASS_ENV.into(), "staking-daemon".into()];
                 dargs.extend(node_args.iter().cloned());
                 dargs.extend(stake_prover_args.iter().cloned());
-                let pb = pass_bytes.clone();
+                // Mark the start under the state lock BEFORE dropping it, so the whole window
+                // between here and start_daemon's own lock rejects rpc()/cmd()/unlock().
+                st.daemon_starting = true;
+                st.daemon_cancel = false;
                 drop(st);
-                let r = self.start_daemon(&dargs, &pb, gen, was_rpc);
-                wipe_bytes(&mut pass_bytes);
+                // start_daemon clears daemon_starting under the state lock on every error path.
+                let r = self.start_daemon(&dargs, secret.as_slice(), gen, was_rpc);
                 if r.is_ok() {
                     // Official restricted signing: the staking daemon holds only the staking
                     // keystore key K_s ("hot keys: attest, not spend"). Lock the spending
@@ -2124,6 +2357,7 @@ impl WalletMon {
                     let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
                     self.stop_spending(&mut st);
                 }
+                // `secret` is wiped when this arm returns.
                 return r;
             }
             // only `sync`, `receive` and `consolidate` take --node/--token-file; the others are
@@ -2184,9 +2418,19 @@ impl WalletMon {
         }
         st.busy = Some(id);
         st.busy_name = cmd.clone();
-        self.touch(&mut st);
+        // Only user actions extend the idle auto-lock timer; automatic / read-only CLI jobs
+        // (bonds, rewards, addresses, transfers, pending, balance, notes, sync, receive) do not
+        // — neither when they start nor when they finish (finalize uses the same flag).
+        let activity = cli_is_activity(&cmd);
+        if activity {
+            self.touch(&mut st);
+        }
         drop(st);
-        self.spawn_cli_thread(id, args, envs, clean, post, Some(gen), daemon_paused, !sensitive);
+        let envs: Vec<(String, SecretBytes)> = vec![(PASS_ENV.to_string(), secret)];
+        if let Err(e) = self.spawn_cli_thread(id, args, envs, clean, post, Some(gen), daemon_paused, activity, !sensitive) {
+            self.clear_busy(id);
+            return Err(format!("cannot start the wallet job: {e}"));
+        }
         Ok(format!("{{\"id\":{id}}}"))
     }
 
@@ -2198,19 +2442,37 @@ impl WalletMon {
             let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
             if self.daemon_alive(&mut st) {
                 // Already running — including a daemon adopted after a dashboard restart.
+                st.daemon_starting = false;
                 return Ok("{\"ok\":true,\"daemon_running\":true}".into());
             }
-            if st.daemon_starting {
-                return Err("the staking daemon is already starting".into());
+            if self.rpc_alive(&mut st) {
+                // Single writer: the hot wallet service must not have the wallet file open while
+                // the daemon starts and writes its start-up save.
+                st.daemon_starting = false;
+                return Err("the hot wallet service is still running; lock the wallet or retry".into());
             }
             if st.generation != gen {
+                st.daemon_starting = false;
                 return Err("wallet was locked while starting the daemon".into());
+            }
+            if st.daemon_cancel {
+                // A manual Stop arrived between the caller marking the start window and this
+                // lock: honour it instead of spawning an unattended signer.
+                st.daemon_cancel = false;
+                st.daemon_starting = false;
+                return Err("staking daemon start cancelled".into());
             }
             let bin = exe(&self.root, "z0-wallet");
             let _ = fs::create_dir_all(self.root.join("logs"));
             let log = self.root.join("logs/wallet-daemon.log");
             let log_start = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-            let logf = fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("log: {e}"))?;
+            let logf = match fs::OpenOptions::new().create(true).append(true).open(&log) {
+                Ok(f) => f,
+                Err(e) => {
+                    st.daemon_starting = false;
+                    return Err(format!("log: {e}"));
+                }
+            };
             let logf2 = logf.try_clone().ok();
             let mut cmd = Command::new(&bin);
             cmd.args(args);
@@ -2225,7 +2487,15 @@ impl WalletMon {
             } else {
                 cmd.stderr(Stdio::null());
             }
-            let child = cmd.spawn().map_err(|e| format!("cannot start staking daemon: {e}"))?;
+            let child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    st.daemon_starting = false;
+                    return Err(format!("cannot start staking daemon: {e}"));
+                }
+            };
+            // The cancel flag was checked (and cleared) under this same lock above: a Stop that
+            // arrives after this point sets it again and is seen by the poll loop / final check.
             st.daemon_starting = true;
             st.last_error.clear();
             (child, log, log_start)
@@ -2254,18 +2524,39 @@ impl WalletMon {
                 failure = Some("staking daemon did not become ready within 75 s (see the daemon log)".into());
                 break;
             }
+            // A lock, a mode switch (generation bump) or a manual stop cancels the start.
+            let cancelled = {
+                let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation != gen || st.daemon_cancel {
+                    st.daemon_cancel = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cancelled {
+                terminate(&mut child);
+                failure = Some("staking daemon start cancelled".into());
+                break;
+            }
             std::thread::sleep(Duration::from_millis(150));
         }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         st.daemon_starting = false;
         if let Some(e) = failure {
+            st.daemon_cancel = false;
             st.last_error = e.clone();
             return Err(e);
         }
-        if st.generation != gen {
-            // Locked or mode-switched while starting: do not keep an unattended signer.
+        if st.generation != gen || st.daemon_cancel {
+            // Locked, mode-switched or stopped while starting: do not keep an unattended signer.
+            // Re-checked under the final lock so a stop issued at the moment of readiness is not
+            // lost.
+            st.daemon_cancel = false;
             terminate(&mut child);
-            return Err("wallet was locked while starting the daemon".into());
+            let e = "wallet was locked or the start was cancelled while starting the daemon".to_string();
+            st.last_error = e.clone();
+            return Err(e);
         }
         st.daemon_pid = Some(child.id());
         st.daemon = Some(child);
@@ -2279,6 +2570,10 @@ impl WalletMon {
         match action {
             "stop" => {
                 let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                if st.daemon_starting {
+                    // Abort an in-flight start: start_daemon's poll loop terminates its child.
+                    st.daemon_cancel = true;
+                }
                 self.stop_daemon(&mut st);
                 self.touch(&mut st);
                 Ok("{\"ok\":true,\"daemon_running\":false}".into())
@@ -2417,7 +2712,7 @@ impl WalletMon {
 
     /// Wallet block for `/api/status` (mode, lock state, cached balance, sync state, prover
     /// readiness; light).
-    pub fn summary_json(&self, node_height: Option<u64>, node_pa2: Option<(u16, String, String)>, node_sa2: Option<(u16, String, String)>) -> String {
+    pub fn summary_json(&self, node_height: Option<u64>, node_pa2: Option<(u16, String, String)>, node_sa2: Option<(u16, String, String)>, node_catching_up: bool) -> String {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
         // Refresh the sync state straight from the hot wallet when it is serving: get_height is
@@ -2536,7 +2831,7 @@ impl WalletMon {
             ("idle_secs".into(), if unlocked { J::Num(nowu.saturating_sub(st.last_activity) as f64) } else { J::Null }),
             ("watch_only".into(), watch_only.unwrap_or(J::Null)),
             ("balance".into(), balance.unwrap_or(J::Null)),
-            ("sync".into(), sync_summary(&st, unlocked, rpc_running, node_height, nowu)),
+            ("sync".into(), sync_summary(&st, unlocked, rpc_running, node_height, nowu, node_catching_up)),
             ("last_error".into(), if st.last_error.is_empty() { J::Null } else { J::Str(st.last_error.clone()) }),
             ("prover_pa2".into(), J::Bool(pa2_ready)),
             ("prover_sa2".into(), J::Bool(sa2_ready)),
@@ -2579,12 +2874,21 @@ impl WalletMon {
 /// The `sync` object of `/api/status`'s wallet block: wallet-rpc's last `get_height` answer
 /// (scan height, last successful sync, `sync_error`), the last successful sync ever observed
 /// (persisted across restarts), and whether the displayed balance is stale or a cached snapshot.
-fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<u64>, nowu: u64) -> J {
-    let observed_height = st.balance_height.or(st.sync_height);
+/// A sync error is *active* only while the wallet is unlocked and its hot wallet is serving; a
+/// past error kept after locking is reported as history (`error_active: false`, `error_age_secs`,
+/// `sync_error` retained) without marking the cached snapshot stale.
+fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<u64>, nowu: u64, node_catching_up: bool) -> J {
+    let has_err = st.sync_error.as_ref().is_some_and(|e| !e.is_empty());
+    let error_active = has_err && unlocked && rpc_running;
+    // The freshest wallet height: a `get_height` scan height can be ahead of the last balance.
+    let observed_height = match (st.balance_height, st.sync_height) {
+        (Some(b), Some(s)) => Some(b.max(s)),
+        (a, b) => a.or(b),
+    };
     let lag_blocks = node_height.zip(observed_height).map(|(n, h)| n.saturating_sub(h));
     let mut stale = false;
     let mut reason: Option<String> = None;
-    if st.sync_error.as_ref().is_some_and(|e| !e.is_empty()) {
+    if error_active {
         stale = true;
         reason = Some("wallet sync failed".into());
     } else if unlocked && rpc_running {
@@ -2599,7 +2903,9 @@ fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<
             }
             _ => {}
         }
-        if !stale {
+        // Block lag only means something while the node itself is caught up: while the node is
+        // catching up, every wallet looks behind it. Time-based staleness above still applies.
+        if !stale && !node_catching_up {
             if let Some(l) = lag_blocks {
                 if l > STALE_LAG_BLOCKS {
                     stale = true;
@@ -2616,10 +2922,13 @@ fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<
         ("last_ok_unix".into(), last_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("sync_error".into(), st.sync_error.clone().map(J::Str).unwrap_or(J::Null)),
         ("error_unix".into(), st.last_sync_error_at.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("error_active".into(), J::Bool(error_active)),
+        ("error_age_secs".into(), st.last_sync_error_at.map(|t| J::Num(nowu.saturating_sub(t) as f64)).unwrap_or(J::Null)),
         ("checked_at".into(), if st.sync_checked_at > 0 { J::Num(st.sync_checked_at as f64) } else { J::Null }),
         ("balance_height".into(), st.balance_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("balance_at".into(), if st.balance_at > 0 { J::Num(st.balance_at as f64) } else { J::Null }),
         ("node_height".into(), node_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
+        ("node_catching_up".into(), J::Bool(node_catching_up)),
         ("lag_blocks".into(), lag_blocks.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("balance_stale".into(), J::Bool(stale)),
         ("stale_reason".into(), reason.map(J::Str).unwrap_or(J::Null)),
@@ -2758,11 +3067,15 @@ mod tests {
             let mut st = w.st.lock().unwrap();
             w.note_height(&mut st, &err);
         }
-        let j = crate::parse_json(&w.summary_json(Some(49662), None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(Some(49662), None, None, false)).unwrap();
         let sy = j.get("sync").unwrap();
         assert!(sy.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")));
-        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
-        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("wallet sync failed"));
+        // The wallet is locked (no unlocked session here): the recorded error stays visible as
+        // history (error_active false, age exposed) and does not mark the cached snapshot stale.
+        assert_eq!(sy.get("error_active").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("error_age_secs").and_then(|v| v.f()).is_some());
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
         assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49652.0));
         assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(10.0));
         assert!(sy.get("last_ok_unix").unwrap().f().is_none(), "no success yet");
@@ -2776,9 +3089,10 @@ mod tests {
             let mut st = w.st.lock().unwrap();
             w.note_height(&mut st, &ok);
         }
-        let j = crate::parse_json(&w.summary_json(Some(49670), None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(Some(49670), None, None, false)).unwrap();
         let sy = j.get("sync").unwrap();
         assert!(sy.get("sync_error").and_then(|v| v.s()).is_none());
+        assert_eq!(sy.get("error_active").and_then(|v| v.b()), Some(false));
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert_eq!(sy.get("last_ok_unix").and_then(|v| v.f()), Some(t as f64));
         assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49669.0));
@@ -2788,7 +3102,7 @@ mod tests {
         assert!(dir.join("run/wallet.sync.json").exists());
         drop(w);
         let w2 = Arc::new(WalletMon::new(&dir));
-        let j = crate::parse_json(&w2.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w2.summary_json(None, None, None, false)).unwrap();
         let sy = j.get("sync").unwrap();
         assert_eq!(sy.get("last_ok_unix").and_then(|v| v.f()), Some(t as f64));
         assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49669.0));
@@ -2803,34 +3117,41 @@ mod tests {
         st.synced_unix = Some(nowu - 5);
         st.balance_height = Some(49669);
         st.balance_at = nowu - 5;
-        let sy = sync_summary(&st, true, true, Some(49690), nowu);
+        let sy = sync_summary(&st, true, true, Some(49690), nowu, false);
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("balance is 21 blocks behind the node"));
         assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(21.0));
         assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(false));
-        let sy = sync_summary(&st, true, true, Some(49670), nowu);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu, false);
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
 
         st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
-        let sy = sync_summary(&st, true, true, Some(49670), nowu);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu, false);
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
 
         st.synced_unix = Some(0);
         st.rpc_started = nowu - SYNC_GRACE_SECS - 5;
-        let sy = sync_summary(&st, true, true, Some(49670), nowu);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu, false);
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("no successful sync since the wallet session started"));
 
-        // Locked: the snapshot is labelled cached, not stale, unless a sync error is known.
-        let sy = sync_summary(&st, false, false, Some(49999), nowu);
+        // Locked: the snapshot is labelled cached and never stale. A sync error recorded while
+        // the wallet was unlocked stays visible as history (sync_error kept, error_active false,
+        // error_age_secs exposed) instead of flagging the cached snapshot stale.
+        let sy = sync_summary(&st, false, false, Some(49999), nowu, false);
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(true));
         st.sync_error = Some("bad data: d2 owner binding".into());
-        let sy = sync_summary(&st, false, false, Some(49999), nowu);
-        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
-        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("wallet sync failed"));
+        st.last_sync_error_at = Some(nowu - 3600);
+        let sy = sync_summary(&st, false, false, Some(49999), nowu, false);
+        assert!(sy.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")), "the error stays visible while locked");
+        assert_eq!(sy.get("error_active").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("error_age_secs").and_then(|v| v.f()).is_some_and(|a| a >= 3600.0));
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
+        assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(true));
         drop(st);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2883,7 +3204,7 @@ mod tests {
         }
         let w = Arc::new(WalletMon::new(&dir));
         let man = "ab".repeat(64);
-        let j = crate::parse_json(&w.summary_json(None, Some((4, "pa2-d2g-pqzk".into(), man.clone())), Some((2, "sa2-pqzk".into(), man)))).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, Some((4, "pa2-d2g-pqzk".into(), man.clone())), Some((2, "sa2-pqzk".into(), man)), false)).unwrap();
         assert_eq!(j.get("prover_pa2_ready").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("prover_sa2_ready").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("prover_pa2_keys_dir").and_then(|v| v.s()), Some("pa2-main-d2g8"));
@@ -2895,7 +3216,7 @@ mod tests {
         // Without the binaries/keys: not ready and the detail says what is missing.
         let _ = fs::remove_file(dir.join("bin/sa2-prover"));
         let w2 = Arc::new(WalletMon::new(&dir));
-        let j = crate::parse_json(&w2.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w2.summary_json(None, None, None, false)).unwrap();
         assert_eq!(j.get("prover_sa2_ready").and_then(|v| v.b()), Some(false));
         assert_eq!(j.get("prover_sa2_bin").and_then(|v| v.b()), Some(false));
         assert!(j.get("prover_sa2_detail").and_then(|v| v.s()).is_some_and(|s| s.contains("binary missing")));
@@ -2948,11 +3269,11 @@ mod tests {
         // A dry run and a failed job must not enter the device's timing history.
         let id = w.new_job("send", false, true);
         w.finish_job(id, ("dry run: not proving, nothing submitted".into(), String::new(), Some(0)));
-        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
         assert_eq!(j.get("op_stats").and_then(|o| o.get("send_samples")).and_then(|v| v.f()), Some(0.0));
         let id = w.new_job("stake", false, false);
         w.finish_job(id, ("error".into(), "failed".into(), Some(1)));
-        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
         assert_eq!(j.get("op_stats").and_then(|o| o.get("stake_samples")).and_then(|v| v.f()), Some(0.0));
         // Real successful jobs are recorded; stake timing is per submitted bond.
         let id = w.new_job("stake", false, false);
@@ -2961,7 +3282,7 @@ mod tests {
         w.finish_job(id, ("400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\n4 bond(s) submitted".into(), String::new(), Some(0)));
         let id = w.new_job("send", false, false);
         w.finish_job(id, ("submitted payment abc".into(), String::new(), Some(0)));
-        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
         let st = j.get("op_stats").unwrap();
         assert_eq!(st.get("send_samples").and_then(|v| v.f()), Some(1.0));
         assert_eq!(st.get("stake_samples").and_then(|v| v.f()), Some(2.0));
@@ -2970,7 +3291,7 @@ mod tests {
         record_opstat(&dir, "stake", 100, 471, 1);
         record_opstat(&dir, "stake", 101, 1800, 4);
         record_opstat(&dir, "send", 102, 300, 1);
-        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
         let st = j.get("op_stats").unwrap();
         assert_eq!(st.get("send_samples").and_then(|v| v.f()), Some(1.0));
         assert_eq!(st.get("send_secs").and_then(|v| v.f()), Some(300.0));
@@ -2993,7 +3314,7 @@ mod tests {
             st.busy_name = "stake".into();
             st.daemon_paused = true;
         }
-        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
         assert_eq!(j.get("daemon_paused").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("busy_job").and_then(|v| v.f()), Some(id as f64));
         assert_eq!(j.get("busy_name").and_then(|v| v.s()), Some("stake"));
@@ -3016,8 +3337,694 @@ mod tests {
             let mut st = w.st.lock().unwrap();
             w.stop_daemon(&mut st);
         }
-        let j = crate::parse_json(&w.summary_json(None, None, None)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
         assert_eq!(j.get("daemon_paused").and_then(|v| v.b()), Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // WP1 (wallet auto-lock, polling, sync freshness, busy windows, daemon/rpc ordering)
+    // ---------------------------------------------------------------------------------------
+
+    /// Serializes the tests that bind the fixed wallet-RPC loopback port 127.0.0.1:9940.
+    static RPC_TEST_PORT: Mutex<()> = Mutex::new(());
+
+    /// A dummy long-running child process for `st.rpc` (the RPC path only needs a live child).
+    fn dummy_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn ping")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sleep").arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn sleep")
+        }
+    }
+
+    fn kill_child(mut c: Child) {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    /// Tiny HTTP wallet-RPC stub on 127.0.0.1:9940: answers `connections` requests with a JSON
+    /// result and closes each connection after the response.
+    fn rpc_stub(connections: usize, delay: Duration) -> std::thread::JoinHandle<()> {
+        let listener = std::net::TcpListener::bind(RPC_ADDR).expect("bind wallet RPC stub");
+        std::thread::spawn(move || {
+            // Bounded wait: if a request never arrives the stub thread ends after the deadline
+            // and the test fails on the count below instead of hanging on join().
+            listener.set_nonblocking(true).expect("nonblocking wallet RPC stub");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut served = 0usize;
+            while served < connections && Instant::now() < deadline {
+                let (mut s, _) = match listener.accept() {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 2048];
+                let mut seen = 0usize;
+                loop {
+                    if seen == buf.len() {
+                        break;
+                    }
+                    match s.read(&mut buf[seen..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            seen += n;
+                            let txt = String::from_utf8_lossy(&buf[..seen]).to_string();
+                            if let Some(hp) = txt.find("\r\n\r\n") {
+                                let cl = txt[..hp]
+                                    .lines()
+                                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                if seen >= hp + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let body = r#"{"result":{"balance":1,"unlocked":0,"immature":0,"confirming":0,"pending_out":0,"payable_now":0,"by_role":{},"height":100,"finalized_height":0,"synced_unix":0,"sync_error":null}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                served += 1;
+            }
+            assert_eq!(served, connections, "the wallet RPC stub expected {connections} requests and served {served}");
+        })
+    }
+
+    /// An executable `/bin/sh` stub `bin/z0-wallet` (unix tests only).
+    #[cfg(unix)]
+    fn write_sh_stub(dir: &Path, body: &str) -> PathBuf {
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let p = dir.join("bin/z0-wallet");
+        fs::write(&p, body).unwrap();
+        let ok = std::process::Command::new("chmod").args(["755", p.to_str().unwrap()]).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "chmod the z0-wallet stub");
+        p
+    }
+
+    /// Waits until the job reports `running: false` (bounded).
+    #[cfg(unix)]
+    fn wait_job_done(w: &Arc<WalletMon>, id: u64, ms: u64) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(ms) {
+            if let Ok(s) = w.job(id) {
+                if crate::parse_json(&s).ok().and_then(|j| j.get("running").and_then(|v| v.b())) == Some(false) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// F002: read-only RPC polling and automatic/read-only CLI jobs never extend the idle
+    /// auto-lock timer; user actions (fresh_auth, new_address) do; an idle unlocked session
+    /// locks itself on the next status tick.
+    #[test]
+    fn auto_lock_fires_after_idle_and_readonly_jobs_do_not_touch() {
+        for m in [
+            "get_height", "get_balance", "get_address", "list_addresses", "get_transfers", "get_reward_account", "get_registration", "list_jobs", "get_transfer_status",
+            "validate_address", "prove_payment", "verify_payment", "refresh",
+        ] {
+            assert!(!rpc_is_activity(m), "{m} is read-only polling, not user activity");
+        }
+        for m in FRESH_RPC_METHODS {
+            assert!(rpc_is_activity(m), "{m} moves value and is user activity");
+        }
+        assert!(rpc_is_activity("new_address") && rpc_is_activity("getnewaddress"));
+        for c in ["bonds", "rewards", "addresses", "transfers", "pending", "balance", "notes", "sync", "receive"] {
+            assert!(!cli_is_activity(c), "{c} is an automatic/read-only job");
+        }
+        for c in ["send", "stake", "unstake", "withdraw", "consolidate", "claim-rewards", "recover-bonds", "new-address", "backup", "export-view-key", "voter-pair"] {
+            assert!(cli_is_activity(c), "{c} is a user action");
+        }
+        let dir = std::env::temp_dir().join(format!("z0wallet-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/wallet.lock_minutes"), "0\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let _guard = RPC_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let stub = rpc_stub(4, Duration::ZERO);
+        let t0 = now().saturating_sub(61);
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.rpc = Some(dummy_child());
+            st.generation = 7;
+            st.last_activity = t0;
+        }
+        let call = |m: &str| crate::parse_json(&format!("{{\"method\":\"{m}\",\"params\":{{}}}}")).unwrap();
+        assert!(w.rpc(&call("get_balance")).is_ok());
+        assert_eq!(w.st.lock().unwrap().last_activity, t0, "get_balance polling must not extend the idle timer");
+        assert!(w.rpc(&call("get_height")).is_ok());
+        assert_eq!(w.st.lock().unwrap().last_activity, t0, "get_height polling must not extend the idle timer");
+        // Creating an address is a user action and extends the idle timer.
+        assert!(w.rpc(&call("new_address")).is_ok());
+        assert!(w.st.lock().unwrap().last_activity > t0, "new_address extends the idle timer");
+
+        // Idle beyond lock_minutes: the next status tick locks spending (its refresh request is
+        // the stub's last connection).
+        let gen_before = {
+            let mut st = w.st.lock().unwrap();
+            st.last_activity = t0;
+            st.generation
+        };
+        fs::write(dir.join("run/wallet.lock_minutes"), "1\n").unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("unlocked").and_then(|v| v.b()), Some(false));
+        {
+            let st = w.st.lock().unwrap();
+            assert!(st.pass.is_none(), "auto-lock wiped the passphrase");
+            assert_eq!(st.generation, gen_before + 1, "auto-lock bumped the generation");
+        }
+        stub.join().unwrap();
+
+        // fresh_auth is user activity.
+        fs::write(dir.join("run/wallet.lock_minutes"), "0\n").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.last_activity = t0;
+        }
+        assert!(w.fresh_auth("password123").is_ok());
+        assert!(w.st.lock().unwrap().last_activity > t0, "fresh_auth extends the idle timer");
+
+        // A read-only CLI job (bonds) does not touch synchronously when it starts (unix stub).
+        #[cfg(unix)]
+        {
+            write_sh_stub(&dir, "#!/bin/sh\nsleep 1\n");
+            let t1 = now().saturating_sub(61);
+            {
+                let mut st = w.st.lock().unwrap();
+                st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+                st.last_activity = t1;
+                st.rpc = None;
+            }
+            let r = w.cmd(&crate::parse_json("{\"cmd\":\"bonds\",\"args\":{}}").unwrap()).unwrap();
+            let id = crate::parse_json(&r).unwrap().get("id").and_then(|v| v.f()).unwrap() as u64;
+            {
+                let st = w.st.lock().unwrap();
+                assert_eq!(st.busy, Some(id));
+                assert_eq!(st.last_activity, t1, "starting the read-only bonds job must not extend the idle timer");
+            }
+            assert!(wait_job_done(&w, id, 8000), "the bonds stub job finishes");
+            // Finalizing the read-only job must not extend the idle timer either: the automatic
+            // bonds refresh when a tab is opened is not user activity (F002).
+            assert_eq!(w.st.lock().unwrap().last_activity, t1, "finishing the read-only bonds job must not extend the idle timer");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F064/F109: a sync error is active only while the wallet is unlocked and serving; after a
+    /// lock the same error stays visible as history (age exposed, error_active false, snapshot
+    /// cached and not stale). A healthy get_height clears it.
+    #[test]
+    fn sync_error_is_historical_when_locked_and_age_exposed() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-histerr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let nowu = now();
+        let mut st = w.st.lock().unwrap();
+        st.sync_error = Some("bad data: this wallet's address has the d2 owner binding".into());
+        st.last_sync_error_at = Some(nowu - 7200);
+        st.sync_height = Some(49900);
+        st.synced_unix = Some(0);
+        let active = sync_summary(&st, true, true, Some(49900), nowu, false);
+        assert!(active.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")));
+        assert_eq!(active.get("error_active").and_then(|v| v.b()), Some(true));
+        assert!(active.get("error_age_secs").and_then(|v| v.f()).is_some_and(|a| a >= 3600.0));
+        assert_eq!(active.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(active.get("stale_reason").and_then(|v| v.s()), Some("wallet sync failed"));
+        assert_eq!(active.get("balance_cached").and_then(|v| v.b()), Some(false));
+        let hist = sync_summary(&st, false, false, Some(49900), nowu, false);
+        assert!(hist.get("sync_error").and_then(|v| v.s()).is_some(), "the error is not suppressed while locked");
+        assert_eq!(hist.get("error_active").and_then(|v| v.b()), Some(false));
+        assert!(hist.get("error_age_secs").and_then(|v| v.f()).is_some_and(|a| a >= 3600.0));
+        assert_eq!(hist.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert!(hist.get("stale_reason").and_then(|v| v.s()).is_none());
+        assert_eq!(hist.get("balance_cached").and_then(|v| v.b()), Some(true));
+        // A healthy get_height clears sync_error and error_active.
+        let t = nowu - 2;
+        let ok = crate::parse_json(&format!(r#"{{"height":49900,"finalized_height":0,"synced_unix":{t},"sync_error":null}}"#)).unwrap();
+        w.note_height(&mut st, &ok);
+        let healthy = sync_summary(&st, true, true, Some(49900), nowu, false);
+        assert!(healthy.get("sync_error").and_then(|v| v.s()).is_none());
+        assert_eq!(healthy.get("error_active").and_then(|v| v.b()), Some(false));
+        assert_eq!(healthy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F110: the block lag uses the freshest wallet height (max of balance and scan height) and
+    /// is suppressed while the node itself catches up; time-based staleness is unchanged.
+    #[test]
+    fn lag_uses_freshest_wallet_height_and_suppresses_lag_during_node_catchup() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-lag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let nowu = now();
+        let mut st = w.st.lock().unwrap();
+        st.sync_error = None;
+        st.synced_unix = Some(nowu - 5);
+        st.rpc_started = nowu - 300;
+        st.balance_at = nowu - 5;
+        let h = 50_000u64;
+        st.balance_height = Some(h);
+        st.sync_height = Some(h + 12);
+        let sy = sync_summary(&st, true, true, Some(h + 12), nowu, false);
+        assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(0.0), "lag uses the freshest wallet height");
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
+        assert_eq!(sy.get("node_catching_up").and_then(|v| v.b()), Some(false));
+
+        // While the node is catching up a large lag does not mark the wallet stale.
+        st.balance_height = Some(h);
+        st.sync_height = Some(h);
+        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, true);
+        assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(40.0));
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
+        assert_eq!(sy.get("node_catching_up").and_then(|v| v.b()), Some(true));
+        // Time-based staleness is not suppressed by node catch-up.
+        st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
+        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, true);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
+
+        // Steady state (node caught up): 21 blocks behind is still stale.
+        st.synced_unix = Some(nowu - 5);
+        st.balance_height = Some(49_669);
+        st.sync_height = Some(49_669);
+        let sy = sync_summary(&st, true, true, Some(49_690), nowu, false);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("balance is 21 blocks behind the node"));
+        assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(21.0));
+        assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(false));
+
+        // Stopped sync: an old synced_unix is stale even with no block lag.
+        st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
+        let sy = sync_summary(&st, true, true, Some(49_669), nowu, false);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
+
+        // No sync since the session started, after the grace period: stale.
+        st.synced_unix = Some(0);
+        st.rpc_started = nowu - SYNC_GRACE_SECS - 5;
+        let sy = sync_summary(&st, true, true, Some(49_669), nowu, false);
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("no successful sync since the wallet session started"));
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F129: voter setup/request/import rewrite the voter side file and pause the staking daemon.
+    #[test]
+    fn pauses_daemon_covers_voter_setup_request_import() {
+        for c in [
+            "send", "consolidate", "stake", "unstake", "withdraw", "claim-rewards", "recover-bonds", "voter-pair-local", "voter-pair", "voter-unpair", "voter-setup", "voter-request",
+            "voter-import",
+        ] {
+            assert!(pauses_daemon(c), "{c} must pause the staking daemon");
+        }
+        for c in ["bonds", "rewards", "balance", "sync", "addresses", "transfers", "pending", "notes", "receive", "new-address", "voter-code"] {
+            assert!(!pauses_daemon(c), "{c} must not pause the staking daemon");
+        }
+    }
+
+    /// F127/F072: a paused staking daemon is restarted before the hot wallet RPC (single writer),
+    /// and start_daemon refuses while the hot wallet service is still running.
+    #[test]
+    fn finalize_plan_and_single_writer_precondition() {
+        assert_eq!(finalize_plan(true, true, true, true, false), RestartPlan::DaemonThenRpc);
+        assert_eq!(finalize_plan(true, true, true, true, true), RestartPlan::RpcOnly);
+        assert_eq!(finalize_plan(false, true, true, true, false), RestartPlan::None);
+        assert_eq!(finalize_plan(true, false, true, true, false), RestartPlan::None);
+        assert_eq!(finalize_plan(true, true, false, true, false), RestartPlan::RpcOnly);
+        assert_eq!(finalize_plan(true, true, true, false, false), RestartPlan::RpcOnly);
+        assert_eq!(finalize_plan(false, false, false, false, false), RestartPlan::None);
+
+        // Source order in the finalize code: inside the DaemonThenRpc block the daemon starts
+        // (its start-up save completes before the ready line) before ensure_rpc runs.
+        let src = include_str!("wallet.rs");
+        let start = src.find("fn spawn_cli_thread").unwrap();
+        let end = src[start..].find("fn clear_busy").unwrap() + start;
+        let body = &src[start..end];
+        let block_at = body.find("if plan == RestartPlan::DaemonThenRpc").expect("DaemonThenRpc finalize block");
+        let block = &body[block_at..];
+        let p_daemon = block.find("mon.start_daemon").expect("start_daemon in the DaemonThenRpc block");
+        let p_rpc = block.find("mon.ensure_rpc").expect("ensure_rpc after the daemon start");
+        assert!(p_daemon < p_rpc, "the paused staking daemon is restarted before the hot wallet RPC");
+
+        // Single-writer precondition: start_daemon refuses while a hot wallet child is alive.
+        let dir = std::env::temp_dir().join(format!("z0wallet-finalize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let gen;
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+            st.generation = 4;
+            gen = st.generation;
+        }
+        let err = w.start_daemon(&w.daemon_args(), b"password123", gen, false).unwrap_err();
+        assert!(err.contains("hot wallet service is still running"), "{err}");
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(!st.daemon_starting);
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none(), "no daemon was spawned or published");
+            if let Some(c) = st.rpc.take() {
+                kill_child(c);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F073/F128: a Stop that arrives after the caller marked the start window (and before
+    /// start_daemon's own lock) is honoured: start_daemon refuses without spawning or publishing a
+    /// daemon, consumes the cancel flag and closes the start window.
+    #[test]
+    fn daemon_start_cancelled_before_spawn_is_refused_without_starting() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-dcancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let gen = {
+            let mut st = w.st.lock().unwrap();
+            st.generation = 9;
+            st.daemon_starting = true;
+            st.daemon_cancel = true; // daemon_action stop ran between cmd's drop(st) and here
+            st.generation
+        };
+        let err = w.start_daemon(&w.daemon_args(), b"password123", gen, false).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        {
+            let st = w.st.lock().unwrap();
+            assert!(!st.daemon_starting, "the start window is closed on the cancel path");
+            assert!(!st.daemon_cancel, "the cancel flag is consumed");
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none(), "no daemon was spawned or published");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F065: create / create-watch / restore reserve the busy slot atomically and block every
+    /// concurrent wallet operation until the job finishes, which also clears the busy slot.
+    #[cfg(unix)]
+    #[test]
+    fn create_restore_jobs_reserve_busy_and_block_concurrent_ops() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-createbusy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        write_sh_stub(&dir, "#!/bin/sh\nsleep 2\n");
+        let status = |w: &Arc<WalletMon>| crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let has_busy = |j: &J, id: u64, name: &str| {
+            j.get("busy_job").and_then(|v| v.f()) == Some(id as f64) && j.get("busy_name").and_then(|v| v.s()) == Some(name)
+        };
+        let busy_cleared = |w: &Arc<WalletMon>| {
+            let j = status(w);
+            j.get("busy_job").map_or(false, |v| matches!(v, J::Null)) && j.get("busy_name").map_or(false, |v| matches!(v, J::Null))
+        };
+        let create_req = || crate::parse_json("{\"cmd\":\"create\",\"args\":{\"passphrase\":\"password123\"}}").unwrap();
+        let phrase = format!("{}art", "abandon ".repeat(23));
+        let restore_req = || {
+            crate::parse_json(&format!("{{\"cmd\":\"restore\",\"args\":{{\"passphrase\":\"password123\",\"phrase\":\"{}\"}}}}", phrase.trim())).unwrap()
+        };
+
+        // ---- create (full mode) ----
+        let id = crate::parse_json(&w.cmd(&create_req()).unwrap()).unwrap().get("id").and_then(|v| v.f()).unwrap() as u64;
+        {
+            let st = w.st.lock().unwrap();
+            assert_eq!(st.busy, Some(id));
+            assert_eq!(st.busy_name, "create");
+        }
+        assert!(has_busy(&status(&w), id, "create"), "summary reports the reserved create job");
+        assert!(w.unlock("password123").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.set_mode("voting-only").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.lock().unwrap_err().contains("a wallet operation is running"));
+        assert!(w.cmd(&create_req()).unwrap_err().contains("lock the wallet before creating"));
+        assert!(w.cmd(&restore_req()).unwrap_err().contains("lock the wallet before restoring"));
+        assert_eq!(w.mode(), "full", "the refused mode switch changed nothing");
+        assert!(wait_job_done(&w, id, 8000), "the create stub job finishes");
+        assert!(busy_cleared(&w), "busy_job and busy_name are cleared after the job");
+        assert!(!dir.join("data/wallet/z0-wallet.json").exists(), "the stub created no wallet file");
+
+        // ---- create-watch (external mode) ----
+        w.set_mode("external").unwrap();
+        let watch_req = || crate::parse_json("{\"cmd\":\"create-watch\",\"args\":{\"passphrase\":\"password123\",\"view_key\":\"z0viewfixturekey\"}}").unwrap();
+        let id2 = crate::parse_json(&w.cmd(&watch_req()).unwrap()).unwrap().get("id").and_then(|v| v.f()).unwrap() as u64;
+        {
+            let st = w.st.lock().unwrap();
+            assert_eq!(st.busy, Some(id2));
+            assert_eq!(st.busy_name, "create-watch");
+        }
+        assert!(has_busy(&status(&w), id2, "create-watch"), "summary reports the reserved create-watch job");
+        assert!(w.unlock("password123").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.set_mode("full").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.lock().unwrap_err().contains("a wallet operation is running"));
+        // The refused second create-watch must not have deleted the running job's view-key file.
+        let viewkey_files = || fs::read_dir(dir.join("run")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("viewkey-")).count();
+        assert_eq!(viewkey_files(), 1, "the running job's temp view-key file is still there");
+        assert!(w.cmd(&watch_req()).unwrap_err().contains("lock the wallet before creating"));
+        assert_eq!(viewkey_files(), 1, "the refused request cleaned only its own temp file");
+        assert_eq!(w.mode(), "external", "the refused mode switch changed nothing");
+        assert!(wait_job_done(&w, id2, 8000), "the create-watch stub job finishes");
+        assert!(busy_cleared(&w), "busy_job and busy_name are cleared after create-watch");
+        let key_left = fs::read_dir(dir.join("run")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("viewkey-"));
+        assert!(!key_left, "the temp view-key file is removed after the job");
+
+        // ---- restore (full mode) ----
+        w.set_mode("full").unwrap();
+        let id3 = crate::parse_json(&w.cmd(&restore_req()).unwrap()).unwrap().get("id").and_then(|v| v.f()).unwrap() as u64;
+        {
+            let st = w.st.lock().unwrap();
+            assert_eq!(st.busy, Some(id3));
+            assert_eq!(st.busy_name, "restore");
+        }
+        assert!(has_busy(&status(&w), id3, "restore"), "summary reports the reserved restore job");
+        assert!(w.unlock("password123").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.set_mode("voting-only").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.lock().unwrap_err().contains("a wallet operation is running"));
+        assert!(w.cmd(&create_req()).unwrap_err().contains("lock the wallet before creating"));
+        assert!(w.cmd(&restore_req()).unwrap_err().contains("lock the wallet before restoring"));
+        assert!(wait_job_done(&w, id3, 8000), "the restore stub job finishes");
+        assert!(busy_cleared(&w), "busy_job and busy_name are cleared after restore");
+        assert!(!dir.join("data/wallet/z0-wallet.json").exists(), "the stub created no wallet file");
+
+        // ---- unlock during an unlocked-session job (wallet file present) ----
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.last_activity = now();
+        }
+        let idb = crate::parse_json(&w.cmd(&crate::parse_json("{\"cmd\":\"bonds\",\"args\":{}}").unwrap()).unwrap()).unwrap().get("id").and_then(|v| v.f()).unwrap() as u64;
+        assert!(w.unlock("password123").unwrap_err().contains("a wallet operation is running"));
+        assert!(w.lock().unwrap_err().contains("a wallet operation is running"));
+        assert!(wait_job_done(&w, idb, 8000), "the bonds stub job finishes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F073/F128: the daemon start window is busy (rpc/cmd/unlock refused), a manual stop or a
+    /// lock cancels an in-flight start and terminates its child.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_window_is_busy_and_cancellable() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-daemonstart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        write_sh_stub(&dir, "#!/bin/sh\nsleep 2\necho \"journal opened\"\n");
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let gen;
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.last_activity = now();
+            st.fresh_until = now() + 100;
+            gen = st.generation;
+        }
+        let dargs = w.daemon_args();
+        // Single writer: a live hot wallet process blocks the daemon start.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+        }
+        let err = w.start_daemon(&dargs, b"password123", gen, false).unwrap_err();
+        assert!(err.contains("hot wallet service is still running"), "{err}");
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(!st.daemon_starting);
+            assert!(!w.daemon_alive(&mut st));
+            if let Some(c) = st.rpc.take() {
+                kill_child(c);
+            }
+        }
+        let wait_starting = || {
+            for _ in 0..60 {
+                let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+                if j.get("daemon_starting").and_then(|v| v.b()) == Some(true) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+
+        // ---- start, then manual stop while the daemon is still starting ----
+        let wa = Arc::clone(&w);
+        let starter = std::thread::spawn(move || wa.daemon_action(&crate::parse_json("{\"action\":\"start\",\"consent\":true}").unwrap()));
+        assert!(wait_starting(), "summary_json reports daemon_starting while the start is in flight");
+        let e_rpc = w.rpc(&crate::parse_json("{\"method\":\"get_balance\",\"params\":{}}").unwrap()).unwrap_err();
+        assert!(e_rpc.contains("staking daemon is starting"), "{e_rpc}");
+        let e_cmd = w.cmd(&crate::parse_json("{\"cmd\":\"bonds\",\"args\":{}}").unwrap()).unwrap_err();
+        assert!(e_cmd.contains("staking daemon is starting"), "{e_cmd}");
+        let e_unlock = w.unlock("password123").unwrap_err();
+        assert!(e_unlock.contains("staking daemon is starting"), "{e_unlock}");
+        let stop_at = Instant::now();
+        let r = w.daemon_action(&crate::parse_json("{\"action\":\"stop\"}").unwrap()).unwrap();
+        assert!(r.contains("\"daemon_running\":false"), "{r}");
+        let res = starter.join().unwrap();
+        let elapsed = stop_at.elapsed();
+        let msg = res.unwrap_err();
+        assert!(msg.contains("cancelled") || msg.contains("locked"), "{msg}");
+        assert!(elapsed < Duration::from_millis(1500), "the cancelled start terminates its child promptly ({elapsed:?})");
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(!st.daemon_starting);
+            assert!(!w.daemon_alive(&mut st), "no daemon is published after the cancel");
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none());
+        }
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("daemon_starting").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.get("daemon_running").and_then(|v| v.b()), Some(false));
+
+        // ---- start, then lock() while starting: the generation bump cancels the start ----
+        let wa2 = Arc::clone(&w);
+        let starter2 = std::thread::spawn(move || wa2.cmd(&crate::parse_json("{\"cmd\":\"staking-daemon\",\"args\":{\"consent\":true}}").unwrap()));
+        assert!(wait_starting(), "the second start is in flight");
+        let lock_at = Instant::now();
+        let rl = w.lock().unwrap();
+        assert!(rl.contains("\"unlocked\":false"), "{rl}");
+        let res2 = starter2.join().unwrap();
+        let elapsed2 = lock_at.elapsed();
+        let msg2 = res2.unwrap_err();
+        assert!(msg2.contains("cancelled") || msg2.contains("locked"), "{msg2}");
+        assert!(elapsed2 < Duration::from_millis(1500), "lock cancels the start promptly ({elapsed2:?})");
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(!st.daemon_starting);
+            assert!(st.pass.is_none(), "the lock wiped the passphrase");
+            assert!(!w.daemon_alive(&mut st));
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F130 (dashboard side): stop_rpc waits for the refresh answer (8 s read timeout) before
+    /// terminating the child, with no fixed 400 ms sleep; a silent server is bounded by the
+    /// timeout and the child is still terminated.
+    #[cfg(unix)]
+    #[test]
+    fn stop_rpc_waits_for_refresh_answer_before_sigterm() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-stoprpc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let _guard = RPC_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1) The server answers the refresh after 60 ms. The pre-change code (a fixed 400 ms
+        // sleep after a 2 s-timeout request) cannot finish under 460 ms; stop_rpc waits for the
+        // answer (60 ms) and then terminates the child (at most one 100 ms poll iteration).
+        let listener = std::net::TcpListener::bind(RPC_ADDR).expect("bind wallet RPC stub");
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = s.flush();
+        });
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.rpc = Some(child);
+        }
+        let t0 = Instant::now();
+        {
+            let mut st = w.st.lock().unwrap();
+            w.stop_rpc(&mut st);
+            assert!(st.rpc.is_none(), "the child was taken and terminated");
+        }
+        let elapsed = t0.elapsed();
+        server.join().unwrap();
+        assert!(elapsed >= Duration::from_millis(55), "stop_rpc waits for the refresh answer ({elapsed:?})");
+        assert!(elapsed < Duration::from_millis(400), "no fixed 400 ms sleep after the answer ({elapsed:?})");
+        assert!(!pid_alive(pid), "the child is terminated and reaped");
+        // terminate() reaps the child (try_wait reports the exit status).
+        let mut c2 = Command::new("sleep").arg("30").spawn().unwrap();
+        terminate(&mut c2);
+        assert!(matches!(c2.try_wait(), Ok(Some(_))), "terminate waits for the child to exit");
+
+        // 2) A server that never answers: the 8 s read timeout bounds the wait.
+        let listener = std::net::TcpListener::bind(RPC_ADDR).expect("bind silent wallet RPC stub");
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            // Hold the connection open without answering until the client closes it.
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(15) {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.rpc = Some(child);
+        }
+        let t0 = Instant::now();
+        {
+            let mut st = w.st.lock().unwrap();
+            w.stop_rpc(&mut st);
+        }
+        let elapsed = t0.elapsed();
+        server.join().unwrap();
+        assert!(elapsed >= Duration::from_millis(7900), "the refresh request times out after 8 s ({elapsed:?})");
+        assert!(elapsed < Duration::from_millis(11_000), "stop_rpc is bounded by the read timeout + terminate ({elapsed:?})");
+        assert!(!pid_alive(pid), "the child is terminated after the timeout");
         let _ = fs::remove_dir_all(&dir);
     }
 }

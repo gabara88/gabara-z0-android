@@ -39,7 +39,7 @@ updater. Everything runs as the app's own Linux user (uid of
 | `z0d` | `native/z0` + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | official node (z0 v2.0.0, patched): P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
 | `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file and owner pid, watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
-| `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite |
+| `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite |
 | `z0-miner` | `native/z0-Miner` (CPU build) | optional pool miner (`z0-pool/1`), started by `NodeService` only when `run/miner.want` + `run/miner.json` exist and thermal/battery/charging guards allow; off by default |
 | `pa2-prover`, `sa2-prover` | `native/z0/circuits/*/pqzk` | payment/stake proving binaries used by `z0-wallet`/`z0-wallet-rpc` (`Z0_PA2_PROVER`/`Z0_SA2_PROVER`, prover slot `run/prover.slot`) |
 | `z0-updater` | `dashboard/updater/` | checks GitHub release Atom feeds for z0 / z0-Miner / z0-Wallet every 6 h → `run/updates.json`; `--app` reads the Gabara app release from `run/app-update-source.txt` (a missing file means the default repository `gabara88/gabara-z0-android`; an empty file means cleared) → `run/app-updates.json`, run every 12 h by `NodeService` |
@@ -231,7 +231,10 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   (`--statements-cache-mb N` / `statements_cache_mb`; off by default) to `z0-node` (`z0d`).
 - `patches/upstream-wallet-rpc-owner-binder.patch` attaches the payment suite's d2 owner binder
   in `z0-wallet-rpc`; `patches/upstream-wallet-dry-run-safety.patch` makes wallet dry-runs true
-  previews (each has a `.md` companion).
+  previews; `patches/upstream-wallet-rpc-flush-save.patch` makes an explicit `refresh` RPC save
+  the wallet file unconditionally (the 300 s save throttle stays on the background sync) and
+  adds `crates/z0-wallet/tests/rpc_refresh_save.rs` (each of the three has a `.md` companion);
+  the dashboard sends that refresh and waits for its answer before it stops `z0-wallet-rpc`.
 - `scripts/build_android.sh` applies the patches (idempotently) and cross-compiles every binary;
   `scripts/build_apk.sh` links the manifest, compiles the Java sources, converts with `d8`,
   aligns and signs the APK (`docs/BUILD_GUIDE.md`).

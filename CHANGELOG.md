@@ -7,6 +7,31 @@ history; dates are the year-month of the local build.
 
 ## [Unreleased]
 
+- **v3.1.0 safety work in progress (branch `fix/wp1-safety`, not released):**
+  - Storage Saver storage-key ownership: `run/saver.auto.json` v2 records a `fingerprint` of the
+    storage keys Storage Saver wrote and a one-shot `claim` for an explicit confirmed ON / profile
+    choice; a `data/z0d.json` edited outside Storage Saver (archive, custom depth/cache, hand
+    edit) is never rewritten or restarted for; OFF on a custom configuration reports Disabled
+    (custom) and keeps the file unchanged; restart requests are paused while `run/manager.state`
+    reports `replay_active`; `/api/status` `storage_saver` gains `custom_policy` and
+    `saver_managed`.
+  - Wallet auto-lock: only user actions (unlock, fresh auth, signing/address CLI and RPC
+    actions, job finalize of those jobs, daemon start/stop) extend the idle timer; read-only
+    polling and automatic/read-only CLI jobs (bonds, rewards, balance, ...) do not.
+  - Wallet sync status: `sync.error_active`, `sync.error_age_secs` and `sync.node_catching_up`;
+    a sync error kept while locked is shown as history with its age; "Wallet synced" only after a
+    successful scan in this session ("Checking sync…" before); the balance-lag stale rule uses
+    the freshest wallet height and is suppressed while the node is catching up.
+  - Honest refresh outcomes: `ensureWallet`/`ensureBonds` return `{ok, skipped, error}`; Refresh
+    balances toasts only on a real success; the completion card no longer claims balances (or
+    bonds) were refreshed when the refresh was skipped; a server-confirmed lock clears the live
+    client cache and labels the snapshot as cached.
+  - Busy window and daemon start: create / create-watch / restore reserve the busy slot
+    atomically; the staking-daemon start window rejects rpc/cmd/unlock, a Stop cancels an
+    in-flight start, the finalize restart order is daemon (start-up save) before
+    `z0-wallet-rpc`; passphrase copies are wiped (`SecretBytes`).
+  - Seventh patch `patches/upstream-wallet-rpc-flush-save.patch`: an explicit `refresh` RPC saves
+    the wallet file unconditionally; `stop_rpc` waits for that answer before stopping the server.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

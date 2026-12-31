@@ -163,7 +163,7 @@ native/              pristine upstream snapshots: z0 v3.0.1 (commit db20455), z0
                      (z0 is MIT; z0-Miner is Apache-2.0 — see NOTICE)
 patches/             Android patches: lock fallbacks, v3 storage (hole punch, probe gate, legacy
                      config keys) + storage tests, statements cache; upstream wallet patches
-                     (owner binder, dry-run safety)
+                     (owner binder, dry-run safety, refresh flush-save)
 scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java, update_android.sh,
                      secret_scan.sh (+ scan_image_meta.pl, utf16_extract.pl, find_archives.pl),
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)

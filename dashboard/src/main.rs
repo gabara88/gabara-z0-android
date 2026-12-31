@@ -1786,6 +1786,22 @@ fn saver_caught_up(o: &SaverObs) -> bool {
     matches!(o.tip_age, Some(a) if a.is_finite() && a >= 0.0 && a <= SAVER_SYNC_TIP_MAX_AGE_SECS)
 }
 
+/// Whether the local node is caught up with the network, from the raw status fields (the same
+/// inputs and rule as [`saver_caught_up`]): node answering at a height above 0 with at least one
+/// outbound peer, not stalled, not stopped for low storage and with a recent tip. The wallet's
+/// `node_catching_up` flag is its negation (true while the node is offline or catching up): then
+/// wallet block lag says nothing and its block-lag stale rule is suppressed (time-based sync
+/// staleness and an active sync error still apply).
+fn node_caught_up(node_running: bool, rpc_ok: bool, tip_h: u64, peers_out: u64, stalled: Option<bool>, tip_age: Option<f64>, low_storage_stop: bool) -> bool {
+    if !(node_running && rpc_ok && tip_h > 0 && peers_out >= 1) {
+        return false;
+    }
+    if stalled == Some(true) || low_storage_stop {
+        return false;
+    }
+    matches!(tip_age, Some(a) if a.is_finite() && a >= 0.0 && a <= SAVER_SYNC_TIP_MAX_AGE_SECS)
+}
+
 /// One Storage Saver evaluation. Returns the updated state and whether data/z0d.json changed.
 fn saver_tick(root: &Path, o: &SaverObs) -> (SaverAuto, bool) {
     let mut cfg_changed = false;
@@ -2778,7 +2794,22 @@ fn status(b: &Arc<Base>) -> String {
     ]);
 
     // ---- rc11: Storage Saver auto-activation evaluation and status object ----
-    let wallet_summary_str = b.wallet.summary_json(height.f().map(|v| v as u64), node_pa2_active.clone(), node_sa2_active.clone());
+    // Same inputs and rule as the Storage Saver caught-up check (saver_caught_up): tip age from
+    // the stall report when present, else the tip-lane age; stopped-for-low-storage from the
+    // flag file or the storage estimate.
+    let peers_out = peers.get("outbound").and_then(|v| v.f()).unwrap_or(0.0).max(0.0) as u64;
+    let node_tip_age = stall.as_ref().and_then(|s| s.get("tip_age")).and_then(|v| v.f()).or(lane_age);
+    let node_low_storage = root.join("run/low_storage.flag").exists() || est.and_then(|e| e.get("low_storage_stop")).and_then(|v| v.b()).unwrap_or(false);
+    let node_syncing = !node_caught_up(
+        !z0d_pids.is_empty(),
+        info.is_some(),
+        tip_h,
+        peers_out,
+        moving.as_ref().and_then(|v| v.b()),
+        node_tip_age,
+        node_low_storage,
+    );
+    let wallet_summary_str = b.wallet.summary_json(height.f().map(|v| v as u64), node_pa2_active.clone(), node_sa2_active.clone(), node_syncing);
     let wallet_json = parse_json(&wallet_summary_str).unwrap_or(J::Null);
     let wallet_busy = wallet_json.get("busy_job").map_or(false, |v| !matches!(v, J::Null));
     let votes_mtime = fs::metadata(root.join("data/voter/votes"))
@@ -2794,13 +2825,13 @@ fn status(b: &Arc<Base>) -> String {
         node_running: !z0d_pids.is_empty(),
         rpc_ok: info.is_some(),
         height: tip_h,
-        peers_out: peers.get("outbound").and_then(|v| v.f()).unwrap_or(0.0).max(0.0) as u64,
-        tip_age: stall.as_ref().and_then(|s| s.get("tip_age")).and_then(|v| v.f()).or(lane_age),
+        peers_out,
+        tip_age: node_tip_age,
         stalled: moving.as_ref().and_then(|v| v.b()),
         wallet_busy,
         voter_voting_recent: !voter_pids.is_empty() && votes_mtime > 0 && saver_now.saturating_sub(votes_mtime) <= SAVER_VOTE_QUIET_SECS,
         node_user_stopped: root.join("run/stopped").exists() || root.join("run/user-stopped").exists(),
-        low_storage_stop: root.join("run/low_storage.flag").exists() || est.and_then(|e| e.get("low_storage_stop")).and_then(|v| v.b()).unwrap_or(false),
+        low_storage_stop: node_low_storage,
         running_known,
         running: running.clone(),
         configured: configured.clone(),

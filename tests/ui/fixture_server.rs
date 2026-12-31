@@ -10,7 +10,8 @@
 //! page's JavaScript is the production one; only the dashboard backend is simulated here.
 //!
 //! Test control endpoints (not present in the real dashboard):
-//!   GET  /__state?set=full|locked|restricted|voting-only|external|nowallet|mining|wizard|syncerror|empty
+//!   GET  /__state?set=full|locked|restricted|voting-only|external|nowallet|mining|wizard|syncerror|syncerrorlocked|checking|empty
+//!        &wrpc=fail|ok (wallet RPC answers with an error), &starting=1|0 (daemon_starting)
 //!   GET  /__log            -> {"actions":[...]}  what the page asked the backend to do
 //!   POST /__reset          -> clear the action log and jobs
 //!   GET  /__config?history=empty toggles the history-empty state
@@ -182,6 +183,16 @@ struct St {
     wizard: bool,
     history_empty: bool,
     sync_error: bool,
+    /// WP1 sync variants: "" (default), "checking" (first scan pending: synced_unix 0, old
+    /// last_ok) or "histlocked" (an error recorded while unlocked, kept while locked).
+    sync_extra: &'static str,
+    /// WP1: /api/wallet/rpc answers {"error":"wallet RPC did not answer"} while true.
+    rpc_fail: bool,
+    /// WP1: /api/wallet/rpc answers {"error":"wallet is locked"} while the status still says
+    /// unlocked (the wallet auto-locked mid-poll).
+    rpc_locked: bool,
+    /// WP1: status reports daemon_starting (the staking daemon start window).
+    daemon_starting: bool,
     addr_contacts: String,
     miner_cfg: String,
     lock_minutes: f64,
@@ -241,6 +252,10 @@ impl St {
             wizard: false,
             history_empty: false,
             sync_error: false,
+            sync_extra: "",
+            rpc_fail: false,
+            rpc_locked: false,
+            daemon_starting: false,
             addr_contacts: ADDR_DEFAULT.into(),
             miner_cfg: "{}".into(),
             lock_minutes: 15.0,
@@ -269,6 +284,10 @@ impl St {
         self.miner_on = false;
         self.wizard = false;
         self.sync_error = false;
+        self.sync_extra = "";
+        self.rpc_fail = false;
+        self.rpc_locked = false;
+        self.daemon_starting = false;
         self.saver = None;
         self.replay = None;
         self.addr_contacts = ADDR_DEFAULT.into();
@@ -320,6 +339,17 @@ impl St {
                 // RC10: a failing wallet-rpc background sync (d2 owner binder bug) with a stale balance.
                 *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
                 self.sync_error = true;
+            }
+            "checking" => {
+                // WP1: unlocked and serving, but no successful sync yet this session (synced_unix 0).
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
+                self.sync_extra = "checking";
+            }
+            "syncerrorlocked" => {
+                // WP1: an error recorded while the wallet was unlocked, now locked: historical.
+                *w = Wallet { mode: "full".into(), exists: true, unlocked: false, rpc: false, daemon: false, staking_locked: false, pairing: true, watch: false, fresh: 0 };
+                self.sync_error = true;
+                self.sync_extra = "histlocked";
             }
             _ => {}
         }
@@ -389,7 +419,19 @@ fn status_json(st: &St) -> String {
     let nowu = now();
     let opt_str = |o: Option<&str>| o.map(jstr).unwrap_or_else(|| "null".into());
     let opt_num = |o: Option<u64>| o.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
-    let (synced, last_ok, sync_err, stale_reason, error_at, bal_h, bal_at, lag) = if st.sync_error {
+    let (synced, last_ok, sync_err, stale_reason, error_at, bal_h, bal_at, lag) = if st.sync_error && st.sync_extra == "histlocked" {
+        // WP1: error recorded while unlocked (2 h ago), wallet now locked: historical, not stale.
+        (
+            0u64,
+            nowu.saturating_sub(86400),
+            Some("bad data: this wallet's address has the d2 owner binding, which the payment prover computes: give --pa2-prover, set Z0_PA2_PROVER or put pa2-prover beside z0-wallet"),
+            None,
+            Some(nowu.saturating_sub(7200)),
+            47600u64,
+            nowu.saturating_sub(7200),
+            0u64,
+        )
+    } else if st.sync_error {
         (
             0u64,
             nowu.saturating_sub(3600),
@@ -400,14 +442,20 @@ fn status_json(st: &St) -> String {
             nowu.saturating_sub(3600),
             11u64,
         )
+    } else if st.sync_extra == "checking" {
+        // WP1: unlocked and serving, first scan pending (synced_unix 0, old last_ok).
+        (0u64, nowu.saturating_sub(86400), None, None, None, 47611u64, nowu.saturating_sub(5), 0u64)
     } else {
         (nowu.saturating_sub(5), nowu.saturating_sub(5), None, None, None, 47611u64, nowu.saturating_sub(5), 0u64)
     };
+    let error_active = st.sync_error && w.unlocked && w.rpc && st.sync_extra != "histlocked";
+    let error_age = error_at.map(|t| nowu.saturating_sub(t));
     let sync = format!(
-        "{{\"height\":47611,\"finalized_height\":0,\"synced_unix\":{synced},\"last_ok_unix\":{last_ok},\"sync_error\":{},\"error_unix\":{},\"checked_at\":{nowu},\"balance_height\":{bal_h},\"balance_at\":{bal_at},\"node_height\":47611,\"lag_blocks\":{lag},\"balance_stale\":{},\"stale_reason\":{},\"balance_cached\":{}}}",
+        "{{\"height\":47611,\"finalized_height\":0,\"synced_unix\":{synced},\"last_ok_unix\":{last_ok},\"sync_error\":{},\"error_unix\":{},\"error_active\":{error_active},\"error_age_secs\":{},\"checked_at\":{nowu},\"balance_height\":{bal_h},\"balance_at\":{bal_at},\"node_height\":47611,\"node_catching_up\":false,\"lag_blocks\":{lag},\"balance_stale\":{},\"stale_reason\":{},\"balance_cached\":{}}}",
         opt_str(sync_err),
         opt_num(error_at),
-        if st.sync_error { "true" } else { "false" },
+        opt_num(error_age),
+        if st.sync_error && st.sync_extra != "histlocked" { "true" } else { "false" },
         opt_str(stale_reason),
         if w.unlocked { "false" } else { "true" },
     );
@@ -420,6 +468,9 @@ fn status_json(st: &St) -> String {
         ),
         1,
     );
+    if st.daemon_starting {
+        rep(&mut s, "\"daemon_starting\":false", "\"daemon_starting\":true");
+    }
     if let Some(bid) = st.fake_busy {
         let busy = format!(
             "\"busy_job\":{bid},\"busy_name\":{},\"busy_stage\":{},\"busy_since\":{},\"busy_progress\":{},\"busy_bonds_total\":4,\"busy_bond_current\":1,\"busy_bonds_submitted\":0,",
@@ -1187,6 +1238,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.w.unlocked = false;
             g.w.rpc = false;
             g.w.fresh = 0;
+            g.daemon_starting = false;
             g.w.staking_locked = g.w.daemon;
             let d = g.w.daemon;
             g.actions.push("lock".into());
@@ -1233,6 +1285,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.w.daemon = false;
             g.w.staking_locked = false;
             g.w.fresh = 0;
+            g.daemon_starting = false;
             match m.as_str() {
                 "voting-only" => {
                     g.w.exists = false;
@@ -1255,6 +1308,18 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             let mut g = st.lock().unwrap();
             let method = jstr_field(&body, "method").unwrap_or_default();
             g.actions.push(format!("rpc:{method}"));
+            if g.rpc_fail {
+                // WP1: simulate an unanswered / failing wallet RPC (the action is still recorded).
+                drop(g);
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet RPC did not answer\"}");
+                return;
+            }
+            if g.rpc_locked {
+                // WP1: the wallet auto-locked after the last status: RPC says locked, status still unlocked.
+                drop(g);
+                respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked\"}");
+                return;
+            }
             if !g.w.unlocked {
                 respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked\"}");
                 return;
@@ -1417,6 +1482,9 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.job_polls.clear();
             g.fake_busy = None;
             g.fake_daemon_paused = false;
+            g.rpc_fail = false;
+            g.rpc_locked = false;
+            g.daemon_starting = false;
             respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
         }
         ("GET", "/__log") => {
@@ -1445,6 +1513,13 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(p) = q.get("paused") {
                 g.fake_daemon_paused = p == "1";
+            }
+            if let Some(wr) = q.get("wrpc") {
+                g.rpc_fail = wr == "fail";
+                g.rpc_locked = wr == "locked";
+            }
+            if let Some(stt) = q.get("starting") {
+                g.daemon_starting = stt == "1";
             }
             if let Some(sv) = q.get("saver") {
                 g.saver = if sv.is_empty() || sv == "base" { None } else { Some(sv.clone()) };

@@ -1,0 +1,230 @@
+diff --git a/crates/z0-wallet/src/wallet_rpc.rs b/crates/z0-wallet/src/wallet_rpc.rs
+index 0fc3731..59c7b87 100644
+--- a/crates/z0-wallet/src/wallet_rpc.rs
++++ b/crates/z0-wallet/src/wallet_rpc.rs
+@@ -5,7 +5,9 @@
+ //! Amounts are integers in atoms (1 Z0 = 100000000 atoms).
+ //!
+ //! * `get_height` -> `{height, finalized_height, synced_unix, sync_error}`.
+-//! * `refresh` -> sync with z0d and trial-decrypt new payments now. Without a background sync
++//! * `refresh` -> sync with z0d and trial-decrypt new payments now, and save the wallet file
++//!   even if it was written a moment ago (an explicit flush; the background sync keeps its
++//!   300 s save throttle). Without a background sync
+ //!   every read method below does it first. With one ([`WalletService::background_sync`], the
+ //!   server's default) reads answer from memory at once and `synced_unix` says how current they
+ //!   are; a sync runs on a copy of the wallet, so neither reads nor jobs wait for the node.
+@@ -354,8 +356,19 @@ impl Syncer {
+ 
+     /// Sync now (after the sync under way, if any), decide what the chain has decided, save.
+     fn run(&self, state: &Shared) -> Result<(), WalletError> {
++        self.run_mode(state, false)
++    }
++
++    /// Sync now and write the wallet file whether or not it was written a moment ago: an
++    /// explicit `refresh` request (the dashboard asks for one before it stops the server) must
++    /// leave what the sync found on disk. Background syncs keep [`SYNC_SAVE_EVERY`].
++    fn run_flush(&self, state: &Shared) -> Result<(), WalletError> {
++        self.run_mode(state, true)
++    }
++
++    fn run_mode(&self, state: &Shared, flush: bool) -> Result<(), WalletError> {
+         let _one = self.running.lock().unwrap_or_else(|e| e.into_inner());
+-        let r = self.sync_copy(state);
++        let r = self.sync_copy(state, flush);
+         let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+         match &r {
+             Ok(()) => {
+@@ -369,8 +382,10 @@ impl Syncer {
+ 
+     /// The copy is taken in when the wallet did not change meanwhile. When a job changed it (it
+     /// reserved notes or recorded a payment), a new copy is synced; after [`SYNC_TRIES`] of
+-    /// them the sync is made on the wallet itself, locked.
+-    fn sync_copy(&self, state: &Shared) -> Result<(), WalletError> {
++    /// them the sync is made on the wallet itself, locked. `flush` writes the file with
++    /// [`State::save`] (an explicit refresh); otherwise [`State::save_synced`] keeps the
++    /// [`SYNC_SAVE_EVERY`] throttle of the background sync.
++    fn sync_copy(&self, state: &Shared, flush: bool) -> Result<(), WalletError> {
+         let mut rpc = (self.node)();
+         for _ in 0..SYNC_TRIES {
+             let (mut copy, before, keys) = {
+@@ -385,7 +400,7 @@ impl Syncer {
+                 if !copy.same_content(&st.wallet) {
+                     *st.wallet = copy;
+                 }
+-                return st.save_synced();
++                return if flush { st.save() } else { st.save_synced() };
+             }
+         }
+         let mut g = state.lock().unwrap();
+@@ -393,7 +408,11 @@ impl Syncer {
+         let keys = st.keys.clone();
+         sync_and_receive(&mut st.wallet, keys.as_deref(), rpc.as_mut())?;
+         settle_jobs(st.wallet.scan_mut());
+-        st.save_synced()
++        if flush {
++            st.save()
++        } else {
++            st.save_synced()
++        }
+     }
+ 
+     /// Wait up to `every` or until a sync is asked for.
+@@ -1458,6 +1477,12 @@ impl WalletService {
+         self.syncer.run(&self.state).map_err(err)
+     }
+ 
++    /// Sync now for an explicit `refresh` request and write the wallet file unconditionally
++    /// (no [`SYNC_SAVE_EVERY`] throttle): callers ask for this before they stop the server.
++    fn refresh_flush(&self) -> Result<(), String> {
++        self.syncer.run_flush(&self.state).map_err(err)
++    }
++
+     /// Before a read: sync, unless a background sync keeps the wallet current.
+     fn current(&self) -> Result<(), String> {
+         if self.syncer.background.load(Ordering::SeqCst) {
+@@ -1903,7 +1928,7 @@ impl WalletService {
+             })(),
+             m => (|| {
+                 if m == "refresh" {
+-                    self.refresh()?;
++                    self.refresh_flush()?;
+                 } else if matches!(m, "get_height" | "get_balance" | "get_transfers") {
+                     self.current()?;
+                 }
+diff --git a/crates/z0-wallet/tests/rpc_refresh_save.rs b/crates/z0-wallet/tests/rpc_refresh_save.rs
+new file mode 100644
+index 0000000..0c9321f
+--- /dev/null
++++ b/crates/z0-wallet/tests/rpc_refresh_save.rs
+@@ -0,0 +1,131 @@
++//! The explicit `refresh` RPC writes the wallet file even when it was written a moment ago.
++//!
++//! The dashboard sends `refresh` right before it stops `z0-wallet-rpc` on lock/auto-lock, so the
++//! synced state must reach the disk immediately instead of waiting for the background sync's
++//! 300 s save throttle (`SYNC_SAVE_EVERY`). The background sync keeps that throttle: it still
++//! updates the served wallet from memory but only rewrites the file once the interval passed.
++//! GABARA-ANDROID (`patches/upstream-wallet-rpc-flush-save.patch`).
++
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Arc;
++use std::time::Duration;
++
++use serde_json::{json, Value};
++use z0_wallet::wallet_rpc::WalletService;
++use z0_wallet::{KdfParams, NodeRpc, Wallet, WalletError};
++
++const PASS: &[u8] = b"correct horse battery";
++
++/// An empty-block dev chain up to `tip` (same shape as the wallet-rpc unit-test chain).
++struct Chain {
++    tip: Arc<AtomicU64>,
++}
++
++impl Chain {
++    fn at(tip: u64) -> Self {
++        Self { tip: Arc::new(tip.into()) }
++    }
++}
++
++impl NodeRpc for Chain {
++    fn call(&mut self, method: &str, p: Value) -> Result<Value, WalletError> {
++        let tip = self.tip.load(Ordering::SeqCst);
++        let id = |h: u64| format!("{h:0128x}");
++        match method {
++            "getinfo" => Ok(json!({"network": "z0-dev", "chain_id": hex::encode(z0_wallet::chain_id_for_network("z0-dev")), "protocol_version": 1, "height": tip, "finalized_height": tip})),
++            "getblocks" => {
++                let (from, count) = (p["from"].as_u64().unwrap(), p["count"].as_u64().unwrap());
++                let blocks: Vec<Value> = (from..=tip)
++                    .take(count as usize)
++                    .map(|h| json!({"height": h, "id": id(h + 1), "parent": id(h), "reward_outputs": [], "reward_openings": [], "payment_statements": []}))
++                    .collect();
++                Ok(json!({"tip_height": tip, "blocks": blocks}))
++            }
++            _ => Err(WalletError::Node("unknown method".into())),
++        }
++    }
++}
++
++fn dir(tag: &str) -> PathBuf {
++    let d = std::env::temp_dir().join(format!("z0wallet-rpcflush-{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    std::fs::create_dir_all(&d).unwrap();
++    d
++}
++
++/// Height of the next block to scan in the wallet file on disk.
++fn disk_next_height(path: &Path) -> u64 {
++    Wallet::open(path, PASS).unwrap().scan().next_height()
++}
++
++#[test]
++fn explicit_refresh_saves_within_the_sync_save_interval() {
++    let d = dir("explicit");
++    let path = d.join("w.json");
++    let wallet = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
++    wallet.save(&path).unwrap();
++    let keys = wallet.unlock(PASS).unwrap();
++    let chain = Chain::at(5);
++    let c = chain.tip.clone();
++    let s = WalletService::new(wallet, path.clone(), Some(keys), Arc::new(move || Box::new(Chain { tip: c.clone() }) as Box<dyn NodeRpc>), None);
++
++    // First explicit refresh: syncs to the node tip (5) and writes the wallet file.
++    let r = s.handle(&json!({"method": "refresh", "params": {}}));
++    assert_eq!(r["result"]["height"].as_u64(), Some(5), "{r}");
++    assert_eq!(disk_next_height(&path), 6, "the first explicit refresh is saved");
++
++    // The chain advances. A second explicit refresh right away (well inside SYNC_SAVE_EVERY)
++    // must save unconditionally: the 300 s throttle belongs to the background sync only.
++    chain.tip.store(9, Ordering::SeqCst);
++    let r = s.handle(&json!({"method": "refresh", "params": {}}));
++    assert_eq!(r["result"]["height"].as_u64(), Some(9), "{r}");
++    let g = s.handle(&json!({"method": "get_height", "params": {}}));
++    assert_eq!(g["result"]["height"].as_u64(), Some(9), "the served wallet holds the synced tip: {g}");
++    assert_eq!(disk_next_height(&path), 10, "an explicit refresh saves even right after the previous save");
++    std::fs::remove_dir_all(&d).ok();
++}
++
++#[test]
++fn background_sync_keeps_the_save_throttle() {
++    let d = dir("background");
++    let path = d.join("w.json");
++    let wallet = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
++    wallet.save(&path).unwrap();
++    let keys = wallet.unlock(PASS).unwrap();
++    let chain = Chain::at(5);
++    let c = chain.tip.clone();
++    let s = Arc::new(WalletService::new(wallet, path.clone(), Some(keys), Arc::new(move || Box::new(Chain { tip: c.clone() }) as Box<dyn NodeRpc>), None));
++    s.background_sync(Duration::from_secs(3600));
++
++    // The first background sync is written (no save yet).
++    let mut first = false;
++    for _ in 0..400 {
++        if std::fs::metadata(&path).is_ok() && disk_next_height(&path) == 6 {
++            first = true;
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(25));
++    }
++    assert!(first, "the first background sync is saved");
++
++    // The chain advances and the background sync runs again right away: the served wallet is
++    // updated in memory, but the file keeps the throttled (old) state.
++    chain.tip.store(9, Ordering::SeqCst);
++    s.sync_soon();
++    let mut served = 0;
++    for _ in 0..400 {
++        let g = s.handle(&json!({"method": "get_height", "params": {}}));
++        served = g["result"]["height"].as_u64().unwrap_or(0);
++        if served == 9 {
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(25));
++    }
++    assert_eq!(served, 9, "the background sync updated the served wallet");
++    assert_eq!(disk_next_height(&path), 6, "the background sync keeps the 300 s save throttle");
++    s.cancel_jobs();
++    s.sync_soon();
++    std::thread::sleep(Duration::from_millis(100));
++    std::fs::remove_dir_all(&d).ok();
++}

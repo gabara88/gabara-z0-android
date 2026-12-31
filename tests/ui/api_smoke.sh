@@ -69,7 +69,7 @@ if grep -qE 'https?://(cdn|fonts|unpkg|googleapis)' "$BASE/app.html"; then bad "
 # 5. status shape (new fields for v7)
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status.json"
 ST="$(cat "$BASE/status.json")"
-for f in '"staking_locked":false' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880'; do
+for f in '"staking_locked":false' '"fresh_secs_left":' '"last_backup_at":' '"restarts_z0d":' '"network_up":' '"storage_est":' '"genesis_time":' '"block_target_seconds":' '"prune_enabled":' '"prune_experimental":' '"prune_checkpoint_only":' '"core_version":' '"core_running_version":' '"core_replay_active":false' '"prune_running_checkpoint_only":' '"statements_cache_enabled":' '"statements_cache_limit_mb":' '"reclaimed_logged_bytes":' '"growth_original_mb_per_day":' '"growth_optimised_mb_per_day":' '"lifespan_days":' '"sync":{"height":' '"synced_unix":' '"last_ok_unix":' '"sync_error":' '"stale_reason":' '"balance_stale":' '"balance_cached":' '"error_active":' '"error_age_secs":' '"node_catching_up":' '"daemon_starting":false' '"prover_pa2_ready":' '"prover_sa2_ready":' '"prover_pa2_detail":' '"prover_sa2_detail":' '"node_pa2_active":' '"node_sa2_active":' '"busy_name":' '"prune_running_known":' '"prune_running_source":' '"prune_running_archive":' '"prune_running_depth":' '"prune_running_explicit":' '"prune_running_without_finality":' '"statements_cache_running_mb":' '"prune_pending_restart":' '"prune_configured_archive":' '"prune_configured_depth":' '"prune_configured_explicit":' '"prune_configured_without_finality":' '"statements_cache_configured_mb":' '"sync_phase":"' '"storage_saver":{"state":"' '"switch_on":' '"profile":{"prune_depth":2880'; do
   contains "$ST" "$f" "status includes $f"
 done
 
@@ -161,6 +161,39 @@ curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"passphrase":"whatever12
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet mode full' "daemon start refused in voting-only mode"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"cmd":"bonds","args":{}}' "$URL/api/wallet/cmd" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'voting-only' "wallet CLI refused in voting-only mode"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"mode":"full"}' "$URL/api/wallet/mode" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" '"ok":true' "switch to full mode"
+# 8a. WP1: a create job reserves the busy window atomically and blocks concurrent wallet operations (F065/F073)
+WSTUB="$BASE/bin/z0-wallet"
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Host Windows: cmd cannot run a /bin/sh script; build a tiny sleeper as bin/z0-wallet.exe.
+    printf 'fn main() { std::thread::sleep(std::time::Duration::from_secs(4)); }\n' > "$BASE/wallet_stub.rs"
+    rustc -O "$BASE/wallet_stub.rs" -o "$WSTUB.exe" 2>/dev/null
+    ;;
+  *)
+    printf '#!/bin/sh\nsleep 4\n' > "$WSTUB"
+    chmod 755 "$WSTUB"
+    ;;
+esac
+WCMD="$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"cmd":"create","args":{"passphrase":"smoketest123"}}' "$URL/api/wallet/cmd")"
+contains "$WCMD" '"id":' "create job accepted in full mode"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/wbusy.json"
+contains "$(cat "$BASE/wbusy.json")" '"busy_name":"create"' "status reports busy_name create while the create CLI runs"
+if grep -q '"busy_job":null' "$BASE/wbusy.json"; then bad "create job reports busy_job" "busy_job is null while the stub runs"; else ok "create job reports busy_job while the create CLI runs"; fi
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"passphrase":"smoketest123"}' "$URL/api/wallet/unlock")" 'a wallet operation is running' "unlock is refused while the create job runs (busy)"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"mode":"voting-only"}' "$URL/api/wallet/mode")" 'a wallet operation is running' "mode switch is refused while the create job runs (busy)"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{}' "$URL/api/wallet/lock")" 'a wallet operation is running' "lock is refused while the create job runs (busy)"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"cmd":"create","args":{"passphrase":"smoketest123"}}' "$URL/api/wallet/cmd")" 'lock the wallet before creating a new wallet file' "a second create is refused while the first runs (busy)"
+# If the stub finished early (slow or fast host) the mode-switch refusal above could have switched the
+# mode: re-assert full mode so the remaining checks do not cascade (the refusal check already failed).
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"mode":"full"}' "$URL/api/wallet/mode" >/dev/null
+for i in $(seq 1 150); do
+  curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/wbusy2.json"
+  grep -q '"busy_job":null' "$BASE/wbusy2.json" && break
+  sleep 0.1
+done
+contains "$(cat "$BASE/wbusy2.json")" '"busy_job":null' "busy_job is cleared when the create job finishes"
+if [ -e "$BASE/data/wallet/z0-wallet.json" ]; then bad "stub create leaves no wallet file" "unexpected data/wallet/z0-wallet.json"; else ok "the stubbed create job leaves no wallet file"; fi
+rm -f "$WSTUB" "$WSTUB.exe" "$BASE/wallet_stub.rs"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start"}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'explicit consent' "daemon start without consent refused"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "daemon start with consent requires unlock"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"passphrase":"whatever123"}' "$URL/api/auth/fresh" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "fresh auth still refused while locked"

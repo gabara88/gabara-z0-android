@@ -123,6 +123,10 @@
     }
   };
   const Z = () => window.__z0;
+  const clearToasts = () => {
+    const el = q("#toasts");
+    if (el) el.innerHTML = "";
+  };
 
   async function run() {
     // ---------------------------------------------------------------- boot & overview
@@ -953,6 +957,133 @@
     await setState("full");
     click(nav("Overview"));
     await sleep(500);
+
+    // ---------------------------------------------------------------- WP1: sync freshness, cache clearing, refresh outcomes, starting guard, completion banner
+    z.stopPolling(); // fixture mutations below must not be overwritten by a background poll
+    // (1) first wallet scan pending: checking, not "Wallet synced" (F106)
+    await setState("checking");
+    click(nav("Overview"));
+    await sleep(400);
+    const wp1ChkTxt = txt("#walletSyncStatus");
+    step("wallet sync (wp1): a session without a successful scan yet shows Checking sync… instead of Wallet synced", !!q("#walletSyncStatus[data-sync='checking']") && /Checking sync/.test(wp1ChkTxt) && /Waiting for the first successful wallet scan this session/.test(wp1ChkTxt) && !/Wallet synced/.test(txt("#view")), wp1ChkTxt.slice(0, 220));
+    // (2) a sync error recorded while unlocked is history once the wallet is locked (F064/F109)
+    await setState("syncerrorlocked");
+    click(nav("Overview"));
+    await sleep(400);
+    const wp1HistTxt = txt("#walletSyncBanner");
+    step("wallet sync (wp1): a sync error kept from an unlocked session reads as history while locked", !!q("#walletSyncBanner[data-sync='error-history']") && /Last wallet sync attempt failed .*ago/.test(wp1HistTxt) && /while the wallet was unlocked/.test(wp1HistTxt) && /Unlock to check again/.test(wp1HistTxt) && /d2 owner binding/.test(txt("#walletSyncError")) && !/Wallet synchronization error/.test(txt("#view")), wp1HistTxt.slice(0, 260));
+    // (3) locking clears the live client cache; the hero is labelled as a cached snapshot (F063)
+    await setState("full");
+    await z.ensureWallet(true);
+    const wp1HadBalance = !!(S.extra && S.extra.balance);
+    await fetch("/__state?set=locked");
+    await z.refreshStatus(true);
+    await sleep(200);
+    const wp1ExtraKeys = Object.keys(S.extra || {});
+    const wp1OvLocked = txt("#view");
+    click(nav("Wallet"));
+    await sleep(500);
+    const wp1WLockedTxt = txt("#view");
+    step("wallet cache (wp1): a server-confirmed lock clears the live client cache", wp1HadBalance && wp1ExtraKeys.length === 0 && !("balance" in S.extra) && !("transfers" in S.extra) && !("addr" in S.extra), JSON.stringify(wp1ExtraKeys));
+    step("wallet cache (wp1): the locked hero is a cached snapshot, not verified on chain", /Wallet locked · cached snapshot at height 47,611/.test(wp1OvLocked) && /cached/.test(txt(q("#view .hero-label"))) && /Cached snapshot at height 47,611 · unlock to refresh/.test(wp1WLockedTxt) && !/Verified on chain/.test(wp1WLockedTxt), txt(q("#view .hero")).slice(0, 260));
+    // (4) refresh outcome: a failed RPC is reported and never toasted as success (F020/F106)
+    await setState("full");
+    click(nav("Overview"));
+    await sleep(300);
+    await z.ensureWallet(true);
+    await fetch("/__state?wrpc=fail");
+    clearToasts();
+    const wp1WalletAtBefore = S.walletAt;
+    await z.refreshWalletNow();
+    const wp1FailToast = txt("#toasts");
+    step("wallet refresh (wp1): a failed wallet RPC shows a bad toast, not Balances refreshed", /Balances could not be refreshed/.test(wp1FailToast) && !/Balances refreshed/.test(wp1FailToast) && !!q("#toasts .toast.bad") && S.walletAt === wp1WalletAtBefore && !!S.walletErr, wp1FailToast.slice(0, 200));
+    await fetch("/__state?wrpc=ok");
+    // (5) refresh outcome: locked and busy wallets are explained, never toasted as refreshed
+    await setState("locked");
+    clearToasts();
+    await z.refreshWalletNow();
+    const wp1LockedToast = txt("#toasts");
+    step("wallet refresh (wp1): refreshing a locked wallet explains it is locked", /Wallet is locked — unlock it to refresh balances/.test(wp1LockedToast) && !/Balances refreshed/.test(wp1LockedToast), wp1LockedToast.slice(0, 200));
+    await setState("full");
+    await fetch("/__state?busy=77&busyname=bonds");
+    await z.refreshStatus(true);
+    await sleep(150);
+    clearToasts();
+    await z.refreshWalletNow();
+    const wp1BusyToast = txt("#toasts");
+    step("wallet refresh (wp1): refreshing during a wallet operation says it is running, not success", /A wallet operation is running — balances not refreshed/.test(wp1BusyToast) && !/Balances refreshed/.test(wp1BusyToast), wp1BusyToast.slice(0, 200));
+    await fetch("/__state?busy=0");
+    await z.refreshStatus(true);
+    await sleep(150);
+    // (6) normal refresh path: ok result, success toast and the balance is stored
+    await setState("full");
+    clearToasts();
+    await z.refreshWalletNow();
+    await sleep(80);
+    const wp1OkToast = txt("#toasts");
+    const wp1RBal = await z.ensureWallet(true);
+    step("wallet refresh (wp1): a successful refresh toasts Balances refreshed and records the balance", /Balances refreshed/.test(wp1OkToast) && !/not refreshed/.test(wp1OkToast) && !!S.extra.balance && typeof S.extra.balance.balance === "number" && !!wp1RBal && wp1RBal.ok === true, wp1OkToast.slice(0, 200) + " " + JSON.stringify(wp1RBal));
+    // (6b) the wallet auto-locks mid-poll: the RPC answers locked while the last status said unlocked
+    await setState("full");
+    await z.ensureWallet(true);
+    const wp1HadBal2 = !!(S.extra && S.extra.balance);
+    await fetch("/__state?wrpc=locked");
+    S.walletErr = null;
+    clearToasts();
+    const wp1RLockedPoll = await z.ensureWallet(true);
+    const wp1ExtraAfterLock = Object.keys(S.extra || {});
+    const wp1LockedPollToast = txt("#toasts");
+    step("wallet cache (wp1): a wallet that locks mid-poll drops the live cache quietly", wp1HadBal2 && !!wp1RLockedPoll && wp1RLockedPoll.ok === false && wp1RLockedPoll.skipped === "locked" && wp1ExtraAfterLock.length === 0 && S.walletAt === 0 && !S.walletErr && !/Balances could not be refreshed/.test(wp1LockedPollToast), JSON.stringify(wp1RLockedPoll) + " " + JSON.stringify(wp1ExtraAfterLock));
+    await fetch("/__state?wrpc=ok");
+    await setState("full");
+    await z.refreshStatus(true);
+    await sleep(150);
+    // (7) daemon starting: ensureWallet skips without wallet RPC calls; the chip shows the start (F073/F128)
+    await setState("full");
+    await fetch("/__state?starting=1");
+    await z.refreshStatus(true);
+    await sleep(150);
+    const wp1ActsBefore = (await actions()).length;
+    const wp1RStarting = await z.ensureWallet(true);
+    const wp1ActsAfter = (await actions()).slice(wp1ActsBefore);
+    click(nav("Wallet"));
+    await sleep(400);
+    const wp1ChipStarting = txt("#view .page-head");
+    step("wallet starting (wp1): ensureWallet skips while the staking daemon is starting (no wallet RPC)", !!wp1RStarting && wp1RStarting.ok === false && wp1RStarting.skipped === "starting" && !wp1ActsAfter.some((a) => /^rpc:/.test(a)), JSON.stringify(wp1RStarting) + " " + JSON.stringify(wp1ActsAfter));
+    step("wallet starting (wp1): the wallet chip shows Starting automatic attestations… while the daemon starts", /Starting automatic attestations…/.test(wp1ChipStarting), wp1ChipStarting.slice(0, 160));
+    clearToasts();
+    await z.refreshWalletNow();
+    await sleep(80);
+    const wp1StartToastTxt = txt("#toasts");
+    step("wallet starting (wp1): refreshing while the staking daemon starts explains it, never success", /The staking daemon is starting — balances not refreshed/.test(wp1StartToastTxt) && !/Balances refreshed/.test(wp1StartToastTxt), wp1StartToastTxt.slice(0, 200));
+    clearToasts();
+    const wp1GuardRes = z.requireUnlockedFor("send a payment");
+    await sleep(60);
+    const wp1GuardTxt = txt("#toasts");
+    step("wallet starting (wp1): signing actions are guarded while the staking daemon starts", wp1GuardRes === false && /The staking daemon is starting — try again shortly/.test(wp1GuardTxt) && !q("#unlockModal"), wp1GuardTxt.slice(0, 200));
+    await fetch("/__state?starting=0");
+    click(nav("Overview"));
+    await sleep(200);
+    // (8) operation completion banner is honest about whether the automatic refresh ran (F106)
+    await setState("locked");
+    S.op = { id: 424242, name: "send", running: true, meta: {} };
+    await z.opFinish({ id: 424242, name: "send", running: false, exit: 0, out: "submitted payment fixture", err: "" });
+    await sleep(200);
+    const wp1OpLockedTxt = txt("#opDock");
+    step("op completion (wp1): a locked wallet's finished operation does not claim balances were refreshed", !!S.op && S.op.refreshed === false && /not refreshed/.test(wp1OpLockedTxt) && !/were refreshed automatically/.test(wp1OpLockedTxt) && /completed/.test(wp1OpLockedTxt), String(S.op && S.op.refreshed) + " | " + wp1OpLockedTxt.slice(0, 260));
+    S.op = null;
+    await setState("full");
+    S.op = { id: 424243, name: "send", running: true, meta: {} };
+    await z.opFinish({ id: 424243, name: "send", running: false, exit: 0, out: "submitted payment fixture", err: "" });
+    await sleep(200);
+    const wp1OpOpenTxt = txt("#opDock");
+    step("op completion (wp1): an unlocked wallet's finished operation reports the automatic refresh", !!S.op && S.op.refreshed === true && /were refreshed automatically/.test(wp1OpOpenTxt) && !/not refreshed/.test(wp1OpOpenTxt), String(S.op && S.op.refreshed) + " | " + wp1OpOpenTxt.slice(0, 260));
+    S.op = null;
+    z.renderView(true);
+    await setState("full");
+    click(nav("Overview"));
+    await sleep(400);
+    z.startPolling();
 
     // ---------------------------------------------------------------- node & storage
     click(nav("Node & Storage"));

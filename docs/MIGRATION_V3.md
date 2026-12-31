@@ -22,6 +22,7 @@ Android changes stay in reviewed patches under `patches/` (the upstream snapshot
 - `android-lock-fallbacks.patch` — owner-file locks on Android (replaces unsupported `File::try_lock`); rebased on v3.0.0, including the new v3 lock retry loop and journal drop.
 - `upstream-wallet-rpc-owner-binder.patch` — attach the d2 owner binder when `z0-wallet-rpc` serves a hot wallet.
 - `upstream-wallet-dry-run-safety.patch` — true previews for `stake --denomination --dry-run`, send/consolidate dry runs, fixed-term unstake dry run; v3's open-bond unstake dry run is upstream.
+- `upstream-wallet-rpc-flush-save.patch` — an explicit `refresh` RPC saves the wallet file unconditionally (background sync keeps the 300 s save throttle) and adds `crates/z0-wallet/tests/rpc_refresh_save.rs`.
 - `android-v3-storage.patch` — new on v3.0.0: Android `fallocate` hole punching on whole file-system blocks, the hole-punch probe gate (a store whose file system releases nothing is left whole), freed-byte counting from the bytes actually released, legacy `data/z0d.json` keys (`prune_without_finality`, `statements_cache_mb`) and `--prune-checkpoint-only`.
 - `android-statements-cache.patch` — bounded statements cache (`--statements-cache-mb N`, 256 MiB in the Storage Saver profiles).
 - `android-v3-storage-tests.patch` — punching-gate regression test.

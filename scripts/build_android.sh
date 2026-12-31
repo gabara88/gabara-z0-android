@@ -16,6 +16,9 @@
 #                  + patches/upstream-wallet-dry-run-safety.patch (RC10: stake --denomination
 #                  --dry-run is a true preview and never creates/submits a bond; send dry runs do
 #                  not wait on the prover slot; fixed-term unstake dry run is a true preview)
+#                  + patches/upstream-wallet-rpc-flush-save.patch (an explicit `refresh` RPC
+#                  saves the wallet file unconditionally; background sync keeps the 300 s save
+#                  throttle; + tests/rpc_refresh_save.rs)
 #   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only;
 #                  upstream z0-Miner v1.0.0, unchanged: it is a pool client, the pool sets the
 #                  parent reward split)
@@ -90,11 +93,14 @@ apply_patch() { # apply_patch <dir> <patch-file>
 }
 echo "== patches"
 # Wallet fixes (upstream-compatible, independent of the storage stack below): make
-# z0-wallet-rpc attach the payment suite's d2 owner binder after opening a hot wallet, and make
+# z0-wallet-rpc attach the payment suite's d2 owner binder after opening a hot wallet, make
 # every wallet dry-run preview a true no-submit path (stake --denomination --dry-run, send dry
-# run without the prover slot, fixed-term unstake dry run, open-bond unstake preview).
+# run without the prover slot, fixed-term unstake dry run, open-bond unstake preview), and make
+# the explicit `refresh` RPC save the wallet file unconditionally (the background sync keeps its
+# 300 s save throttle; the dashboard's stop_rpc waits for that answer before stopping the server).
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-owner-binder.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-dry-run-safety.patch"
+apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-flush-save.patch"
 # Android storage stack, rebased on z0 v3.0.0 (commit 0647314) and re-checked on z0 v3.0.1
 # (commit db20455, applied unchanged): the v2.0.0 prune-punch and
 # prune-hardening patches are superseded by upstream's v3 proof pruning plus

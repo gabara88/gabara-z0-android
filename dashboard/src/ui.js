@@ -1634,7 +1634,14 @@ function opCardHtml(op, modal) {
       const t = why.length > 900 ? why.slice(why.length - 900) : why;
       h += `<div class="banner bad mt8">${icon("alert")}<div class="bn-body"><b>${esc(opTitle(op))} failed (exit ${esc(String(op.exit == null ? "no exit code" : op.exit))})</b><div class="note mt8" style="white-space:pre-wrap">${esc(t)}</div></div></div>`;
     } else {
-      h += `<div class="banner ok mt8">${icon("check-circle")}<div class="bn-body"><b>${esc(opTitle(op))} completed.</b> Balances, transactions${op.name === "stake" ? " and bonds" : ""} were refreshed automatically.</div></div>`;
+      const freshTxt = op.refreshed === false
+        ? "Balances and transactions were not refreshed automatically (the wallet was locked or busy) — unlock and refresh to see the latest state."
+        : op.refreshed == null
+          ? "The automatic balance refresh after this operation is not confirmed (for example after a page reload) — refresh the wallet to see the latest state."
+          : op.name === "stake" && op.bondsRefreshed === false
+            ? "Balances and transactions were refreshed automatically; the bond list was not refreshed — refresh bonds to see the latest state."
+            : `Balances, transactions${op.name === "stake" ? " and bonds" : ""} were refreshed automatically.`;
+      h += `<div class="banner ok mt8">${icon("check-circle")}<div class="bn-body"><b>${esc(opTitle(op))} completed.</b> ${freshTxt}</div></div>`;
     }
     if (op.out) h += `<pre class="code tall mt8" id="jobOut">${esc(op.out)}</pre>`;
     if (op.err && op.err.trim()) h += `<details class="op-details"><summary>Operation log (stderr)</summary><pre class="code">${esc(op.err)}</pre></details>`;
@@ -1763,6 +1770,8 @@ function opAdopt(j, meta) {
     bond_current: j.bond_current != null ? j.bond_current : prev.bond_current != null ? prev.bond_current : null,
     bonds_submitted: j.bonds_submitted != null ? j.bonds_submitted : prev.bonds_submitted != null ? prev.bonds_submitted : null,
     bonds_before: j.bonds_before != null ? j.bonds_before : prev.bonds_before != null ? prev.bonds_before : null,
+    refreshed: sameJob && S.op.refreshed != null ? S.op.refreshed : prev.refreshed != null ? prev.refreshed : null,
+    bondsRefreshed: sameJob && S.op.bondsRefreshed != null ? S.op.bondsRefreshed : prev.bondsRefreshed != null ? prev.bondsRefreshed : null,
     meta: m,
     confirmed,
   };
@@ -1808,26 +1817,39 @@ async function opFinish(j) {
   if (S.walletErr && /wallet operation is running|try again shortly/i.test(S.walletErr)) S.walletErr = null;
   await refreshWalletIdle(6000);
   const ws = walletState();
+  let refreshed = false;
+  let bondsRefreshed = null;
   if (ws.unlocked && !ws.busy && ws.mode === "full") {
     try {
-      await ensureWallet(true);
+      const r = await ensureWallet(true);
+      refreshed = !!(r && r.ok);
     } catch (e) {}
     if (["stake", "unstake", "withdraw", "recover-bonds", "claim-rewards"].includes(j.name)) {
       try {
-        await ensureBonds(true);
-      } catch (e) {}
+        const b = await ensureBonds(true);
+        bondsRefreshed = !!(b && b.ok !== false);
+      } catch (e) {
+        bondsRefreshed = false;
+      }
       if (j.name === "stake" && S.op && S.op.id === j.id) {
         const conf = opConfirmedFromBonds(S.op);
         if (conf != null) S.op.confirmed = conf;
       }
     } else if (j.name === "send" || j.name === "consolidate") {
       try {
-        await ensureBonds(false);
-      } catch (e) {}
+        const b = await ensureBonds(false);
+        bondsRefreshed = !!(b && b.ok !== false);
+      } catch (e) {
+        bondsRefreshed = false;
+      }
     }
     try {
       await ensureHistory(true);
     } catch (e) {}
+  }
+  if (S.op && S.op.id === j.id) {
+    S.op.refreshed = refreshed;
+    if (bondsRefreshed != null) S.op.bondsRefreshed = bondsRefreshed;
   }
   try {
     await refreshWalletIdle(4000);
@@ -2098,6 +2120,10 @@ function walletSyncInfo(ws) {
   return {
     has: !!(wl.sync && typeof wl.sync === "object"),
     error: s.sync_error ? String(s.sync_error).trim() : "",
+    errorActive: s.error_active === true,
+    errorAt: nn(s.error_unix),
+    errorAge: nn(s.error_age_secs),
+    synced,
     lastOk,
     checkedAt: nn(s.checked_at),
     height: nn(s.height),
@@ -2110,20 +2136,29 @@ function walletSyncInfo(ws) {
   };
 }
 /* Wallet sync status: the node RPC's sync_error, the last successful sync and whether the
-   displayed balance is stale — shown on the Overview and Wallet tabs. */
+   displayed balance is stale — shown on the Overview and Wallet tabs. An error reported while
+   the wallet is unlocked and serving is present tense; an error kept after locking is history. */
 function walletSyncBanner(ws) {
   if (!ws || !ws.exists || ws.mode === "voting-only") return "";
   const y = walletSyncInfo(ws);
   const lastHeight = y.height != null ? y.height : y.balanceHeight;
   const lastTxt = y.lastOk ? fmtAgo(y.lastOk) + " (" + fmtDateTime(y.lastOk) + ")" : "never";
+  const errAgo = y.errorAt != null ? fmtAgo(y.errorAt) : y.errorAge != null ? fmtAgo(Date.now() / 1000 - y.errorAge) : "";
+  if (y.error && y.errorActive) {
+    return `<div class="banner bad mt12" id="walletSyncBanner" data-sync="error">${icon("alert")}<div class="bn-body"><b>Wallet synchronization error.</b> <span id="walletSyncError">${esc(y.error)}</span><div class="note mt8">${errAgo ? "First/last reported " + esc(errAgo) + ". " : ""}Last successful wallet scan: <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " (wallet height " + fmtN(lastHeight) + ")" : ""} · <b id="balanceStaleFlag">Balance is stale</b>${y.balanceHeight != null ? " (last updated at wallet height " + fmtN(y.balanceHeight) + ")" : ""}${y.nodeHeight != null ? " · node height " + fmtN(y.nodeHeight) : ""}. Incoming payments may be missing until sync succeeds.</div></div></div>`;
+  }
   if (y.error) {
-    return `<div class="banner bad mt12" id="walletSyncBanner" data-sync="error">${icon("alert")}<div class="bn-body"><b>Wallet synchronization error.</b> <span id="walletSyncError">${esc(y.error)}</span><div class="note mt8">Last successful wallet scan: <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " (wallet height " + fmtN(lastHeight) + ")" : ""} · <b id="balanceStaleFlag">Balance is stale</b>${y.balanceHeight != null ? " (last updated at wallet height " + fmtN(y.balanceHeight) + ")" : ""}${y.nodeHeight != null ? " · node height " + fmtN(y.nodeHeight) : ""}. Incoming payments may be missing until sync succeeds.</div></div></div>`;
+    const again = !ws.unlocked ? "Unlock to check again." : !ws.rpc ? "The hot wallet service is not running — refresh the wallet to restart it and check again." : "The wallet service has not reported a new scan since this error.";
+    return `<div class="banner warn mt12" id="walletSyncBanner" data-sync="error-history">${icon("alert")}<div class="bn-body"><b>Last wallet sync attempt failed${errAgo ? " " + esc(errAgo) : ""} (while the wallet was unlocked).</b> <span id="walletSyncError">${esc(y.error)}</span><div class="note mt8">${again} Last successful wallet scan: <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " (wallet height " + fmtN(lastHeight) + ")" : ""}${y.nodeHeight != null ? " · node height " + fmtN(y.nodeHeight) : ""}.</div></div></div>`;
   }
   if (y.stale) {
     return `<div class="banner warn mt12" id="walletSyncBanner" data-sync="stale">${icon("alert")}<div class="bn-body"><b>Wallet balance is stale.</b> <span id="walletSyncError">${esc(y.staleReason || "wallet sync is delayed")}</span><div class="note mt8">Last successful wallet scan: <b id="walletLastSync">${esc(lastTxt)}</b>${y.height != null ? " · wallet height " + fmtN(y.height) : ""}${y.nodeHeight != null ? " · node height " + fmtN(y.nodeHeight) : ""}. Balance may not include recent payments.</div></div></div>`;
   }
   if (ws.unlocked && ws.rpc) {
-    return `<div class="rowf mt8" id="walletSyncStatus" data-sync="ok"><span class="chip ok">${icon("check")}Wallet synced</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " · wallet height " + fmtN(lastHeight) : ""}${y.nodeHeight != null ? " / node " + fmtN(y.nodeHeight) : ""}${y.balanceHeight != null ? " · balance at height " + fmtN(y.balanceHeight) : ""}</span></div>`;
+    if (y.synced != null && y.synced > 0) {
+      return `<div class="rowf mt8" id="walletSyncStatus" data-sync="ok"><span class="chip ok">${icon("check")}Wallet synced</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " · wallet height " + fmtN(lastHeight) : ""}${y.nodeHeight != null ? " / node " + fmtN(y.nodeHeight) : ""}${y.balanceHeight != null ? " · balance at height " + fmtN(y.balanceHeight) : ""}</span></div>`;
+    }
+    return `<div class="rowf mt8" id="walletSyncStatus" data-sync="checking"><span class="chip neutral">${icon("refresh")}Checking sync…</span><span class="note">Waiting for the first successful wallet scan this session. Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " · wallet height " + fmtN(lastHeight) : ""}${y.nodeHeight != null ? " / node " + fmtN(y.nodeHeight) : ""}</span></div>`;
   }
   return `<div class="rowf mt8" id="walletSyncStatus" data-sync="cached"><span class="chip neutral">${icon("lock")}Cached balance</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${y.balanceHeight != null ? " · cached snapshot at height " + fmtN(y.balanceHeight) : ""}${y.height != null ? " · wallet height " + fmtN(y.height) : ""}</span></div>`;
 }
@@ -2239,9 +2274,10 @@ function parseBonds(text) {
   return out;
 }
 async function ensureBonds(force) {
-  if (S.bondsLoading) return;
+  if (S.bondsLoading) return { ok: false, skipped: "busy" };
   const ws = walletState();
   const now = Date.now() / 1000;
+  let result = { ok: false, error: "bond list not refreshed" };
   // 1) cached list (survives locked / restricted staking mode)
   if (!S.bonds || force) {
     try {
@@ -2252,9 +2288,12 @@ async function ensureBonds(force) {
           S.bonds = parsed;
           S.bondsAt = num(c.at) || 0;
           S.bondsSource = "cache";
+          result = { ok: true, skipped: "cache" };
         }
       }
     } catch (e) {}
+  } else if (S.bonds) {
+    result = { ok: true, skipped: "fresh" };
   }
   // 2) live refresh through the official CLI while spending is unlocked. Automatic refreshes
   // pause while a dialog is open, a wallet read is in flight, or automatic attestations run
@@ -2273,15 +2312,22 @@ async function ensureBonds(force) {
           S.bonds = parsed;
           S.bondsAt = now;
           S.bondsSource = "live";
+          result = { ok: true };
+        } else {
+          result = { ok: false, error: "bond output could not be parsed" };
         }
       } else if (j && j.exit !== 0) {
         S.bondsErr = j.err || j.out || "Bond lookup failed";
+        result = { ok: false, skipped: "error", error: S.bondsErr };
+      } else {
+        result = { ok: false, error: "bond lookup did not answer" };
       }
     } finally {
       S.bondsLoading = false;
     }
   }
   renderView(false);
+  return result;
 }
 async function ensureNodeData(force) {
   const now = Date.now();
@@ -2328,22 +2374,26 @@ async function ensureHistory(force) {
 }
 async function ensureWallet(force) {
   const ws = walletState();
-  if (ws.mode === "voting-only" || !ws.exists || !ws.unlocked) return;
+  if (ws.mode === "voting-only" || !ws.exists) return { ok: false, skipped: "not available" };
+  if (!ws.unlocked) return { ok: false, skipped: "locked" };
+  if (ws.starting) return { ok: false, skipped: "starting" };
   // A CLI operation owns the wallet (RPC paused / busy flag set): do not call the wallet RPC and
   // do not turn the normal busy state into red errors; the progress card shows the operation.
   if (ws.busy || (S.op && S.op.running)) {
     if (S.walletErr && /wallet operation is running|try again shortly/i.test(S.walletErr)) S.walletErr = null;
-    return;
+    return { ok: false, skipped: "busy" };
   }
   if (S.walletBusy) return S.walletBusy;
-  if (!force && S.walletAt && Date.now() - S.walletAt < 18000) return;
+  if (!force && S.walletAt && Date.now() - S.walletAt < 18000) return { ok: false, skipped: "throttled" };
   S.walletBusy = (async () => {
+    let result = { ok: false, error: "wallet did not answer" };
     try {
       try {
         S.extra.height = await walletRpc("get_height", {});
       } catch (e) {}
-      const bal = await walletRpc("get_balance", {});
-      if (bal) S.extra.balance = bal;
+      const bal = await walletRpc("get_balance");
+      if (!bal) throw new Error("wallet did not return a balance");
+      S.extra.balance = bal;
       try {
         S.extra.addr = await walletRpc("get_address", {});
       } catch (e) {}
@@ -2358,13 +2408,28 @@ async function ensureWallet(force) {
       } catch (e) {}
       S.walletErr = null;
       S.walletAt = Date.now();
+      result = { ok: true };
     } catch (e) {
       const msg = e.message || String(e);
-      if (!/wallet operation is running|try again shortly/i.test(msg)) S.walletErr = msg;
+      if (/wallet is locked/i.test(msg)) {
+        // Auto-locked mid-poll: the server confirmed the lock. Drop the live cache and reconcile
+        // with the server state; this is not an error.
+        S.extra = {};
+        S.walletAt = 0;
+        S.walletErr = null;
+        result = { ok: false, skipped: "locked", error: msg };
+        refreshStatus(true);
+      } else if (/wallet operation is running|try again shortly/i.test(msg)) {
+        result = { ok: false, skipped: "busy", error: msg };
+      } else {
+        S.walletErr = msg;
+        result = { ok: false, error: msg };
+      }
     } finally {
       S.walletBusy = null;
     }
     renderView(false);
+    return result;
   })();
   return S.walletBusy;
 }
@@ -3161,6 +3226,7 @@ function pageHead(title, sub, actions) {
 function walletStatusChip() {
   const ws = walletState();
   if (ws.mode === "voting-only") return `<span class="status-chip">${icon("shield-plain")}Voting-only</span>`;
+  if (ws.starting) return `<span class="status-chip warn">${icon("layers")}<span>Starting automatic attestations…</span></span>`;
   if (ws.unlocked) {
     return `<div class="dropdown" data-menu><button class="status-chip ok" onclick="toggleMenu(event,'walMenu')" aria-haspopup="true">${icon("unlock")}<span>Wallet Unlocked</span>${icon("chev-down")}</button>
       <div class="menu hidden" id="walMenu">
@@ -3216,7 +3282,7 @@ function viewWallet() {
   // wallet exists
   const h = holdings();
   const unlocked = ws.unlocked;
-  const live = !!S.extra.balance;
+  const live = !!S.extra.balance && unlocked;
   const addr = S.extra.addr || null;
   const long = addr ? addr.long_address || addr.address || "" : "";
   const shortA = addr ? addr.short_address || "" : "";
@@ -3242,9 +3308,13 @@ function viewWallet() {
       ? h.b && h.b.height != null
         ? "Balance stale — last updated at height " + fmtN(h.b.height)
         : "Balance may be stale — wallet sync is delayed"
-      : h.b && h.b.height != null
-        ? "Verified on chain (height " + fmtN(h.b.height) + ")"
-        : "Waiting for the hot wallet…";
+      : !unlocked
+        ? h.b && h.b.height != null
+          ? "Cached snapshot at height " + fmtN(h.b.height) + " · unlock to refresh"
+          : "Wallet locked — unlock to load balances"
+        : h.b && h.b.height != null
+          ? "Verified on chain (height " + fmtN(h.b.height) + ")"
+          : "Waiting for the hot wallet…";
   html += `<div class="hero"><div class="hero-inner">
     <div class="hero-left">${heroRingHtml()}<div>
       <div class="hero-label">${icon("check-circle")} Total Holdings ${live ? "" : h.b ? `<span class="chip neutral" style="margin-left:4px">cached</span>` : ""}${balanceStaleChip(ws)}</div>
@@ -3472,6 +3542,15 @@ async function refreshStatus(force) {
     if (seq !== statusSeq) return;
     const j = JSON.parse(txt);
     if (seq !== statusSeq) return; // ignore out-of-order responses
+    // A server-confirmed lock, wallet removal or mode change discards the live client cache so
+    // a locked wallet never shows data fetched while unlocked as if it were current.
+    const prevW = (S.status && S.status.wallet) || {};
+    const wlNext = j.wallet || {};
+    if ((prevW.unlocked || prevW.wallet_exists) && (!wlNext.unlocked || !wlNext.wallet_exists || wlNext.mode === "voting-only")) {
+      S.extra = {};
+      S.walletAt = 0;
+      S.walletErr = null;
+    }
     S.status = j;
     S.statusAt = Date.now();
     S.connected = true;
@@ -3499,9 +3578,23 @@ async function refreshStatus(force) {
   }
 }
 async function refreshWalletNow() {
-  await ensureWallet(true);
-  await ensureBonds(true);
-  toast("Balances refreshed", "ok", 1600);
+  const r = await ensureWallet(true);
+  const ws = walletState();
+  if (!r || !r.ok) {
+    const msg = !ws.unlocked || (r && r.skipped === "locked")
+      ? "Wallet is locked — unlock it to refresh balances"
+      : ws.starting
+        ? "The staking daemon is starting — balances not refreshed"
+        : r && r.skipped === "busy"
+          ? "A wallet operation is running — balances not refreshed"
+          : "Balances could not be refreshed: " + ((r && r.error) || "wallet did not answer");
+    toast(msg, r && r.skipped ? "info" : "bad", 3200);
+    renderView(false);
+    return;
+  }
+  const b = await ensureBonds(true);
+  if (b && b.ok === false) toast("Balances refreshed; bond list not refreshed", "info", 2200);
+  else toast("Balances refreshed", "ok", 1600);
 }
 function scrollToId(id) {
   const el = $(id);
@@ -4320,7 +4413,7 @@ function stakingVoting() {
   const params = fin.params || {};
   const fm = fin.mode || s.finality && s.finality.mode || "none";
   const offenses = Array.isArray(fin.offences) ? fin.offences : Array.isArray(s.finality && s.finality.offences) ? s.finality.offences : [];
-  const canPair = ws.mode === "full" && ws.exists && ws.unlocked && !ws.busy;
+  const canPair = ws.mode === "full" && ws.exists && ws.unlocked && !ws.busy && !ws.starting;
   let html = votingExplanationBanner();
   html += `<div class="split mt12">
     <div class="card"><div class="card-h"><div class="card-ic blue">${icon("users")}</div><h2>Voter Process</h2><span class="sp"></span>${v.running ? `<span class="chip ok">${icon("check")}Running · pid ${esc(String(v.pid || ""))}</span>` : `<span class="chip bad">${icon("x")}Not running</span>`}</div>
@@ -4567,6 +4660,10 @@ function requireUnlockedFor(action) {
   }
   if (ws.watchOnly) {
     toast("Watch-only wallets cannot sign. Use your signing wallet.", "bad");
+    return false;
+  }
+  if (ws.starting) {
+    toast("The staking daemon is starting — try again shortly", "info");
     return false;
   }
   if (!ws.unlocked) {
@@ -7235,6 +7332,9 @@ function boot() {
     opTick,
     pollOpNow,
     opAdopt,
+    opFinish,
+    refreshWalletNow,
+    requireUnlockedFor,
     restoreActiveOp,
     refreshWalletIdle,
     syncWalletEye,
