@@ -1,14 +1,17 @@
-# Android journal-safety patch: per-install host id, never-aged voter marker, atomic barrier journal
+# Android journal-safety patch: per-install host id, never-aged voter marker, atomic barrier journal, moved-aside journal carry-over
 
-Patch: [`android-journal-safety.patch`](android-journal-safety.patch) (520 lines, sha256
-`534776edbd6eab70c2bf06d15adf953fd2f73edaa760ffc619204c8b88194c70`, applies with
+Patch: [`android-journal-safety.patch`](android-journal-safety.patch) (1049 lines, sha256
+`19497fcf6dca153547d75f40f2f33f08cd4364fde395c263a5fcea44c865b0e0`, applies with
 `git apply -p1` at the root of the z0 source tree). It touches only the `z0-wallet` crate:
 
-- `crates/z0-wallet/src/vote_duty.rs` — `machine_id()` reads `Z0_MACHINE_ID` first
+- `crates/z0-wallet/src/vote_duty.rs` — `machine_id()` reads `Z0_MACHINE_ID` first; shared
+  journal parse, new-installation start carries over a moved-aside `<votes>.old` journal
+  (records + floor, fail closed when unreadable/damaged/other chain) (+ unit tests)
 - `crates/z0-wallet/src/voter.rs` — `VoterState`/`Voter` `ever_issued` marker (+ unit test)
 - `crates/z0-wallet/src/stake_history.rs` — new `create_new_with_barrier`
 - `crates/z0-wallet/src/stake_daemon.rs` — creation branch and barrier-on-reopen
-- `crates/z0-wallet/tests/vote_duty.rs` — `z0-voter` process test with `Z0_MACHINE_ID`
+- `crates/z0-wallet/tests/vote_duty.rs` — `z0-voter` process tests with `Z0_MACHINE_ID` and
+  with a moved-aside journal (carry-over, damaged `.old` refused)
 - `crates/z0-wallet/tests/stake_journal.rs` — barrier-on-reopen and single-write first journal
 
 No secrets, tablet paths or app-specific values are in it. Consensus, ledger, network, RPC and
@@ -20,16 +23,18 @@ file write ordering change.
 The patch is generated against the tree after the seven existing patches
 (`android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
 `upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`, `android-v3-storage`,
-`android-statements-cache`, `android-v3-storage-tests`) and must be applied **last**:
+`android-statements-cache`, `android-v3-storage-tests`), is applied after them, and is followed
+by the ninth patch `android-log-privacy` (z0d pairing-code log hygiene):
 
 - `scripts/build_android.sh` applies it right after the `STACK_PATCHES` / `STACK_APPLIED`
   block (outside the shortcut, which is keyed on android-v3-storage-tests.patch), so it also
   reaches trees that already carry the older stack; `apply_patch` is idempotent
-  (reverse-check). `LAST_PATCH` stays android-v3-storage-tests.patch.
-- `.github/workflows/ci.yml` appends `android-journal-safety` to the patch-stack loop in both
-  `host-tests` (apply check) and `wallet-lock-tests` (apply + `cargo test -p z0-wallet --lib
-  --test os_lock --test stake_journal --test stake_signer --test stake_history --test
-  vote_duty`).
+  (reverse-check). `LAST_PATCH` stays android-v3-storage-tests.patch. `android-log-privacy` is
+  applied right after it.
+- `.github/workflows/ci.yml` appends `android-journal-safety` (then `android-log-privacy`) to
+  the patch-stack loop in both `host-tests` (apply check) and `wallet-lock-tests` (apply +
+  `cargo test -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer
+  --test stake_history --test vote_duty`). `tests/host/run_native_tests.sh` lists both last.
 
 It depends on the `android-lock-fallbacks` hunks in `vote_duty.rs` (`os_lock::try_lock` in
 `VoteJournal::open_on`) and `stake_history.rs` (`lock(file)` through `os_lock::try_lock`); the
@@ -130,22 +135,110 @@ carries `host` = 64 lowercase hex (not the raw id), the same id reopens the jour
 (`B`) fails with "made on another machine" leaving the journal byte-identical, and a fresh
 installation with `B` gets a different host hash.
 
+## 4. Moved-aside journal carry-over — cross-device recovery (R3)
+
+Before, `VoteJournal::open_on` refused a journal made on another machine and, once the old
+file was moved aside (`mv votes votes.old`, `mv z0-wallet.votes z0-wallet.votes.old`), started
+a new installation with fresh keys and **no records**: the double/surround-vote protection
+against the old journal's votes — in particular a period-N+1 link surrounding an old
+period-N link of the same bond — was lost across the device switch.
+
+`vote_duty.rs` now:
+
+- Parses journal bytes in one shared `parse_journal` (valid UTF-8, trailing newline, header
+  format `z0-vote-journal` / version 1 / current chain, 32-byte installation id, one valid
+  record per line) used by both the live journal and the moved-aside file, so the two rules
+  cannot diverge. The live journal's error messages are unchanged.
+- When the journal file does not exist, looks for the sibling `<path>.old` (file name +
+  `.old`; covers `data/voter/votes` → `votes.old` and the staking daemon's `z0-wallet.votes`
+  → `z0-wallet.votes.old`). No `.old` → a fresh random installation id, no records, no floor,
+  as before.
+- A `.old` file is read with an 8 MiB cap and imported **only read-only** (never deleted,
+  renamed or rewritten): the new journal gets a NEW random installation id and `host` = this
+  machine (`open_on`'s `host` argument / `machine_id()`), with the old journal's records and
+  floor carried over in the single atomic write that creates the journal. A valid `.old` header
+  with `host` absent or of another machine is imported the same way (it is re-homed to this
+  machine).
+- A `.old` file that exists but is unreadable, larger than 8 MiB, damaged (not UTF-8, no final
+  newline, bad header or record), of another format/version/chain, or with a bad installation
+  id is **refused** (fail closed, no `votes` file is created): `…votes.old is damaged (…);
+  refusing to start a new installation from an unreadable journal`, `…votes.old is of wrong
+  format, version or chain; refusing to start a new installation from an unreadable journal`,
+  `…votes.old is too large (over 8388608 bytes); …`.
+
+Because records written by current versions carry the bond tag (`bond`), the imported records
+are matched by bond across installations and key periods: after the switch, a link of the new
+installation's key that would double-vote or surround an old vote of the same bond is refused
+(`DoubleVote` / `SurroundVote`), and a source slot below the imported floor is refused
+(`BelowFinal`). Records written before bond tags existed can only be matched by key id +
+period, i.e. only within the old installation's own key; see the limitation below.
+
+Tests (all synthetic keys/bonds/hosts):
+
+- `vote_duty.rs` unit tests:
+  - `a_new_installation_inherits_the_moved_aside_journals_history` — the copied journal is
+    refused on the other device ("another machine", bytes unchanged); after renaming to
+    `votes.old`, `open_on(path, chain, Some(B))` creates a journal with a different
+    installation id, the old records and floor, header `host` = B, and `votes.old`
+    byte-identical; a hostless `.old` (`z0-wallet.votes.old`) is imported too; without
+    `votes.old` the journal is fresh.
+  - `a_damaged_moved_aside_journal_refuses_a_new_installation` — truncated record/header, not
+    JSON, empty, no trailing newline, not text, wrong chain/version/format, bad installation
+    id and a >8 MiB `.old` are each refused with the `.old` path and the fail-closed message,
+    `votes.old` unchanged and no `votes` file created.
+  - `a_recovered_installation_still_refuses_double_and_surround_votes_of_the_old_one` — device
+    A's bond-tagged period-4 vote 9 → 10 is moved aside; device B's new journal (different
+    installation id and session keys) imports it: a period-5 link 10 → 30 is accepted, 8 → 30
+    (surrounds 9 → 10) is refused `SurroundVote`, 8 → 10 is refused `DoubleVote`, a source
+    below the imported floor is refused `BelowFinal`. Without the carry-over the first two
+    links are reserved and would be signed (pre-fix: `left: Ok(())`, `right:
+    Err(SurroundVote)`).
+  - `a_recovered_installation_votes_only_in_its_own_registration_periods` — `VoteDuty::step`
+    against a scripted node: session keys differ across periods and across installations;
+    recovered B is "not registered by this installation" in period 4 where only A's key is
+    listed (nothing reserved or submitted); in period 5, where B's key is listed, B's 8 → 30
+    and 8 → 10 are refused against the imported period-4 record and 10 → 30 is voted.
+- `tests/vote_duty.rs` process tests (real `z0-voter` with `Z0_MACHINE_ID`):
+  - `z0_voter_carries_the_moved_aside_journal_into_a_new_installation` — device A's journal is
+    bound to A; a copy of the voter directory answers on B with "made on another machine" and
+    stays byte-identical; after `mv votes votes.old` and appending one synthetic bond-tagged
+    record line, B's answer succeeds, the new `votes` has a different installation id, host
+    hash(B) and the carried-over record, `votes.old` is untouched; B reopens its journal
+    unchanged and A's id is refused on it.
+  - `z0_voter_refuses_a_damaged_moved_aside_journal` — a truncated or wrong-chain `votes.old`
+    makes `answer` fail with the fail-closed message, leaves `votes.old` unchanged and creates
+    no `votes` file.
+  - `a_journal_copied_to_another_machine_does_not_vote` (existing, updated): after the rename
+    to `w.votes.old` the new installation now carries the old record (was: empty records).
+
 ## Running the native tests
 
 On a Linux host (or any environment with Rust 1.96.0 and the `native/z0` corpus), on a copy of
-the tree with all eight patches applied in the CI order:
+the tree with all nine patches applied in the CI order:
 
 ```
+cargo test --locked -p z0-wallet --lib vote_duty:: -- --test-threads=1
 cargo test --locked -p z0-wallet --test vote_duty --test stake_journal -- --test-threads=1
 cargo test --locked -p z0-wallet --lib voter:: stake_daemon:: -- --test-threads=1
 ```
 
 Existing tests `earlier_staking_files_open_without_a_new_journal`,
-`a_journal_copied_to_another_machine_does_not_vote` and `daemon_journal_start_rule` remain
-green (the `stake_daemon::tests::a_public_node_cannot_move_the_epochs_past_the_chain` limit test
-and the `a_new_journal_skips_its_barrier_epochs_with_a_third_party_node` barrier test too). `cargo check -p z0-wallet --all-targets --target aarch64-linux-android` and
-`cargo test --no-run -p z0-wallet --test vote_duty --test stake_journal --target
-aarch64-linux-android` compile with the full stack for Android.
+`a_journal_copied_to_another_machine_does_not_vote` (updated for the carry-over) and
+`daemon_journal_start_rule` remain green (the
+`stake_daemon::tests::a_public_node_cannot_move_the_epochs_past_the_chain` limit test and the
+`a_new_journal_skips_its_barrier_epochs_with_a_third_party_node` barrier test too). On the
+Windows host `cargo test --locked -p z0-wallet --lib vote_duty::` runs 10 tests (6 existing +
+4 new) and `--test vote_duty` 8 tests (6 existing + 2 new); `tests/host/run_native_tests.sh`
+runs the whole nine-patch stack. `cargo check -p z0-wallet --all-targets --target
+aarch64-linux-android` and `cargo test --no-run -p z0-wallet --test vote_duty --test
+stake_journal --target aarch64-linux-android` compile with the full stack for Android.
+
+Limitations: records written by older versions without a `bond` tag are only matched by key
+id + period, so across installations only the old installation's own key's records are
+immediately protective until new bond-tagged records exist; and a stale `<votes>.old` from
+another chain (e.g. after `set_aside_chain_files` moved only `votes`) fails closed until it is
+moved aside by hand. Host tests ran on Windows; the `#[cfg(unix)]` flock(2) tests run on
+Linux/CI only.
 
 ## Maintenance note
 
@@ -156,5 +249,5 @@ optional `host`, optional `floor`). If a future upstream patch adds a header fie
 non-fresh (restore is disabled, fail closed — never unsafe).
 
 Suggested upstream commit message: `wallet: Z0_MACHINE_ID host override for the vote journal,
-ever_issued voter marker, atomic staking journal creation with restore barrier and barrier on
-reopen`.
+ever_issued voter marker, atomic staking journal creation with restore barrier, barrier on
+reopen and moved-aside journal carry-over at new-installation start`.

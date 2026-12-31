@@ -47,9 +47,9 @@ updater. Everything runs as the app's own Linux user (uid of
 | `BootReceiver` | `app/src/.../BootReceiver.java` | starts the service on boot and after an app update |
 | `WatchdogReceiver` | `app/src/.../WatchdogReceiver.java` | periodic re-arm alarm |
 | `MainActivity` | `app/src/.../MainActivity.java` | native Node screen (the dashboard sidebar entry "Node screen", below System; on phones System → Services → Open node screen): dark cards for node status, synchronisation, storage (with Storage Saver status), battery temperature and background operation; buttons Open control panel / Start node service / Stop all services / Reload control panel; collapsed Advanced section (device, ABIs, PIDs, RPC, loopback URL, hidden-token note, `adb forward`, log paths); reads `run/manager.state` and `run/storage-saver.json`; never shows the dashboard token |
-| `DashboardActivity` | `app/src/.../DashboardActivity.java` | in-app WebView control panel: sets `z0dash` cookie from `run/dashboard-token`, loopback-only navigation, `window.Z0Native` bridge (vault + QR scan callbacks via `evaluateJavascript`); device-lock screen (screen off / device lock / leaving the app from the dashboard, the Node screen or the QR scanner; not for the app's own system prompts — leaving while one of those is on top re-locks on return only if the screen turned off or the device locked meanwhile; the locked state is persisted across an activity relaunch or process restart; recorded even before the WebView exists), scoped `FLAG_SECURE` while locked or while a one-time secret overlay is on screen (`setSensitiveScreen`), Recents snapshot disabled on API 33+, single-use unseal arming after a verified Keyguard result |
-| `WalletVault` | `app/src/.../WalletVault.java` | optional Android Keystore AES-256-GCM sealing of the passphrase (`run/wallet.sealed`); the Keyguard device-credential gate is enforced by the app (`armUnseal()` only after RESULT_OK, single-use; `disarmUnseal()` on exit) — the Keystore key itself is not user-auth-bound (strict binding is a tracked follow-up); forget |
-| `QrScanActivity` | `app/src/.../QrScanActivity.java` | optional camera QR scanner (platform camera NV21 preview + ZXing core 3.5.3 on a background thread), runtime CAMERA permission |
+| `DashboardActivity` | `app/src/.../DashboardActivity.java` | in-app WebView control panel: sets `z0dash` cookie from `run/dashboard-token`, loopback-only navigation, `window.Z0Native` bridge (vault + QR scan callbacks via `evaluateJavascript`); device-lock screen (screen off / device lock / leaving the app from the dashboard, the Node screen or the QR scanner; R1: returning from any app-launched system prompt — SAF picker, Keyguard confirmation, Settings, notification permission dialog, the Node screen's battery-optimisation prompt, the QR scanner's camera permission dialog (both report back through `notePromptReauth()`) — re-locks through `RelockPolicy.shouldLockAfterPrompt` unless a Keyguard confirmation just returned RESULT_OK (result delivered before onResume; a ROM delivering it later causes an extra prompt only); the app's own Node screen and QR scanner return without an extra lock; the locked state and the pending-prompt marker (`prompt_pending`) are persisted across an activity relaunch or process restart; recorded even before the WebView exists), scoped `FLAG_SECURE` while locked, while a one-time secret overlay is on screen (`setSensitiveScreen`) or while in the background (`backgroundSecure` set in `onPause`/`onStop` before the super call, R5), Recents snapshot also disabled on API 33+, single-use unseal arming after a verified Keyguard result, `REQ_SEAL` Keyguard prompt before sealing the passphrase |
+| `WalletVault` | `app/src/.../WalletVault.java` | optional Android Keystore AES-256-GCM sealing of the passphrase (`run/wallet.sealed`): new `v2:` seals use the auth-bound time-bound Keystore key `z0-wallet-unlock-v2` (usable 30 s after a device-credential confirmation; API 30+ `setUserAuthenticationParameters(30, AUTH_DEVICE_CREDENTIAL \| AUTH_BIOMETRIC_STRONG)`, API 28–29 `setUserAuthenticationValidityDurationSeconds(30)`), legacy `v1:` seals with the non-auth-bound key `z0-wallet-unlock-v1` still open, are labelled as the old format (the bridge exposes `sealedFormat()`) and are upgraded to v2 on the next device-lock unseal or save (a failed migration keeps the v1 file and still returns the passphrase; a screen-lock change does not invalidate v1); a screen-lock change deletes only the unusable v2 sealed file and v2 alias and asks the owner to re-save, a transient Keystore error while unsealing keeps the saved file, and an unusable v2 alias is regenerated on the next save; the app also enforces `armUnseal()` only after RESULT_OK (single-use; `disarmUnseal()` on exit); forget deletes the file and both aliases (`VaultPolicy` holds the pure-Java format/alias rules used by `WalletVault`) |
+| `QrScanActivity` | `app/src/.../QrScanActivity.java` | optional camera QR scanner (platform camera NV21 preview + ZXing core 3.5.3 on a background thread), runtime CAMERA permission; when the camera permission dialog actually paused the scanner it reports back through `DashboardActivity.notePromptReauth()` so the dashboard re-locks on return (R1) |
 
 ## Data layout (app-private `files/z0/`, i.e. `/data/user/0/com.gabara.z0node/files/z0`)
 
@@ -239,7 +239,8 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   (`z0-node`, `z0-ledger`).
 - `patches/android-statements-cache.patch` adds the bounded statements cache
   (`--statements-cache-mb N` / `statements_cache_mb`; off by default) to `z0-node` (`z0d`).
-- `patches/android-journal-safety.patch` (applied last, after the storage/wallet stack; companion
+- `patches/android-journal-safety.patch` (applied after the storage/wallet stack and before
+  `android-log-privacy`; companion
   [`patches/android-journal-safety.md`](../patches/android-journal-safety.md)) adds to the
   `z0-wallet` crate: `vote_duty::machine_id()` reads `Z0_MACHINE_ID` first (Android per-install
   host id `run/machine-id`; only its SHA3 hash goes into the journal `host` field, otherwise the
@@ -247,10 +248,34 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   `Some(true)` once a key was issued — set on the first key issue or seeded from a legacy
   `voter.json`'s non-empty `issued`/`counted` lists — never cleared by ageing/pruning;
   `Some(false)` for an identity created by this build; `None` = legacy file, unknown, kept
-  absent on save), and
+  absent on save),
   `StakeHistory::create_new_with_barrier` (HEADER + restore-barrier record in ONE fsynced write)
   used by the staking daemon's creation path, plus a barrier added before signing when a
-  reopened journal has none. No consensus, ledger, network, RPC or prover rule changes.
+  reopened journal has none, and the moved-aside journal carry-over (R3):
+  `VoteJournal::open_on` parses an existing journal with the shared `parse_journal` rules and,
+  when the journal file is absent (a new installation), reads a sibling `<path>.old` (read-only,
+  never deleted or rewritten, 8 MiB cap; `data/voter/votes.old` / `z0-wallet.votes.old`) with
+  the same rules: a valid `.old` contributes its records and floor to the new journal, which
+  gets a new random installation id and this machine's `host` in the single atomic write that
+  creates it; an unreadable, oversized or damaged/wrong-format/version/chain `.old` is refused
+  fail-closed. Cross-installation/registration-period matching uses the bond tag carried by
+  records written by current versions; legacy untagged records contribute only their floor
+  across installations (and a stale other-chain `.old` stays refused until moved aside by hand).
+  Both `data/voter/votes` and the staking daemon's `<wallet>.votes` use
+  `open_or_create`. No consensus, ledger, network, RPC or prover rule changes.
+- `patches/android-log-privacy.patch` (applied last, after `android-journal-safety`; companion
+  [`patches/android-log-privacy.md`](../patches/android-log-privacy.md)) touches only
+  `crates/z0-node/src/bin/z0d.rs`: `hide_code_value(Option<&str>)` is the pure value rule (unset
+  or blank → show; any non-empty value → hide), `pairing_note_with(code, created, dir, hide_code)`
+  is the pure note builder and `pairing_note` reads `Z0_NO_PAIRING_CODE_LOG` (non-empty after
+  trim → hide). Hidden, the `--voter` start line never carries the pairing code (`z0v1:…` and
+  its 80-hex pairing secret), not even when the voter key was just created — only
+  `voter fingerprint <fp> (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)`;
+  without the variable the output is unchanged (`pairing code …` for a new voter key, the
+  fingerprint text otherwise). The Android NodeService sets `Z0_NO_PAIRING_CODE_LOG=1`; the code
+  stays in the pairing file `data/wallet/z0-wallet.voter` and the fresh-auth-gated dashboard
+  flow (full wallet mode: Staking & Voting → Voting → Show pairing code). Three `z0d` bin unit
+  tests cover the pure builder, the value rule and the real environment-variable path.
 - `patches/upstream-wallet-rpc-owner-binder.patch` attaches the payment suite's d2 owner binder
   in `z0-wallet-rpc`; `patches/upstream-wallet-dry-run-safety.patch` makes every wallet dry-run
   preview read-only on disk and side-effect free (send/send_many/consolidate/stake/unstake/
@@ -282,18 +307,29 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   and voter listen on loopback unless the owner sets `run/voter.addr` to the tablet's LAN address.
 - Default mode is voting-only: no spending keys or wallet data on the tablet. Wallet modes
   (full / external watch-only) are opt-in; the passphrase is memory-only, zeroized on lock, never
-  logged; the optional Keystore vault stores ciphertext only; unsealing always requires confirming
-  the device lock in the app first (the Keystore key itself is not tied to the screen lock;
-  Keystore-level user-auth binding is a tracked follow-up).
+  logged; the optional Keystore vault stores ciphertext only, and new seals are protected by an
+  auth-bound (time-bound) Keystore key usable for 30 s after a device-credential confirmation
+  (legacy non-auth-bound v1 seals still open and migrate); unsealing also always requires
+  confirming the device lock in the app first. Changing the screen lock invalidates only the
+  vault (the wallet file is unaffected). Residual: within the 30 s window any code in the app
+  UID can use the key, hardware binding depends on the device, and device acceptance is a WP5
+  item.
 - Tokens and keys live in app-private files; see [SECURITY.md](SECURITY.md). Log tails, the log
   viewer, /api/wallet/logs and /api/status redact the current dashboard/RPC/wallet-RPC tokens
   plus z0dash=, Bearer, token=<hex>, "token":"<hex>" and z0v1: pairing-code patterns (including
   bracketed IPv6 literals and zone ids) at the API boundary; the prune lines
   (last_prune_event / last_prune_error, and the storage_saver detail derived from them), the
   wallet busy_progress / last_error fields and wallet log excerpts embedded in error strings are
-  redacted too, and job tails are redacted before truncation. The ordinary dashboard stays
-  capturable while one-time secrets and the locked screen set FLAG_SECURE. Cleartext HTTP is
-  allowed only to 127.0.0.1/localhost by the network security config (targetSdk stays 28).
+  redacted too, and job tails are redacted before truncation. On Android `NodeService` also
+  passes `Z0_NO_PAIRING_CODE_LOG=1` to z0d so the voter pairing code is no longer written to
+  `logs/z0d.log` (z0d prints only the voter fingerprint and a pointer to the full-wallet
+  Staking & Voting → Voting → Show pairing code flow; logs written by earlier versions are
+  scrubbed in place by `NodeService` before z0d starts: every `z0v1:…` code becomes
+  `z0v1:[redacted]`, via the pure-Java `LogScrub`). The ordinary dashboard stays capturable
+  while one-time secrets, the locked screen and the background (`onPause`/`onStop`, so the
+  Recents snapshot is protected — best effort on API 28–32, deterministic on API 33+) set
+  FLAG_SECURE. Cleartext HTTP is allowed only to 127.0.0.1/localhost by the network security
+  config (targetSdk stays 28).
 - Encrypted app backup (Android): the export gate is pure-Java policy (`BackupPolicy`) evaluated
   in the native bridge (`DashboardActivity`) and re-checked in `BackupManager` after the picker:
   device lock + Keyguard confirmation, 12-character passphrase minimum for new exports, and for
@@ -310,10 +346,17 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   `run/previous-device/restore-<stamp>/backup/` (this device's own voter identity
   `voter.key`/`voter.json`, journals, lock files and wallet journals under `.../local/`), plants
   `run/restore.pending.json` before any live file and requires a device-credential activation
-  (`activateRestore`) before signing; while the marker exists `NodeService` starts `z0d` without
-  `--voter`, stops any `z0-voter`, and the dashboard (`wallet.rs`) reports `restore_pending` and
-  refuses the staking daemon (both the daemon action and the `staking-daemon` command, without
-  leaving `daemon_starting` set). One-time sensitive job outputs use the native
+  (`activateRestore`) before signing; activation copies the quarantined backup vote journals to
+  `data/voter/votes.old` / `data/wallet/z0-wallet.votes.old` (from the backup's live journal
+  name, or from `backup/<live>.old` when a backup was taken from a restored device; never
+  overwriting an existing live journal or `.old`) so the new journals import the previous vote
+  history (R3); `recovery.json` records the `.old` files actually present after activation.
+  Backups include `data/voter/votes.old` when present (kept quarantined on restore like the
+  wallet `.old`), and exporting a backup is refused while a restore is pending (the restored
+  vote journals are still quarantined). While the marker exists `NodeService` starts `z0d`
+  without `--voter`, stops any `z0-voter`, and the dashboard (`wallet.rs`) reports
+  `restore_pending` and refuses the staking daemon (both the daemon action and the
+  `staking-daemon` command, without leaving `daemon_starting` set). One-time sensitive job outputs use the native
   `copySensitive` clipboard helper (`EXTRA_IS_SENSITIVE` on Android 13+, cleared after 45 s; on
   pause only when readable, otherwise the 45 s timer clears it) instead of generic
   Copy/Download; the browser fallback is an armed two-click confirm on the same button.

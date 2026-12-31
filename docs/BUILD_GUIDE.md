@@ -8,7 +8,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 
 | Output | Source | Notes |
 |---|---|---|
-| `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys) and bounded statements cache; `z0d version` reports `3.0.1 (gdb20455)` |
+| `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) + `patches/android-log-privacy.patch` | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys) and bounded statements cache; the `--voter` start line keeps the pairing code out of z0d's log when `Z0_NO_PAIRING_CODE_LOG=1` (fingerprint only; the authenticated dashboard flow and the pairing file still show the code); `z0d version` reports `3.0.1 (gdb20455)` |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch`, both get `patches/upstream-wallet-rpc-flush-save.patch` (explicit `refresh` saves unconditionally) | finality voter, wallet CLI, hot-wallet JSON-RPC; journal host binding (`Z0_MACHINE_ID`), `ever_issued` voter marker, atomic staking journal with restore barrier |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
 | `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.0.3` |
@@ -23,12 +23,21 @@ reference, z0-Voter docs-only snapshot). Do not edit them; put local changes in 
 building. `patches/` (they apply to the v3.0.1 tree without modification; the v3.1.0 safety
 branch adds the three `upstream-wallet-*` patches and rewrites `android-lock-fallbacks`, while
 `android-v3-storage`, `android-statements-cache` and `android-v3-storage-tests` are unchanged
-since v3.0.0; the backup/journal cluster adds `android-journal-safety`, applied last):
+since v3.0.0; the backup/journal cluster adds `android-journal-safety`, and the log-privacy
+patch `android-log-privacy` is applied last):
 `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
 `upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`, `android-v3-storage`,
-`android-statements-cache`, `android-v3-storage-tests`, `android-journal-safety` (the 2.2.0 patches `android-prune-punch` and
-`android-prune-hardening` were retired: upstream v3 carries journal recovery and
-digest-form replay).
+`android-statements-cache`, `android-v3-storage-tests`, `android-journal-safety`,
+`android-log-privacy` (the 2.2.0 patches `android-prune-punch` and `android-prune-hardening`
+were retired: upstream v3 carries journal recovery and digest-form replay).
+`android-journal-safety` and `android-log-privacy` are applied after the stack, outside the
+`STACK_PATCHES` shortcut (see `scripts/build_android.sh`): journal-safety also reaches trees
+that already carry the older storage stack, and log-privacy is the ninth and last patch.
+The WP1 follow-up regenerated `android-journal-safety.patch` (520 → 1049 lines: the moved-aside
+vote-journal carry-over); a `native/z0` tree patched by the earlier WP1 build still carries
+the old journal-safety hunks, which the regenerated patch cannot reverse — restore `native/z0`
+once (`git checkout -- native/z0`) before re-running `scripts/build_android.sh` on such a tree.
+Fresh checkouts are unaffected.
 
 ## Toolchain
 
@@ -151,10 +160,10 @@ What the script does:
 (cd dashboard && cargo test --release --locked)           # 88 tests on Windows (93 on unix)
 (cd dashboard/updater && cargo test --release --locked)   # 4 tests
 
-# pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, StoragePolicy, AssetSync/ReplayLog)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
-bash tests/host/test_android_hardening.sh                          # 129 Android source-contract checks
-bash tests/host/run_native_tests.sh                                # 8-patch native stack: z0-wallet tests on a clean patched copy
+# pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog)
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 checks
+bash tests/host/test_android_hardening.sh                          # 337 Android source-contract checks
+bash tests/host/run_native_tests.sh                                # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/test_update_health.sh                              # 20 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
@@ -162,7 +171,7 @@ rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.ex
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
 bash tests/ui/api_smoke.sh               # 276 checks against the real host dashboard binary
 bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
-# self-test (386 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+# self-test (389 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
 # a git-ignored local folder — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -220,33 +229,49 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```bash
 (cd dashboard && cargo test --locked)                           # 88 tests on Windows (93 on unix)
 (cd dashboard/updater && cargo test --locked)                   # 4 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
-bash tests/host/test_android_hardening.sh                       # 129 Android source-contract checks
-bash tests/host/run_native_tests.sh                             # 8-patch native stack: z0-wallet tests on a clean patched copy
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 checks
+bash tests/host/test_android_hardening.sh                       # 337 Android source-contract checks
+bash tests/host/run_native_tests.sh                             # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/test_update_health.sh                           # 20 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 386 steps
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 389 steps
 bash tests/ui/api_smoke.sh                                      # 276 checks
 bash tests/ui/update_sim_test.sh                                # 45 checks
 ```
 
 The one-command form is `bash tests/host/run_native_tests.sh`: it extracts a clean copy of
-`native/z0` from the repository (`git archive HEAD`), applies the eight patches in CI order with
+`native/z0` from the repository (`git archive HEAD`), applies the nine patches in CI order with
 `git apply` (the repository's `native/z0` is never modified) and runs
 `cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer
---test stake_history --test vote_duty -- --test-threads=1` (the CI `wallet-lock-tests` job runs
-the same script; `--all` runs every `z0-wallet` test target, and `--keep` keeps the patched copy).
-On the Windows host the cross-platform tests run (190 lib tests, os_lock 12, stake_journal 8,
-vote_duty 6); the `#[cfg(unix)]` flock(2) and CLI side-effect tests run on Linux/macOS and in CI.
+--test stake_history --test vote_duty -- --test-threads=1`, then
+`cargo test --locked -p z0-node --bin z0d -- --test-threads=1` (the `z0d` bin tests, including
+the R4 log-privacy tests) (the CI `wallet-lock-tests` job runs the same script; `--all` runs
+every `z0-wallet` test target, the `z0d` bin tests run in both modes, and `--keep` keeps the
+patched copy).
+On the Windows host the cross-platform tests run (194 lib tests, os_lock 12, stake_journal 8,
+vote_duty 8, z0d bin 7); the `#[cfg(unix)]` flock(2) and CLI side-effect tests run on
+Linux/macOS and in CI.
 Upstream and patch tests on the host: `cargo test -p z0-wallet --lib --bins --test stake_dry_run
 --test stake_preview --test exchange_rpc --test rpc_refresh_save --test vote_duty --test stake_journal`
-(189 lib tests on the Windows host, 201 including the unix-only ones, plus the binder,
+(194 lib tests on the Windows host, 206 including the unix-only ones, plus the binder,
 dry-run/preview, explicit-refresh-save and journal tests: `vote_duty::z0_machine_id_binds_the_vote_journal_to_a_device_and_refuses_a_copy`,
 `stake_journal::a_staking_journal_killed_before_its_barrier_is_barriered_on_reopen` and
 `stake_journal::create_new_with_barrier_writes_header_and_barrier_in_one_file` are added by
-`patches/android-journal-safety.patch`, and `voter::tests::ever_issued_marks_a_used_voter_and_survives_ageing`
-is one of the 189 lib tests; `rpc_refresh_save` is added by
+`patches/android-journal-safety.patch`, which also adds the moved-aside-journal carry-over and
+fail-closed `.old` tests
+(`vote_duty::tests::a_new_installation_inherits_the_moved_aside_journals_history`,
+`a_damaged_moved_aside_journal_refuses_a_new_installation`,
+`a_recovered_installation_still_refuses_double_and_surround_votes_of_the_old_one`,
+`a_recovered_installation_votes_only_in_its_own_registration_periods`, and in `tests/vote_duty.rs`
+`z0_voter_carries_the_moved_aside_journal_into_a_new_installation` and
+`z0_voter_refuses_a_damaged_moved_aside_journal`; `patches/android-log-privacy.patch` adds
+`pairing_note_keeps_the_code_out_of_the_log_when_it_is_hidden`, `pairing_hide_value_rule` and
+`pairing_note_is_hidden_when_the_environment_variable_is_set` to the `z0d` bin tests (7 total,
+which `run_native_tests.sh` runs; the pre-existing pairing test now calls the pure
+`pairing_note_with(.., false)` so it does not depend on the caller's environment)), and
+`voter::tests::ever_issued_marks_a_used_voter_and_survives_ageing`
+is one of the 194 lib tests; `rpc_refresh_save` is added by
 `patches/upstream-wallet-rpc-flush-save.patch`),
 `cargo test -p z0-node --lib` (store tests that rewrite files fail on a Windows host with
 `PermissionDenied` on pristine v3.0.0 too; unix-only integration tests `tests/prune.rs`,
@@ -259,7 +284,7 @@ is one of the 189 lib tests; `rpc_refresh_save` is added by
 on the Windows host and 22 on a Linux/unix host (the `#[cfg(unix)]` flock(2) branch and the
 Unix-only cases run only there; `android-journal-safety.patch` adds the two F143 stake-journal
 tests and `--test vote_duty` adds the `Z0_MACHINE_ID` process test).
-The CI workflow (`ci.yml`) checks that the eight patches apply cleanly in sequence to the
+The CI workflow (`ci.yml`) checks that the nine patches apply cleanly in sequence to the
 pristine `native/z0` copy, and its `wallet-lock-tests` job runs `--lib --test os_lock --test
 stake_journal --test stake_signer --test stake_history --test vote_duty` on the Linux host, where
 the same `cfg(unix)` flock(2) code the Android build ships is compiled and executed (including

@@ -17,7 +17,8 @@ native/, app/libs/ and apply to the corresponding files and binaries:
       from this source tree with the patches in patches/ applied by scripts/build_android.sh
       (android-lock-fallbacks, upstream-wallet-rpc-owner-binder, upstream-wallet-dry-run-safety,
       upstream-wallet-rpc-flush-save, android-v3-storage, android-statements-cache,
-      android-v3-storage-tests; per-binary notes in docs/BUILD_GUIDE.md).
+      android-v3-storage-tests, android-journal-safety, android-log-privacy; per-binary notes
+      in docs/BUILD_GUIDE.md).
 
   z0-Wallet v3.0.1 reference clone (not built for Android)   native/z0-Wallet/
       MIT License — Copyright (c) 2026 th0rigin (see native/z0-Wallet/LICENSE)

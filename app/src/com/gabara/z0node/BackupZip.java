@@ -23,7 +23,8 @@ import java.util.zip.ZipOutputStream;
  * runs in the host tests too).
  *
  * Included (allowlist only): the wallet directory files (encrypted wallet, restricted staking
- * keystore, pairing/vote sidecars), the voter key + vote journal, optional z0d.json, install /
+ * keystore, pairing/vote sidecars, including the vote journals' .old history siblings), the
+ * voter key + vote journal (and data/voter/votes.old), optional z0d.json, install /
  * Storage Saver state and the small settings files under run/.
  * Excluded: the blockchain database (tens of GB — the node re-syncs), logs, binaries, the
  * dashboard session file, lock/owner pid files, the Android-Keystore-sealed passphrase (its key
@@ -58,7 +59,7 @@ final class BackupZip {
     private static final int MAX_VOTER_ADDR_BYTES = 128;
     private static final String DECOMPRESSED_LIMIT_MSG = "backup expands to more than the allowed limit";
 
-    private static final Set<String> VOTER_FILES = new HashSet<>(Arrays.asList("data/voter/voter.key", "data/voter/voter.json", "data/voter/votes"));
+    private static final Set<String> VOTER_FILES = new HashSet<>(Arrays.asList("data/voter/voter.key", "data/voter/voter.json", "data/voter/votes", "data/voter/votes.old"));
     private static final Set<String> DATA_FILES = new HashSet<>(Arrays.asList("data/z0d.json"));
     // Never exported / restored: run/dashboard-token, data/rpc-token, data/p2p-identity (each
     // installation keeps its own credentials), run/app-lock.json (device-lock default ON),
@@ -296,7 +297,7 @@ final class BackupZip {
     /** Relative paths of all allowed files currently present (in a stable order). */
     static List<String> collect(File z0Base) throws IOException {
         List<String> out = new ArrayList<>();
-        for (String s : new String[]{"data/voter/voter.key", "data/voter/voter.json", "data/voter/votes", "data/z0d.json"}) {
+        for (String s : new String[]{"data/voter/voter.key", "data/voter/voter.json", "data/voter/votes", "data/voter/votes.old", "data/z0d.json"}) {
             if (new File(z0Base, s).isFile()) out.add(s);
         }
         File wallet = new File(z0Base, "data/wallet");
@@ -640,8 +641,15 @@ final class BackupZip {
 
     /**
      * Owner-confirmed activation of a restored installation: requires the pending marker and an
-     * existing previous-device directory (fail closed otherwise), writes recovery.json into it,
-     * removes the pending marker and returns the user-facing message. Never deletes a journal.
+     * existing previous-device directory (fail closed otherwise), carries the preserved vote
+     * journals forward as the {@code <journal>.old} siblings of the new live journals (so the new
+     * journals import their vote history — records and floor — and a moved-aside journal still
+     * protects against double votes across installations; R3; the source is the quarantine's
+     * backup/&lt;live&gt; copy, else backup/&lt;live&gt;.old when the backup carried it that way),
+     * writes recovery.json into the previous-device directory (vote_history_imported/files list
+     * the .old journals actually present at the destination, so a retried activation is
+     * accurate), removes the pending marker and returns the user-facing message. Never deletes
+     * a journal.
      */
     static String activateRestore(File z0Base, long nowSecs) throws IOException {
         File pending = new File(z0Base, PENDING_FILE);
@@ -654,14 +662,88 @@ final class BackupZip {
         if (!prevDir.isDirectory()) {
             throw new IllegalArgumentException("The preserved previous-device archive is missing — signing stays locked. Reset the app data or restore again.");
         }
+        // R3: the vote journals import the records/floor of a sibling "<journal>.old" when they
+        // create a NEW journal. Copy the quarantined backup vote journals there (voter votes and
+        // the wallet vote journal) so the fresh journals inherit the previous vote history.
+        // Done BEFORE the pending marker is removed: a write failure keeps the installation
+        // locked. Existing live journals / .old files are never overwritten; an absent, empty or
+        // oversized backup journal is skipped. Only the vote journals are carried over — the
+        // staking journals, registrations and staking log stay quarantined. The source is
+        // backup/<live> when present, else backup/<live>.old (R3 follow-up).
+        List<String> carried = new ArrayList<>();
+        if (carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.VOTE_JOURNAL), new File(z0Base, BackupPolicy.VOTE_JOURNAL))) {
+            carried.add(BackupPolicy.VOTE_JOURNAL + ".old");
+        }
+        if (carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.WALLET_VOTE_JOURNAL), new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL))) {
+            carried.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");
+        }
+        // R3 follow-up: report the <live>.old files ACTUALLY present at the destination — the
+        // ones carried now and any already present from an earlier partial attempt — so a
+        // retried activation never claims vote_history_imported=false while the .old files exist.
+        List<String> present = new ArrayList<>();
+        if (new File(z0Base, BackupPolicy.VOTE_JOURNAL + ".old").isFile()) present.add(BackupPolicy.VOTE_JOURNAL + ".old");
+        if (new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL + ".old").isFile()) present.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");
         StringBuilder rj = new StringBuilder();
         rj.append("{\"v\":1,\"activated_at\":").append(nowSecs);
         rj.append(",\"previous_device_dir\":").append(jsonStr(rel));
-        rj.append(",\"note\":\"owner confirmed the previous device/installation is retired; fresh journals are created on next start; run Recover bonds to rebuild the staking keystore\"}\n");
+        rj.append(",\"vote_history_imported\":").append(!present.isEmpty());
+        rj.append(",\"vote_history_files\":").append(jsonList(present));
+        rj.append(",\"note\":\"owner confirmed the previous device/installation is retired; ");
+        if (present.isEmpty()) {
+            rj.append("fresh journals are created on the next start");
+        } else {
+            rj.append("fresh journals are created on the next start and import the vote history from the carried .old journal");
+        }
+        rj.append("; run Recover bonds to rebuild the staking keystore\"}\n");
         writePrivate(new File(prevDir, "recovery.json"), rj.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
         if (!pending.delete()) throw new IOException("Could not remove " + PENDING_FILE + " — signing stays locked.");
         return "Previous device confirmed retired. The preserved journals and staking keystore stay under " + rel
                 + ". Fresh journals are created on the next node start; if a wallet was restored, run Recover bonds (Staking → My Bonds) to rebuild the staking keystore, then Start automatic attestations.";
+    }
+
+    /** Cap on a quarantined vote journal carried forward to "<live>.old" during activation. */
+    static final long MAX_CARRIED_VOTE_JOURNAL = 8L * 1024L * 1024L;
+
+    /**
+     * R3 follow-up: the quarantined backup vote journal to carry during activation. The backup
+     * copy "backup/&lt;live&gt;" is preferred; an older backup may instead carry the journal as
+     * "backup/&lt;live&gt;.old" (the .old name is also a collected, quarantined journal entry),
+     * which is used when the live name is absent.
+     */
+    private static File backupJournalSource(File prevDir, String live) {
+        File liveCopy = new File(prevDir, "backup/" + live);
+        if (liveCopy.isFile()) return liveCopy;
+        return new File(prevDir, "backup/" + live + ".old");
+    }
+
+    /**
+     * Copy a quarantined backup vote journal verbatim to {@code <liveJournal>.old} (atomic,
+     * 0600) when the backup file is a regular file of 1 byte .. 8 MiB and neither the live
+     * journal nor the .old target exists yet. Returns true when the history was carried; false
+     * (leaving everything untouched) in every other case. An I/O failure propagates so the
+     * pending marker stays and the installation stays locked.
+     */
+    private static boolean carryVoteHistory(File src, File liveJournal) throws IOException {
+        if (!src.isFile()) return false;
+        long len = src.length();
+        if (len <= 0 || len > MAX_CARRIED_VOTE_JOURNAL) return false;
+        File old = new File(liveJournal.getParentFile(), liveJournal.getName() + ".old");
+        // Never overwrite: a live journal on this installation (unexpected after quiescence) or
+        // an existing .old journal means the history is already protected / ambiguous.
+        if (liveJournal.exists() || old.exists()) return false;
+        byte[] buf = new byte[(int) len];
+        try (FileInputStream in = new FileInputStream(src)) {
+            int off = 0;
+            while (off < buf.length) {
+                int r = in.read(buf, off, buf.length - off);
+                if (r < 0) break;
+                off += r;
+            }
+            if (off != buf.length) throw new IOException("short read of the preserved vote journal");
+            if (in.read() != -1) throw new IOException("the preserved vote journal changed while reading");
+        }
+        writePrivate(old, buf);
+        return true;
     }
 
     // ---------------------------------------------------------------- helpers

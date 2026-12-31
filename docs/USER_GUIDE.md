@@ -173,18 +173,34 @@ rc7):
 - **Device lock.** When the screen turns off, the device locks, or the user leaves the app
   (Home/Recents/another app) from the dashboard, the Node screen or the QR scanner, a native
   "Dashboard locked" screen covers the dashboard and its rendering/polling pause; **Unlock with
-  device lock** asks for the system PIN/pattern/password/biometric. The app's own system
-  prompts (QR scanner, file picker, screen-lock confirmation, Node screen, permission dialog,
-  battery settings) do not trigger the lock. If you leave the app while one of those prompts is
-  on top, the dashboard is
-  re-locked on return only when the screen turned off or the device locked while the prompt was
-  open — return to the dashboard first before leaving the app. The locked state survives an activity relaunch (for example changing font or display size) or a process restart. Node,
-  staking, voting and mining keep running. Turning the "Lock the dashboard when the device locks
-  or the app is left" switch off disables all of this.
+  device lock** asks for the system PIN/pattern/password/biometric. Returning to the dashboard
+  from any app-launched system prompt (file picker, screen-lock confirmation, Settings or
+  permission dialog — including the notification permission dialog, the Node screen's
+  battery-optimisation Settings prompt and the QR scanner's camera permission dialog) asks
+  for your device lock again; a successful screen-lock confirmation that just ran for a
+  sensitive action (unlocking the dashboard, saving or unsealing the saved passphrase,
+  recovering the access token, activating restored signing) counts as that authentication, so
+  there is no second prompt, while a cancelled confirmation locks the dashboard. Returning from
+  the backup export/import file picker does ask for the device lock again (the export's
+  confirmation happened before the picker). Your own screens (the Node screen and the QR
+  scanner) return without an extra lock, except the QR scanner's camera permission dialog
+  (a system prompt, which re-locks the dashboard when the scanner returns). The locked state
+  survives an activity relaunch (for example rotation, changing font or display size, or a
+  language change) or a process restart; the pending-prompt markers are persisted too, so a
+  recreated dashboard locks on return unless a screen-lock confirmation just returned OK. The
+  no-second-prompt behaviour relies on Android delivering the prompt result before the activity
+  resumes; a device that delivers it later shows an extra prompt, never a missing lock. Node,
+  staking, voting and mining keep running; the wallet's own auto-lock still applies to the
+  spending session (the dashboard device lock does not lock the spending session), and with
+  spending locked the restricted staking daemon keeps attesting. Turning the "Lock the
+  dashboard when the device locks or the app is left" switch off disables all of this; if the device has no secure lock screen, nothing can be required.
 - **Screen capture.** One-time secrets (recovery phrase, backup + recovery key, view key, voter
-  key setup, pairing code) set FLAG_SECURE while shown and are excluded from the Recents snapshot
-  (`setRecentsScreenshotEnabled(false)` on Android 13+); the ordinary dashboard remains
-  capturable by the owner (screenshots and recordings still work).
+  key setup, pairing code) set FLAG_SECURE while shown, as do the locked screen and the
+  background (FLAG_SECURE is set in `onPause`/`onStop` so the Recents snapshot is protected on
+  every supported Android version: deterministic on Android 13+ where the Recents snapshot is
+  also disabled with `setRecentsScreenshotEnabled(false)`; best effort on Android 9–12 /
+  API 28–32 where the snapshot is taken right after `onPause()`). The ordinary dashboard in the
+  foreground remains capturable by the owner (screenshots and recordings still work).
 - **First-time setup (5 steps).** On a fresh installation: Welcome & device compatibility →
   Permissions & background settings (notifications, battery exemption, screen lock, what the app
   handles automatically, your manufacturer's guide) → Wallet (create / import / skip to
@@ -292,10 +308,16 @@ Settings → **Wallet mode** (switching locks the wallet and stops the staking d
      phrase shown once) or **Import an existing wallet** (24-word phrase + birthday, or backup
      JSON + recovery key) — the official `z0-wallet` does the work;
    - wallet file exists and locked: passphrase field + **Unlock wallet**; after unlock you can
-     choose **Remember passphrase** (device test pending — seals it with the Android Keystore;
-     unsealing later always requires confirming the device lock in the app first, and the
-     Keystore key itself is not tied to the screen lock). **Unlock with device lock** / **Forget
-     saved passphrase** appear when a sealed passphrase exists;
+     choose **Remember passphrase** (asks for the device lock once and seals the passphrase with
+     an Android Keystore key bound to the device lock; unlocking with it requires confirming the
+     device lock right before each unseal. A saved passphrase from an older version is shown as
+     the old format and is upgraded to the device-lock-bound key the next time you unlock with
+     the device lock or save it again. Changing the screen lock invalidates the saved passphrase:
+     tap **Unlock with device lock** once (it reports the change and removes the unusable save)
+     or **Forget saved passphrase**, then enter the passphrase again and save it — the wallet
+     file is unaffected).
+     **Unlock with device lock** / **Forget saved passphrase** appear when a sealed passphrase
+     exists;
    - unlocked: balance breakdown, receive address (**My address** modal: **Copy full address**,
      **Copy short address**, **Show full QR code** → **Full QR code** view that closes back to
      My address when the QR code or the Hide button is clicked — rc6), **Show QR code**, **QR with amount / label**
@@ -405,14 +427,22 @@ click within 8 seconds, keeping the output dialog open.
 ### Device integrations (in-app control panel only; device test pending)
 
 - **Keystore vault**: after a successful manual unlock the panel offers to remember the
-  passphrase. It is encrypted with a non-exportable AES-256-GCM key in the Android Keystore and
-  stored in `run/wallet.sealed`. **Unlock with device lock** requires the system screen-lock
-  prompt (PIN/pattern/password, or biometric where enrolled) before the passphrase is unsealed:
-  unsealing always requires confirming the device lock in the app first (the app arms the
-  single-use unseal only after the Keyguard confirmation succeeds); the Keystore key itself is
-  not tied to the screen lock — Keystore provides encryption at rest and Keystore-level
-  user-auth binding is a tracked follow-up.
-  **Forget** deletes the file and the Keystore key; creating/restoring a wallet clears it too.
+  passphrase. It is sealed by an Android Keystore key bound to the device lock — a
+  non-exportable AES-256-GCM key that Android allows to be used only for 30 seconds after a
+  device-credential confirmation (PIN/pattern/password, or biometric where enrolled) — and
+  stored in `run/wallet.sealed`. Saving asks for the device lock once (PIN/pattern/password or
+  biometric). **Unlock with device lock** requires the system screen-lock prompt right before
+  the passphrase is unsealed (the app also arms the single-use unseal only after the Keyguard
+  confirmation succeeds). Legacy saved passphrases from older versions still open: until the
+  first device-lock unseal (or a new save) they are labelled as the old format without
+  device-lock binding, and a screen-lock change does not invalidate them; the first successful
+  device-lock unseal (or saving again) upgrades them to the device-lock-bound format. Changing
+  the screen lock invalidates a device-lock-bound (v2) saved passphrase only: tap **Unlock with
+  device lock** once (it reports the change and removes the unusable save) or **Forget saved
+  passphrase**, then enter the passphrase again and save it — the wallet file and its
+  passphrase are unaffected, so there is no lockout. A temporary Keystore error while unsealing
+  keeps the saved passphrase so it can be retried or forgotten.
+  **Forget** deletes the file and both Keystore keys; creating/restoring a wallet clears it too.
   Settings shows whether the device has a screen lock and whether a passphrase is saved.
 - **QR scanner**: uses the camera preview + ZXing core 3.5.3. CAMERA permission is requested the
   first time you tap **Scan QR code**; denying it leaves everything else working (type the
@@ -430,9 +460,9 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/install.json` | v2.2.0: written by NodeService at the first service start — `{"fresh":bool,"at":…,"version":"…"}`; `fresh` is true only when `files/z0` did not exist then. An in-place app update rewrites an existing `fresh:true` entry to `fresh:false` (upgraded installations are never fresh; automatic Storage Saver never arms itself there), and a restore writes `fresh:false`. A missing `install.json` is treated as fresh (first start before the service wrote it). |
 | `run/saver.auto.json` | Storage Saver decision state: `v` (2 since v3.1.0; a v1 file without the last two fields is a legacy state), `auto`, `user` (`on`/`off`/`auto`), `verify_since`/`verify_height`/`verify_last_at`, `verified_at`, `attempts`/`attempt_last_at`, `activated_at`, `error`/`error_at`, `initialized_at`, `profile_depth`, `fingerprint` (the storage keys Storage Saver wrote in `data/z0d.json`; absent or empty for a legacy state) and `claim` (one-shot fingerprint of an owner-managed configuration that an explicit, confirmed ON/profile choice may replace once). Kept across reboots and updates; a user `off` is never overridden, and an `Owner`-managed configuration (archive, custom keys, hand edit) is never rewritten or restarted for. |
 | `run/storage-saver.json` | v2.2.0 compact Storage Saver state (`state`, `label`, `sub`, `detail`, `switch_on`, `auto`, `user`, `updated`, `chain_height`) written by the dashboard for the native startup screen. |
-| `run/machine-id` | random per-installation host id (64 hex, 0600, never backed up), passed to the processes as `Z0_MACHINE_ID`; the vote journal is bound to it (only its hash is written into the journal header). Deleting it changes the host id: the existing vote journal is then refused as made on another machine and voting stops until the journal is moved aside (or the app data is cleared); the release-signed APK refuses `run-as`. |
+| `run/machine-id` | random per-installation host id (64 hex, 0600, never backed up), passed to the processes as `Z0_MACHINE_ID`; the vote journal is bound to it (only its hash is written into the journal header). Deleting it changes the host id: the existing vote journal is then refused as made on another machine and voting stops until the journal is moved aside (`data/voter/votes.old` — the new journal imports its vote history) or the app data is cleared; the release-signed APK refuses `run-as`. |
 | `run/restore.pending.json` | present after an app-backup restore until the owner confirms the previous device is retired (Settings → Backup & recovery). While it exists `z0d` runs without `--voter`, `z0-voter` is stopped and the staking daemon is refused. |
-| `run/previous-device/restore-<stamp>/` | the preserved previous-device archive: `local/` (this device's own voter identity `voter.key`/`voter.json`, journals, lock files and wallet journals moved aside before the restore), `backup/` (restored journals, staking keystore, LAN pairing — the pairing file's own address or `run/voter.addr` in older backups — kept aside, never active, must be re-paired) and, after activation, `recovery.json`. Never deleted by the app. |
+| `run/previous-device/restore-<stamp>/` | the preserved previous-device archive: `local/` (this device's own voter identity `voter.key`/`voter.json`, journals, lock files and wallet journals moved aside before the restore), `backup/` (restored journals, staking keystore, LAN pairing — the pairing file's own address or `run/voter.addr` in older backups — kept aside, never active, must be re-paired) and, after activation, `recovery.json` (records `vote_history_imported` and the carried `.old` files). On activation the quarantined backup vote journals are copied to `data/voter/votes.old` and `data/wallet/z0-wallet.votes.old` (never overwriting an existing live journal or `.old`) so the new journals inherit the previous vote history. Never deleted by the app. |
 | `run/ctl` | control file written by the dashboard (`start`, `stop`, `restart`, `miner-start`, `miner-stop`, `miner-restart`); the service consumes it within 2 s. |
 | `run/stopped` | present while the node was stopped on purpose; removed by `start`/`restart`. |
 | `run/storage.sim-mb` | **acceptance-test only**: simulated free space in MB (see below). |
@@ -444,7 +474,7 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/wallet.lock_minutes` | auto-lock idle minutes (0 = never, max 240; default 15). |
 | `data/wallet/` | wallet files (official format): `z0-wallet.json`, optional `.voter` pairing file, `export/` (backup, recovery key, view key — created on export; delete after copying). **Never exists unless you create/import a wallet.** |
 | `run/wallet-rpc-token` | random token for the loopback hot-wallet RPC (0600, regenerated by the dashboard). |
-| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600); unsealing requires confirming the device lock in the app first. |
+| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600). New saves are `v2:` — sealed by an Android Keystore key bound to the device lock (usable 30 s after a device-credential confirmation) and unsealed only right after confirming the device lock in the app; legacy `v1:` saves still open and migrate. A screen-lock change invalidates and removes it (enter the passphrase and save again). |
 | `run/wallet.authguard.json` | failed passphrase-confirmation throttle counters (never a passphrase; 0600). |
 | `run/miner.json` / `run/miner.want` | optional miner config (address, pool_site, rig, cpu_workers, temp_limit_c, charging_only) and enable flag. `miner.want` absent = miner off. |
 | `run/onboarding.json` | `{"done":true,"profile":"…","at":…}` after the setup wizard. |

@@ -122,6 +122,11 @@ public class QrScanActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // R1 follow-up (finding 5): the CAMERA permission dialog is a system prompt. When it
+        // actually paused the scanner (promptPaused), returning to the re-locking dashboard must
+        // require the device credential again; when the permission was auto-answered without a
+        // dialog (promptPaused == false) there was no prompt and nothing is reported.
+        if (promptPaused) DashboardActivity.notePromptReauth();
         selfNav = false;
         promptPaused = false;
         if (requestCode != REQ_CAMERA) return;

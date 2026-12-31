@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
@@ -56,18 +57,27 @@ import java.util.Locale;
  *   (Home, Recents, another app — the setting in Settings → Access & security is on, default on)
  *   the WebView is covered by a native lock screen and its rendering + JavaScript timers are
  *   paused; node, staking, voting and mining keep running in the foreground service. The user
- *   unlocks with the system Keyguard prompt (PIN, pattern, password or biometric). The app's own
- *   system prompts (QR scanner + camera permission dialog, SAF file pickers, screen-lock
- *   confirmations, the Node screen, the permission dialog, battery settings) do not trigger the
- *   lock; if the user leaves the app while one of those prompts is on top, the dashboard is
- *   re-locked on return only when the screen turned off or the device locked while it was open.
+ *   unlocks with the system Keyguard prompt (PIN, pattern, password or biometric). R1: returning
+ *   from ANY system prompt this activity launched (SAF file pickers, Keyguard confirmations,
+ *   Settings, the notification permission dialog) requires the device credential again
+ *   (RelockPolicy.shouldLockAfterPrompt) — the only exception is a Keyguard confirmation that
+ *   just returned RESULT_OK for a sensitive action, which counts as that authentication; a
+ *   cancelled/failed confirmation locks too. The app's own screens (the Node screen and the QR
+ *   scanner) are not system prompts and return without an extra lock; leaving the app while one
+ *   of them is on top is caught by the background lock. The Node screen's battery-exemption
+ *   Settings prompt reports back through notePromptReauth(). R1 follow-up: the pending-prompt
+ *   marker is persisted (SharedPreferences "z0node_lock"/"prompt_pending") so an activity
+ *   relaunch or process death while a system prompt is on top still locks on return.
  *   The locked state is persisted (SharedPreferences "z0node_lock"/"dashboard_locked") so it
  *   survives an activity relaunch (font scale / display size / locale change) or process death
- *   while the app was backgrounded. The window sets FLAG_SECURE only while the dashboard is
- *   locked or while a one-time secret overlay is on screen (Z0Native.setSensitiveScreen), and on
- *   Android 13+ the Recents snapshot is disabled; the ordinary dashboard stays capturable by the
- *   owner. The saved passphrase is unsealed only after a verified Keyguard result arms
- *   WalletVault.armUnseal() for that one unseal.
+ *   while the app was backgrounded. The window sets FLAG_SECURE while the dashboard is locked,
+ *   while a one-time secret overlay is on screen (Z0Native.setSensitiveScreen), and whenever the
+ *   app is in the background (onPause/onStop, R5) so the Recents snapshot is protected on every
+ *   supported Android version; on Android 13+ the Recents snapshot is also disabled. The
+ *   ordinary dashboard in the foreground stays capturable by the owner. The saved passphrase is
+ *   sealed by an auth-bound Android Keystore key (v2; a device-lock confirmation is required
+ *   first and the key is usable for 30 s after it) and unsealed only after a verified Keyguard
+ *   result arms WalletVault.armUnseal() for that one unseal.
  * - "Forgot access token?" on the sign-in page (and in Settings) recovers access offline after
  *   the same device-credential confirmation.
  * - A native bridge (window.Z0Native) adds what a web page cannot do alone: the Android
@@ -87,6 +97,7 @@ public class DashboardActivity extends Activity {
     private static final int REQ_BACKUP_IMPORT = 108;
     private static final int REQ_BACKUP_EXPORT_CRED = 109;
     private static final int REQ_RESTORE_ACTIVATE = 110;
+    private static final int REQ_SEAL = 111;
     /** Intent extra: the native Node screen asks this activity to reload its WebView page. */
     public static final String EXTRA_RELOAD = "z0_reload";
     private static final int BG = 0xFF070B14;
@@ -107,19 +118,33 @@ public class DashboardActivity extends Activity {
     /** F038/G3: persisted "dashboard is locked" marker (survives an activity relaunch / process death). */
     private static final String LOCK_PREFS = "z0node_lock";
     private static final String LOCK_PREF_KEY = "dashboard_locked";
+    /**
+     * R1 follow-up: persisted "a system prompt launched by the dashboard is on top" marker (same
+     * SharedPreferences file) so a recreated activity / new process still locks on return.
+     */
+    private static final String PROMPT_PENDING_PREF_KEY = "prompt_pending";
     private boolean destroyed = false;
     /** F038: a one-time secret overlay (recovery phrase, backup key, view key, pairing code) is on screen. */
     private boolean sensitiveScreen = false;
-    /** Whether FLAG_SECURE is currently set on the window (scoped: locked || sensitiveScreen). */
+    /** Whether FLAG_SECURE is currently set on the window (locked || sensitiveScreen || backgroundSecure). */
     private boolean secureFlagOn = false;
+    /** R5: the app is in the background (onPause/onStop) — FLAG_SECURE protects the Recents snapshot. */
+    private boolean backgroundSecure = false;
     /** True while this activity has launched (or is waiting on) its own child activity/prompt. */
     private boolean selfNav = false;
+    /** R1: a non-app system prompt (picker/Keyguard/Settings/permission dialog) was launched and its result is pending. */
+    private boolean externalPrompt = false;
+    /** R1: a Keyguard confirmation returned RESULT_OK since the last resume (counts as authentication). */
+    private boolean promptAuthOk = false;
     /** Set by MainActivity/QrScanActivity when they are backgrounded: the dashboard locks on return. */
     private static volatile boolean pendingBgLock = false;
+    /** R1: set by MainActivity after its battery-exemption Settings prompt returns. */
+    private static volatile boolean pendingPromptReauth = false;
     private boolean pendingUnseal = false;
     private boolean restoreActivateInFlight = false;
     private String pendingScanField = null;
     private String pendingBackupPass = null;
+    private String pendingSealPass = null;
     private int loadRetries = 0;
     private final Handler ui = new Handler(Looper.getMainLooper());
     // Sensitive clipboard: one-time outputs are copied with EXTRA_IS_SENSITIVE (Android 13+)
@@ -410,12 +435,14 @@ public class DashboardActivity extends Activity {
     }
 
     /**
-     * F038: FLAG_SECURE is scoped — set while the dashboard is locked or while a one-time secret
-     * overlay is on screen, cleared otherwise so an owner-controlled recording/screenshot of the
-     * ordinary dashboard still works.
+     * F038/R5: FLAG_SECURE is scoped — set while the dashboard is locked, while a one-time
+     * secret overlay is on screen, or whenever the app is in the background (backgroundSecure,
+     * set before super.onPause()/super.onStop() so the system Recents snapshot is protected on
+     * every supported Android version); cleared otherwise so an owner-controlled
+     * recording/screenshot of the ordinary foreground dashboard still works.
      */
     private void applySecureFlag() {
-        boolean want = locked || sensitiveScreen;
+        boolean want = locked || sensitiveScreen || backgroundSecure;
         if (want == secureFlagOn) return;
         try {
             if (want) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -430,16 +457,37 @@ public class DashboardActivity extends Activity {
         pendingBgLock = true;
     }
 
+    /** R1: called by MainActivity when its battery-exemption Settings prompt returns. */
+    static void notePromptReauth() {
+        pendingPromptReauth = true;
+    }
+
+    /** True when the intent targets an activity outside this app (a system prompt/picker/Settings). */
+    private boolean isExternalIntent(Intent i) {
+        android.content.ComponentName cn = i == null ? null : i.getComponent();
+        return cn == null || !getPackageName().equals(cn.getPackageName());
+    }
+
     /** Launch this activity's own child activity/prompt without triggering the background lock. */
     private void startChild(Intent i) {
         selfNav = true;
+        boolean external = isExternalIntent(i);
+        boolean prevExternal = externalPrompt;
+        if (external) {
+            externalPrompt = true;
+            persistPromptPending(true);
+        }
         try {
             startActivity(i);
         } catch (RuntimeException e) {
             selfNav = false;
+            externalPrompt = prevExternal;
+            persistPromptPending(prevExternal);
             throw e;
         } catch (Error e) {
             selfNav = false;
+            externalPrompt = prevExternal;
+            persistPromptPending(prevExternal);
             throw e;
         }
     }
@@ -447,13 +495,23 @@ public class DashboardActivity extends Activity {
     /** Like startChild() for a child that returns a result through onActivityResult(). */
     private void startChildForResult(Intent i, int req) {
         selfNav = true;
+        boolean external = isExternalIntent(i);
+        boolean prevExternal = externalPrompt;
+        if (external) {
+            externalPrompt = true;
+            persistPromptPending(true);
+        }
         try {
             startActivityForResult(i, req);
         } catch (RuntimeException e) {
             selfNav = false;
+            externalPrompt = prevExternal;
+            persistPromptPending(prevExternal);
             throw e;
         } catch (Error e) {
             selfNav = false;
+            externalPrompt = prevExternal;
+            persistPromptPending(prevExternal);
             throw e;
         }
     }
@@ -470,6 +528,30 @@ public class DashboardActivity extends Activity {
     private boolean persistedLocked() {
         try {
             return getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).getBoolean(LOCK_PREF_KEY, false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * R1 follow-up: persist whether an external system prompt launched by the dashboard is on
+     * top, so an activity relaunch (rotation / font / display / locale change) or process death
+     * while the prompt is open still re-locks the dashboard on return.
+     */
+    private void persistPromptPending(boolean on) {
+        try {
+            getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).edit().putBoolean(PROMPT_PENDING_PREF_KEY, on).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** R1 follow-up: read AND clear the persisted prompt marker in one step. */
+    private boolean consumePersistedPromptPending() {
+        try {
+            SharedPreferences sp = getSharedPreferences(LOCK_PREFS, MODE_PRIVATE);
+            boolean v = sp.getBoolean(PROMPT_PENDING_PREF_KEY, false);
+            if (v) sp.edit().putBoolean(PROMPT_PENDING_PREF_KEY, false).apply();
+            return v;
         } catch (Throwable t) {
             return false;
         }
@@ -547,7 +629,22 @@ public class DashboardActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // R1: consume the prompt bookkeeping for this return. The persisted marker is read and
+        // cleared in the same step: it covers an activity relaunch (rotation / font / display /
+        // locale change) or process death while Settings / a SAF picker / Keyguard / the
+        // permission dialog was on top (onActivityResult runs before onResume, so a Keyguard
+        // RESULT_OK delivered to the recreated instance still sets authOk and is not
+        // double-prompted; a cancelled Keyguard or a SAF/Settings return locks).
+        boolean persistedPending = consumePersistedPromptPending();
+        boolean wasExternal = externalPrompt || persistedPending;
+        externalPrompt = false;
+        boolean authOk = promptAuthOk;
+        promptAuthOk = false;
+        boolean promptReauth = pendingPromptReauth;
+        pendingPromptReauth = false;
         selfNav = false;
+        // R5: back in the foreground — the lock/sensitive flags decide FLAG_SECURE again.
+        backgroundSecure = false;
         // F038/G2: returning after the app was backgrounded (Home/Recents/another app/screen off,
         // or the Node screen / QR scanner were on top) locks the dashboard again — also before
         // the WebView exists (lockNow() then records lockWhenReady for initWeb()).
@@ -567,6 +664,13 @@ public class DashboardActivity extends Activity {
         KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         boolean keyguard = km != null && km.isKeyguardLocked();
         if (keyguard && !locked && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
+        // R1: returning from any system prompt launched by the dashboard (picker, Keyguard
+        // confirmation, Settings, permission dialog, Node screen battery prompt) requires the
+        // device credential again, unless a Keyguard confirmation just returned RESULT_OK.
+        if (RelockPolicy.shouldLockAfterPrompt(wasExternal || promptReauth, authOk, locked, lockEnabled(), WalletVault.deviceSecure(this))) lockNow();
+        // R5: re-evaluate FLAG_SECURE after the lock decisions (clears it for an unlocked,
+        // non-sensitive foreground dashboard; a locked/sensitive state keeps it).
+        applySecureFlag();
         if (web == null) return;
         // Pick up a token replaced from another client (regenerate / restored backup): the
         // WebView cookie is refreshed from the app-private file, never from a URL.
@@ -646,19 +750,29 @@ public class DashboardActivity extends Activity {
     protected void onPause() {
         clearSensitiveClip(true);
         pauseWeb();
+        // R5: set FLAG_SECURE before super.onPause() so the system Recents snapshot (taken after
+        // onPause) sees it on every supported Android version (API 33+ also has
+        // setRecentsScreenshotEnabled(false) from onCreate).
+        backgroundSecure = true;
+        applySecureFlag();
         // F038: leaving the app (Home, Recents, another app, screen off / device lock) engages
         // the native lock screen so the dashboard is not visible on resume. This activity's own
         // child activities/prompts (selfNav: QR scanner, SAF pickers, Keyguard confirmations, the
-        // Node screen, the permission dialog) do not lock, so returning never double-prompts;
-        // finishing or rotating does not lock either. A screen lock set while a child prompt is
-        // open is still caught by screenRx and by onStop on return. F038/G2: the lock is recorded
-        // even before the WebView exists (lockNow() sets lockWhenReady; initWeb() applies it).
+        // Node screen, the permission dialog) do not lock here, so returning never double-prompts;
+        // finishing or rotating does not lock either. R1: returning from a system prompt is
+        // decided in onResume() by RelockPolicy (Keyguard RESULT_OK counts as authentication).
+        // A screen lock set while a child prompt is open is still caught by screenRx and by
+        // onStop on return. F038/G2: the lock is recorded even before the WebView exists
+        // (lockNow() sets lockWhenReady; initWeb() applies it).
         if (!selfNav && !isFinishing() && !isChangingConfigurations() && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
         super.onPause();
     }
 
     @Override
     protected void onStop() {
+        // R5: second FLAG_SECURE point before super.onStop() (Recents snapshot on returning home).
+        backgroundSecure = true;
+        applySecureFlag();
         // F038: a second lock point for flows where onPause ran while selfNav was still set.
         if (!selfNav && !isFinishing() && !isChangingConfigurations() && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
         super.onStop();
@@ -677,6 +791,21 @@ public class DashboardActivity extends Activity {
             return WalletVault.has(WalletVault.file(DashboardActivity.this));
         }
 
+        /**
+         * R2 follow-up: "v1" | "v2" | "" for the saved sealed passphrase (VaultPolicy.formatOf).
+         * Exposes only the format tag, never any of the sealed content.
+         */
+        @JavascriptInterface
+        public String sealedFormat() {
+            try {
+                File f = WalletVault.file(DashboardActivity.this);
+                if (!f.isFile()) return "";
+                return VaultPolicy.formatOf(readSmallFile(f));
+            } catch (Throwable t) {
+                return "";
+            }
+        }
+
         @JavascriptInterface
         public boolean deviceSecure() {
             return WalletVault.deviceSecure(DashboardActivity.this);
@@ -690,14 +819,34 @@ public class DashboardActivity extends Activity {
         @JavascriptInterface
         public void sealPassphrase(String pass) {
             final String p = pass == null ? "" : pass;
-            new Thread(() -> {
+            if (p.isEmpty()) {
+                cb("seal", false, "empty passphrase");
+                return;
+            }
+            runOnUiThread(() -> {
+                if (!WalletVault.deviceSecure(DashboardActivity.this)) {
+                    cb("seal", false, "Set a device PIN, pattern, password or biometric in Android Settings first — the Keystore key is bound to the device lock.");
+                    return;
+                }
+                // R2: sealing with the auth-bound Keystore key requires a fresh device-credential
+                // confirmation; the seal runs only after REQ_SEAL returns RESULT_OK. R2 follow-up:
+                // the Keyguard intent creation is inside the try/catch too, so a throwing OEM
+                // implementation returns a clean error callback instead of crashing the app.
+                pendingSealPass = p;
                 try {
-                    WalletVault.seal(WalletVault.file(DashboardActivity.this), p);
-                    cb("seal", true, "");
+                    KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                    Intent i = km == null ? null : km.createConfirmDeviceCredentialIntent("Save passphrase", "Confirm your screen lock to bind the saved passphrase to it");
+                    if (i == null) {
+                        pendingSealPass = null;
+                        cb("seal", false, "Device lock confirmation is not available on this device.");
+                        return;
+                    }
+                    startChildForResult(i, REQ_SEAL);
                 } catch (Throwable t) {
+                    pendingSealPass = null;
                     cb("seal", false, shortErr(t));
                 }
-            }, "z0-vault-seal").start();
+            });
         }
 
         @JavascriptInterface
@@ -808,11 +957,18 @@ public class DashboardActivity extends Activity {
                         return;
                     }
                     // The system permission dialog pauses this activity: mark it as self-launched
-                    // so the background lock does not fire while it is open.
+                    // so the background lock does not fire while it is open; it is a system
+                    // prompt (R1), so returning from it requires the device credential again.
+                    // R1 follow-up: persist the pending marker for an activity relaunch / process
+                    // death while the dialog is on top.
                     selfNav = true;
+                    externalPrompt = true;
+                    persistPromptPending(true);
                     requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
                 } catch (Throwable t) {
                     selfNav = false;
+                    externalPrompt = false;
+                    persistPromptPending(false);
                     cb("perm", false, shortErr(t));
                 }
             });
@@ -1109,6 +1265,14 @@ public class DashboardActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        // R1: a Keyguard device-credential confirmation that returned RESULT_OK just now counts
+        // as the authentication for this return (onResume() then skips the prompt re-lock).
+        // REQ_SCAN is the app's own QrScanActivity; REQ_BACKUP_EXPORT/IMPORT are SAF pickers.
+        if (resultCode == RESULT_OK && (requestCode == REQ_UNLOCK || requestCode == REQ_CRED || requestCode == REQ_RECOVER
+                || requestCode == REQ_TOKEN || requestCode == REQ_BACKUP_EXPORT_CRED || requestCode == REQ_RESTORE_ACTIVATE
+                || requestCode == REQ_SEAL)) {
+            promptAuthOk = true;
+        }
         if (requestCode == REQ_SCAN) {
             pendingScanField = null;
             if (resultCode == RESULT_OK && data != null) {
@@ -1207,6 +1371,29 @@ public class DashboardActivity extends Activity {
                     });
                 }
             }, "z0-restore-activate").start();
+        } else if (requestCode == REQ_SEAL) {
+            // R2: the device credential was confirmed just now; seal with the auth-bound v2 key.
+            final String p = pendingSealPass;
+            pendingSealPass = null;
+            if (resultCode != RESULT_OK) {
+                cb("seal", false, "Device lock was not confirmed — the passphrase was not saved.");
+                return;
+            }
+            if (p == null) {
+                // R2 follow-up: the activity was recreated while the Keyguard prompt was open
+                // (pendingSealPass is not persisted): report the interruption instead of
+                // returning silently.
+                cb("seal", false, "the save was interrupted — unlock the wallet and choose Remember passphrase again");
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    WalletVault.seal(WalletVault.file(DashboardActivity.this), p);
+                    cb("seal", true, "");
+                } catch (Throwable t) {
+                    cb("seal", false, shortErr(t));
+                }
+            }, "z0-vault-seal").start();
         } else if (requestCode == REQ_BACKUP_EXPORT) {
             final String pass = pendingBackupPass;
             pendingBackupPass = null;
@@ -1319,7 +1506,23 @@ public class DashboardActivity extends Activity {
         if (t == null) return "unknown error";
         String m = t.getMessage();
         String s = t.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : ": " + m);
-        return s.length() > 180 ? s.substring(0, 180) + "…" : s;
+        return s.length() > 300 ? s.substring(0, 300) + "…" : s;
+    }
+
+    /** Small bounded text read helper (same style as readToken); "" on any failure. */
+    private static String readSmallFile(File f) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[256];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                bo.write(buf, 0, r);
+                if (bo.size() > 4096) return "";
+            }
+            return new String(bo.toByteArray(), "UTF-8");
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     @Override
@@ -1337,6 +1540,8 @@ public class DashboardActivity extends Activity {
         destroyed = true;
         // F067/F096: never leave a stale unseal authorization behind.
         WalletVault.disarmUnseal();
+        // R2: never keep a pending passphrase for a seal prompt that will not return.
+        pendingSealPass = null;
         ui.removeCallbacksAndMessages(null);
         clearSensitiveClip(false);
         try {

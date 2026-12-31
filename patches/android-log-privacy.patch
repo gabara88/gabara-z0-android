@@ -1,0 +1,190 @@
+diff --git a/crates/z0-node/src/bin/z0d.rs b/crates/z0-node/src/bin/z0d.rs
+index 44a1b7d..a270f50 100644
+--- a/crates/z0-node/src/bin/z0d.rs
++++ b/crates/z0-node/src/bin/z0d.rs
+@@ -32,7 +32,11 @@
+ //!
+ //! `--voter host:port` also runs z0-voter (installed next to z0d) in `<data_dir>/voter`: it votes
+ //! with the weekly keys a paired wallet registers, and the wallet reaches it at `host:port`. The
+-//! pairing code is printed at start. The voter listens at that port on all interfaces, or on
++//! pairing code is printed at start, except with a non-empty `Z0_NO_PAIRING_CODE_LOG` in the
++//! environment (the Android app sets `Z0_NO_PAIRING_CODE_LOG=1` because z0d's stderr is kept in
++//! logs/z0d.log): then only the voter fingerprint is printed and the code stays in the pairing
++//! file and the authenticated dashboard's Voting tools in full wallet mode (Staking & Voting ->
++//! Voting -> Show pairing code). The voter listens at that port on all interfaces, or on
+ //! 127.0.0.1 when `host` is a loopback address, unless `--voter-listen` names another address;
+ //! it answers only requests signed with a pairing secret. It stops with z0d. `--voter-setup` first takes a
+ //! voter key the wallet made; once taken, the option is ignored on later starts.
+@@ -941,17 +945,48 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
+ }
+ 
+ /// What a `--voter` start says about the pairing: the whole code, which carries the pairing
+-/// secret, only when the voter key was just made; on later starts the voter's fingerprint and
+-/// how to print the code again.
++/// secret, only when the voter key was just made and the code may be logged; on later starts
++/// the voter's fingerprint and how to print the code again. With `Z0_NO_PAIRING_CODE_LOG` set
++/// to a non-empty value (the Android app sets `Z0_NO_PAIRING_CODE_LOG=1`: z0d's stderr goes to
++/// logs/z0d.log) the code is never part of the note, not even when the voter key was just
++/// made: only the voter fingerprint is printed, and the note points at the dashboard's Show
++/// pairing code control (full wallet mode: Staking & Voting -> Voting -> Show pairing code);
++/// the code stays in the voter directory's pairing file.
+ fn pairing_note(code: &str, created: bool, dir: &Path) -> String {
+-    if created {
+-        return format!("pairing code {code}");
+-    }
++    let hide_code = hide_code_value(std::env::var("Z0_NO_PAIRING_CODE_LOG").ok().as_deref());
++    pairing_note_with(code, created, dir, hide_code)
++}
++
++/// Whether a `Z0_NO_PAIRING_CODE_LOG` value hides the pairing code: any value that is not empty
++/// after `trim` hides it (`Some("0")` and `Some(" yes ")` hide too); unset (`None`) and blank
++/// values do not. The rule is pure so the tests can check it without touching the environment.
++fn hide_code_value(v: Option<&str>) -> bool {
++    v.is_some_and(|s| !s.trim().is_empty())
++}
++
++/// [`pairing_note`] with the hiding decision passed in. With `hide_code` the code itself (the
++/// `z0v1:...` string, its secret after the address) never appears in the returned text, whether
++/// the voter key was just created or not; the fingerprint still does, and a new voter key gets a
++/// pointer to the dashboard's Show pairing code control (full wallet mode: Staking & Voting ->
++/// Voting -> Show pairing code). Without it the output is unchanged: `pairing code {code}` for
++/// a new voter key, the fingerprint text otherwise.
++fn pairing_note_with(code: &str, created: bool, dir: &Path, hide_code: bool) -> String {
+     let mut parts: Vec<&str> = code.split(':').collect();
+     if parts.last().is_some_and(|s| s.len() == 80) {
+         parts.pop();
+     }
+     let fingerprint = parts.last().copied().unwrap_or_default();
++    if hide_code {
++        if created {
++            return format!(
++                "voter fingerprint {fingerprint} (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)"
++            );
++        }
++        return format!("voter fingerprint {fingerprint}; `z0-voter --dir {} code --address <host:port>` prints the pairing code", dir.display());
++    }
++    if created {
++        return format!("pairing code {code}");
++    }
+     format!("voter fingerprint {fingerprint}; `z0-voter --dir {} code --address <host:port>` prints the pairing code", dir.display())
+ }
+ 
+@@ -1085,11 +1120,115 @@ mod tests {
+         let fp = "00112233445566778899aabbccddeeff";
+         let code = format!("z0v1:203.0.113.5:39771:{fp}:{}", "ab".repeat(40));
+         let dir = Path::new("z0-data/voter");
+-        assert_eq!(pairing_note(&code, true, dir), format!("pairing code {code}"));
+-        let later = pairing_note(&code, false, dir);
++        // Calls pairing_note_with(.., false) rather than pairing_note, so the result does not
++        // depend on Z0_NO_PAIRING_CODE_LOG in the environment of whoever runs the tests.
++        assert_eq!(pairing_note_with(&code, true, dir, false), format!("pairing code {code}"));
++        let later = pairing_note_with(&code, false, dir, false);
+         assert!(later.starts_with(&format!("voter fingerprint {fp};")) && later.contains("z0-voter --dir z0-data/voter code"), "{later}");
+         assert!(!later.contains(&"ab".repeat(40)), "{later}");
+-        assert!(pairing_note(&format!("z0v1:[::1]:39771:{fp}"), false, dir).starts_with(&format!("voter fingerprint {fp};")));
++        assert!(pairing_note_with(&format!("z0v1:[::1]:39771:{fp}"), false, dir, false).starts_with(&format!("voter fingerprint {fp};")));
++    }
++
++    /// R4: with Z0_NO_PAIRING_CODE_LOG set (the Android app keeps z0d's stderr in logs/z0d.log)
++    /// the pairing note never carries the code, not even for a voter key that was just made:
++    /// only the fingerprint and where the code can be shown. Without hiding the output is
++    /// unchanged. Calls `pairing_note_with` directly, so it is independent of the environment;
++    /// `pairing_note_is_hidden_when_the_environment_variable_is_set` covers the env lookup.
++    #[test]
++    fn pairing_note_keeps_the_code_out_of_the_log_when_it_is_hidden() {
++        let fp = "00112233445566778899aabbccddeeff";
++        let secret = "ab".repeat(40);
++        let code = format!("z0v1:203.0.113.5:39771:{fp}:{secret}");
++        let dir = Path::new("z0-data/voter");
++        // Hidden, voter key just made: fingerprint and a pointer to the dashboard control
++        // (full wallet mode only), never the code or its secret.
++        let hidden = pairing_note_with(&code, true, dir, true);
++        assert_eq!(
++            hidden,
++            format!(
++                "voter fingerprint {fp} (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)"
++            )
++        );
++        assert!(hidden.contains("full wallet mode") && hidden.contains("Show pairing code"), "{hidden}");
++        assert!(!hidden.contains("z0v1:") && !hidden.contains(&secret) && !hidden.contains(&code) && !hidden.contains("203.0.113.5"), "{hidden}");
++        // Not hidden, voter key just made: the existing exact output.
++        assert_eq!(pairing_note_with(&code, true, dir, false), format!("pairing code {code}"));
++        // Voter key already there: the existing fingerprint text with or without hiding, never
++        // the secret or the code, and the same for an IPv6 address in the code.
++        for hide in [false, true] {
++            let later = pairing_note_with(&code, false, dir, hide);
++            assert!(later.starts_with(&format!("voter fingerprint {fp};")) && later.contains("z0-voter --dir z0-data/voter code --address <host:port>"), "{later}");
++            assert!(!later.contains("z0v1:") && !later.contains(&secret) && !later.contains(&code), "{later}");
++            assert_eq!(pairing_note_with(&format!("z0v1:[::1]:39771:{fp}:{secret}"), false, dir, hide), later, "the address form does not change the fingerprint text");
++        }
++    }
++
++    /// R4: the value rule behind Z0_NO_PAIRING_CODE_LOG. Any non-empty value hides the pairing
++    /// code, even `0` or text padded with spaces/tabs/newlines; unset (`None`) and
++    /// empty/whitespace-only values do not hide it.
++    #[test]
++    fn pairing_hide_value_rule() {
++        assert!(!hide_code_value(None));
++        assert!(!hide_code_value(Some("")));
++        assert!(!hide_code_value(Some("  ")));
++        assert!(!hide_code_value(Some("\t\n")));
++        assert!(hide_code_value(Some("0")));
++        assert!(hide_code_value(Some("1")));
++        assert!(hide_code_value(Some(" yes ")));
++    }
++
++    /// Serializes tests that read or write `Z0_NO_PAIRING_CODE_LOG` in the process environment.
++    /// Only `pairing_note_is_hidden_when_the_environment_variable_is_set` mutates the variable,
++    /// and no other test in this binary calls `pairing_note` (the other pairing tests call
++    /// `pairing_note_with`), so the remaining test threads never observe it.
++    static PAIRING_CODE_LOG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++    /// Puts `Z0_NO_PAIRING_CODE_LOG` back to the value it had before a test when dropped,
++    /// including while the test unwinds after a failed assertion.
++    struct RestorePairingCodeLogEnv(Option<std::ffi::OsString>);
++
++    impl Drop for RestorePairingCodeLogEnv {
++        fn drop(&mut self) {
++            // The workspace uses edition 2021, so std::env::set_var/remove_var are safe calls
++            // here (they only need an `unsafe` block in edition 2024).
++            match self.0.take() {
++                Some(v) => std::env::set_var("Z0_NO_PAIRING_CODE_LOG", v),
++                None => std::env::remove_var("Z0_NO_PAIRING_CODE_LOG"),
++            }
++        }
++    }
++
++    /// R4 (review findings 16/23): the real environment path of `pairing_note`, not just the
++    /// pure `hide_code_value` / `pairing_note_with` pair. Unset or blank
++    /// `Z0_NO_PAIRING_CODE_LOG` keeps the exact previous note; any non-empty value hides the
++    /// code for a new voter key, prints the full-wallet-mode pointer and never the code, its
++    /// secret or the address. The variable is process-global, so the mutation holds a mutex
++    /// and a drop guard restores the previous value (also when an assertion fails), leaving
++    /// the environment as it found it.
++    #[test]
++    fn pairing_note_is_hidden_when_the_environment_variable_is_set() {
++        let _lock = PAIRING_CODE_LOG_ENV.lock().unwrap_or_else(|e| e.into_inner());
++        let _restore = RestorePairingCodeLogEnv(std::env::var_os("Z0_NO_PAIRING_CODE_LOG"));
++        let fp = "00112233445566778899aabbccddeeff";
++        let secret = "ab".repeat(40);
++        let code = format!("z0v1:203.0.113.5:39771:{fp}:{secret}");
++        let dir = Path::new("z0-data/voter");
++        // Unset: unchanged (the code is printed when the voter key was just made).
++        std::env::remove_var("Z0_NO_PAIRING_CODE_LOG");
++        assert_eq!(pairing_note(&code, true, dir), format!("pairing code {code}"));
++        // Blank after trim: still unchanged.
++        std::env::set_var("Z0_NO_PAIRING_CODE_LOG", "  ");
++        assert_eq!(pairing_note(&code, true, dir), format!("pairing code {code}"));
++        // Non-empty: the hidden note with the full wallet mode pointer, never the secret.
++        std::env::set_var("Z0_NO_PAIRING_CODE_LOG", "1");
++        let hidden = pairing_note(&code, true, dir);
++        assert!(hidden.starts_with(&format!("voter fingerprint {fp}")), "{hidden}");
++        assert!(hidden.contains("pairing code hidden from logs") && hidden.contains("full wallet mode"), "{hidden}");
++        assert!(!hidden.contains("z0v1:") && !hidden.contains(&secret) && !hidden.contains(&code) && !hidden.contains("203.0.113.5"), "{hidden}");
++        // A later start already omitted the code; with the variable set it is the same text.
++        let later = pairing_note(&code, false, dir);
++        assert!(later.starts_with(&format!("voter fingerprint {fp};")) && later.contains("z0-voter --dir z0-data/voter code --address <host:port>"), "{later}");
++        assert!(!later.contains("z0v1:") && !later.contains(&secret) && !later.contains(&code), "{later}");
+     }
+ 
+     #[test]

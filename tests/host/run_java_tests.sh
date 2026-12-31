@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupPolicy, BackupZip,
-# StoragePolicy): JavaHelpersTest (see its final total line), StoragePolicyTest (57 checks) and
-# AssetSyncTest (71 checks). These classes have no Android imports, so they compile and run on a
-# normal JDK 17.
+# LogScrub, RelockPolicy, StoragePolicy, VaultPolicy): JavaHelpersTest (see its final total line),
+# StoragePolicyTest (57 checks) and AssetSyncTest (71 checks). These classes have no Android
+# imports, so they compile and run on a normal JDK 17.
 # Usage: bash tests/host/run_java_tests.sh
 #   needs a JDK 17: Z0_JDK_BIN, <repo>/tools/android/ext/jdk-*/bin, or javac on PATH (CI runners).
 set -euo pipefail
@@ -27,8 +27,11 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/app/src/com/gabara/z0node/BackupCrypto.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/BackupPolicy.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/BackupZip.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/LogScrub.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/RelockPolicy.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/ReplayLog.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/StoragePolicy.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/VaultPolicy.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/JavaHelpersTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/StoragePolicyTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/AssetSyncTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }

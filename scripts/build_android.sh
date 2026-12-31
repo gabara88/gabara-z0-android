@@ -7,6 +7,9 @@
 #                  + patches/android-statements-cache.patch (bounded statements cache,
 #                  --statements-cache-mb N; off by default)
 #                  + patches/android-v3-storage-tests.patch (punching-gate regression test)
+#                  + patches/android-log-privacy.patch (the --voter start line keeps the pairing
+#                  code out of z0d's stderr / logs/z0d.log when NodeService sets
+#                  Z0_NO_PAIRING_CODE_LOG=1; only the voter fingerprint is printed)
 #   z0-voter       finality voter (from the z0 repo, with patches/android-lock-fallbacks.patch
 #                  + patches/android-journal-safety.patch: Z0_MACHINE_ID host binding for the vote
 #                  journal, never-aged ever_issued marker in voter.json)
@@ -45,6 +48,12 @@
 #          debug sections and .comment, then refuses to finish if any personal path string
 #          remains in a built binary.
 # Needs:   bash, tar, Rust toolchain with target aarch64-linux-android (rustup target add), Android NDK r28c
+#
+# Patch-stack note (WP1 follow-up): patches/android-journal-safety.patch was regenerated (520 ->
+# 1049 lines: moved-aside vote-journal carry-over). A native/z0 tree that was already patched by
+# the earlier WP1 build still carries the old journal-safety hunks, which the regenerated patch
+# cannot reverse; restore native/z0 once (`git checkout -- native/z0`) before running this
+# script on such a tree. Fresh checkouts are unaffected.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=android_env.sh
@@ -147,6 +156,11 @@ fi
 # on the last stack patch) so it also reaches trees that already carry the old stack;
 # apply_patch is idempotent (reverse-check).
 apply_patch "$ROOT/native/z0" "$ROOT/patches/android-journal-safety.patch"
+# Log privacy (R4): z0d's --voter start line keeps the pairing code (its 80-hex pairing secret)
+# out of its stderr, which the app appends to logs/z0d.log, when NodeService sets
+# Z0_NO_PAIRING_CODE_LOG=1; only the voter fingerprint is printed. Applied last, after
+# journal-safety; apply_patch is idempotent (reverse-check).
+apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"
 
 echo "== z0d (z0 node v3.0.1, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2

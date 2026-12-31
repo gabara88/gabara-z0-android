@@ -142,7 +142,19 @@ adb shell run-as com.gabara.z0node sh -c 'echo start > files/z0/run/ctl'
 
 The `mv` step is needed for any vote journal written by this build (it carries the `host` hash of
 the device that wrote it), including a same-tablet uninstall/reinstall, because `run/machine-id`
-is regenerated on every fresh installation. The `run-as` commands need the debuggable
+is regenerated on every fresh installation. **Why `votes.old` and not `rm`:** the move-aside keeps
+the journal — never delete it. When the voter creates the new live journal (`data/voter/votes`)
+it imports that sibling `votes.old`: the records and the floor of the old journal carry over into
+the new installation's journal, so the moved-aside history still protects against a double vote
+or a surrounding vote across installations and registration periods for the records that carry
+the bond tag (records written by current versions — the tag lets a link of the same bond in a
+later registration period be matched even though the new installation's session keys differ); a
+legacy record without a bond tag cannot be matched across different installations' keys — across
+devices it contributes only its floor (and a re-vote can never go below the recorded floor).
+The old file itself stays untouched as the preserved journal. A damaged, oversized (over 8 MiB)
+or other-chain `votes.old` makes the voter refuse to start (fail closed); restore a good copy
+rather than deleting it. Never roll back or delete a vote journal.
+The `run-as` commands need the debuggable
 test-signed/sideload build; the non-debuggable release-signed APK refuses `run-as` (use Settings
 → Backup & recovery, or clear the app data).
 
@@ -202,12 +214,25 @@ What happens, in order:
 
 **Activation (D5).** Only when the old device is stopped and its app data wiped/uninstalled (or
 this is the same device reinstalled) confirm in **Settings → Backup & recovery → Confirm the
-previous device is retired**. The Android device credential is required; the app writes
+previous device is retired**. The Android device credential is required; the app copies the
+quarantined backup vote journals to the `.old` siblings of the new live journals — the archived
+voter vote journal to `data/voter/votes.old` and the archived wallet vote journal to
+`data/wallet/z0-wallet.votes.old` (from the backup's live journal name, or from its `.old` name
+when the backup was taken from a restored device whose journals were not yet started) — so the
+new journals inherit the previous vote history (records and floor are imported from
+`<journal>.old`; only for a regular backup journal of 1 byte–8 MiB, and never overwriting an
+existing live journal or `.old`). `recovery.json` records `vote_history_imported` and
+`vote_history_files` for the `.old` files actually present after activation (including one
+carried by an earlier interrupted attempt). Backups include `data/voter/votes.old` when present
+(kept quarantined on restore), and exporting a backup is refused while a restore is pending (the
+restored vote journals are still quarantined) — activate or reset first. The app then writes
 `recovery.json` into the preserved archive, removes `run/restore.pending.json` and restarts the
 node, which then creates fresh journals (the vote journal gets a new random installation id
 bound to this device's `run/machine-id`; the staking journal is created with a restore barrier
-at the current epoch). Never activate while the old device/installation still runs: two signers
-with the same keys can lose funds or forfeit bonds. Never roll back or delete the preserved
+at the current epoch). The staking journals, registrations, staking log and staking keystore
+stay quarantined and are never carried to live paths. Never activate while the old
+device/installation still runs: two signers with the same keys can lose funds or forfeit bonds.
+Never roll back or delete the preserved
 journals. After activation, if a wallet was restored, run **Recover bonds** (Staking → My Bonds)
 to rebuild the staking keystore — it is rebuilt with `created_here=false`, keeping the restore
 barrier at the current epoch — then **Start automatic attestations**.
@@ -264,9 +289,17 @@ lost passphrase or a lost file on its own.
    scan. Re-pair the voter if you use the staking daemon / voting tools (**Voting** tab).
 
 **Keystore-sealed passphrase (optional, in-app panel).** `files/z0/run/wallet.sealed` is only a
-convenience: ciphertext sealed by the Android Keystore key of **this device**. It is not a
+convenience: ciphertext sealed by the Android Keystore key of **this device** (new saves use the
+`v2:` format with a key bound to the device lock, usable 30 s after a device-credential
+confirmation; legacy `v1:` saves still open, are labelled as the old format, and are upgraded
+to `v2:` on the next device-lock unseal or a new save — until then a screen-lock change does
+not invalidate them). It is not a
 backup — it cannot be unsealed on another device, and it is cleared when a wallet is created or
-restored and by **Forget**. Never copy it between devices or restore it from a backup.
+restored and by **Forget**. Changing the device screen lock invalidates and removes a `v2:`
+save (the wallet file is unaffected): tap **Unlock with device lock** once (it reports the
+change and removes the unusable save) or **Forget saved passphrase**, then enter the passphrase
+and save it again. A temporary Keystore error while unsealing keeps the saved passphrase so it
+can be retried or forgotten. Never copy it between devices or restore it from a backup.
 
 **Manual file copy (advanced).** While the wallet is locked you may copy the encrypted wallet
 directory out for safekeeping:
@@ -286,10 +319,17 @@ cannot be recovered — nobody, including this app, holds a copy of your passphr
 
 1. Keep the tablet on power; do not clear app data or uninstall.
 2. Copy out `files/z0/logs/service.log`, `z0d.log` and `files/z0/data/blocks.z0.prune` for
-   diagnosis. These raw files are app-private and are **not** rewritten by the app: `z0d.log`
-   can contain the voter pairing code (`z0v1:...`, written once when the voter key was created)
-   and other device details. Redact tokens, cookies, pairing codes and personal addresses
-   before sharing a raw log; the in-app **System → Diagnostics & Logs** viewer and its
+   diagnosis. These raw files are app-private; apart from the pairing-code scrub below the app
+   does not rewrite them. On Android z0d no longer writes the voter pairing code to
+   `logs/z0d.log` (`NodeService` passes `Z0_NO_PAIRING_CODE_LOG=1`; z0d logs only
+   `voter fingerprint <fp> (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)`
+   at voter-key creation, and the code is shown only through full wallet mode → Staking &
+   Voting → Voting → Show pairing code, which requires the unlocked wallet and a fresh
+   passphrase confirmation). Logs written by earlier versions may still contain a pairing code
+   until `NodeService` starts z0d: it rewrites `logs/z0d.log` in place replacing every `z0v1:…`
+   code with `z0v1:[redacted]` (and logs how many were masked). Raw logs may still contain other
+   diagnostic text and device details. Redact tokens, cookies, any pairing codes and personal
+   addresses before sharing a raw log; the in-app **System → Diagnostics & Logs** viewer and its
    "Download log text" button only ever receive redacted text (tokens, cookies, Bearer
    headers and `z0v1:` pairing codes are masked before display or search).
 3. Compare the voter key/journal hashes with your backup.

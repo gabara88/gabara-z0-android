@@ -1226,6 +1226,10 @@ public class NodeService extends Service {
         // Per-install host id for the vote/journal binding (z0d, dashboard and their children
         // z0-voter, z0-wallet, z0-wallet-rpc and the staking daemon inherit it).
         if (!machineId.isEmpty()) pb.environment().put("Z0_MACHINE_ID", machineId);
+        // R4: with patches/android-log-privacy.patch applied z0d logs only the voter fingerprint at
+        // voter-key creation, not the pairing code (z0v1:...); the code is shown only through the
+        // fresh-auth gated dashboard flow (Settings/Voting -> Show pairing code).
+        pb.environment().put("Z0_NO_PAIRING_CODE_LOG", "1");
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
         return pb.start();
@@ -1258,6 +1262,42 @@ public class NodeService extends Service {
                 os.write(buf, start, buf.length - start);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * R4 follow-up: mask any "z0v1:..." pairing code in an existing log file (written by an
+     * earlier app version before Z0_NO_PAIRING_CODE_LOG=1 was passed to z0d). The file is
+     * rewritten IN PLACE (FileOutputStream overwrite, same technique as rotateIfBig) only when
+     * something changed; the caller guarantees the writer (z0d) is not running. Returns the
+     * number of codes masked (0 when the file is absent, empty, oversized or already clean),
+     * or -1 when reading/writing failed. Never throws.
+     */
+    private static int scrubZ0dLog(File f) {
+        try {
+            if (!f.isFile()) return 0;
+            long len = f.length();
+            if (len <= 0 || len > 16L * 1024L * 1024L) return 0;
+            byte[] buf = new byte[(int) len];
+            try (FileInputStream in = new FileInputStream(f)) {
+                int off = 0;
+                while (off < buf.length) {
+                    int r = in.read(buf, off, buf.length - off);
+                    if (r < 0) break;
+                    off += r;
+                }
+                if (off != buf.length) return -1;
+            }
+            String old = new String(buf, StandardCharsets.UTF_8);
+            String masked = LogScrub.maskPairingCodes(old);
+            if (masked.equals(old)) return 0;
+            int n = LogScrub.countPairingCodes(old);
+            try (FileOutputStream os = new FileOutputStream(f, false)) {
+                os.write(masked.getBytes(StandardCharsets.UTF_8));
+            }
+            return n;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 
@@ -1471,6 +1511,16 @@ public class NodeService extends Service {
                 // low-storage shutdown in effect: z0d stays down until free space recovers
             } else if (canRestart(z0dRestarts, 5, 10 * 60 * 1000L)) {
                 rotateIfBig(new File(logs, "z0d.log"), 4L * 1024 * 1024);
+                // R4 follow-up (finding 18): z0d from v3.0.3 and earlier wrote the pairing code
+                // (z0v1:...) to z0d.log. Mask any such code in the existing log (now bounded by
+                // rotateIfBig) before z0d starts again; z0d is not running in this branch.
+                try {
+                    int masked = scrubZ0dLog(new File(logs, "z0d.log"));
+                    if (masked > 0) log("z0d.log: masked " + masked + " pairing code(s) written by an earlier version");
+                    else if (masked < 0) log("z0d.log: could not scrub pairing codes from the existing log");
+                } catch (Throwable t) {
+                    log("z0d.log: pairing-code scrub failed: " + t);
+                }
                 List<String> a = new ArrayList<>();
                 a.add("--network"); a.add("main");
                 if (!restorePending) {

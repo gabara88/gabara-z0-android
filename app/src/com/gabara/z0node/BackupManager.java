@@ -123,6 +123,12 @@ final class BackupManager {
     static String exportTo(Context ctx, Uri uri, String passphrase) throws Exception {
         String problem = BackupCrypto.passphraseProblem(passphrase);
         if (problem != null) throw new IllegalArgumentException(problem);
+        // R3 follow-up: fail closed while a restored installation is waiting for activation —
+        // the restored vote journals are quarantined and must not be exported before signing is
+        // activated (Settings → Backup & recovery) or the app data is reset.
+        if (BackupZip.restorePending(base(ctx))) {
+            throw new IllegalArgumentException("Signing is not activated yet — activate the restored signing (Settings → Backup & recovery) or reset before exporting a backup.");
+        }
         // Re-check the gate after the file picker (the fresh window may have expired while the
         // system dialog was open; the Keyguard prompt was already confirmed by the activity).
         ExportState st = exportState(ctx);

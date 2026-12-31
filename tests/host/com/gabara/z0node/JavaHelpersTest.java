@@ -1078,6 +1078,240 @@ public class JavaHelpersTest {
         check("TEST 19: a directory entry that inflates past the cap is refused", dirBomb);
     }
 
+    /** R1: RelockPolicy truth table (returning from a system prompt re-locks unless Keyguard just confirmed). */
+    static void testRelockPolicy() {
+        check("relock: external prompt + not confirmed + unlocked + enabled + secure -> lock", RelockPolicy.shouldLockAfterPrompt(true, false, false, true, true));
+        check("relock: external prompt + credential just confirmed -> no lock", !RelockPolicy.shouldLockAfterPrompt(true, true, false, true, true));
+        check("relock: no external prompt -> no lock", !RelockPolicy.shouldLockAfterPrompt(false, false, false, true, true));
+        check("relock: already locked -> no second lock", !RelockPolicy.shouldLockAfterPrompt(true, false, true, true, true));
+        check("relock: lock switch disabled -> no lock", !RelockPolicy.shouldLockAfterPrompt(true, false, false, false, true));
+        check("relock: device not secure -> nothing can be required", !RelockPolicy.shouldLockAfterPrompt(true, false, false, true, false));
+        boolean tableOk = true;
+        int rows = 0;
+        for (int m = 0; m < 32; m++) {
+            boolean ext = (m & 1) != 0, conf = (m & 2) != 0, lck = (m & 4) != 0, en = (m & 8) != 0, sec = (m & 16) != 0;
+            boolean want = ext && !conf && !lck && en && sec;
+            if (RelockPolicy.shouldLockAfterPrompt(ext, conf, lck, en, sec) != want) tableOk = false;
+            rows++;
+        }
+        check("relock: full 32-row truth table matches external && !confirmed && !locked && enabled && secure", tableOk && rows == 32);
+    }
+
+    /** R2: VaultPolicy format/alias rules (v2 auth-bound, v1 legacy). */
+    static void testVaultPolicy() {
+        eq("vault: format v1", "v1", VaultPolicy.formatOf("v1:AAAA:BBBB"));
+        eq("vault: format v2", "v2", VaultPolicy.formatOf("v2:AAAA:BBBB"));
+        eq("vault: format unknown prefix", "", VaultPolicy.formatOf("v3:AAAA:BBBB"));
+        eq("vault: format null", "", VaultPolicy.formatOf(null));
+        eq("vault: format empty", "", VaultPolicy.formatOf(""));
+        eq("vault: alias v1 is the legacy alias", "z0-wallet-unlock-v1", VaultPolicy.aliasFor("v1"));
+        eq("vault: alias v2 is the auth-bound alias", "z0-wallet-unlock-v2", VaultPolicy.aliasFor("v2"));
+        eq("vault: alias unknown is empty", "", VaultPolicy.aliasFor("v3"));
+        check("vault: v2 is auth-bound, v1 is not", VaultPolicy.isAuthBound("v2") && !VaultPolicy.isAuthBound("v1") && !VaultPolicy.isAuthBound("") && !VaultPolicy.isAuthBound(null));
+        check("vault: complete v1/v2 lines recognised", VaultPolicy.looksComplete("v1:AAAA:BBBB") && VaultPolicy.looksComplete("v2:AAAA:BBBB") && VaultPolicy.looksComplete("v2:AAAA:BBBB\n"));
+        check("vault: incomplete/damaged lines rejected", !VaultPolicy.looksComplete("v2:AAAA") && !VaultPolicy.looksComplete("v2::BBBB") && !VaultPolicy.looksComplete("v2:AAAA:") && !VaultPolicy.looksComplete("v2:AAAA:BBBB:CCCC") && !VaultPolicy.looksComplete("v3:AAAA:BBBB") && !VaultPolicy.looksComplete(null) && !VaultPolicy.looksComplete(""));
+        eq("vault: prefixes and aliases are the documented constants", "v1:v2:z0-wallet-unlock-v1z0-wallet-unlock-v2", VaultPolicy.PREFIX_V1 + VaultPolicy.PREFIX_V2 + VaultPolicy.ALIAS_V1 + VaultPolicy.ALIAS_V2);
+    }
+
+    /** R3: activation copies the quarantined backup vote journals to <live>.old for the new journals. */
+    static void testActivationVoteHistoryCarryOver() throws Exception {
+        String voterHist = "VOTER-VOTES-HISTORY\nrecord\n";
+        String walletHist = "WALLET-VOTES-HISTORY\nrecord\n";
+        byte[] zip = zipOf(
+                new String[]{"data/wallet/z0-wallet.json", "WALLET"},
+                new String[]{"data/wallet/z0-wallet.votes", walletHist},
+                new String[]{"data/wallet/z0-wallet.json.stakesign", "STAKESIGN"},
+                new String[]{"data/wallet/z0-wallet.registrations", "REG"},
+                new String[]{"data/wallet/z0-wallet.json.staking-log", "SLOG"},
+                new String[]{"data/voter/voter.key", "VKEY"},
+                new String[]{"data/voter/voter.json", "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"ever_issued\":true,\"counted\":[]}"},
+                new String[]{"data/voter/votes", voterHist});
+        // 1) Happy path: both vote journals are carried to .old, the new live journal paths stay free.
+        File b = pristineFresh("carry-history");
+        BackupZip.RestorePlan plan = BackupZip.readRestorePlan(new ByteArrayInputStream(zip));
+        BackupZip.applyRestore(b, plan, "carry");
+        String rel = "run/previous-device/restore-carry";
+        check("TEST 20: before activation no live vote journal or .old exists", !new File(b, "data/voter/votes").exists() && !new File(b, "data/voter/votes.old").exists() && !new File(b, "data/wallet/z0-wallet.votes").exists() && !new File(b, "data/wallet/z0-wallet.votes.old").exists() && BackupZip.restorePending(b));
+        BackupZip.activateRestore(b, 1700000100L);
+        eq("TEST 20: activation copies the quarantined voter vote journal to data/voter/votes.old verbatim", voterHist, read(new File(b, "data/voter/votes.old")));
+        eq("TEST 20: activation copies the quarantined wallet vote journal to data/wallet/z0-wallet.votes.old verbatim", walletHist, read(new File(b, "data/wallet/z0-wallet.votes.old")));
+        String rec = read(new File(b, rel + "/recovery.json"));
+        check("TEST 20: recovery.json records vote_history_imported true and the carried files", rec.contains("\"vote_history_imported\":true") && rec.contains("data/voter/votes.old") && rec.contains("data/wallet/z0-wallet.votes.old"));
+        eq("TEST 20: the quarantined backup vote journal is still preserved under previous-device/backup", voterHist, read(new File(b, rel + "/backup/data/voter/votes")));
+        check("TEST 20: only the vote journals are carried over (staking journals stay quarantined)", !new File(b, "data/wallet/z0-wallet.json.stakesign").exists() && !new File(b, "data/wallet/z0-wallet.json.stakesign.old").exists() && !new File(b, "data/wallet/z0-wallet.registrations").exists() && !new File(b, "data/wallet/z0-wallet.registrations.old").exists() && !new File(b, "data/wallet/z0-wallet.json.staking-log.old").exists() && new File(b, rel + "/backup/data/wallet/z0-wallet.json.stakesign").isFile());
+        check("TEST 20: activation removed the pending marker (new journals will be created on next start)", !BackupZip.restorePending(b));
+        boolean threw = false;
+        try {
+            BackupZip.activateRestore(b, 1700000101L);
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check("TEST 20: a second activation after carrying the vote history is refused", threw);
+
+        // 2) An existing .old is never overwritten; the other journal is still carried.
+        File b2 = pristineFresh("carry-existing-old");
+        BackupZip.applyRestore(b2, BackupZip.readRestorePlan(new ByteArrayInputStream(zip)), "existing-old");
+        write(new File(b2, "data/voter/votes.old"), "OLDER-HISTORY");
+        BackupZip.activateRestore(b2, 1700000102L);
+        eq("TEST 20: an existing data/voter/votes.old is never overwritten", "OLDER-HISTORY", read(new File(b2, "data/voter/votes.old")));
+        eq("TEST 20: the wallet vote journal is still carried when only the voter .old existed", walletHist, read(new File(b2, "data/wallet/z0-wallet.votes.old")));
+        String rec2 = read(new File(b2, "run/previous-device/restore-existing-old/recovery.json"));
+        // R3 follow-up: recovery.json lists the .old files actually present at the destination —
+        // the wallet journal carried now AND the voter .old that was already there.
+        check("TEST 20: recovery.json lists the carried wallet file and the voter .old already present (imported true)", rec2.contains("\"vote_history_imported\":true") && rec2.contains("data/voter/votes.old") && rec2.contains("data/wallet/z0-wallet.votes.old"));
+
+        // 3) An existing live journal is never overwritten and nothing is copied for it.
+        File b3 = pristineFresh("carry-existing-live");
+        BackupZip.applyRestore(b3, BackupZip.readRestorePlan(new ByteArrayInputStream(zip)), "existing-live");
+        write(new File(b3, "data/voter/votes"), "LIVE-JOURNAL");
+        write(new File(b3, "data/wallet/z0-wallet.votes"), "LIVE-WALLET-VOTES");
+        BackupZip.activateRestore(b3, 1700000103L);
+        check("TEST 20: an existing live vote journal is never overwritten and no .old is created for it", "LIVE-JOURNAL".equals(read(new File(b3, "data/voter/votes"))) && "LIVE-WALLET-VOTES".equals(read(new File(b3, "data/wallet/z0-wallet.votes"))) && !new File(b3, "data/voter/votes.old").exists() && !new File(b3, "data/wallet/z0-wallet.votes.old").exists());
+        check("TEST 20: recovery.json records vote_history_imported false when nothing was carried", read(new File(b3, "run/previous-device/restore-existing-live/recovery.json")).contains("\"vote_history_imported\":false"));
+
+        // 4) Empty backup journal: skipped; activation still completes.
+        File b4 = pristineFresh("carry-empty");
+        BackupZip.applyRestore(b4, BackupZip.readRestorePlan(new ByteArrayInputStream(zipOf(
+                new String[]{"data/voter/voter.key", "VKEY"},
+                new String[]{"data/voter/voter.json", "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"ever_issued\":true,\"counted\":[]}"},
+                new String[]{"data/voter/votes", ""}))), "empty-journal");
+        BackupZip.activateRestore(b4, 1700000104L);
+        check("TEST 20: an empty backup vote journal is skipped (no empty .old) and activation still completes", !new File(b4, "data/voter/votes.old").exists() && !BackupZip.restorePending(b4) && read(new File(b4, "run/previous-device/restore-empty-journal/recovery.json")).contains("\"vote_history_imported\":false"));
+
+        // 5) Oversized backup journal (> 8 MiB): skipped; activation completes.
+        File b5 = pristineFresh("carry-oversize");
+        BackupZip.applyRestore(b5, BackupZip.readRestorePlan(new ByteArrayInputStream(zipOf(
+                new String[]{"data/voter/voter.key", "VKEY"},
+                new String[]{"data/voter/voter.json", "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"ever_issued\":true,\"counted\":[]}"},
+                new String[]{"data/voter/votes", "X"}))), "oversize");
+        // Write an oversized quarantined journal directly (larger than the carry cap) to exercise the size guard.
+        File big = new File(b5, "run/previous-device/restore-oversize/backup/data/voter/votes");
+        byte[] bigBytes = new byte[(int) BackupZip.MAX_CARRIED_VOTE_JOURNAL + 1];
+        java.util.Arrays.fill(bigBytes, (byte) 'A');
+        try (FileOutputStream os = new FileOutputStream(big)) {
+            os.write(bigBytes);
+        }
+        BackupZip.activateRestore(b5, 1700000105L);
+        check("TEST 20: an oversized (> 8 MiB) backup vote journal is skipped (no .old) and activation completes", !new File(b5, "data/voter/votes.old").exists() && !BackupZip.restorePending(b5));
+    }
+
+    /**
+     * R3 follow-up: data/voter/votes.old is a first-class journal — collected, allowlisted,
+     * quarantined (never live) on restore, and activation carries a backup's own .old vote
+     * journal when the live backup name is absent. recovery.json reports the .old files that
+     * are ACTUALLY present at the destination (retry-safe) and the note mentions importing only
+     * when they exist.
+     */
+    static void testVoteOldCollectAndCarry() throws Exception {
+        String voterHist = "VOTER-VOTES-HISTORY\nrecord\n";
+        String walletHist = "WALLET-VOTES-HISTORY\nrecord\n";
+        check("R3 fix: allowedEntry accepts data/voter/votes.old", BackupZip.allowedEntry("data/voter/votes.old"));
+        check("R3 fix: allowedEntry still refuses traversal / overlong / sibling names for votes.old", !BackupZip.allowedEntry("../data/voter/votes.old") && !BackupZip.allowedEntry("data/voter/../votes.old") && !BackupZip.allowedEntry("data/voter/votes.old.bak") && !BackupZip.allowedEntry("data/voter/votes.old/") && !BackupZip.allowedEntry("x" + new String(new char[130]).replace('\0', 'a')));
+        check("R3 fix: isJournal treats data/voter/votes.old as a journal (and isLocalSigningFile covers it)", BackupPolicy.isJournal("data/voter/votes") && BackupPolicy.isJournal("data/voter/votes.old") && !BackupPolicy.isJournal("data/voter/votes.old2") && BackupPolicy.isLocalSigningFile("data/voter/votes.old") && BackupPolicy.isLocalSigningFile("data/wallet/z0-wallet.votes.old"));
+
+        // collect()/create() include data/voter/votes.old when it is a regular file.
+        File base = tmp("votes-old-collect");
+        write(new File(base, "data/voter/voter.key"), "VK");
+        write(new File(base, "data/voter/voter.json"), "{}");
+        write(new File(base, "data/voter/votes.old"), voterHist);
+        write(new File(base, "data/wallet/z0-wallet.json"), "WALLET");
+        write(new File(base, "data/wallet/z0-wallet.votes.old"), walletHist);
+        List<String> col = BackupZip.collect(base);
+        check("R3 fix: collect includes data/voter/votes.old and data/wallet/z0-wallet.votes.old when present", col.contains("data/voter/votes.old") && col.contains("data/wallet/z0-wallet.votes.old"));
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        int n = BackupZip.create(base, bos);
+        List<String> names = zipNames(bos.toByteArray());
+        check("R3 fix: create writes votes.old as an allowed entry (5 files)", n == 5 && names.contains("data/voter/votes.old") && names.contains("data/wallet/z0-wallet.votes.old") && names.contains("data/voter/voter.key") && names.contains("data/wallet/z0-wallet.json"));
+
+        // A backup containing only data/wallet/z0-wallet.votes.old -> quarantined, carried to the live .old.
+        File b1 = pristineFresh("carry-wallet-old-only");
+        byte[] zipWalletOld = zipOf(
+                new String[]{"data/wallet/z0-wallet.json", "WALLET"},
+                new String[]{"data/wallet/z0-wallet.votes.old", walletHist});
+        BackupZip.RestorePlan p1 = BackupZip.readRestorePlan(new ByteArrayInputStream(zipWalletOld));
+        check("R3 fix: a plan with data/wallet/z0-wallet.votes.old needs activation and keeps the entry", p1.needsActivation && p1.has("data/wallet/z0-wallet.votes.old"));
+        BackupZip.RestoreResult rr1 = BackupZip.applyRestore(b1, p1, "wallet-old");
+        String rel1 = rr1.previousDeviceDir;
+        check("R3 fix: data/wallet/z0-wallet.votes.old is quarantined under previous-device/backup, not live", !new File(b1, "data/wallet/z0-wallet.votes.old").exists() && walletHist.equals(read(new File(b1, rel1 + "/backup/data/wallet/z0-wallet.votes.old"))) && rr1.preservedJournals.contains("data/wallet/z0-wallet.votes.old"));
+        BackupZip.activateRestore(b1, 1700000200L);
+        eq("R3 fix: activation carries backup/data/wallet/z0-wallet.votes.old to data/wallet/z0-wallet.votes.old", walletHist, read(new File(b1, "data/wallet/z0-wallet.votes.old")));
+        String rec1 = read(new File(b1, rel1 + "/recovery.json"));
+        check("R3 fix: recovery.json lists the carried wallet .old with imported=true and the import note", rec1.contains("\"vote_history_imported\":true") && rec1.contains("data/wallet/z0-wallet.votes.old") && rec1.contains("import the vote history from the carried .old journal"));
+
+        // A backup containing data/voter/votes.old (no live votes entry) -> quarantined, carried to data/voter/votes.old.
+        byte[] zipVoterOld = zipOf(
+                new String[]{"data/wallet/z0-wallet.json", "WALLET"},
+                new String[]{"data/voter/voter.key", "VKEY"},
+                new String[]{"data/voter/voter.json", "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"ever_issued\":true,\"counted\":[]}"},
+                new String[]{"data/voter/votes.old", voterHist});
+        File b2 = pristineFresh("carry-voter-old-only");
+        BackupZip.RestorePlan p2 = BackupZip.readRestorePlan(new ByteArrayInputStream(zipVoterOld));
+        check("R3 fix: a restore plan with data/voter/votes.old needs activation and keeps the entry", p2.needsActivation && p2.has("data/voter/votes.old"));
+        BackupZip.RestoreResult rr2 = BackupZip.applyRestore(b2, p2, "voter-old");
+        String rel2 = rr2.previousDeviceDir;
+        check("R3 fix: data/voter/votes.old is quarantined (kept aside, never written live)", !new File(b2, "data/voter/votes.old").exists() && !new File(b2, "data/voter/votes").exists() && voterHist.equals(read(new File(b2, rel2 + "/backup/data/voter/votes.old"))) && rr2.preservedJournals.contains("data/voter/votes.old"));
+        BackupZip.activateRestore(b2, 1700000201L);
+        eq("R3 fix: activation carries backup/data/voter/votes.old to data/voter/votes.old", voterHist, read(new File(b2, "data/voter/votes.old")));
+        String rec2 = read(new File(b2, rel2 + "/recovery.json"));
+        check("R3 fix: recovery.json lists the carried voter .old with imported=true and the import note", rec2.contains("\"vote_history_imported\":true") && rec2.contains("data/voter/votes.old") && rec2.contains("import the vote history from the carried .old journal"));
+
+        // Retry scenario: the destination .old is already present (earlier partial attempt).
+        File b3 = pristineFresh("carry-retry");
+        BackupZip.applyRestore(b3, BackupZip.readRestorePlan(new ByteArrayInputStream(zipVoterOld)), "retry");
+        write(new File(b3, "data/voter/votes.old"), "EARLIER-PARTIAL");
+        BackupZip.activateRestore(b3, 1700000202L);
+        eq("R3 fix: retry never overwrites an existing .old", "EARLIER-PARTIAL", read(new File(b3, "data/voter/votes.old")));
+        String rec3 = read(new File(b3, "run/previous-device/restore-retry/recovery.json"));
+        check("R3 fix: retried activation with .old present still records imported=true, lists it and keeps the import note", rec3.contains("\"vote_history_imported\":true") && rec3.contains("data/voter/votes.old") && rec3.contains("import the vote history from the carried .old journal"));
+
+        // Nothing carried and no .old at the destination -> imported=false and the note does not mention importing.
+        File b4 = pristineFresh("carry-none");
+        BackupZip.applyRestore(b4, BackupZip.readRestorePlan(new ByteArrayInputStream(zipVoterOld)), "none");
+        write(new File(b4, "data/voter/votes"), "LIVE-JOURNAL");
+        BackupZip.activateRestore(b4, 1700000203L);
+        String rec4 = read(new File(b4, "run/previous-device/restore-none/recovery.json"));
+        check("R3 fix: nothing carried and no .old present -> imported=false, empty files list and the note does not mention importing", rec4.contains("\"vote_history_imported\":false") && rec4.contains("\"vote_history_files\":[]") && rec4.contains("fresh journals are created on the next start;") && !rec4.contains("import the vote history"));
+
+        // Prefer the live backup name when both backup/<live> and backup/<live>.old exist.
+        File b5 = pristineFresh("carry-prefer-live");
+        byte[] zipBoth = zipOf(
+                new String[]{"data/wallet/z0-wallet.json", "WALLET"},
+                new String[]{"data/voter/voter.key", "VKEY"},
+                new String[]{"data/voter/voter.json", "{\"chain_id\":\"x\",\"issued\":[[\"b\",1]],\"ever_issued\":true,\"counted\":[]}"},
+                new String[]{"data/voter/votes", "LIVE-NAME-HISTORY"},
+                new String[]{"data/voter/votes.old", "OLD-NAME-HISTORY"});
+        BackupZip.applyRestore(b5, BackupZip.readRestorePlan(new ByteArrayInputStream(zipBoth)), "both");
+        BackupZip.activateRestore(b5, 1700000204L);
+        eq("R3 fix: backup/data/voter/votes is preferred over backup/data/voter/votes.old", "LIVE-NAME-HISTORY", read(new File(b5, "data/voter/votes.old")));
+    }
+
+    /** R4 follow-up: LogScrub masks "z0v1:..." pairing codes in existing z0d logs (finding 18). */
+    static void testLogScrub() {
+        String v4 = "2026-12-31 z0d: voter pairing code z0v1:192.168.1.5:39771 (fingerprint abcd)\n";
+        eq("logscrub: IPv4 pairing code masked, rest of line kept", "2026-12-31 z0d: voter pairing code z0v1:[redacted] (fingerprint abcd)\n", LogScrub.maskPairingCodes(v4));
+        eq("logscrub: bracketed IPv6 pairing code masked", "code z0v1:[redacted]\n", LogScrub.maskPairingCodes("code z0v1:[2001:db8::1]:39771\n"));
+        eq("logscrub: code at end of a line keeps the newline", "line1\ncode z0v1:[redacted]\nline3\n", LogScrub.maskPairingCodes("line1\ncode z0v1:abc123\nline3\n"));
+        eq("logscrub: code at end of text masked", "code z0v1:[redacted]", LogScrub.maskPairingCodes("code z0v1:abc123"));
+        eq("logscrub: bare prefix at end of text becomes redacted", "z0v1:[redacted]", LogScrub.maskPairingCodes("z0v1:"));
+        eq("logscrub: code followed by a double quote keeps the quote", "{\"code\":\"z0v1:[redacted]\"}", LogScrub.maskPairingCodes("{\"code\":\"z0v1:abc\"}"));
+        eq("logscrub: code followed by a single quote keeps the quote", "'z0v1:[redacted]'", LogScrub.maskPairingCodes("'z0v1:abc'"));
+        eq("logscrub: code followed by a space keeps the space", "z0v1:[redacted] next", LogScrub.maskPairingCodes("z0v1:abc next"));
+        eq("logscrub: code stops at < and >", "<z0v1:[redacted]><z0v1:[redacted]>", LogScrub.maskPairingCodes("<z0v1:abc><z0v1:def>"));
+        eq("logscrub: two codes on one line both masked", "a z0v1:[redacted] b z0v1:[redacted] c", LogScrub.maskPairingCodes("a z0v1:one b z0v1:two c"));
+        eq("logscrub: CRLF line terminators unchanged", "x z0v1:[redacted]\r\ny\r\n", LogScrub.maskPairingCodes("x z0v1:abc\r\ny\r\n"));
+        String masked = LogScrub.maskPairingCodes(v4);
+        eq("logscrub: masking is idempotent", masked, LogScrub.maskPairingCodes(masked));
+        eq("logscrub: an already-redacted code is unchanged", "z0v1:[redacted] done", LogScrub.maskPairingCodes("z0v1:[redacted] done"));
+        eq("logscrub: text without codes is unchanged", "z0d started; z0v1 format note; v1:abc; z0v1\n", LogScrub.maskPairingCodes("z0d started; z0v1 format note; v1:abc; z0v1\n"));
+        eq("logscrub: null stays null", null, LogScrub.maskPairingCodes(null));
+        eq("logscrub: count 0 without codes", 0, LogScrub.countPairingCodes("no codes here, z0v1 without a colon"));
+        eq("logscrub: count counts every token", 3, LogScrub.countPairingCodes("z0v1:a z0v1:b\nz0v1:c"));
+        check("logscrub: count of null/empty is 0", LogScrub.countPairingCodes(null) == 0 && LogScrub.countPairingCodes("") == 0);
+        check("logscrub: other z0v1 mentions (no colon) are untouched", "the z0v1 pairing format is z0v1".equals(LogScrub.maskPairingCodes("the z0v1 pairing format is z0v1")));
+        eq("logscrub: a masked log keeps the same token count", 1, LogScrub.countPairingCodes(masked));
+        eq("logscrub: redacted constant", "z0v1:[redacted]", LogScrub.REDACTED);
+    }
+
     public static void main(String[] args) throws Exception {
         testAppUpdate();
         testBackupCrypto();
@@ -1091,6 +1325,11 @@ public class JavaHelpersTest {
         testDecompressedCap();
         testRestoreQuarantineAndActivation();
         testRestorePlanSettingsOnly();
+        testRelockPolicy();
+        testVaultPolicy();
+        testActivationVoteHistoryCarryOver();
+        testVoteOldCollectAndCarry();
+        testLogScrub();
         System.out.println();
         System.out.println("Java helper tests: " + pass + " passed, " + fail + " failed");
         if (fail != 0) System.exit(1);

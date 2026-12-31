@@ -12,7 +12,7 @@ describes the threat model, the key handling and the protections in the source.
 |---|---|
 | Spending keys / wallet file | Official `z0-wallet` encryption (Argon2id + AES-256-GCM); passphrase never stored in plaintext, never logged, never returned by status; memory-only while the spending session is unlocked; zeroized on lock; fresh re-authentication (120 s) before signing, export or daemon start |
 | Staking hot key (restricted signer) | The official `staking-daemon` uses a restricted keystore key that can attest but not spend; starting it requires explicit consent and a fresh passphrase; the bridge then stops `z0-wallet-rpc` and wipes the passphrase |
-| Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API. The journal header binds it to this installation's random host id (`run/machine-id`, passed as `Z0_MACHINE_ID`; only the SHA3 hash is written): a journal that carries a host is refused on another device; a journal written before this build has no host and is bound by whichever device opens it first — let the source device open the journal once before copying/exporting, and never copy `data/voter` to a second signer. `voter.json` carries a never-aged `ever_issued` marker once a key was issued; a legacy `voter.json` without the field is treated as used when its `issued`/`counted` lists are non-empty, and as unknown (accepted only with a floor-less single header line) when they are empty, so an aged-out identity never looks unused |
+| Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API. The journal header binds it to this installation's random host id (`run/machine-id`, passed as `Z0_MACHINE_ID`; only the SHA3 hash is written): a journal that carries a host is refused on another device; a journal written before this build has no host and is bound by whichever device opens it first — let the source device open the journal once before copying/exporting, and never copy `data/voter` to a second signer. When a new journal is created it imports the records and floor of a sibling `<journal>.old` (`data/voter/votes.old`, and the wallet vote journal `data/wallet/z0-wallet.votes.old`), so a journal moved aside with `mv votes votes.old` keeps protecting against double and surrounding votes across installations and registration periods for the records that carry the bond tag (written by current versions); legacy records without a bond tag cannot be matched across installations' different session keys — across devices they contribute only their floor. A damaged, oversized or other-chain `.old` makes the voter refuse to start (fail closed) and is never modified, renamed or deleted. `voter.json` carries a never-aged `ever_issued` marker once a key was issued; a legacy `voter.json` without the field is treated as used when its `issued`/`counted` lists are non-empty, and as unknown (accepted only with a floor-less single header line) when they are empty, so an aged-out identity never looks unused |
 | Dashboard/RPC/wallet-RPC tokens | Random tokens in app-private files (0600): 256-bit dashboard token, 192-bit node RPC token (upstream z0d), 128-bit wallet-RPC token; session cookies are hashed in memory/disk; tokens are never written to the dashboard's own logs and are redacted from any log text the UI or APIs return |
 | Paired wallet / voter pairing secret | App-private files; the pairing code is shown on demand only in an unlocked wallet with a fresh passphrase confirmation, under screen protection (FLAG_SECURE), and is redacted from log text |
 | Chain database | App-private storage; pruning is irreversible and only acts on old whole blocks as configured |
@@ -36,12 +36,24 @@ the source and test with an empty wallet before relying on it for significant fu
   device's own voter key. Wallet APIs are refused.
 - **Full local wallet:** official `z0-wallet` file in `data/wallet/`; create/import through the
   wizard or Settings. Lock/unlock with the passphrase; optional "remember passphrase" seals it
-  with an Android Keystore AES-256-GCM key (ciphertext only at rest); the app requires a system
-  device-credential confirmation (Keyguard) before unsealing, and unseal() is armed only after
-  the verified Keyguard result (single-use). The Keystore key is not itself tied to user
-  authentication, so a rooted/compromised device or the debuggable test build (adb run-as) can
-  decrypt run/wallet.sealed without the prompt; Keystore-level user-auth binding is a tracked
-  follow-up.
+  with an Android Keystore AES-256-GCM key (ciphertext only at rest). New seals use the
+  auth-bound v2 key: a time-bound key that Android itself allows to be used only for 30 seconds
+  after a device-credential confirmation (Keyguard; API 30+ `setUserAuthenticationParameters(30,
+  AUTH_DEVICE_CREDENTIAL | AUTH_BIOMETRIC_STRONG)`, API 28–29
+  `setUserAuthenticationValidityDurationSeconds(30)`), so saving asks for the device lock once
+  (REQ_SEAL) and unsealing asks for it right before the attempt (unseal() is also armed only
+  after the verified Keyguard result, single-use). Legacy non-auth-bound v1 seals still open
+  and are upgraded to v2 on the next device-lock unseal (or the next save); until then the UI
+  labels the saved passphrase as the old format and a screen-lock change does not invalidate
+  it. Keystore user-auth binding is therefore in place for new seals, with these residual
+  limits: within the 30-second validity window any code in the app UID can use the key without
+  a new prompt; hardware binding of the key depends on the device (TEE / StrongBox); a
+  screen-lock change invalidates the v2 key and the vault only — tap Unlock with device lock
+  once (it reports the change and removes the unusable save) or Forget saved passphrase, then
+  enter the passphrase again and save it (the wallet file is unaffected, so there is no
+  permanent lockout); a transient Keystore error while unsealing keeps the saved passphrase so
+  it can be retried or forgotten; device acceptance (Keyguard and Keystore v2 behaviour on the
+  tablet) is a WP5 item.
 - **External / watch-only:** import a view key from an externally signed wallet; balances and
   history are shown, every signing operation stays on the external wallet.
 - **Restricted signing for automatic attestations:** the staking daemon runs with only the
@@ -101,25 +113,42 @@ the source and test with an empty wallet before relying on it for significant fu
 - **Device-lock screen.** When the screen turns off, the device locks, or the user leaves the app
   (Home/Recents/another app) from the dashboard, the Node screen or the QR scanner, the native
   "Dashboard locked" screen covers the WebView and pauses rendering/polling; unlock uses the
-  system PIN/pattern/password/biometric. The app's own system prompts (QR scanner, file pickers,
-  screen-lock confirmations, the Node screen, permission dialogs, battery settings) do not
-  trigger the background lock. Residual, documented precisely: Android gives the underlying
-  activity no callback when Home/Recents is pressed while a system prompt of the app is on top,
-  so if the user leaves the app while one of those system prompts is on top, the dashboard is
-  re-locked on return only when the screen turned off or the device locked while the prompt was
-  open — return to the dashboard first before leaving the app. The locked state is persisted
-  (SharedPreferences `z0node_lock` / `dashboard_locked`) and survives an activity relaunch (font
-  scale, display size or locale change) or process restart while the app was backgrounded; it is
-  cleared by the device-credential unlock, or when the switch is turned off / the screen lock is
-  removed. Node, voter, staking and mining keep running. The setting ("Lock the dashboard when
-  the device locks or the app is left", `run/app-lock.json` `lock_on_screen_off`, default on)
-  disables all of this when turned off.
-- **Screen capture.** FLAG_SECURE is scoped: it is set only while the dashboard is locked or
-  while a one-time secret overlay is on screen (recovery phrase, backup + recovery key, view
-  key, voter key setup, pairing code) and released when the overlay closes or the page reloads.
-  On Android 13+ the Recents snapshot is disabled (`setRecentsScreenshotEnabled(false)`), so
-  Recents shows the app icon instead of a live snapshot; the ordinary dashboard remains
-  capturable by the owner (screenshots/recordings).
+  system PIN/pattern/password/biometric. Returning to the dashboard from any app-launched
+  system prompt (SAF file picker, screen-lock confirmation, Settings or permission dialog —
+  including the notification permission dialog, the Node screen's battery-optimisation prompt
+  and the QR scanner's camera permission dialog) requires the device credential again
+  (`RelockPolicy`): Android gives the app no reliable signal about what happened while a system
+  activity was on top, so the dashboard locks. A successful screen-lock confirmation that just
+  returned OK for a sensitive action (unlock, saved-passphrase unseal or save, token recovery,
+  restore activation) counts as that authentication, so there is no second prompt; a cancelled or failed confirmation locks the dashboard too.
+  Returning from the backup export/import file
+  picker does ask for the device lock again: the confirmation for the export happened before
+  the picker, and the picker itself may have been left. The no-second-prompt exception relies
+  on Android delivering the prompt result before onResume (AOSP order; a vendor ROM that
+  delivers it later causes an extra prompt, never a missing lock). The app's own screens (the
+  Node screen and the QR scanner) are not system prompts and return without an extra lock —
+  except the QR scanner's camera permission dialog, which is a system prompt and re-locks the
+  dashboard when the scanner returns; leaving the app while one of them is on top is caught by
+  the background lock. The locked state survives an activity relaunch (rotation, font scale,
+  display size or locale change) or a process restart while a prompt was open; the
+  pending-prompt markers are persisted as well (SharedPreferences `z0node_lock`:
+  `dashboard_locked`, `prompt_pending`, `battery_prompt_pending`), so a recreated dashboard
+  locks on return unless a screen-lock confirmation just returned OK. The lock is cleared by
+  the device-credential unlock, or when the switch is turned off / the screen lock is removed.
+  Node, voter, staking and mining keep running; the wallet's own auto-lock still applies to
+  the spending session, and with spending locked the restricted staking daemon keeps attesting.
+  The setting ("Lock the dashboard when the device locks or the app is left",
+  `run/app-lock.json` `lock_on_screen_off`, default on) disables all of this when turned off;
+  if the device has no secure lock screen, nothing can be required.
+- **Screen capture.** FLAG_SECURE is scoped: it is set while the dashboard is locked, while a
+  one-time secret overlay is on screen (recovery phrase, backup + recovery key, view key, voter
+  key setup, pairing code) and whenever the app is in the background — set in `onPause()` and
+  `onStop()` before the super call so the system Recents snapshot is protected on every
+  supported Android version (best-effort timing on API 28–32, where the snapshot is taken right
+  after `onPause()`; deterministic on API 33+ via `setRecentsScreenshotEnabled(false)`). A
+  sensitive overlay keeps FLAG_SECURE across backgrounding until it closes or the page reloads.
+  The ordinary dashboard in the foreground remains capturable by the owner
+  (screenshots/recordings).
 - **Cleartext traffic.** The app uses an Android network security config
   (`res/xml/network_security_config.xml`) that permits plain HTTP only to 127.0.0.1 and
   localhost (in-app dashboard/WebView, updater status check); every other host requires HTTPS.
@@ -144,7 +173,7 @@ the source and test with an empty wallet before relying on it for significant fu
 | Path (app-private `files/z0/`) | Content | Protection |
 |---|---|---|
 | `data/wallet/z0-wallet.json` (+ `.staking`, `.stakesign`, `.votes`, `.registrations`, pairing file) | official encrypted wallet state | created only when a full wallet is chosen; app-private |
-| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext); app-level device-lock confirmation before unseal (the Keystore key is not user-auth-bound) | 0600 |
+| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext); new `v2:` seals are bound to the device lock (auth-bound time-bound Keystore key, usable 30 s after a device-credential confirmation; legacy `v1:` seals still open and migrate) and unseal also requires a verified device-credential confirmation in the app | 0600 |
 | `run/wallet.authguard.json` | in-memory passphrase-confirmation throttle (failure counters + lockout time only, never a passphrase) | 0600 |
 | `data/voter/voter.key`, `data/voter/votes`, `voter.json` | voter key, vote journal, pairing | 0600, locked |
 | `run/dashboard-token`, `data/rpc-token`, `run/wallet-rpc-token` | random tokens | 0600 |
@@ -159,7 +188,18 @@ Never commit any of these to a repository, paste them into an issue or include t
 screenshot. Logs redact tokens: the log viewer, status tails and wallet logs mask the current
 dashboard, node-RPC and wallet-RPC tokens, session cookies (z0dash=...), Bearer tokens and voter
 pairing codes (z0v1:...) before returning them; the dashboard does not write tokens to logs or
-URLs. Redaction happens at the API boundary; raw log files on disk are not rewritten.
+URLs. On Android z0d no longer writes the voter pairing code to `logs/z0d.log`: the pairing code
+is hidden from the log by the `NodeService` environment `Z0_NO_PAIRING_CODE_LOG=1` (with
+`patches/android-log-privacy.patch`, z0d logs only
+`voter fingerprint <fp> (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)`
+at voter-key creation), and the legitimate workflow is full wallet mode → Staking & Voting →
+Voting → Show pairing code, which requires the unlocked wallet and a fresh passphrase
+confirmation. Logs written by earlier versions may still contain a pairing code: before
+starting z0d, `NodeService` rewrites `logs/z0d.log` in place replacing every `z0v1:…` code with
+`z0v1:[redacted]` (it logs how many were masked). Raw logs may still contain other diagnostic
+text (peer addresses, job errors, wallet/daemon output) and must be redacted before sharing.
+Redaction of the API output happens at the API boundary; apart from that pairing-code scrub,
+raw log files on disk are not rewritten.
 
 ## Update and backup security
 
@@ -205,7 +245,13 @@ URLs. Redaction happens at the API boundary; raw log files on disk are not rewri
   live file, and while it exists `z0d` starts without `--voter`, any `z0-voter` is stopped and
   the dashboard refuses to start the staking daemon. Only an explicit owner confirmation through
   the device credential writes `recovery.json` into the archive, removes the marker and unlocks
-  signing; journals are never deleted. Wallet recovery phrase and view-key exports are separate,
+  signing; journals are never deleted. On activation the quarantined backup vote journals are
+  copied verbatim to `data/voter/votes.old` and `data/wallet/z0-wallet.votes.old` (never
+  overwriting an existing live journal or `.old`, only for a regular file of 1 byte–8 MiB) so
+  the fresh journals created on the next start import the previous vote history (records and
+  floor); `recovery.json` records `vote_history_imported`. A damaged or other-chain `.old`
+  makes the voter refuse to start (fail closed); staking journals, registrations and the
+  staking log stay quarantined. Wallet recovery phrase and view-key exports are separate,
   fresh-authenticated one-time outputs; their in-app "Copy securely" action uses a sensitive
   clipboard entry (`EXTRA_IS_SENSITIVE` on Android 13+) cleared after 45 s, and when leaving
   the app if the clipboard is still readable (Android 10+ blocks reads in the background, so

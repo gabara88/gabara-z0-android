@@ -23,7 +23,11 @@ described in [RECOVERY.md](RECOVERY.md) and never mix them into a database resto
    journal under `.../local/`, `run/restore.pending.json` locks signing (no `--voter`, staking
    daemon refused) until the owner confirms the previous device is retired, and activation then
    starts fresh journals (the staking journal with a restore barrier at the current epoch; the
-   vote journal bound to this device's `run/machine-id`). Never copy journals between devices
+   vote journal bound to this device's `run/machine-id`) after copying the archived vote
+   journals to `data/voter/votes.old` / `data/wallet/z0-wallet.votes.old`, which the new journals
+   import (records and floor; bond-tagged records are matched across installations and
+   registration periods, legacy records without a bond tag contribute only their floor across
+   installations). Never copy journals between devices
    by hand either: a journal bound to another `Z0_MACHINE_ID` is refused ("made on another
    machine"). See [RECOVERY.md](RECOVERY.md) §5b.
 4. Restoring an older database makes the node re-sync from that height. With proof pruning

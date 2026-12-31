@@ -55,6 +55,7 @@ adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
 | `z0-wallet-rpc did not start listening within 25 s` | Another process holds port 9940 or the binary failed early — see `logs/wallet-rpc.log`. Restarting the dashboard stops orphaned wallet processes. |
 | `payment prover NOT available` / `transfers disabled: no prover configured` | `pa2-prover`/`sa2-prover` or the `data/payment-suites` / `data/stake-suites` keys are missing, or the node does not offer a PA2 suite (e.g. a dev node). On mainnet the network bundle is extracted from the APK; check `files/z0/bin/pa2-prover` and `files/z0/data/payment-suites/`. |
 | Unlock with device lock is missing | It appears after a successful passphrase unlock offers "Remember passphrase" (in-app panel only) and the device has a screen lock (PIN/pattern/password/biometric). Check Settings → Wallet security → Device Lock & Saved Passphrase. |
+| Saved passphrase says `the screen lock changed since the passphrase was saved …` | Expected after the device screen lock (PIN/pattern/password, or a lock reset) changed for a `v2:` save: it is sealed by an Android Keystore key bound to the device lock and the change permanently invalidates that key. The app removes the unusable saved passphrase (the wallet file is unaffected); unlock with the wallet passphrase and save it again — if the **Remember passphrase** prompt does not appear, tap **Unlock with device lock** once (it reports the change and removes the unusable save) or **Forget saved passphrase** first. A save from an older version (`v1:`) is labelled as the old format and is not invalidated by a screen-lock change; it is upgraded the next time you unlock with the device lock or save it again. `the device lock was not accepted for the saved passphrase` means the device lock was confirmed but Android did not authorize the saved-passphrase key at that moment (for example the 30 s window expired before the unlock finished): confirm the device lock again or enter the passphrase; the saved passphrase is kept. A cancelled device-lock prompt shows `device lock was not confirmed` and nothing is unsealed. `the saved passphrase could not be opened by the device lock right now — try again, or enter the passphrase` is a temporary Keystore error: retry or type the passphrase (the saved file is kept). `the device-lock key is unusable — clear the saved passphrase and save it again` means the device-lock key could not be recreated: tap **Forget saved passphrase** (or **Unlock with device lock** once), unlock with the passphrase and save it again. Saving asks for the device lock first; when it is cancelled the passphrase is not saved. |
 | "Could not start the camera: …" / Scan QR does nothing | CAMERA permission denied or no camera available. Grant it in Android Settings → Apps → Gabara Z0 Node → Permissions, or type/paste the address. Scanning a long address QR needs a close, sharp, steady view. |
 | `miner paused: …` in `service.log` | A guard paused the miner (thermal status ≥ 3, battery ≥ limit, or not charging with charging-only on). Normal safety behaviour; the miner resumes when the condition clears. |
 | Miner does not start | `run/miner.json` needs a reward address (Mining tab → Save configuration), `z0-miner` must exist in `bin/`, guards must allow it, and restarts are rate-limited (5 / 10 min). Solo mining is not supported on Android. |
@@ -99,10 +100,18 @@ adb shell run-as com.gabara.z0node tail -n 200 files/z0/logs/z0d.log
 adb shell run-as com.gabara.z0node tail -n 10 files/z0/logs/soak.jsonl
 ```
 
-These raw files are app-private and are not rewritten by the app: `z0d.log` can contain the
-voter pairing code (`z0v1:...`, written once when the voter key was created). Redact tokens
-(dashboard token, RPC token, session cookies, Bearer headers), pairing codes and personal
-addresses before sharing logs publicly. The in-app **System → Diagnostics & Logs** viewer and
-its "Download log text" button only ever receive text that is already redacted (the exact
-current tokens plus `z0dash=`, `Bearer`, `token=` and `z0v1:` patterns, including bracketed
-IPv6 voter addresses) — raw files on disk are never exposed through the dashboard APIs.
+These raw files are app-private. Apart from the pairing-code scrub below, the app does not
+rewrite raw log files on disk. On Android z0d no longer writes the voter pairing code to
+`logs/z0d.log` (`NodeService` sets `Z0_NO_PAIRING_CODE_LOG=1`, so z0d logs only
+`voter fingerprint <fp> (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)`
+at voter-key creation; the pairing code is shown only through full wallet mode → Staking &
+Voting → Voting → Show pairing code, which requires the unlocked wallet and a fresh passphrase
+confirmation). Logs written by earlier versions may still contain a pairing code: before
+starting z0d, `NodeService` rewrites `logs/z0d.log` in place replacing every `z0v1:…` code with
+`z0v1:[redacted]`. Raw logs may still contain other diagnostic text (peer addresses, job errors,
+wallet/daemon output); redact tokens (dashboard token, RPC token, session cookies, Bearer
+headers), any pairing codes and personal addresses before sharing logs publicly. The in-app
+**System → Diagnostics & Logs** viewer and its "Download log text" button only ever receive text
+that is already redacted (the exact current tokens plus `z0dash=`, `Bearer`, `token=` and `z0v1:`
+patterns, including bracketed IPv6 voter addresses) — raw files on disk are never exposed
+through the dashboard APIs.

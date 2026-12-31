@@ -1568,10 +1568,11 @@
     const lockSw = qa("#cardLock .switch")[0];
     if (lockSw) lockSw.click();
     await until(() => hasAction("applock:off"), 3000);
-    // F5: the switch label/description cover the lock-on-leaving trigger, the app's own prompts
-    // that do not trigger it and that OFF disables all of it.
+    // F5/R1: the switch label/description cover the lock-on-leaving trigger, the re-lock after an
+    // app-launched system prompt, the own screens that return without an extra lock and that OFF
+    // disables all of it.
     const lockCardTxt = txt(q("#cardLock"));
-    step("settings/access: device-lock toggle saves off via /api/app-lock", await hasAction("applock:off") && S.appLock && S.appLock.lock_on_screen_off === false && /Lock the dashboard when the device locks or the app is left/.test(lockCardTxt) && /app is left \(Home \/ Recents \/ another app\)/.test(lockCardTxt) && /do not trigger it/.test(lockCardTxt) && /Turning this switch off disables all of this/.test(lockCardTxt), lockCardTxt.slice(0, 200));
+    step("settings/access: device-lock toggle saves off via /api/app-lock", await hasAction("applock:off") && S.appLock && S.appLock.lock_on_screen_off === false && /Lock the dashboard when the device locks or the app is left/.test(lockCardTxt) && /app is left \(Home \/ Recents \/ another app\)/.test(lockCardTxt) && /app-launched system prompt/.test(lockCardTxt) && /own screens \(Node screen, QR scanner\) return without an extra lock/.test(lockCardTxt) && /Turning this switch off disables all of this/.test(lockCardTxt), lockCardTxt.slice(0, 200));
     const lockSw2 = qa("#cardLock .switch")[0];
     if (lockSw2) lockSw2.click();
     await until(() => hasAction("applock:on"), 3000);
@@ -1739,6 +1740,7 @@
           exportAppBackup: function (p) { window.__exp.push(String(p)); },
           importAppBackup: function () {},
           hasSealed: () => false,
+          sealedFormat: () => "",
           deviceSecure: () => true,
         });
       } catch (e) {}
@@ -1844,6 +1846,7 @@
           exportAppBackup: function () {},
           importAppBackup: function () {},
           hasSealed: () => false,
+          sealedFormat: () => "",
           deviceSecure: () => true,
         });
       } catch (e) {}
@@ -1854,7 +1857,7 @@
       renderView(true);
       await sleep(180);
       const bkvPending = txt("#view");
-      step("TEST 22: restored-pending card shows 'Restored from backup — signing locked' with #bkActivate and disables restore", /Restored from backup — signing locked/.test(bkvPending) && !!q("#bkActivate") && !!q("#bkImport") && q("#bkImport").disabled === true && /run\/previous-device\/restore-20260101-120000/.test(bkvPending) && /only on a fresh installation \(existing wallet, used voter identity or pending restore found\)/.test(bkvPending), bkvPending.slice(0, 200));
+      step("TEST 22: restored-pending card shows 'Restored from backup — signing locked' with #bkActivate, disables restore and disables the backup export with the quarantine note", /Restored from backup — signing locked/.test(bkvPending) && !!q("#bkActivate") && !!q("#bkImport") && q("#bkImport").disabled === true && !!q("#bkExport") && q("#bkExport").disabled === true && /Activate the restored signing \(or reset\) before exporting a backup — the restored vote journals are still quarantined\./.test(bkvPending) && /run\/previous-device\/restore-20260101-120000/.test(bkvPending) && /only on a fresh installation \(existing wallet, used voter identity or pending restore found\)/.test(bkvPending), bkvPending.slice(0, 200));
       openImportBackupModal();
       await sleep(120);
       const impTxt = mtext();
@@ -1901,6 +1904,68 @@
       await sleep(150);
       step("TEST 22: /__reset clears restore_pending (no stale restored-pending state leaks into later steps)", walletState().restorePending === false, String(S.status && S.status.wallet && S.status.wallet.restore_pending));
       await setState("full");
+    }
+    // R2 follow-up: format-aware vault wording (v1 old format vs v2 device-lock-bound) and the
+    // post-unlock "save again to bind it" dialog. The Z0Native stub's sealedFormat() defaults to
+    // "v2" when hasSealed() is true; window.__sealedFmt switches to "v1".
+    {
+      const prevN = window.Z0Native;
+      const prevPerm = S.perm;
+      window.__sealed = true;
+      window.__sealedFmt = "v1";
+      window.__sealCalls = [];
+      try {
+        window.Z0Native = Object.assign({}, prevN || {}, {
+          hasSealed: () => !!window.__sealed,
+          sealedFormat: () => (window.__sealed ? (window.__sealedFmt || "v2") : ""),
+          deviceSecure: () => true,
+          sealPassphrase: function (p) { window.__sealCalls.push(String(p)); },
+          unsealPassphrase: function () {},
+          forgetPassphrase: function () {},
+        });
+      } catch (e) {}
+      // v1: Settings → Wallet security shows the old-format wording and saved row.
+      await setState("locked");
+      z.openTab("settings", "wallet");
+      renderView(true);
+      await sleep(240);
+      const v1Card = txt("#view");
+      click(nav("Wallet"));
+      await sleep(380);
+      const v1Wallet = txt("#view");
+      step("vault v1: the old-format wording and saved row appear (Settings → Wallet security and the locked wallet page), without device-lock-binding claims", /The saved passphrase was sealed by an older version without device-lock binding\. It is upgraded to a device-lock-bound key the next time you unlock with the device lock \(or save it again\)\. Changing the screen lock does not invalidate the old save\./.test(v1Card) && /saved \(old format — not yet bound to the device lock\)/.test(v1Card) && !/sealed by the Android Keystore key bound to the device lock/.test(v1Card) && !/tap Unlock with device lock once/.test(v1Card) && /The saved passphrase was sealed by an older version without device-lock binding\./.test(v1Wallet), v1Card.slice(0, 200));
+      // v1: after a manual unlock the Remember passphrase dialog asks to save again to bind it.
+      S.forms["wu.pass"] = "correct-horse";
+      await doUnlock();
+      const v1Dlg = mtext();
+      const v1Yes = q("#cfYes");
+      if (v1Yes) v1Yes.click();
+      await sleep(160);
+      step("vault v1: after a manual unlock the Remember passphrase dialog asks to save again to bind it, and confirming calls sealPassphrase(pass)", /Remember passphrase/.test(v1Dlg) && /Your saved passphrase uses the older format without device-lock binding\. Save it again to bind it to the device lock\?/.test(v1Dlg) && !!v1Yes && window.__sealCalls.length === 1 && window.__sealCalls[0] === "correct-horse", v1Dlg.slice(0, 220));
+      try { closeOverlay(); } catch (e) {}
+      await sleep(460);
+      // v2: current device-lock-bound wording plus the exact lock-change recovery order.
+      window.__sealedFmt = "v2";
+      await setState("locked");
+      z.openTab("settings", "wallet");
+      renderView(true);
+      await sleep(240);
+      const v2Card = txt("#view");
+      click(nav("Wallet"));
+      await sleep(380);
+      S.forms["wu.pass"] = "correct-horse";
+      await doUnlock();
+      const v2Dlg = mtext();
+      const v2Remember = /Remember passphrase/.test(v2Dlg);
+      try { closeOverlay(); } catch (e) {}
+      await sleep(460);
+      step("vault v2: Settings → Wallet security shows the current device-lock-bound wording plus the exact lock-change recovery order, the v2 saved row, and a sealed v2 passphrase shows no Remember passphrase dialog after unlock", /sealed by the Android Keystore key bound to the device lock/.test(v2Card) && /Changing the screen lock invalidates the saved passphrase: tap Unlock with device lock once \(it reports the change and removes the unusable save\) or Forget saved passphrase, then enter the passphrase and save it again — the wallet file is unaffected\./.test(v2Card) && /saved \(sealed by the Android Keystore key bound to the device lock\)/.test(v2Card) && !/old format/.test(v2Card) && !v2Remember && window.__sealCalls.length === 1, v2Card.slice(0, 180) + " | dlg=" + v2Dlg.slice(0, 80));
+      window.Z0Native = prevN;
+      S.perm = prevPerm;
+      await setState("full");
+      await z.refreshStatus(true);
+      z.openTab("settings", "backup");
+      await sleep(220);
     }
     sub("Advanced");
     await sleep(250);

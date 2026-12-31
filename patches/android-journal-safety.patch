@@ -133,10 +133,18 @@ index 0317af1..c399adb 100644
      /// complete record is checked and kept, damage is refused exactly as in [`open`](Self::open),
      /// but a rollback to an older complete copy of the file cannot be detected here. The wallet
 diff --git a/crates/z0-wallet/src/vote_duty.rs b/crates/z0-wallet/src/vote_duty.rs
-index 09ccd00..f4b6f3a 100644
+index 09ccd00..377a45e 100644
 --- a/crates/z0-wallet/src/vote_duty.rs
 +++ b/crates/z0-wallet/src/vote_duty.rs
-@@ -82,14 +82,22 @@ const JOURNAL_VERSION: u32 = 1;
+@@ -63,6 +63,7 @@
+ //! period's vote.
+ 
+ use std::fs::{File, OpenOptions};
++use std::io::Read;
+ use std::path::{Path, PathBuf};
+ 
+ use serde::{Deserialize, Serialize};
+@@ -82,14 +83,22 @@ const JOURNAL_VERSION: u32 = 1;
  const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
  const BOND_DOMAIN: &[u8] = b"z0.wallet.vote-journal-bond.v1";
  
@@ -165,6 +173,411 @@ index 09ccd00..f4b6f3a 100644
          .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))?;
      let mut h = Sha3_256::new();
      h.update(HOST_DOMAIN);
+@@ -220,6 +229,81 @@ fn lock_path(path: &Path) -> PathBuf {
+     path.with_file_name(name)
+ }
+ 
++/// The most a moved-aside journal (`<path>.old`) may hold; a larger file is refused unread.
++const ASIDE_MAX_BYTES: u64 = 8 * 1024 * 1024;
++
++/// `<path>.old`: the journal moved aside when a new installation starts on another device
++/// (`mv votes votes.old`, `mv z0-wallet.votes z0-wallet.votes.old`).
++fn aside_path(path: &Path) -> PathBuf {
++    let mut name = path.file_name().unwrap_or_default().to_os_string();
++    name.push(".old");
++    path.with_file_name(name)
++}
++
++/// Why [`parse_journal`] refused a journal file.
++enum JournalError {
++    /// Not UTF-8, no trailing newline, or an unreadable header or record.
++    Damaged(String),
++    /// A header of another format, version or chain.
++    WrongFormat,
++    /// A header whose installation id is not 32 bytes of hex.
++    Installation,
++}
++
++/// A parsed journal: its header, installation id, floor and records.
++struct ParsedJournal {
++    header: Header,
++    installation: [u8; 32],
++    floor: Option<u64>,
++    records: Vec<VoteRecord>,
++}
++
++/// Parse journal bytes with the rules shared by the live journal and a moved-aside `<path>.old`:
++/// valid UTF-8 ending in a newline, a header of this format, version and chain with a valid
++/// installation id, then one record per line.
++fn parse_journal(bytes: &[u8], chain: &ChainId) -> Result<ParsedJournal, JournalError> {
++    let text = std::str::from_utf8(bytes).map_err(|_| JournalError::Damaged("not text".into()))?;
++    let body = text.strip_suffix('\n').ok_or_else(|| JournalError::Damaged("empty or incomplete last line".into()))?;
++    let mut lines = body.split('\n');
++    let header: Header = serde_json::from_str(lines.next().unwrap_or_default()).map_err(|e| JournalError::Damaged(format!("header: {e}")))?;
++    if header.format != JOURNAL_FORMAT || header.version != JOURNAL_VERSION || header.chain != hex::encode(chain) {
++        return Err(JournalError::WrongFormat);
++    }
++    let installation = hex::decode(&header.installation).ok().and_then(|b| b.try_into().ok()).ok_or(JournalError::Installation)?;
++    let floor = header.floor;
++    let mut records = Vec::new();
++    for (i, line) in lines.enumerate() {
++        records.push(serde_json::from_str(line).map_err(|e| JournalError::Damaged(format!("record {}: {e}", i + 1)))?);
++    }
++    Ok(ParsedJournal { header, installation, floor, records })
++}
++
++/// Read and parse the journal moved aside to `old` (`<path>.old`) when a new installation
++/// starts. `Ok(None)` when there is no such file. A file that exists but is unreadable, larger
++/// than [`ASIDE_MAX_BYTES`], damaged, or of another format, version or chain is refused (fail
++/// closed), so a new installation never silently starts without the history of an unreadable
++/// journal. The file is only opened for reading: it is never modified, renamed or deleted.
++fn read_aside(old: &Path, chain: &ChainId) -> Result<Option<ParsedJournal>, WalletError> {
++    let refuse = |why: &str| jerr(format!("{} {why}; refusing to start a new installation from an unreadable journal", old.display()));
++    let file = match File::open(old) {
++        Ok(f) => f,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
++        Err(e) => return Err(refuse(&format!("is unreadable ({e})"))),
++    };
++    let mut bytes = Vec::new();
++    if let Err(e) = file.take(ASIDE_MAX_BYTES + 1).read_to_end(&mut bytes) {
++        return Err(refuse(&format!("is unreadable ({e})")));
++    }
++    if bytes.len() as u64 > ASIDE_MAX_BYTES {
++        return Err(refuse(&format!("is too large (over {ASIDE_MAX_BYTES} bytes)")));
++    }
++    parse_journal(&bytes, chain).map(Some).map_err(|e| match e {
++        JournalError::Damaged(why) => refuse(&format!("is damaged ({why})")),
++        JournalError::WrongFormat => refuse("is of wrong format, version or chain"),
++        JournalError::Installation => refuse("is damaged (installation id)"),
++    })
++}
++
+ impl VoteJournal {
+     /// Open `path`, or create it with a fresh random installation id. A damaged journal, or one
+     /// made on another machine, is refused.
+@@ -229,6 +313,13 @@ impl VoteJournal {
+ 
+     /// As [`Self::open_or_create`] on the machine `host` ([`machine_id`]). A journal without a
+     /// host (older, or made where there is no machine id) is bound to `host` on open.
++    ///
++    /// When `path` does not exist a new installation starts. If the old journal was moved aside
++    /// to `<path>.old` (a device switch: `mv votes votes.old`), the moved-aside journal's
++    /// records and floor are carried over into the new journal, so double and surround votes
++    /// are still refused across installations and registration periods; `<path>.old` itself is
++    /// only read, never modified. A moved-aside journal that cannot be read and parsed is
++    /// refused (fail closed).
+     pub fn open_on(path: &Path, chain: ChainId, host: Option<[u8; 32]>) -> Result<Self, WalletError> {
+         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(path))?;
+         // A program this process has just started holds a copy of an open lock for a moment,
+@@ -246,27 +337,19 @@ impl VoteJournal {
+         let mut j = Self { path: path.to_path_buf(), _lock: lock, chain, installation: [0; 32], host, floor: None, records: vec![] };
+         let bytes = match std::fs::read(path) {
+             Ok(b) => b,
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+-                getrandom::fill(&mut j.installation).map_err(|e| jerr(format!("entropy: {e}")))?;
+-                j.write(&[])?;
+-                return Ok(j);
+-            }
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return j.start_new_installation(),
+             Err(e) => return Err(jerr(format!("unreadable: {e}"))),
+         };
+         let damaged = |why: String| jerr(format!("{} is damaged ({why}); refusing to vote with it", path.display()));
+-        let text = std::str::from_utf8(&bytes).map_err(|_| damaged("not text".into()))?;
+-        let body = text.strip_suffix('\n').ok_or_else(|| damaged("empty or incomplete last line".into()))?;
+-        let mut lines = body.split('\n');
+-        let header: Header = serde_json::from_str(lines.next().unwrap_or_default()).map_err(|e| damaged(format!("header: {e}")))?;
+-        if header.format != JOURNAL_FORMAT || header.version != JOURNAL_VERSION || header.chain != hex::encode(chain) {
+-            return Err(jerr("wrong format, version or chain"));
+-        }
+-        j.installation = hex::decode(&header.installation).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| jerr("installation id"))?;
+-        j.floor = header.floor;
+-        for (i, line) in lines.enumerate() {
+-            j.records.push(serde_json::from_str(line).map_err(|e| damaged(format!("record {}: {e}", i + 1)))?);
+-        }
+-        match (header.host, host) {
++        let p = parse_journal(&bytes, &chain).map_err(|e| match e {
++            JournalError::Damaged(why) => damaged(why),
++            JournalError::WrongFormat => jerr("wrong format, version or chain"),
++            JournalError::Installation => jerr("installation id"),
++        })?;
++        j.installation = p.installation;
++        j.floor = p.floor;
++        j.records = p.records;
++        match (p.header.host, host) {
+             (Some(made), Some(here)) if made != hex::encode(here) => {
+                 return Err(jerr(format!(
+                     "{} was made on another machine; a copy must not vote (move it aside to start a new installation)",
+@@ -279,6 +362,20 @@ impl VoteJournal {
+         Ok(j)
+     }
+ 
++    /// `path` did not exist: start a new installation with a fresh random installation id bound
++    /// to this machine. A journal moved aside to `<path>.old` is read (never written) and its
++    /// records and floor are carried over. The new journal is written once, atomically, with
++    /// the header (new installation id, host, floor) and the carried-over records.
++    fn start_new_installation(mut self) -> Result<Self, WalletError> {
++        if let Some(p) = read_aside(&aside_path(&self.path), &self.chain)? {
++            self.floor = p.floor;
++            self.records = p.records;
++        }
++        getrandom::fill(&mut self.installation).map_err(|e| jerr(format!("entropy: {e}")))?;
++        self.write(&self.records)?;
++        Ok(self)
++    }
++
+     /// Atomically replace the file with the header and `records`.
+     fn write(&self, records: &[VoteRecord]) -> Result<(), WalletError> {
+         let h = Header {
+@@ -1098,4 +1195,249 @@ mod tests {
+         assert_eq!(state(&q).iter().filter(|(_, s)| *s == Some(100)).count(), 4);
+         std::fs::remove_dir_all(&d).ok();
+     }
++
++    fn vote_tmp(tag: &str) -> PathBuf {
++        let d = std::env::temp_dir().join(format!("z0wallet-vote{tag}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    fn header_of(bytes: &[u8]) -> Value {
++        serde_json::from_str(std::str::from_utf8(bytes).unwrap().lines().next().unwrap()).unwrap()
++    }
++
++    /// R3: starting a new installation (the old journal moved aside to `<path>.old`) carries the
++    /// moved-aside journal's records and floor into the new journal. The copy is refused first
++    /// ("another machine", bytes unchanged); after moving it aside the new installation gets a
++    /// fresh random installation id bound to this machine, the old records and floor, and
++    /// leaves votes.old byte-identical. A hostless votes.old is imported too, and without
++    /// votes.old a fresh journal is created as before.
++    #[test]
++    fn a_new_installation_inherits_the_moved_aside_journals_history() {
++        let d = vote_tmp("aside");
++        let chain: ChainId = [7; 32];
++        let (path, old) = (d.join("w.votes"), d.join("w.votes.old"));
++        let (ha, hb) = (Some([0xA; 32]), Some([0xB; 32]));
++        let bond = [0x55u8; 32];
++        let link = |s: u64, t: u64, tag: u8| VoteLink { sig_suite: 1, period: 4, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [tag; 64] };
++        // Device A: two votes, the first dropped as final: floor 10, one record left (10 -> 11).
++        let (installation, records, floor, bytes_a) = {
++            let mut j = VoteJournal::open_on(&path, chain, ha).unwrap();
++            assert_eq!(j.reserve_for(&link(9, 10, 0xA), &[1; 64], &bond).unwrap(), Ok(()));
++            assert_eq!(j.reserve_for(&link(10, 11, 0xB), &[1; 64], &bond).unwrap(), Ok(()));
++            assert_eq!(j.prune_final(10).unwrap(), 1);
++            (j.installation(), j.records().to_vec(), j.floor(), std::fs::read(&path).unwrap())
++        };
++        assert_eq!((floor, records.len()), (Some(10), 1));
++        assert_eq!(header_of(&bytes_a)["host"], json!(hex::encode([0xA; 32])));
++        // Opening the copied journal on another device is refused and leaves it unchanged.
++        let e = VoteJournal::open_on(&path, chain, hb).err().expect("a copy opened on another machine");
++        assert!(e.to_string().contains("another machine"), "{e}");
++        assert_eq!(std::fs::read(&path).unwrap(), bytes_a, "the refused journal is left as it was");
++        // Moved aside, the same file becomes the history of device B's new installation.
++        std::fs::rename(&path, &old).unwrap();
++        let mut j = VoteJournal::open_on(&path, chain, hb).unwrap();
++        assert_ne!(j.installation(), installation, "a fresh random installation id");
++        assert_eq!(j.records(), records.as_slice(), "the old records are carried over");
++        assert_eq!(j.floor(), floor, "the old floor is carried over");
++        let h = header_of(&std::fs::read(&path).unwrap());
++        assert_eq!(h["installation"], json!(hex::encode(j.installation())));
++        assert_eq!(h["host"], json!(hex::encode([0xB; 32])), "bound to this machine");
++        assert_eq!(h["floor"], json!(10));
++        assert_eq!(std::fs::read(&old).unwrap(), bytes_a, "votes.old is left byte-identical");
++        assert_eq!(header_of(&bytes_a)["host"], json!(hex::encode([0xA; 32])));
++        // The new installation goes on from the carried-over record.
++        assert_eq!(j.reserve_for(&link(11, 12, 0xC), &[2; 64], &bond).unwrap(), Ok(()));
++        drop(j);
++        assert_eq!(VoteJournal::open_on(&path, chain, hb).unwrap().records().len(), 2, "after a restart");
++        std::fs::remove_dir_all(&d).ok();
++
++        // A moved-aside journal without a host (older, or made where there is no machine id)
++        // is imported too; the new journal is bound to this machine.
++        let d = vote_tmp("aside-nohost");
++        let p2 = d.join("z0-wallet.votes");
++        let old2 = d.join("z0-wallet.votes.old");
++        {
++            let mut j = VoteJournal::open_on(&p2, chain, None).unwrap();
++            assert_eq!(j.reserve_for(&link(10, 11, 0xB), &[1; 64], &bond).unwrap(), Ok(()));
++            assert!(header_of(&std::fs::read(&p2).unwrap()).get("host").is_none());
++        }
++        std::fs::rename(&p2, &old2).unwrap();
++        let j = VoteJournal::open_on(&p2, chain, hb).unwrap();
++        assert_eq!((j.records().len(), j.floor()), (1, None));
++        assert_eq!(header_of(&std::fs::read(&p2).unwrap())["host"], json!(hex::encode([0xB; 32])));
++        drop(j);
++        std::fs::remove_dir_all(&d).ok();
++
++        // No votes.old: a fresh journal as before.
++        let d = vote_tmp("aside-none");
++        let p3 = d.join("w.votes");
++        let j = VoteJournal::open_on(&p3, chain, hb).unwrap();
++        assert!(j.records().is_empty());
++        assert_eq!(j.floor(), None);
++        assert_ne!(j.installation(), installation);
++        assert!(!d.join("w.votes.old").exists());
++        drop(j);
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    /// R3: a moved-aside journal that is damaged, of another chain, format or version, with a
++    /// bad installation id, or too large is refused (fail closed): no new journal is created in
++    /// its place and the votes.old file is left byte-identical. The same parse rules as the live
++    /// journal apply.
++    #[test]
++    fn a_damaged_moved_aside_journal_refuses_a_new_installation() {
++        let chain: ChainId = [7; 32];
++        let d = vote_tmp("aside-bad");
++        let (path, old) = (d.join("w.votes"), d.join("w.votes.old"));
++        let link = |s: u64, t: u64| VoteLink { sig_suite: 1, period: 4, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [4; 64] };
++        let good = {
++            let mut j = VoteJournal::open_on(&path, chain, Some([0xA; 32])).unwrap();
++            assert_eq!(j.reserve_for(&link(9, 10), &[1; 64], &[0x55; 32]).unwrap(), Ok(()));
++            let b = std::fs::read(&path).unwrap();
++            drop(j);
++            std::fs::remove_file(&path).unwrap();
++            b
++        };
++        let text = String::from_utf8(good.clone()).unwrap();
++        let first_nl = good.iter().position(|b| *b == b'\n').unwrap();
++        let mut torn = good.clone();
++        torn.extend_from_slice(b"{\"period\":4,\"key");
++        let mut torn_header = good[..first_nl - 5].to_vec();
++        torn_header.push(b'\n');
++        let mut oversized = good.clone();
++        oversized.resize(ASIDE_MAX_BYTES as usize + 1, b' ');
++        let cases: [(&str, Vec<u8>, &str); 11] = [
++            ("truncated record", torn, "damaged"),
++            ("not JSON", b"hello\n".to_vec(), "damaged"),
++            ("empty", vec![], "damaged"),
++            ("no trailing newline", good[..good.len() - 1].to_vec(), "damaged"),
++            ("torn header", torn_header, "damaged"),
++            ("wrong chain", text.replace(&hex::encode(chain), &hex::encode([8u8; 32])).into_bytes(), "wrong format, version or chain"),
++            ("wrong version", text.replacen("\"version\":1", "\"version\":2", 1).into_bytes(), "wrong format, version or chain"),
++            ("wrong format", text.replacen("z0-vote-journal", "z0-other-journal", 1).into_bytes(), "wrong format, version or chain"),
++            ("bad installation id", text.replacen(&format!("\"installation\":\"{}\"", header_of(&good)["installation"].as_str().unwrap()), "\"installation\":\"zz\"", 1).into_bytes(), "installation id"),
++            ("too large", oversized, "too large"),
++            ("not text", vec![0xFF, 0xFE, 0x00, b'\n'], "damaged"),
++        ];
++        for (what, bytes, expect) in cases {
++            std::fs::write(&old, &bytes).unwrap();
++            let e = VoteJournal::open_on(&path, chain, Some([0xB; 32])).err().unwrap_or_else(|| panic!("{what}: opened"));
++            let msg = e.to_string();
++            assert!(msg.contains("votes.old") && msg.contains("refusing to start a new installation from an unreadable journal"), "{what}: {msg}");
++            assert!(msg.contains(expect), "{what}: {msg}");
++            assert_eq!(std::fs::read(&old).unwrap(), bytes, "{what}: votes.old is left as it was");
++            assert!(!path.exists(), "{what}: no new journal is created");
++        }
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    /// R3: after a device switch (the old journal moved aside, a new installation started) the
++    /// anti-double-sign protection against the old installation's votes survives across
++    /// registration periods: device A's bond-tagged period-4 vote 9 -> 10 is imported by device
++    /// B's journal (different installation id, different session keys); B's period-5 link
++    /// 10 -> 30 is accepted, while 8 -> 30 (surrounds 9 -> 10) is refused SurroundVote, 8 -> 10
++    /// (same target) is refused DoubleVote, and a source below the imported floor is refused
++    /// BelowFinal. Without the carry-over, B's fresh journal would sign all three.
++    #[test]
++    fn a_recovered_installation_still_refuses_double_and_surround_votes_of_the_old_one() {
++        let d = vote_tmp("recover");
++        let chain: ChainId = [7; 32];
++        let (path, old) = (d.join("w.votes"), d.join("w.votes.old"));
++        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
++        let bid = bond_id(&bond, &chain);
++        let link = |period: u64, s: u64, t: u64, tag: u8| VoteLink { sig_suite: 1, period, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [tag; 64] };
++        let key = |inst: &[u8; 32], period: u64| key_id(&VoteSigner::from_seed(&session_seed(&bond, &chain, period, inst)).public_key());
++        // Device A votes in period 4 with its period-4 key; the floor stays at 5 (nothing dropped).
++        let mut a = VoteJournal::open_on(&path, chain, Some([0xA; 32])).unwrap();
++        let inst_a = a.installation();
++        assert_eq!(a.prune_final(5).unwrap(), 0);
++        assert_eq!(a.reserve_for(&link(4, 9, 10, 1), &key(&inst_a, 4), &bid).unwrap(), Ok(()));
++        assert_eq!((a.floor(), a.records().len()), (Some(5), 1));
++        drop(a);
++        std::fs::rename(&path, &old).unwrap();
++        // Device B moves the journal aside and starts a new installation: the record is carried.
++        let mut b = VoteJournal::open_on(&path, chain, Some([0xB; 32])).unwrap();
++        let inst_b = b.installation();
++        assert_ne!(inst_b, inst_a);
++        let (ka4, ka5, kb4, kb5) = (key(&inst_a, 4), key(&inst_a, 5), key(&inst_b, 4), key(&inst_b, 5));
++        assert_ne!(ka4, ka5, "session keys differ across periods");
++        assert_ne!(ka4, kb4, "session keys differ across installations");
++        assert_ne!(ka5, kb5, "session keys differ across installations");
++        // Period 5 is signed by B's key, but the imported bond-tagged record of period 4 still
++        // refuses a surrounding and a double vote; a source below the imported floor is refused.
++        // (Without the carry-over the first two links would be reserved and signed.)
++        assert_eq!(b.reserve_for(&link(5, 8, 30, 1), &kb5, &bid).unwrap(), Err(JournalRefusal::SurroundVote));
++        assert_eq!(b.reserve_for(&link(5, 8, 10, 1), &kb5, &bid).unwrap(), Err(JournalRefusal::DoubleVote));
++        assert_eq!(b.reserve_for(&link(5, 4, 30, 1), &kb5, &bid).unwrap(), Err(JournalRefusal::BelowFinal));
++        assert_eq!((b.floor(), b.records().len()), (Some(5), 1), "the old floor and record are carried over");
++        assert_eq!(b.records()[0].bond, Some(hex::encode(bid)));
++        assert_eq!(b.records()[0].key_id, hex::encode(key(&inst_a, 4)));
++        assert_eq!(b.reserve_for(&link(5, 10, 30, 1), &kb5, &bid).unwrap(), Ok(()));
++        assert_eq!(b.records().len(), 2);
++        // The journal on disk is the new installation's, with the carried-over record; votes.old
++        // still holds the old installation's journal.
++        let text = std::fs::read_to_string(&path).unwrap();
++        assert!(text.contains(&hex::encode(inst_b)) && text.contains(&hex::encode(kb5)), "{text}");
++        assert!(std::fs::read_to_string(&old).unwrap().contains(&hex::encode(inst_a)));
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    /// R3: registration periods across a device switch. Device A is registered in period 4 and
++    /// has voted there; B (the recovered installation) has different session keys in every
++    /// period. Where the chain lists only A's period-4 key, B is "not registered by this
++    /// installation" and reserves and submits nothing; where B's period-5 key is listed, B
++    /// votes 10 -> 30, and the imported period-4 record still refuses B a surround (8 -> 30)
++    /// and a double vote (8 -> 10) in period 5.
++    #[test]
++    fn a_recovered_installation_votes_only_in_its_own_registration_periods() {
++        let d = vote_tmp("recover-reg");
++        let chain: ChainId = [7; 32];
++        let (path, old) = (d.join("w.votes"), d.join("w.votes.old"));
++        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
++        let link = |period: u64, s: u64, t: u64| VoteLink { sig_suite: 1, period, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [4; 64] };
++        let key = |inst: &[u8; 32], period: u64| hex::encode(key_id(&VoteSigner::from_seed(&session_seed(&bond, &chain, period, inst)).public_key()));
++        // Device A: registered for period 4 and votes 9 -> 10 there.
++        let mut a = VoteDuty::new(chain, VoteJournal::open_on(&path, chain, Some([0xA; 32])).unwrap());
++        let inst_a = a.journal().installation();
++        let (ka4, ka5) = (key(&inst_a, 4), key(&inst_a, 5));
++        assert_eq!(ka4, hex::encode(key_id(&a.session_public_key(&bond, 4))), "A's session key for period 4");
++        let mut node = VoteNode::new(link(4, 9, 10), ka4.clone());
++        assert_eq!(a.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
++        assert_eq!(node.votes, 1);
++        drop(a);
++        std::fs::rename(&path, &old).unwrap();
++        // Device B recovers from the moved-aside journal: a new installation with new session keys.
++        let mut b = VoteDuty::new(chain, VoteJournal::open_on(&path, chain, Some([0xB; 32])).unwrap());
++        let inst_b = b.journal().installation();
++        let (kb4, kb5) = (key(&inst_b, 4), key(&inst_b, 5));
++        assert_eq!(kb4, hex::encode(key_id(&b.session_public_key(&bond, 4))));
++        assert_eq!(kb5, hex::encode(key_id(&b.session_public_key(&bond, 5))));
++        assert_ne!(kb4, ka4, "session keys differ across installations");
++        assert_ne!(kb5, ka5, "session keys differ across installations");
++        assert_ne!(ka4, ka5, "session keys differ across periods");
++        assert_ne!(kb4, kb5, "session keys differ across periods");
++        assert_eq!(b.journal().records().len(), 1, "the period-4 record is carried over");
++        // Period 4 is registered to A's key: B is not registered there, reserves and submits nothing.
++        let mut node = VoteNode::new(link(4, 10, 11), ka4.clone());
++        let rep = b.step(&mut node, std::slice::from_ref(&bond)).unwrap();
++        assert_eq!((rep.bonds, node.votes), (vec![(1, "not registered by this installation".to_string())], 0), "nothing submitted in period 4");
++        assert_eq!(b.journal().records().len(), 1, "nothing reserved in period 4");
++        // Period 5 is registered to B's key. B's key never signed 9 -> 10, but the imported
++        // bond-tagged record of A still refuses the surround and the double vote.
++        node.key_id = kb5.clone();
++        node.link = link(5, 8, 30);
++        let rep = b.step(&mut node, std::slice::from_ref(&bond)).unwrap();
++        assert_eq!((rep.bonds, node.votes), (vec![(1, "refused: SurroundVote against this journal".to_string())], 0));
++        node.link = link(5, 8, 10);
++        let rep = b.step(&mut node, std::slice::from_ref(&bond)).unwrap();
++        assert_eq!((rep.bonds, node.votes), (vec![(1, "refused: DoubleVote against this journal".to_string())], 0));
++        node.link = link(5, 10, 30);
++        let rep = b.step(&mut node, std::slice::from_ref(&bond)).unwrap();
++        assert_eq!((rep.bonds, node.votes), (vec![(1, "voted".to_string())], 1));
++        assert_eq!(b.journal().records().len(), 2);
++        assert!(b.journal().records().iter().all(|r| r.bond == Some(hex::encode(bond_id(&bond, &chain)))));
++        std::fs::remove_dir_all(&d).ok();
++    }
+ }
 diff --git a/crates/z0-wallet/src/voter.rs b/crates/z0-wallet/src/voter.rs
 index 777d945..5a2b87b 100644
 --- a/crates/z0-wallet/src/voter.rs
@@ -437,7 +850,7 @@ index 5c83596..84b07c2 100644
  struct FakeNode {
      height: u64,
 diff --git a/crates/z0-wallet/tests/vote_duty.rs b/crates/z0-wallet/tests/vote_duty.rs
-index 3d15b94..bf98a39 100644
+index 3d15b94..45f8e3e 100644
 --- a/crates/z0-wallet/tests/vote_duty.rs
 +++ b/crates/z0-wallet/tests/vote_duty.rs
 @@ -3,6 +3,8 @@
@@ -449,7 +862,25 @@ index 3d15b94..bf98a39 100644
  use serde_json::{json, Value};
  use z0_ledger::finality::{key_id, VoteLink};
  use z0_wallet::node::NodeRpc;
-@@ -183,3 +185,68 @@ fn only_the_registered_installation_votes() {
+@@ -130,11 +132,15 @@ fn a_journal_copied_to_another_machine_does_not_vote() {
+     assert_eq!((j.installation(), j.records().len()), (installation, 1));
+     assert_eq!(j.reserve(&link(5, 11, 12, 2), &kid).unwrap(), Err(JournalRefusal::DoubleVote));
+     drop(j);
+-    // Moved aside, the other machine starts a new installation: other session keys.
++    // Moved aside, the other machine starts a new installation: other session keys, and the
++    // moved-aside journal's records and floor are carried over (R3: the anti-double-sign
++    // history survives the device switch).
+     std::fs::rename(&p, d.join("w.votes.old")).unwrap();
+     let fresh = VoteJournal::open_on(&p, CHAIN, there).unwrap();
+     assert_ne!(fresh.installation(), installation);
+-    assert!(fresh.records().is_empty());
++    assert_eq!(fresh.records().len(), 1, "the moved-aside journal's record is carried over");
++    assert_eq!(fresh.records()[0].target_slot, 12);
++    assert_eq!(fresh.floor(), None);
+     std::fs::remove_dir_all(&d).ok();
+ }
+ 
+@@ -183,3 +189,166 @@ fn only_the_registered_installation_votes() {
      assert_eq!(node.submitted.len(), 1);
      std::fs::remove_dir_all(&d).ok();
  }
@@ -517,4 +948,102 @@ index 3d15b94..bf98a39 100644
 +    assert_ne!(host_a, host_b);
 +    std::fs::remove_dir_all(&d).ok();
 +    std::fs::remove_dir_all(&d2).ok();
++}
++
++fn journal_installation(votes: &std::path::Path) -> String {
++    let text = std::fs::read_to_string(votes).unwrap();
++    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
++    let installation = header.get("installation").and_then(Value::as_str).expect("the journal header carries an installation id").to_string();
++    assert_eq!(installation.len(), 64, "{installation}");
++    installation
++}
++
++/// R3: cross-device recovery at process level. Device A's voter journal is bound to A; a copy
++/// is refused on device B ("made on another machine") and left byte-identical. After
++/// `mv votes votes.old`, B starts a new installation whose journal carries the moved-aside
++/// journal's records (one synthetic bond-tagged record appended to votes.old) with a different
++/// installation id, bound to B; votes.old is left untouched. B reopens its own journal and A's
++/// id is now refused.
++#[test]
++fn z0_voter_carries_the_moved_aside_journal_into_a_new_installation() {
++    let d = tmp("aside-a");
++    let voter = std::path::Path::new(env!("CARGO_BIN_EXE_z0-voter"));
++    let a = "host-A-0123456789abcdef0123456789abcdef";
++    let b = "host-B-fedcba9876543210fedcba9876543210";
++    voter_init(voter, &d, a);
++    let r = voter_answer(voter, &d, a, "a1", [1u8; 32]);
++    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
++    let host_a = journal_host(&d.join("votes"));
++    let inst_a = journal_installation(&d.join("votes"));
++    assert_eq!(std::fs::read_to_string(d.join("votes")).unwrap().lines().count(), 1, "a fresh voter journal has only its header");
++    // Device B receives a copy of the voter directory.
++    let bdir = tmp("aside-b");
++    for f in ["voter.key", "voter.json", "votes"] {
++        std::fs::copy(d.join(f), bdir.join(f)).unwrap();
++    }
++    let copied = std::fs::read(bdir.join("votes")).unwrap();
++    let r = voter_answer(voter, &bdir, b, "b1", [2u8; 32]);
++    assert!(!r.status.success(), "the copied journal must not vote on B");
++    let err = String::from_utf8_lossy(&r.stderr);
++    assert!(err.contains("made on another machine"), "{err}");
++    assert_eq!(std::fs::read(bdir.join("votes")).unwrap(), copied, "the refused journal is left byte-identical");
++    assert!(!bdir.join("votes.old").exists());
++    // Moved aside, B starts a new installation; the moved-aside journal carries one synthetic
++    // bond-tagged record, which the new journal must inherit.
++    std::fs::rename(bdir.join("votes"), bdir.join("votes.old")).unwrap();
++    let mut old = std::fs::read_to_string(bdir.join("votes.old")).unwrap();
++    assert!(old.ends_with('\n'));
++    let record = json!({"period": 4, "key_id": "11".repeat(32), "source_slot": 9, "target_slot": 10, "message": "22".repeat(32), "bond": "33".repeat(32)});
++    old.push_str(&format!("{record}\n"));
++    std::fs::write(bdir.join("votes.old"), &old).unwrap();
++    let r = voter_answer(voter, &bdir, b, "b2", [3u8; 32]);
++    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
++    let host_b = journal_host(&bdir.join("votes"));
++    assert_ne!(host_a, host_b);
++    let inst_b = journal_installation(&bdir.join("votes"));
++    assert_ne!(inst_a, inst_b, "a new installation id");
++    let text_b = std::fs::read_to_string(bdir.join("votes")).unwrap();
++    assert!(!text_b.contains(a) && !text_b.contains(b), "only the hashes of the ids are written");
++    let lines: Vec<&str> = text_b.lines().collect();
++    assert_eq!(lines.len(), 2, "the header and the carried-over record: {text_b}");
++    assert_eq!(serde_json::from_str::<Value>(lines[1]).unwrap(), record, "the moved-aside journal's record is carried over");
++    assert_eq!(std::fs::read_to_string(bdir.join("votes.old")).unwrap(), old, "votes.old is left untouched");
++    // The new journal is bound to B: B reopens it unchanged, and A's id is refused.
++    let r = voter_answer(voter, &bdir, b, "b3", [4u8; 32]);
++    assert!(r.status.success(), "B reopens its own journal: {}", String::from_utf8_lossy(&r.stderr));
++    assert_eq!(std::fs::read_to_string(bdir.join("votes")).unwrap(), text_b, "the journal with its carried-over record is not rewritten");
++    let r = voter_answer(voter, &bdir, a, "a2", [5u8; 32]);
++    assert!(!r.status.success(), "the old device's id must not use the new installation's journal");
++    let err = String::from_utf8_lossy(&r.stderr);
++    assert!(err.contains("made on another machine"), "{err}");
++    assert_eq!(std::fs::read_to_string(bdir.join("votes")).unwrap(), text_b, "the refused journal is left as it was");
++    std::fs::remove_dir_all(&d).ok();
++    std::fs::remove_dir_all(&bdir).ok();
++}
++
++/// R3: a damaged moved-aside journal fails closed at process level: the voter refuses to start
++/// a new installation (clear error, non-zero exit), creates no `votes` file, and leaves
++/// votes.old byte-identical.
++#[test]
++fn z0_voter_refuses_a_damaged_moved_aside_journal() {
++    let d = tmp("aside-bad-a");
++    let voter = std::path::Path::new(env!("CARGO_BIN_EXE_z0-voter"));
++    let a = "host-A-0123456789abcdef0123456789abcdef";
++    let b = "host-B-fedcba9876543210fedcba9876543210";
++    voter_init(voter, &d, a);
++    let r = voter_answer(voter, &d, a, "a1", [1u8; 32]);
++    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
++    std::fs::rename(d.join("votes"), d.join("votes.old")).unwrap();
++    let good = std::fs::read(d.join("votes.old")).unwrap();
++    let wrong_chain = String::from_utf8(good).unwrap().replace(&hex::encode(CHAIN), &hex::encode([9u8; 32])).into_bytes();
++    for (what, bad) in [("truncated", b"{\"format\":\"z0-vote-journal\",\"version\":1".to_vec()), ("wrong chain", wrong_chain)] {
++        std::fs::write(d.join("votes.old"), &bad).unwrap();
++        let r = voter_answer(voter, &d, b, "b1", [2u8; 32]);
++        assert!(!r.status.success(), "{what}: a damaged moved-aside journal must be refused");
++        let err = String::from_utf8_lossy(&r.stderr);
++        assert!(err.contains("votes.old") && err.contains("refusing to start a new installation from an unreadable journal"), "{what}: {err}");
++        assert_eq!(std::fs::read(d.join("votes.old")).unwrap(), bad, "{what}: votes.old is left as it was");
++        assert!(!d.join("votes").exists(), "{what}: no new journal is created");
++    }
++    std::fs::remove_dir_all(&d).ok();
 +}

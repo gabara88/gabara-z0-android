@@ -193,6 +193,99 @@ history; dates are the year-month of the local build.
     `tests/host/test_android_hardening.sh` (129 source-contract checks, also run by CI; CRLF-safe
     brace-depth method extraction, build_apk.sh guards matched on code, REQ_CRED ordering), docs/UI
     claims corrected.
+  - WP1 safety follow-up (R1, R2, R4 hook, R5, R3 carry-over; Android side):
+    - R1 re-lock after system prompts: new pure-Java `RelockPolicy.shouldLockAfterPrompt`; the
+      dashboard tracks external prompts (SAF pickers, Keyguard confirmations, Settings, the
+      notification permission dialog) and locks on return (`DashboardActivity.onResume`) unless
+      a Keyguard confirmation just returned RESULT_OK; cancelled/failed confirmations lock too;
+      the Node screen's battery-exemption Settings prompt and the QR scanner's camera permission
+      dialog report back through `DashboardActivity.notePromptReauth()`. The pending-prompt
+      markers are persisted (`z0node_lock`: `prompt_pending`, `battery_prompt_pending`) so a
+      prompt open across an activity relaunch (rotation/font/display/locale) or process death
+      still locks on return (a recreated instance that records a Keyguard RESULT_OK is not
+      double-prompted). Own screens (Node screen, QR scanner) return without an extra lock;
+      returning from the backup file picker asks for the device lock again. The no-second-prompt
+      exception relies on Android delivering the result before onResume (vendor variance causes
+      an extra prompt, never a missing lock). Docs/UI texts updated.
+    - R2 auth-bound Keystore vault: new pure-Java `VaultPolicy` (`v1:`/`v2:` formats, aliases
+      `z0-wallet-unlock-v1` legacy and `z0-wallet-unlock-v2` auth-bound, format/alias rules used
+      by `WalletVault`, format exposed to the UI as `Z0Native.sealedFormat()`). New seals use
+      `v2:` with a time-bound key (`setUserAuthenticationRequired(true)`; API 30+
+      `setUserAuthenticationParameters(30, AUTH_DEVICE_CREDENTIAL | AUTH_BIOMETRIC_STRONG)`,
+      API 28–29 `setUserAuthenticationValidityDurationSeconds(30)`); saving asks for the device
+      lock first (`DashboardActivity` `REQ_SEAL`, Keyguard intent inside the try/catch; an
+      interrupted save reports a callback), `WalletVault.seal` throws `AuthRequiredException`
+      when the Keystore requires authentication and regenerates an unusable v2 alias;
+      legacy `v1:` files keep opening (labelled as the old format in the UI; a screen-lock
+      change does not invalidate them) and are upgraded to v2 on the next device-lock unseal or
+      save (migration failures keep the v1 file and still return the passphrase); a screen-lock
+      change deletes only the unusable v2 sealed file and the v2 alias with clear guidance that
+      fits the error-toast length (the wallet file and passphrase stay usable — no permanent
+      lockout; "Forget" deletes both aliases); a transient Keystore error while unsealing keeps
+      the saved file so it can be retried or forgotten. Docs/UI texts updated (lock-change
+      recovery order, old-format wording).
+    - R4 log privacy (Android side): `NodeService` passes `Z0_NO_PAIRING_CODE_LOG=1` to its
+      child processes so z0d (with `patches/android-log-privacy.patch`) no longer writes the
+      voter pairing code to `logs/z0d.log`, and before starting z0d it scrubs `logs/z0d.log` in
+      place with the pure-Java `LogScrub` (every `z0v1:…` code written by an earlier version
+      becomes `z0v1:[redacted]`, count logged); docs updated.
+    - R5 Recents protection: `DashboardActivity` sets `backgroundSecure` and FLAG_SECURE in
+      `onPause()`/`onStop()` before the super call (cleared in `onResume()` after the lock
+      decisions) so the Recents snapshot is protected (best effort on API 28–32, where the
+      snapshot is taken right after `onPause()`; deterministic on API 33+ via
+      `setRecentsScreenshotEnabled(false)`).
+    - R3 carry-over: `BackupZip.activateRestore` copies the quarantined backup vote journals to
+      `data/voter/votes.old` / `data/wallet/z0-wallet.votes.old` (from the backup's live journal
+      name, or from its `.old` name for a backup taken on a restored device; regular file
+      1 B–8 MiB, never overwriting an existing live journal or `.old`, before the pending marker
+      is removed) so the new journals inherit the previous vote history (records and floor;
+      cross-installation/registration-period matching applies to bond-tagged records, legacy
+      untagged records contribute their floor only). Backups include `data/voter/votes.old` when
+      present (kept quarantined on restore); `recovery.json` records `vote_history_imported` and
+      `vote_history_files` for the `.old` files actually present after activation; exporting a
+      backup is refused while a restore is pending (the restored vote journals are still
+      quarantined).
+  - WP1 safety follow-up (R3 carry-over, R4; native side):
+    - R3 native carry-over: `patches/android-journal-safety.patch` (520 → 1049 lines)
+      `VoteJournal::open_on` → `start_new_installation`: when the journal is absent and a
+      moved-aside `<path>.old` exists (`mv votes votes.old`, `mv z0-wallet.votes
+      z0-wallet.votes.old`) the new journal takes the `.old` journal's records and floor with a
+      new random installation id and this machine's host (one atomic write); `.old` is read-only
+      (cap 8 MiB), and a damaged/oversized/wrong-format/version/chain `.old` is refused
+      fail-closed. Double votes and surroundings against the old installation's votes (including
+      the next registration period surrounding an old link of the same bond) stay refused after
+      recovery; the cross-installation/registration-period matching applies to the records that
+      carry the bond tag (records written by current versions) — legacy untagged records
+      contribute their floor only across installations, and a stale other-chain `.old` is refused
+      until moved aside by hand. Tests: 4 `vote_duty` unit tests + 2 `z0-voter` process tests,
+      pre-fix evidence recorded.
+    - R4 native log privacy: new ninth patch `patches/android-log-privacy.patch` (190 lines,
+      `crates/z0-node/src/bin/z0d.rs` only): with `Z0_NO_PAIRING_CODE_LOG` non-empty (the
+      Android app sets it to `1`; the pure rule `hide_code_value` treats any non-empty value
+      as hiding), z0d's `--voter` start line never prints the pairing code (`z0v1:…` with its
+      80-hex secret), not even when the voter key was just created — only
+      `voter fingerprint <fp> (pairing code hidden from logs; show it in the dashboard in full wallet mode: Staking & Voting -> Voting -> Show pairing code)`;
+      without the variable the output is unchanged. The legitimate fresh-auth-gated dashboard
+      pairing flow and the pairing file are unchanged. Three `z0d` unit tests exercise the pure
+      note builder, the env value rule and the real environment-variable path
+      (`pairing_note_keeps_the_code_out_of_the_log_when_it_is_hidden`, `pairing_hide_value_rule`,
+      `pairing_note_is_hidden_when_the_environment_variable_is_set`); the pre-existing pairing
+      test now calls the pure builder so it does not depend on the caller's environment.
+    - Nine-patch stack: `scripts/build_android.sh`, `.github/workflows/ci.yml`,
+      `tests/host/run_native_tests.sh`, NOTICE, docs/BUILD_GUIDE.md, docs/MIGRATION_V3.md and the
+      "9-patch" wording in README/CONTRIBUTING/tests/ui README apply `android-log-privacy` after
+      `android-journal-safety`. `tests/host/run_native_tests.sh` now also compiles and runs the
+      `z0-node` `z0d` bin tests on the patched copy (so the R4 env hook is exercised in CI).
+    - Tests after the follow-up (including the adversarial-review fixes): Java helpers
+      280 → **352** (`RelockPolicy`, `VaultPolicy`, `LogScrub`, R3 carry-over and backup cases),
+      Android hardening contract 129 → **337**, native host tests (Windows) `z0-wallet --lib`
+      190 → **194** (206 including the unix-only ones), `vote_duty` 6 → **8**, `os_lock` 12,
+      `stake_journal` 8, `z0d` bin tests 4 → **7**; UI self-test 386 → **389** (+3 vault-format
+      steps; existing steps updated), API smoke 276, dashboard Rust 88 (93 unix), updater 4.
+      The adversarial review of the follow-up (4 lenses + verifiers) confirmed 32 findings; all
+      fixed in the same commit (persisted R1 prompt markers, R2 old-format/key-recovery/transient
+      error handling, R3 `.old` backup round-trip/export-pending refusal/recovery.json fields,
+      R4 log scrub + env tests, stronger contract assertions, doc corrections).
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

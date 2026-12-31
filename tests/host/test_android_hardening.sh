@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Source-contract test for the Android-only parts of the WP1 security hardening cluster (F038
 # scoped FLAG_SECURE + background re-lock, F092 loopback-only network security config + build
-# guards, F067/F096 unseal-authorization guard, F066/F091 corrected documentation claims).
+# guards, F067/F096 unseal-authorization guard, F066/F091 corrected documentation claims) and
+# the WP1 safety follow-up: R1 re-lock after system prompts (RelockPolicy, persisted prompt
+# markers across activity relaunch / process death), R2 auth-bound Keystore vault (VaultPolicy,
+# v1/v2 WalletVault, REQ_SEAL, key recovery), R4 pairing-code log hook (Z0_NO_PAIRING_CODE_LOG,
+# LogScrub of an existing z0d.log), R5 background FLAG_SECURE, R3 vote-journal carry-over on
+# activation (including .old backup entries and retry-safe recovery.json), full-backup export
+# refused while a restore is pending.
 #
 # This is a STATIC grep/awk contract test: it checks the shipped sources, manifest, resources
 # and docs without building the APK or touching a device. It complements the real compile
@@ -16,9 +22,20 @@ DA="$ROOT/app/src/com/gabara/z0node/DashboardActivity.java"
 MA="$ROOT/app/src/com/gabara/z0node/MainActivity.java"
 QR="$ROOT/app/src/com/gabara/z0node/QrScanActivity.java"
 WV="$ROOT/app/src/com/gabara/z0node/WalletVault.java"
+RP="$ROOT/app/src/com/gabara/z0node/RelockPolicy.java"
+VP="$ROOT/app/src/com/gabara/z0node/VaultPolicy.java"
+NS="$ROOT/app/src/com/gabara/z0node/NodeService.java"
+BZ="$ROOT/app/src/com/gabara/z0node/BackupZip.java"
+BP="$ROOT/app/src/com/gabara/z0node/BackupPolicy.java"
+BM="$ROOT/app/src/com/gabara/z0node/BackupManager.java"
+LS="$ROOT/app/src/com/gabara/z0node/LogScrub.java"
+LP="$ROOT/patches/android-log-privacy.patch"
+RN="$ROOT/tests/host/run_native_tests.sh"
 SEC="$ROOT/docs/SECURITY.md"
 UG="$ROOT/docs/USER_GUIDE.md"
 TS="$ROOT/docs/TROUBLESHOOTING.md"
+AR="$ROOT/docs/ARCHITECTURE.md"
+RC="$ROOT/docs/RECOVERY.md"
 UI="$ROOT/dashboard/src/ui.js"
 BA="$ROOT/scripts/build_apk.sh"
 PASS=0; FAIL=0
@@ -87,7 +104,7 @@ has "$DA" 'WindowManager.LayoutParams.FLAG_SECURE' "DashboardActivity applies FL
 has "$DA" 'private boolean sensitiveScreen' "DashboardActivity tracks the sensitive-screen state"
 has "$DA" 'private boolean secureFlagOn' "DashboardActivity tracks whether FLAG_SECURE is on"
 has "$DA" 'private void applySecureFlag()' "DashboardActivity has applySecureFlag()"
-has "$DA" 'boolean want = locked || sensitiveScreen;' "FLAG_SECURE is scoped to locked OR a sensitive overlay"
+has "$DA" 'boolean want = locked || sensitiveScreen || backgroundSecure;' "FLAG_SECURE is scoped to locked OR a sensitive overlay OR the background (R5)"
 has "$DA" 'setRecentsScreenshotEnabled(false)' "DashboardActivity disables the Recents snapshot on API 33+"
 if method_body "$DA" 'protected void onCreate(' | grep -Fq 'setRecentsScreenshotEnabled(false);' && method_body "$DA" 'protected void onCreate(' | grep -Fq 'Build.VERSION.SDK_INT >= 33'; then
   ok "setRecentsScreenshotEnabled is guarded for API 33+ in onCreate"
@@ -191,8 +208,8 @@ has "$WV" 'static synchronized void disarmUnseal()' "WalletVault has disarmUnsea
 has "$WV" 'private static boolean unsealArmed = false;' "WalletVault has the single-use unseal armed flag"
 has "$WV" 'if (!unsealArmed) throw new IllegalStateException("device lock confirmation required before unsealing");' "unseal() throws when not armed by a verified device-credential result"
 body_has "$WV" 'static String unseal(File f)' 'unsealArmed = false;' "unseal() consumes the single-use arm before decrypting"
-has "$WV" '.setUserAuthenticationRequired(false)' "Keystore key user-auth binding stays deferred (documented)"
-has "$WV" 'not itself tied to user authentication' "WalletVault documents that the Keystore key is not user-auth-bound"
+has "$WV" '.setUserAuthenticationRequired(false)' "the legacy v1 Keystore key keeps its non-auth-bound generation parameters"
+lacks "$WV" 'not itself tied to user authentication' "WalletVault no longer claims the Keystore key is not user-auth-bound (R2)"
 body_has "$DA" 'protected void onActivityResult(' 'WalletVault.armUnseal();' "DashboardActivity arms unseal only in the REQ_CRED result branch"
 body_has "$DA" 'protected void onActivityResult(' 'WalletVault.disarmUnseal();' "DashboardActivity disarms unseal on every exit path"
 ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
@@ -228,32 +245,383 @@ lacks "$UI" 'The token is not written to logs, URLs or release files' "ui.js no 
 has "$UI" "not written to the dashboard's own logs; log text shown in the UI or APIs is redacted" "ui.js pairing-code modal states the accurate redacted-logs wording"
 has "$UI" 'redacted from any log text the UI or APIs return' "ui.js wizard row uses the SECURITY.md redaction wording"
 count_eq "$UI" 'Lock the dashboard when the device locks or the app is left' 2 "ui.js labels the device-lock switch as locking on device lock or leaving the app in both places"
-has "$UI" 'do not trigger it' "ui.js says the app's own prompts do not trigger the lock"
+lacks "$UI" 'do not trigger it' "ui.js no longer says system prompts do not trigger the lock (R1)"
+count_eq "$UI" 'app-launched system prompt' 2 "ui.js says returning from an app-launched system prompt re-locks (both device-lock descriptions, R1)"
+has "$UI" 'own screens (Node screen, QR scanner) return without an extra lock' "ui.js says the app's own screens return without an extra lock (R1)"
 has "$UI" 'disables all of this' "ui.js says turning the switch off disables all of the lock behaviour"
+lacks "$UI" 'not tied to the screen lock' "ui.js no longer claims the Keystore key is not tied to the screen lock (R2)"
+lacks "$UI" 'not tied to the device lock' "ui.js no longer claims the Keystore key is not tied to the device lock (R2)"
+has "$UI" 'bound to the device lock' "ui.js states the saved passphrase is sealed by a Keystore key bound to the device lock (R2)"
+has "$UI" 'changing the screen lock invalidates the saved passphrase' "ui.js states that changing the screen lock invalidates the saved passphrase (R2)"
+has "$UI" 'saving asks for the device lock once' "ui.js states that saving asks for the device lock once (R2)"
+# R2 follow-up: format-aware vault wording (v1 never claims device-lock binding; v2 adds the
+# exact lock-change recovery order; the post-unlock v1 dialog asks to save again).
+has "$UI" 'Changing the screen lock invalidates the saved passphrase: tap Unlock with device lock once (it reports the change and removes the unusable save) or Forget saved passphrase, then enter the passphrase and save it again — the wallet file is unaffected.' "ui.js gives the exact v2 lock-change recovery order"
+has "$UI" 'The saved passphrase was sealed by an older version without device-lock binding. It is upgraded to a device-lock-bound key the next time you unlock with the device lock (or save it again). Changing the screen lock does not invalidate the old save.' "ui.js gives the v1 old-format wording (no binding claim)"
+has "$UI" 'saved (old format — not yet bound to the device lock)' "ui.js labels a v1 saved passphrase as old format (not yet bound)"
+has "$UI" 'Your saved passphrase uses the older format without device-lock binding. Save it again to bind it to the device lock?' "ui.js asks to save a v1 passphrase again after unlocking"
+has "$UI" 'function nativeSealedFormat()' "ui.js has nativeSealedFormat()"
+has "$UI" 'Z0Native.sealedFormat()' "ui.js reads the sealed format through Z0Native.sealedFormat()"
+if grep -B1 -F 'public String sealedFormat()' "$DA" | grep -Fq '@JavascriptInterface'; then ok "sealedFormat() is exposed as a @JavascriptInterface"; else bad "sealedFormat() is exposed as a @JavascriptInterface" "@JavascriptInterface not found above sealedFormat()"; fi
 
 echo "== documentation claims (F038 / F067 / F091 / F092 / F2 / F3 / F15 / F19)"
 lacks "$SEC" 'shown once during pairing' "SECURITY.md no longer claims the pairing output is shown once during pairing"
 lacks "$SEC" 'unlocked by the device screen lock' "SECURITY.md no longer claims the Keystore key is unlocked by the device screen lock"
+lacks "$SEC" 'not itself tied to user authentication' "SECURITY.md no longer claims the Keystore key is not user-auth-bound (R2)"
 has "$SEC" 'redacted' "SECURITY.md states that tokens are redacted from log text"
 has "$SEC" 'z0dash=' "SECURITY.md lists the session-cookie pattern that is redacted"
 has "$SEC" 'FLAG_SECURE' "SECURITY.md documents the scoped FLAG_SECURE screen protection"
 has "$SEC" 'setRecentsScreenshotEnabled(false)' "SECURITY.md documents Recents snapshot suppression on Android 13+"
 has "$SEC" 'network security config' "SECURITY.md documents the loopback-only network security config"
-has "$SEC" 'user-auth binding' "SECURITY.md records Keystore user-auth binding as a tracked follow-up"
+has "$SEC" 'user-auth binding' "SECURITY.md documents Keystore user-auth binding for new seals"
+has "$SEC" 'auth-bound' "SECURITY.md documents the auth-bound v2 Keystore key (R2)"
+has "$SEC" 'setUserAuthenticationParameters(30' "SECURITY.md documents the API 30+ auth-bound key parameters (R2)"
+has "$SEC" 'setUserAuthenticationValidityDurationSeconds(30)' "SECURITY.md documents the API 28-29 auth-bound validity duration (R2)"
+has "$SEC" 'Legacy non-auth-bound v1 seals still open' "SECURITY.md states legacy v1 seals still open and migrate (R2)"
+has "$SEC" 'within the 30-second validity window' "SECURITY.md records the 30 s window residual risk honestly (R2)"
 has "$SEC" 'leaves the app' "SECURITY.md documents background locking when leaving the app"
-has "$SEC" 'battery settings' "SECURITY.md lists the app's own system prompts that do not trigger the lock"
-has "$SEC" 'while one of those system prompts is on top' "SECURITY.md documents the residual when leaving while a system prompt is on top (F15)"
-has "$SEC" 're-locked on return only when the screen turned off or the device locked' "SECURITY.md narrows the lock-on-return claim precisely (F15)"
+has "$SEC" 'app-launched' "SECURITY.md documents the R1 re-lock after app-launched system prompts"
+has "$SEC" 'SAF file picker, screen-lock confirmation, Settings or permission dialog' "SECURITY.md lists the system prompts that trigger the R1 re-lock"
+has "$SEC" 'battery-optimisation prompt' "SECURITY.md includes the Node screen battery-optimisation Settings prompt (R1)"
+has "$SEC" 'successful screen-lock confirmation' "SECURITY.md states a successful Keyguard confirmation counts as the authentication (R1)"
+has "$SEC" 'cancelled or failed confirmation locks the dashboard' "SECURITY.md states a cancelled/failed confirmation locks the dashboard (R1)"
+has "$SEC" 'own screens (the' "SECURITY.md states the app's own screens return without an extra lock (R1)"
+has "$SEC" 'disables all of this when turned off' "SECURITY.md states the switch disables the lock behaviour (R1)"
+has "$SEC" 'no secure lock screen, nothing can be required' "SECURITY.md states nothing can be required without a secure lock screen (R1)"
+lacks "$SEC" 're-locked on return only when the screen turned off or the device locked' "SECURITY.md no longer carries the old F15 lock-on-return residual (R1)"
+lacks "$SEC" 'do not trigger the background lock' "SECURITY.md no longer says system prompts do not trigger the lock (R1)"
+has "$SEC" 'in `onPause()` and' "SECURITY.md documents FLAG_SECURE in onPause/onStop for Recents (R5)"
+has "$SEC" 'best-effort timing on API 28–32' "SECURITY.md states the API 28-32 Recents timing honestly (R5)"
+lacks "$SEC" 'it is set only while the dashboard is locked or' "SECURITY.md no longer says FLAG_SECURE is set only while locked or sensitive (R5)"
 has "$SEC" 'survives an activity relaunch' "SECURITY.md states that the locked state survives an activity relaunch or process restart (F3)"
 has "$SEC" 'Concurrent confirmations' "SECURITY.md states that concurrent passphrase confirmations are serialized (F7/F14)"
+has "$SEC" 'Z0_NO_PAIRING_CODE_LOG' "SECURITY.md documents the Z0_NO_PAIRING_CODE_LOG hook (R4)"
+has "$SEC" 'logs/z0d.log' "SECURITY.md says the pairing code is no longer written to logs/z0d.log (R4)"
+has "$SEC" 'Show pairing code' "SECURITY.md names the legitimate fresh-auth Show pairing code workflow (R4)"
+has "$SEC" 'vote_history_imported' "SECURITY.md documents the activation vote-history carry-over (R3)"
+has "$SEC" 'votes.old' "SECURITY.md documents the .old vote journal carry-over (R3)"
 has "$UG" 'leaves the app' "USER_GUIDE.md documents background locking when leaving the app"
-has "$UG" 'battery settings' "USER_GUIDE.md lists the app's own system prompts that do not trigger the lock"
-has "$UG" 're-locked on return only when the screen turned off or the device locked' "USER_GUIDE.md narrows the lock-on-return claim precisely (F15)"
+has "$UG" 'app-launched system prompt' "USER_GUIDE.md documents the R1 re-lock after app-launched system prompts"
+has "$UG" 'battery-optimisation Settings prompt' "USER_GUIDE.md includes the Node screen battery-optimisation Settings prompt (R1)"
+has "$UG" 'successful screen-lock confirmation' "USER_GUIDE.md states a successful Keyguard confirmation counts as the authentication (R1)"
+has "$UG" 'own screens (the Node screen and the' "USER_GUIDE.md states the app's own screens return without an extra lock (R1)"
+has "$UG" 'all of this; if the device has no secure lock screen, nothing can be required' "USER_GUIDE.md states the switch disables all of the lock behaviour (R1)"
+has "$UG" 'nothing can be required' "USER_GUIDE.md states nothing can be required without a secure lock screen (R1)"
+lacks "$UG" 're-locked on return only when the screen turned off or the device locked' "USER_GUIDE.md no longer carries the old F15 lock-on-return residual (R1)"
+lacks "$UG" 'do not trigger the lock' "USER_GUIDE.md no longer says system prompts do not trigger the lock (R1)"
+has "$UG" 'protected on' "USER_GUIDE.md documents the background Recents protection (R5)"
+has "$UG" '`onPause`/`onStop`' "USER_GUIDE.md names onPause/onStop for FLAG_SECURE (R5)"
+has "$UG" 'bound to the device lock' "USER_GUIDE.md says the Keystore key is bound to the device lock (R2)"
+has "$UG" 'lock invalidates the saved passphrase' "USER_GUIDE.md says changing the screen lock invalidates the saved passphrase (R2)"
+lacks "$UG" 'not tied to the screen lock' "USER_GUIDE.md no longer says the Keystore key is not tied to the screen lock (R2)"
 has "$UG" 'survives an activity relaunch' "USER_GUIDE.md states that the locked state survives an activity relaunch or process restart (F3)"
 has "$UG" 'showing the voter pairing code' "USER_GUIDE.md lists showing the voter pairing code among the fresh-auth actions (F19)"
 has "$UG" '5 free tries' "USER_GUIDE.md documents the confirmation throttle and lockout (F19)"
+has "$UG" 'votes.old' "USER_GUIDE.md documents the vote-journal .old carry-over (R3)"
 has "$TS" 'too many failed passphrase attempts; try again in N s' "TROUBLESHOOTING.md has a row for the confirmation lockout error (F19)"
 has "$TS" 'run/wallet.authguard.json' "TROUBLESHOOTING.md explains where the throttle is persisted (F19)"
+has "$TS" 'screen lock changed since the passphrase was saved' "TROUBLESHOOTING.md has a row for the saved passphrase invalidated by a screen-lock change (R2)"
+has "$TS" 'Z0_NO_PAIRING_CODE_LOG' "TROUBLESHOOTING.md documents the pairing-code log hook (R4)"
+has "$AR" 'RelockPolicy' "ARCHITECTURE.md documents RelockPolicy in the DashboardActivity row (R1)"
+has "$AR" 'z0-wallet-unlock-v2' "ARCHITECTURE.md documents the auth-bound v2 alias in the WalletVault row (R2)"
+has "$AR" 'backgroundSecure' "ARCHITECTURE.md documents backgroundSecure FLAG_SECURE (R5)"
+has "$RC" 'Z0_NO_PAIRING_CODE_LOG' "RECOVERY.md documents the pairing-code log hook (R4)"
+has "$RC" 'vote_history_imported' "RECOVERY.md documents the activation vote-history carry-over (R3)"
+has "$RC" 'imports' "RECOVERY.md explains what the new journal imports from votes.old (R3)"
+
+echo "== R1: re-lock after system prompts (RelockPolicy)"
+if [ -f "$RP" ]; then ok "app/src/com/gabara/z0node/RelockPolicy.java exists"; else bad "app/src/com/gabara/z0node/RelockPolicy.java exists" "file missing"; fi
+has "$RP" 'static boolean shouldLockAfterPrompt(boolean externalPrompt, boolean credentialJustConfirmed, boolean locked, boolean lockEnabled, boolean deviceSecure)' "RelockPolicy exposes shouldLockAfterPrompt(5 booleans)"
+has "$RP" 'return externalPrompt && !credentialJustConfirmed && !locked && lockEnabled && deviceSecure;' "RelockPolicy locks unless a Keyguard confirmation just succeeded (and only when unlocked/enabled/secure)"
+if [ -f "$RP" ] && grep -Eq '^import android\.' "$RP"; then bad "RelockPolicy has no Android imports (host-testable)" "android import found"; else ok "RelockPolicy has no Android imports (host-testable)"; fi
+has "$DA" 'private boolean externalPrompt = false;' "DashboardActivity tracks externalPrompt"
+has "$DA" 'private boolean promptAuthOk = false;' "DashboardActivity tracks promptAuthOk"
+has "$DA" 'private static volatile boolean pendingPromptReauth = false;' "DashboardActivity has the pendingPromptReauth hook"
+has "$DA" 'static void notePromptReauth()' "DashboardActivity exposes notePromptReauth()"
+body_has "$DA" 'static void notePromptReauth()' 'pendingPromptReauth = true;' "notePromptReauth() sets pendingPromptReauth"
+has "$DA" 'private boolean isExternalIntent(Intent i)' "DashboardActivity classifies external intents"
+body_has "$DA" 'private boolean isExternalIntent(Intent i)' 'cn == null || !getPackageName().equals(cn.getPackageName())' "isExternalIntent treats only explicit same-package components as in-app"
+body_has "$DA" 'private void startChildForResult(Intent' 'externalPrompt = true;' "startChildForResult marks an external system prompt"
+body_has "$DA" 'private void startChildForResult(Intent' 'if (external) {' "startChildForResult only marks external intents as prompts"
+body_has "$DA" 'private void startChildForResult(Intent' 'externalPrompt = prevExternal;' "startChildForResult restores externalPrompt when the launch fails"
+body_has "$DA" 'private void startChildForResult(Intent' 'persistPromptPending(true);' "startChildForResult persists the pending prompt marker for an external prompt"
+body_has "$DA" 'private void startChildForResult(Intent' 'persistPromptPending(prevExternal);' "startChildForResult restores the persisted prompt marker when the launch fails"
+body_has "$DA" 'private void startChild(Intent' 'externalPrompt = true;' "startChild marks external Settings intents as prompts (MainActivity stays in-app)"
+body_has "$DA" 'private void startChild(Intent' 'if (external) {' "startChild only marks external intents as prompts"
+body_has "$DA" 'private void startChild(Intent' 'externalPrompt = prevExternal;' "startChild restores externalPrompt when the launch fails"
+body_has "$DA" 'private void startChild(Intent' 'persistPromptPending(true);' "startChild persists the pending prompt marker for an external prompt"
+body_has "$DA" 'private void startChild(Intent' 'persistPromptPending(prevExternal);' "startChild restores the persisted prompt marker when the launch fails"
+rn_body="$(method_body "$DA" 'public void requestNotifications()')"
+rn_ext="$(printf '%s\n' "$rn_body" | line_of 'externalPrompt = true;')"
+rn_p1="$(printf '%s\n' "$rn_body" | line_of 'persistPromptPending(true);')"
+rn_req="$(printf '%s\n' "$rn_body" | line_of 'requestPermissions(')"
+rn_clr="$(printf '%s\n' "$rn_body" | line_of 'externalPrompt = false;')"
+rn_p0="$(printf '%s\n' "$rn_body" | line_of 'persistPromptPending(false);')"
+if [ -n "$rn_ext" ] && [ -n "$rn_p1" ] && [ -n "$rn_req" ] && [ -n "$rn_clr" ] && [ -n "$rn_p0" ] && [ "$rn_ext" -lt "$rn_p1" ] && [ "$rn_p1" -lt "$rn_req" ] && [ "$rn_req" -lt "$rn_clr" ] && [ "$rn_clr" -lt "$rn_p0" ]; then ok "requestNotifications marks externalPrompt + persists the prompt pending before requestPermissions and resets both in the catch"; else bad "requestNotifications marks externalPrompt + persists the prompt pending before requestPermissions and resets both in the catch" "ext=[$rn_ext] persist=[$rn_p1] req=[$rn_req] clr=[$rn_clr] clear-flag=[$rn_p0]"; fi
+# R1 follow-up: prompt_pending persistence helpers (same z0node_lock file).
+has "$DA" 'private static final String PROMPT_PENDING_PREF_KEY = "prompt_pending";' "DashboardActivity persists the prompt marker under the prompt_pending key"
+has "$DA" 'private void persistPromptPending(boolean on)' "DashboardActivity has persistPromptPending(boolean)"
+has "$DA" 'private boolean consumePersistedPromptPending()' "DashboardActivity has consumePersistedPromptPending()"
+body_has "$DA" 'private boolean consumePersistedPromptPending()' 'getBoolean(PROMPT_PENDING_PREF_KEY, false)' "consumePersistedPromptPending reads the persisted marker"
+body_has "$DA" 'private boolean consumePersistedPromptPending()' 'putBoolean(PROMPT_PENDING_PREF_KEY, false)' "consumePersistedPromptPending clears the persisted marker in the same step"
+body_has "$DA" 'private void persistPromptPending(boolean on)' 'getSharedPreferences(LOCK_PREFS, MODE_PRIVATE)' "the prompt marker lives in the z0node_lock SharedPreferences file"
+ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
+# R1/RESULT code list: the promptAuthOk condition must equal EXACTLY the seven Keyguard codes —
+# extract every REQ_ token from the condition and compare the sorted list (a regression adding
+# "|| requestCode == REQ_BACKUP_EXPORT" or any other code fails).
+cond_src="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f { print } f && /\)\)[[:space:]]*\{/ { exit }')"
+cond_got="$(printf '%s\n' "$cond_src" | grep -oE 'REQ_[A-Z_]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+cond_want="REQ_BACKUP_EXPORT_CRED REQ_CRED REQ_RECOVER REQ_RESTORE_ACTIVATE REQ_SEAL REQ_TOKEN REQ_UNLOCK"
+cond_next="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && /\)\)[[:space:]]*\{/ { getline; print; exit }')"
+if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | grep -Fq 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | grep -Fq 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | grep -Fq 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the seven Keyguard codes (condition token set equals the expected seven; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the seven Keyguard codes (condition token set equals the expected seven; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
+resume_body="$(method_body "$DA" 'protected void onResume()')"
+r_pers="$(printf '%s\n' "$resume_body" | line_of 'boolean persistedPending = consumePersistedPromptPending();')"
+r_ext="$(printf '%s\n' "$resume_body" | line_of 'boolean wasExternal = externalPrompt || persistedPending;')"
+r_extclr="$(printf '%s\n' "$resume_body" | line_of 'externalPrompt = false;')"
+r_auth="$(printf '%s\n' "$resume_body" | line_of 'boolean authOk = promptAuthOk;')"
+r_authclr="$(printf '%s\n' "$resume_body" | line_of 'promptAuthOk = false;')"
+r_pre="$(printf '%s\n' "$resume_body" | line_of 'boolean promptReauth = pendingPromptReauth;')"
+r_preclr="$(printf '%s\n' "$resume_body" | line_of 'pendingPromptReauth = false;')"
+r_pol="$(printf '%s\n' "$resume_body" | line_of 'if (RelockPolicy.shouldLockAfterPrompt(wasExternal || promptReauth, authOk, locked, lockEnabled(), WalletVault.deviceSecure(this))) lockNow();')"
+r_webnull="$(printf '%s\n' "$resume_body" | line_of 'if (web == null) return;')"
+r_bg="$(printf '%s\n' "$resume_body" | line_of 'backgroundSecure = false;')"
+r_flag="$(printf '%s\n' "$resume_body" | line_of 'applySecureFlag();')"
+if [ -n "$r_pers" ] && [ -n "$r_ext" ] && [ -n "$r_extclr" ] && [ -n "$r_auth" ] && [ -n "$r_authclr" ] && [ -n "$r_pre" ] && [ -n "$r_preclr" ] && [ -n "$r_pol" ] && [ -n "$r_webnull" ] \
+   && [ "$r_pers" -lt "$r_ext" ] && [ "$r_ext" -lt "$r_extclr" ] && [ "$r_auth" -lt "$r_authclr" ] && [ "$r_pre" -lt "$r_preclr" ] && [ "$r_pol" -lt "$r_webnull" ] \
+   && [ "$r_bg" -lt "$r_webnull" ]; then
+  ok "onResume reads+clears the persisted prompt marker, ORs it into wasExternal, consumes promptAuthOk/pendingPromptReauth and applies RelockPolicy before the web == null return"
+else
+  bad "onResume reads+clears the persisted prompt marker, ORs it into wasExternal, consumes promptAuthOk/pendingPromptReauth and applies RelockPolicy before the web == null return" "pers=[$r_pers] ext=[$r_ext/$r_extclr] auth=[$r_auth/$r_authclr] pre=[$r_pre/$r_preclr] policy=[$r_pol] webnull=[$r_webnull] bg=[$r_bg]"
+fi
+if [ -n "$r_pol" ] && [ -n "$r_flag" ] && [ "$r_pol" -lt "$r_flag" ]; then ok "onResume re-evaluates FLAG_SECURE after the lock decisions (R5)"; else bad "onResume re-evaluates FLAG_SECURE after the lock decisions (R5)" "policy=[$r_pol] applySecureFlag=[$r_flag]"; fi
+# R1 follow-up: MainActivity persists battery_prompt_pending (same z0node_lock file) across
+# activity relaunch / process death while the battery-optimisation Settings prompt is open.
+has "$MA" 'private static final String BATTERY_PROMPT_PREF_KEY = "battery_prompt_pending";' "MainActivity persists the battery prompt marker under battery_prompt_pending"
+has "$MA" '"z0node_lock"' "MainActivity uses the z0node_lock SharedPreferences file"
+has "$MA" 'private void persistBatteryPrompt(boolean on)' "MainActivity has persistBatteryPrompt(boolean)"
+has "$MA" 'private boolean consumeBatteryPrompt()' "MainActivity has consumeBatteryPrompt()"
+body_has "$MA" 'private boolean consumeBatteryPrompt()' 'getBoolean(BATTERY_PROMPT_PREF_KEY, false)' "consumeBatteryPrompt reads the persisted marker"
+body_has "$MA" 'private boolean consumeBatteryPrompt()' 'putBoolean(BATTERY_PROMPT_PREF_KEY, false)' "consumeBatteryPrompt clears the persisted marker in the same step"
+body_has "$MA" 'protected void onResume()' 'if (consumeBatteryPrompt()) DashboardActivity.notePromptReauth();' "MainActivity.onResume reports the battery-exemption prompt return to the dashboard"
+ma_batt="$(method_body "$MA" 'private void requestBatteryExemption()')"
+mb_set1="$(printf '%s\n' "$ma_batt" | line_of 'persistBatteryPrompt(true);')"
+mb_start1="$(printf '%s\n' "$ma_batt" | line_of 'startActivity(')"
+mb_clears="$(printf '%s\n' "$ma_batt" | grep -Fc 'persistBatteryPrompt(false);' || true)"
+if [ -n "$mb_set1" ] && [ -n "$mb_start1" ] && [ "$mb_set1" -lt "$mb_start1" ] && [ "$(printf '%s\n' "$ma_batt" | grep -Fc 'persistBatteryPrompt(true);' || true)" = "2" ] && [ "$mb_clears" = "1" ]; then
+  # both the primary and the fallback launch mark the persisted prompt before startActivity
+  ml="$(printf '%s\n' "$ma_batt" | grep -n -F 'persistBatteryPrompt(true);' | cut -d: -f1 | tr '\n' ' ')"
+  sl="$(printf '%s\n' "$ma_batt" | grep -n -F 'startActivity(' | cut -d: -f1 | tr '\n' ' ')"
+  set -- $ml $sl
+  if [ "$#" -eq 4 ] && [ "$1" -lt "$3" ] && [ "$3" -lt "$2" ] && [ "$2" -lt "$4" ]; then ok "requestBatteryExemption persists the prompt marker before both the primary and the fallback Settings launch and clears it on failure"; else bad "requestBatteryExemption persists the prompt marker before both the primary and the fallback Settings launch and clears it on failure" "persist lines [$ml] start lines [$sl]"; fi
+else
+  bad "requestBatteryExemption persists the prompt marker before both the primary and the fallback Settings launch and clears it on failure" "persist=[$(printf '%s\n' "$ma_batt" | grep -n -F 'persistBatteryPrompt' | tr '\n' ' ')] start=[$mb_start1]"
+fi
+ma_actions="$(method_body "$MA" 'private View buildActions()')"
+if printf '%s\n' "$ma_actions" | grep -Fq 'persistBatteryPrompt'; then bad "control panel / reload launches do not mark the battery prompt pending" "persistBatteryPrompt found in buildActions"; else ok "control panel / reload launches do not mark the battery prompt pending"; fi
+count_eq "$MA" 'persistBatteryPrompt(true);' 2 "only the two battery Settings launches persist battery_prompt_pending=true"
+lacks "$MA" 'promptReauthPending' "MainActivity has no in-memory promptReauthPending left (replaced by the persisted marker)"
+ma_res="$(method_body "$MA" 'protected void onResume()')"
+mr_a="$(printf '%s\n' "$ma_res" | line_of 'if (consumeBatteryPrompt()) DashboardActivity.notePromptReauth();')"
+mr_b="$(printf '%s\n' "$ma_res" | line_of 'super.onResume();')"
+if [ -n "$mr_a" ] && [ -n "$mr_b" ] && [ "$mr_b" -lt "$mr_a" ]; then ok "MainActivity.onResume notes the re-auth only when the persisted battery prompt marker was set (returning from the Node screen normally never sets it)"; else bad "MainActivity.onResume notes the re-auth only when the persisted battery prompt marker was set (returning from the Node screen normally never sets it)" "super=[$mr_b] note=[$mr_a]"; fi
+# R1 follow-up (finding 5): the QR scanner's CAMERA permission dialog reports a prompt return.
+qr_res="$(method_body "$QR" 'public void onRequestPermissionsResult(')"
+qr_note="$(printf '%s\n' "$qr_res" | line_of 'if (promptPaused) DashboardActivity.notePromptReauth();')"
+qr_sn="$(printf '%s\n' "$qr_res" | line_of 'selfNav = false;')"
+qr_pp="$(printf '%s\n' "$qr_res" | line_of 'promptPaused = false;')"
+if [ -n "$qr_note" ] && [ -n "$qr_sn" ] && [ -n "$qr_pp" ] && [ "$qr_note" -lt "$qr_sn" ] && [ "$qr_note" -lt "$qr_pp" ]; then ok "QrScanActivity reports the CAMERA permission prompt return (only when promptPaused) before clearing the flags"; else bad "QrScanActivity reports the CAMERA permission prompt return (only when promptPaused) before clearing the flags" "note=[$qr_note] selfNav=[$qr_sn] promptPaused=[$qr_pp]"; fi
+if [ -f "$DA" ] && grep -Eq 'startActivity\(' "$DA" && [ "$(grep -c 'startActivity(' "$DA")" = 1 ]; then ok "startActivity( still appears only inside startChild"; else bad "startActivity( still appears only inside startChild" "count=$(grep -c 'startActivity(' "$DA" 2>/dev/null)"; fi
+
+echo "== R2: auth-bound Keystore vault (VaultPolicy, WalletVault v2, REQ_SEAL)"
+if [ -f "$VP" ]; then ok "app/src/com/gabara/z0node/VaultPolicy.java exists"; else bad "app/src/com/gabara/z0node/VaultPolicy.java exists" "file missing"; fi
+if [ -f "$VP" ] && grep -Eq '^import android\.' "$VP"; then bad "VaultPolicy has no Android imports (host-testable)" "android import found"; else ok "VaultPolicy has no Android imports (host-testable)"; fi
+has "$VP" 'static final String PREFIX_V1 = "v1:";' "VaultPolicy defines PREFIX_V1 v1:"
+has "$VP" 'static final String PREFIX_V2 = "v2:";' "VaultPolicy defines PREFIX_V2 v2:"
+has "$VP" 'static final String ALIAS_V1 = "z0-wallet-unlock-v1";' "VaultPolicy defines the legacy alias z0-wallet-unlock-v1"
+has "$VP" 'static final String ALIAS_V2 = "z0-wallet-unlock-v2";' "VaultPolicy defines the auth-bound alias z0-wallet-unlock-v2"
+has "$VP" 'static String formatOf(String content)' "VaultPolicy has formatOf"
+has "$VP" 'static String aliasFor(String format)' "VaultPolicy has aliasFor"
+body_has "$VP" 'static boolean isAuthBound(String format)' 'return "v2".equals(format);' "isAuthBound is true only for v2"
+has "$VP" 'static boolean looksComplete(String content)' "VaultPolicy has looksComplete"
+has "$WV" 'private static final String ALIAS_V1 = VaultPolicy.ALIAS_V1;' "WalletVault uses VaultPolicy.ALIAS_V1"
+has "$WV" 'private static final String ALIAS_V2 = VaultPolicy.ALIAS_V2;' "WalletVault uses VaultPolicy.ALIAS_V2"
+has "$WV" 'private static final String PREFIX_V2 = VaultPolicy.PREFIX_V2;' "WalletVault uses VaultPolicy.PREFIX_V2"
+has "$WV" 'private static final int AUTH_VALIDITY_SECONDS = 30;' "WalletVault sets the auth validity to 30 s"
+has "$WV" 'static final class AuthRequiredException extends Exception' "WalletVault has a distinct AuthRequiredException"
+has "$WV" '"device lock confirmation required before saving the passphrase"' "seal maps UserNotAuthenticatedException to the AuthRequiredException message"
+has "$WV" 'private static final String INVALIDATED_MSG = "the screen lock changed since the passphrase was saved — enter the passphrase and save it again";' "WalletVault gives the short invalidated-key guidance message"
+has "$WV" 'private static final String NOT_ACCEPTED_MSG = "the device lock was not accepted for the saved passphrase — try again or enter the passphrase";' "WalletVault gives the short not-accepted guidance message"
+has "$WV" 'private static final String RETRY_MSG = "the saved passphrase could not be opened by the device lock right now — try again, or enter the passphrase";' "WalletVault gives the retry guidance message (generic Keystore failure keeps the file)"
+has "$WV" 'private static final String KEY_UNUSABLE_MSG = "the device-lock key is unusable — clear the saved passphrase and save it again";' "WalletVault gives the short key-unusable guidance message"
+# R2 follow-up: the VaultPolicy helpers are used in production (not dead code).
+has "$WV" 'String format = VaultPolicy.formatOf(s);' "WalletVault uses VaultPolicy.formatOf"
+has "$WV" 'if (format.isEmpty()) throw new IllegalStateException("unrecognised sealed passphrase file");' "WalletVault keeps the unrecognised-file message when formatOf is empty"
+has "$WV" 'if (!VaultPolicy.looksComplete(s)) throw new IllegalStateException("damaged sealed passphrase file");' "WalletVault uses VaultPolicy.looksComplete as the unseal pre-check with the damaged-file message"
+has "$WV" 'if (VaultPolicy.isAuthBound(format)) return decryptV2(f, iv, ct);' "WalletVault chooses the v2 decrypt branch through VaultPolicy.isAuthBound"
+has "$WV" 'deleteAlias(VaultPolicy.aliasFor("v2"));' "WalletVault deletes the v2 alias through VaultPolicy.aliasFor"
+has "$WV" 'deleteAlias(VaultPolicy.aliasFor("v1"));' "WalletVault deletes the v1 alias through VaultPolicy.aliasFor"
+body_has "$WV" 'static SecretKey keyV1(boolean create)' 'new KeyGenParameterSpec.Builder(ALIAS_V1' "keyV1 uses the legacy alias"
+body_has "$WV" 'static SecretKey keyV1(boolean create)' '.setUserAuthenticationRequired(false)' "keyV1 keeps the legacy non-auth-bound generation parameters"
+k2="$(method_body "$WV" 'static SecretKey keyV2(boolean create)')"
+# R2 key-parameter contract for BOTH key builders.
+key_params_ok() { printf '%s\n' "$1" | grep -Fq '.setBlockModes(KeyProperties.BLOCK_MODE_GCM)' && printf '%s\n' "$1" | grep -Fq '.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)' && printf '%s\n' "$1" | grep -Fq '.setKeySize(256)' && printf '%s\n' "$1" | grep -Fq '.setRandomizedEncryptionRequired(true)'; }
+k1_body="$(method_body "$WV" 'static SecretKey keyV1(boolean create)')"
+if key_params_ok "$k1_body"; then ok "keyV1 builder sets GCM, no padding, 256-bit key and randomized encryption required"; else bad "keyV1 builder sets GCM, no padding, 256-bit key and randomized encryption required" "keyV1 missing a KeyGen parameter"; fi
+if key_params_ok "$k2"; then ok "keyV2 builder sets GCM, no padding, 256-bit key and randomized encryption required"; else bad "keyV2 builder sets GCM, no padding, 256-bit key and randomized encryption required" "keyV2 missing a KeyGen parameter"; fi
+if printf '%s\n' "$k2" | grep -Fq 'new KeyGenParameterSpec.Builder(ALIAS_V2' && printf '%s\n' "$k2" | grep -Fq '.setUserAuthenticationRequired(true)' && printf '%s\n' "$k2" | grep -Fq 'if (Build.VERSION.SDK_INT >= 30) {' && printf '%s\n' "$k2" | grep -Fq 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL | KeyProperties.AUTH_BIOMETRIC_STRONG);' && printf '%s\n' "$k2" | grep -Fq '} else {' && printf '%s\n' "$k2" | grep -Fq 'b.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS);'; then ok "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s"; else bad "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s" "keyV2 body missing a piece"; fi
+k2_api30="$(printf '%s\n' "$k2" | line_of 'if (Build.VERSION.SDK_INT >= 30) {')"
+k2_params="$(printf '%s\n' "$k2" | line_of 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL')"
+k2_else="$(printf '%s\n' "$k2" | line_of '} else {')"
+k2_dur="$(printf '%s\n' "$k2" | line_of 'b.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS);')"
+if [ -n "$k2_api30" ] && [ -n "$k2_params" ] && [ -n "$k2_else" ] && [ -n "$k2_dur" ] && [ "$k2_api30" -lt "$k2_params" ] && [ "$k2_params" -lt "$k2_else" ] && [ "$k2_else" -lt "$k2_dur" ]; then ok "keyV2 guards setUserAuthenticationParameters inside the API 30+ branch and the validity duration inside the else branch"; else bad "keyV2 guards setUserAuthenticationParameters inside the API 30+ branch and the validity duration inside the else branch" "api30=[$k2_api30] params=[$k2_params] else=[$k2_else] dur=[$k2_dur]"; fi
+k2_get="$(printf '%s\n' "$k2" | line_of 'ks.getKey(ALIAS_V2, null)')"
+k2_catch="$(printf '%s\n' "$k2" | line_of 'catch (Exception e)')"
+k2_del="$(printf '%s\n' "$k2" | line_of 'deleteAlias(ALIAS_V2);')"
+k2_gen="$(printf '%s\n' "$k2" | line_of 'new KeyGenParameterSpec.Builder(ALIAS_V2')"
+if [ -n "$k2_get" ] && [ -n "$k2_catch" ] && [ -n "$k2_del" ] && [ -n "$k2_gen" ] && [ "$k2_get" -lt "$k2_catch" ] && [ "$k2_catch" -lt "$k2_del" ] && [ "$k2_del" -lt "$k2_gen" ] && printf '%s\n' "$k2" | grep -Fq 'if (!create) throw e;' && printf '%s\n' "$k2" | grep -Fq 'if (!create) return null;'; then ok "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error"; else bad "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error" "get=[$k2_get] catch=[$k2_catch] del=[$k2_del] gen=[$k2_gen]"; fi
+seal_b="$(method_body "$WV" 'static void seal(File f, String passphrase)')"
+if printf '%s\n' "$seal_b" | grep -Fq 'SecretKey k = keyV2(true);' && printf '%s\n' "$seal_b" | grep -Fq 'catch (UserNotAuthenticatedException e)' && printf '%s\n' "$seal_b" | grep -Fq 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$seal_b" | grep -Fq 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$seal_b" | grep -Fq 'c = reinitEncryptAfterKeyReset();' && printf '%s\n' "$seal_b" | grep -Fq 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);' && printf '%s\n' "$seal_b" | grep -Fq 'writeAtomic(f, PREFIX_V2 +' && printf '%s\n' "$seal_b" | grep -Fq 'deleteAlias(ALIAS_V1);'; then ok "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias"; else bad "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias" "seal body missing a piece"; fi
+seal_auth_line="$(printf '%s\n' "$seal_b" | line_of 'throw new AuthRequiredException(')"
+seal_write_line="$(printf '%s\n' "$seal_b" | line_of 'writeAtomic(f, PREFIX_V2 +')"
+seal_v1del_line="$(printf '%s\n' "$seal_b" | line_of 'deleteAlias(ALIAS_V1);')"
+if [ -n "$seal_auth_line" ] && [ -n "$seal_write_line" ] && [ "$seal_auth_line" -lt "$seal_write_line" ]; then ok "seal refuses before writing anything when the Keystore requires authentication"; else bad "seal refuses before writing anything when the Keystore requires authentication" "auth=[$seal_auth_line] write=[$seal_write_line]"; fi
+if [ -n "$seal_write_line" ] && [ -n "$seal_v1del_line" ] && [ "$seal_write_line" -lt "$seal_v1del_line" ]; then ok "seal deletes the legacy v1 alias only AFTER writeAtomic succeeds"; else bad "seal deletes the legacy v1 alias only AFTER writeAtomic succeeds" "write=[$seal_write_line] deletev1=[$seal_v1del_line]"; fi
+if [ "$(printf '%s\n' "$seal_b" | grep -Fc 'reinitEncryptAfterKeyReset();' || true)" = "2" ]; then ok "seal retries the encrypt init once per failure path (invalidated-key catch and generic invalidated/unloadable catch)"; else bad "seal retries the encrypt init once per failure path (invalidated-key catch and generic invalidated/unloadable catch)" "reinit calls=$(printf '%s\n' "$seal_b" | grep -Fc 'reinitEncryptAfterKeyReset();' || true)"; fi
+re_body="$(method_body "$WV" 'private static Cipher reinitEncryptAfterKeyReset()')"
+re_del="$(printf '%s\n' "$re_body" | line_of 'deleteAlias(ALIAS_V2);')"
+re_key="$(printf '%s\n' "$re_body" | line_of 'SecretKey k = keyV2(true);')"
+if [ -n "$re_del" ] && [ -n "$re_key" ] && [ "$re_del" -lt "$re_key" ] && printf '%s\n' "$re_body" | grep -Fq 'retry.init(Cipher.ENCRYPT_MODE, k);' && printf '%s\n' "$re_body" | grep -Fq 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$re_body" | grep -Fq 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);'; then ok "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG"; else bad "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG" "del=[$re_del] key=[$re_key]"; fi
+un_body="$(method_body "$WV" 'static String unseal(File f)')"
+u_arm="$(printf '%s\n' "$un_body" | line_of 'unsealArmed = false;')"
+u_read="$(printf '%s\n' "$un_body" | line_of 'String s = read(f);')"
+u_dec="$(printf '%s\n' "$un_body" | line_of 'c.init(Cipher.DECRYPT_MODE')"
+if [ -n "$u_arm" ] && [ -n "$u_read" ] && [ -n "$u_dec" ] && [ "$u_arm" -lt "$u_read" ] && [ "$u_arm" -lt "$u_dec" ]; then ok "unseal consumes the single-use arm before reading or decrypting"; else bad "unseal consumes the single-use arm before reading or decrypting" "arm=[$u_arm] read=[$u_read] dec=[$u_dec]"; fi
+u_try="$(printf '%s\n' "$un_body" | line_of 'try {')"
+u_mig="$(printf '%s\n' "$un_body" | line_of 'seal(f, pass);')"
+u_catch="$(printf '%s\n' "$un_body" | line_of 'catch (Throwable ignored)')"
+if printf '%s\n' "$un_body" | grep -Fq 'String format = VaultPolicy.formatOf(s);' && printf '%s\n' "$un_body" | grep -Fq 'if (format.isEmpty()) throw new IllegalStateException("unrecognised sealed passphrase file");' && printf '%s\n' "$un_body" | grep -Fq 'if (!VaultPolicy.looksComplete(s)) throw new IllegalStateException("damaged sealed passphrase file");' && printf '%s\n' "$un_body" | grep -Fq 'if (VaultPolicy.isAuthBound(format)) return decryptV2(f, iv, ct);' && printf '%s\n' "$un_body" | grep -Fq 'c.init(Cipher.DECRYPT_MODE, keyV1(false), new GCMParameterSpec(128, iv));' && printf '%s\n' "$un_body" | grep -Fq 'seal(f, pass);' && [ -n "$u_try" ] && [ -n "$u_mig" ] && [ -n "$u_catch" ] && [ "$u_try" -lt "$u_mig" ] && [ "$u_mig" -lt "$u_catch" ] && [ "$((u_catch - u_mig))" -le 3 ]; then ok "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it"; else bad "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it" "try=[$u_try] seal=[$u_mig] catch=[$u_catch]"; fi
+v2_body="$(method_body "$WV" 'private static String decryptV2(File f, byte[] iv, byte[] ct)')"
+una_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(UserNotAuthenticatedException/ { f = 1 } f { print } f && /NOT_ACCEPTED_MSG/ { exit }')"
+if printf '%s\n' "$una_blk" | grep -Fq 'throw new IllegalStateException(NOT_ACCEPTED_MSG, e);' && ! printf '%s\n' "$una_blk" | grep -Fq 'dropUnusableV2'; then ok "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance"; else bad "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance" "block=[$una_blk]"; fi
+kp_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(KeyPermanentlyInvalidatedException e\)/ { f = 1 } f { print } f && /INVALIDATED_MSG/ { exit }')"
+if printf '%s\n' "$kp_blk" | grep -Fq 'dropUnusableV2(f);' && printf '%s\n' "$kp_blk" | grep -Fq 'throw new IllegalStateException(INVALIDATED_MSG, e);'; then ok "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance"; else bad "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance" "block=[$kp_blk]"; fi
+key_blk="$(printf '%s\n' "$v2_body" | awk '/k = keyV2\(false\);/ { f = 1 } f { print } f && /if \(k == null\)/ { exit }')"
+kb_if="$(printf '%s\n' "$key_blk" | line_of 'if (isPermanentInvalidation(e)) {')"
+kb_inv="$(printf '%s\n' "$key_blk" | line_of 'throw new IllegalStateException(INVALIDATED_MSG, e);')"
+kb_retry="$(printf '%s\n' "$key_blk" | line_of 'throw new IllegalStateException(RETRY_MSG, e);')"
+if [ -n "$kb_if" ] && [ -n "$kb_inv" ] && [ -n "$kb_retry" ] && [ "$kb_if" -lt "$kb_inv" ] && [ "$kb_inv" -lt "$kb_retry" ] && printf '%s\n' "$key_blk" | grep -Fq 'catch (Exception e)' && printf '%s\n' "$key_blk" | grep -Fq 'dropUnusableV2(f);'; then ok "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)"; else bad "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)" "if=[$kb_if] inv=[$kb_inv] retry=[$kb_retry]"; fi
+kn_blk="$(printf '%s\n' "$v2_body" | awk '/if \(k == null\)/ { f = 1 } f { print } f && /INVALIDATED_MSG/ { exit }')"
+if printf '%s\n' "$kn_blk" | grep -Fq 'dropUnusableV2(f);' && printf '%s\n' "$kn_blk" | grep -Fq 'throw new IllegalStateException(INVALIDATED_MSG);'; then ok "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance"; else bad "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance" "block=[$kn_blk]"; fi
+if printf '%s\n' "$v2_body" | grep -Fq 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$v2_body" | grep -Fq 'k = keyV2(false);' && [ "$(printf '%s\n' "$v2_body" | grep -Fc 'dropUnusableV2(f);' || true)" -ge 3 ]; then ok "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault"; else bad "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault" "v2 body missing a piece"; fi
+perm_b="$(method_body "$WV" 'private static boolean isPermanentInvalidation(Throwable t)')"
+if printf '%s\n' "$perm_b" | grep -Fq 'c instanceof KeyPermanentlyInvalidatedException' && printf '%s\n' "$perm_b" | grep -Fq '.contains("invalidated")'; then ok "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message"; else bad "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message" "helper body missing a piece"; fi
+drop_b="$(method_body "$WV" 'private static void dropUnusableV2(File f)')"
+if printf '%s\n' "$drop_b" | grep -Fq 'f.delete();' && printf '%s\n' "$drop_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v2"));' && ! printf '%s\n' "$drop_b" | grep -Fq 'aliasFor("v1")' && ! printf '%s\n' "$drop_b" | grep -Fq 'z0-wallet'; then ok "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias"; else bad "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias" "drop body=[$drop_b]"; fi
+forget_b="$(method_body "$WV" 'static void forget(File f)')"
+if printf '%s\n' "$forget_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v1"));' && printf '%s\n' "$forget_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v2"));'; then ok "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)"; else bad "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)" "forget body missing an alias"; fi
+has "$DA" 'private static final int REQ_SEAL = 111;' "DashboardActivity defines REQ_SEAL = 111"
+has "$DA" 'private String pendingSealPass = null;' "DashboardActivity keeps pendingSealPass"
+sp_body="$(method_body "$DA" 'public void sealPassphrase(String pass)')"
+sp_try="$(printf '%s\n' "$sp_body" | line_of 'try {')"
+sp_kg="$(printf '%s\n' "$sp_body" | line_of 'km.createConfirmDeviceCredentialIntent("Save passphrase", "Confirm your screen lock to bind the saved passphrase to it")')"
+sp_start="$(printf '%s\n' "$sp_body" | line_of 'startChildForResult(i, REQ_SEAL);')"
+sp_catch="$(printf '%s\n' "$sp_body" | line_of '} catch (Throwable t) {')"
+if [ -n "$sp_try" ] && [ -n "$sp_kg" ] && [ -n "$sp_start" ] && [ -n "$sp_catch" ] && [ "$sp_try" -lt "$sp_kg" ] && [ "$sp_kg" -lt "$sp_start" ] && [ "$sp_start" -lt "$sp_catch" ] && printf '%s\n' "$sp_body" | grep -Fq 'WalletVault.deviceSecure(DashboardActivity.this)' && printf '%s\n' "$sp_body" | grep -Fq 'pendingSealPass = p;'; then ok "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker"; else bad "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker" "try=[$sp_try] kg=[$sp_kg] start=[$sp_start] catch=[$sp_catch]"; fi
+if [ -n "$sp_try" ] && [ -n "$sp_catch" ] && [ -n "$sp_kg" ] && printf '%s\n' "$sp_body" | awk -v a="$sp_try" -v b="$sp_catch" 'NR > a && NR < b && /if \(i == null\) \{/ { f = 1 } f && /"Device lock confirmation is not available on this device\."/ { print "ok"; exit }' | grep -Fq ok; then ok "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)"; else bad "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)" "null branch not inside the try"; fi
+body_lacks "$DA" 'public void sealPassphrase(String pass)' 'WalletVault.seal(' "sealPassphrase never seals without the Keyguard confirmation"
+seal_br="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_SEAL\)/ { f = 1 } f { print } f && /else if \(requestCode == REQ_BACKUP_EXPORT\)/ { exit }')"
+sb_pend="$(printf '%s\n' "$seal_br" | line_of 'final String p = pendingSealPass;')"
+sb_ok="$(printf '%s\n' "$seal_br" | line_of 'if (resultCode != RESULT_OK) {')"
+sb_cb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", false, "Device lock was not confirmed — the passphrase was not saved.");')"
+sb_p="$(printf '%s\n' "$seal_br" | line_of 'if (p == null) {')"
+sb_pcb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", false, "the save was interrupted — unlock the wallet and choose Remember passphrase again");')"
+sb_seal="$(printf '%s\n' "$seal_br" | line_of 'WalletVault.seal(WalletVault.file(DashboardActivity.this), p);')"
+sb_okcb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", true, "");')"
+sb_ret_cancel=""
+if [ -n "$sb_cb" ]; then sb_ret_cancel="$(printf '%s\n' "$seal_br" | awk -v a="$sb_cb" 'NR > a && /^[[:space:]]*return;/ { print NR; exit }')"; fi
+sb_ret_null=""
+if [ -n "$sb_pcb" ] && [ -n "$sb_seal" ]; then sb_ret_null="$(printf '%s\n' "$seal_br" | awk -v a="$sb_pcb" -v b="$sb_seal" 'NR > a && NR < b && /^[[:space:]]*return;/ { print NR; exit }')"; fi
+if [ -n "$sb_pend" ] && [ -n "$sb_ok" ] && [ -n "$sb_cb" ] && [ -n "$sb_ret_cancel" ] && [ -n "$sb_p" ] && [ -n "$sb_pcb" ] && [ -n "$sb_ret_null" ] && [ -n "$sb_seal" ] && [ -n "$sb_okcb" ] && [ "$sb_pend" -lt "$sb_ok" ] && [ "$sb_ok" -lt "$sb_cb" ] && [ "$sb_cb" -lt "$sb_ret_cancel" ] && [ "$sb_ret_cancel" -lt "$sb_p" ] && [ "$sb_p" -lt "$sb_pcb" ] && [ "$sb_pcb" -lt "$sb_ret_null" ] && [ "$sb_ret_null" -lt "$sb_seal" ] && [ "$sb_seal" -lt "$sb_okcb" ] && printf '%s\n' "$seal_br" | grep -Fq '"z0-vault-seal"'; then ok "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback"; else bad "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback" "pend=[$sb_pend] ok=[$sb_ok] cb=[$sb_cb/$sb_ret_cancel] p=[$sb_p/$sb_pcb/$sb_ret_null] seal=[$sb_seal] okcb=[$sb_okcb]"; fi
+body_has "$DA" 'private static String shortErr(Throwable t)' 's.length() > 300' "shortErr caps error text at 300 characters so the vault guidance fits"
+body_has "$DA" 'private static String shortErr(Throwable t)' 'substring(0, 300)' "shortErr truncates at 300 characters"
+lacks "$DA" 's.length() > 180' "shortErr no longer caps at 180 characters"
+has "$DA" 'public String sealedFormat()' "native bridge exposes sealedFormat()"
+body_has "$DA" 'public String sealedFormat()' 'VaultPolicy.formatOf(' "sealedFormat returns VaultPolicy.formatOf(...)"
+body_has "$DA" 'public String sealedFormat()' 'WalletVault.file(DashboardActivity.this)' "sealedFormat reads the sealed passphrase file"
+body_lacks "$DA" 'public String sealedFormat()' 'WalletVault.unseal' "sealedFormat never unseals or exposes the sealed content"
+body_lacks "$DA" 'public String sealedFormat()' 'readSmallFile(f) +' "sealedFormat never concatenates or returns the sealed content"
+body_has "$DA" 'public String sealedFormat()' 'catch (Throwable t)' "sealedFormat returns an empty string on any error"
+body_has "$DA" 'protected void onDestroy()' 'pendingSealPass = null;' "onDestroy clears a pending seal passphrase"
+body_has "$DA" 'protected void onActivityResult(' 'WalletVault.armUnseal();' "REQ_CRED flow unchanged: armUnseal only in the REQ_CRED result branch"
+body_has "$DA" 'protected void onActivityResult(' 'WalletVault.disarmUnseal();' "REQ_CRED flow unchanged: disarmUnseal on every exit path"
+
+echo "== R4 hook: pairing code hidden from z0d.log"
+has "$NS" 'pb.environment().put("Z0_NO_PAIRING_CODE_LOG", "1");' "NodeService sets Z0_NO_PAIRING_CODE_LOG=1 for its child processes"
+body_has "$NS" 'private Process spawn(' 'pb.environment().put("Z0_NO_PAIRING_CODE_LOG", "1");' "the Z0_NO_PAIRING_CODE_LOG hook is in spawn() next to Z0_MACHINE_ID"
+body_has "$NS" 'private Process spawn(' 'pb.environment().put("Z0_MACHINE_ID", machineId);' "Z0_MACHINE_ID is still passed to the child processes"
+# R4 follow-up (finding 18): pure-Java LogScrub + scrubbing an existing z0d.log before spawn.
+if [ -f "$LS" ]; then ok "app/src/com/gabara/z0node/LogScrub.java exists"; else bad "app/src/com/gabara/z0node/LogScrub.java exists" "file missing"; fi
+if [ -f "$LS" ] && grep -Eq '^import android\.' "$LS"; then bad "LogScrub has no Android imports (host-testable)" "android import found"; else ok "LogScrub has no Android imports (host-testable)"; fi
+has "$LS" 'static final String PREFIX = "z0v1:";' "LogScrub masks the z0v1: pairing prefix"
+has "$LS" 'static final String REDACTED = PREFIX + "[redacted]";' "LogScrub replaces a pairing token with z0v1:[redacted]"
+has "$LS" 'static String maskPairingCodes(String text)' "LogScrub has maskPairingCodes(String)"
+has "$LS" 'static int countPairingCodes(String text)' "LogScrub has countPairingCodes(String)"
+body_has "$NS" 'private static int scrubZ0dLog(File f)' 'LogScrub.maskPairingCodes(' "NodeService scrubs a z0d.log with LogScrub.maskPairingCodes"
+body_has "$NS" 'private static int scrubZ0dLog(File f)' 'LogScrub.countPairingCodes(' "NodeService counts the masked codes with LogScrub.countPairingCodes"
+body_has "$NS" 'private static int scrubZ0dLog(File f)' 'new FileOutputStream(f, false)' "the scrub rewrites the log IN PLACE (FileOutputStream overwrite)"
+rl_rot="$(line_of 'rotateIfBig(new File(logs, "z0d.log"), 4L * 1024 * 1024);' < "$NS")"
+rl_scrub="$(line_of 'scrubZ0dLog(new File(logs, "z0d.log"))' < "$NS")"
+rl_spawn="$(line_of 'spawn("z0d", a.toArray(new String[0]), new File(logs, "z0d.log"));' < "$NS")"
+if [ -n "$rl_rot" ] && [ -n "$rl_scrub" ] && [ -n "$rl_spawn" ] && [ "$rl_rot" -lt "$rl_scrub" ] && [ "$rl_scrub" -lt "$rl_spawn" ]; then ok "the z0d spawn branch scrubs logs/z0d.log after rotateIfBig(4 MB) and before spawn(z0d)"; else bad "the z0d spawn branch scrubs logs/z0d.log after rotateIfBig(4 MB) and before spawn(z0d)" "rotate=[$rl_rot] scrub=[$rl_scrub] spawn=[$rl_spawn]"; fi
+has "$NS" 'z0d.log: masked " + masked + " pairing code(s) written by an earlier version' "NodeService logs the masked pairing-code count"
+if [ -n "$rl_scrub" ] && sed -n "$((rl_scrub - 1)),$((rl_scrub + 6))p" "$NS" | grep -Fq 'catch (Throwable t)'; then ok "the z0d.log scrub is wrapped in a try/catch (logged once on failure)"; else bad "the z0d.log scrub is wrapped in a try/catch (logged once on failure)" "no catch near the scrub call"; fi
+has "$LP" 'std::env::var("Z0_NO_PAIRING_CODE_LOG")' "patches/android-log-privacy.patch reads Z0_NO_PAIRING_CODE_LOG in z0d"
+has "$LP" 'in full wallet mode: Staking & Voting -> Voting -> Show pairing code' "patches/android-log-privacy.patch's hidden note points to the fresh-auth Show pairing code flow"
+has "$RN" '-p z0-node --bin z0d' "tests/host/run_native_tests.sh runs the z0-node z0d bin tests"
+
+echo "== R5: background-aware FLAG_SECURE for Recents"
+has "$DA" 'private boolean backgroundSecure = false;' "DashboardActivity has backgroundSecure"
+body_has "$DA" 'private void applySecureFlag()' 'boolean want = locked || sensitiveScreen || backgroundSecure;' "applySecureFlag reads locked, sensitiveScreen and backgroundSecure"
+pause_body="$(method_body "$DA" 'protected void onPause()')"
+p_bg="$(printf '%s\n' "$pause_body" | line_of 'backgroundSecure = true;')"
+p_flag="$(printf '%s\n' "$pause_body" | line_of 'applySecureFlag();')"
+p_sup="$(printf '%s\n' "$pause_body" | line_of 'super.onPause();')"
+if [ -n "$p_bg" ] && [ -n "$p_flag" ] && [ -n "$p_sup" ] && [ "$p_bg" -lt "$p_flag" ] && [ "$p_flag" -lt "$p_sup" ]; then ok "onPause sets backgroundSecure and FLAG_SECURE before super.onPause() (Recents snapshot)"; else bad "onPause sets backgroundSecure and FLAG_SECURE before super.onPause() (Recents snapshot)" "bg=[$p_bg] flag=[$p_flag] super=[$p_sup]"; fi
+stop_body="$(method_body "$DA" 'protected void onStop()')"
+s_bg="$(printf '%s\n' "$stop_body" | line_of 'backgroundSecure = true;')"
+s_flag="$(printf '%s\n' "$stop_body" | line_of 'applySecureFlag();')"
+s_sup="$(printf '%s\n' "$stop_body" | line_of 'super.onStop();')"
+if [ -n "$s_bg" ] && [ -n "$s_flag" ] && [ -n "$s_sup" ] && [ "$s_bg" -lt "$s_flag" ] && [ "$s_flag" -lt "$s_sup" ]; then ok "onStop sets backgroundSecure and FLAG_SECURE before super.onStop()"; else bad "onStop sets backgroundSecure and FLAG_SECURE before super.onStop()" "bg=[$s_bg] flag=[$s_flag] super=[$s_sup]"; fi
+if [ -n "$r_bg" ] && printf '%s\n' "$resume_body" | grep -Fq 'backgroundSecure = false;' && printf '%s\n' "$resume_body" | grep -Fq 'applySecureFlag();'; then ok "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)"; else bad "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)" "bg=[$r_bg] flag=[$r_flag]"; fi
+
+echo "== R3: vote-journal history carry-over on restore activation"
+has "$BZ" 'static final long MAX_CARRIED_VOTE_JOURNAL = 8L * 1024L * 1024L;' "BackupZip caps the carried vote journal at 8 MiB"
+act_body="$(method_body "$BZ" 'static String activateRestore(File z0Base, long nowSecs)')"
+a_cv="$(printf '%s\n' "$act_body" | line_of 'carryVoteHistory(')"
+a_pend="$(printf '%s\n' "$act_body" | line_of 'if (!pending.delete())')"
+if [ -n "$a_cv" ] && [ -n "$a_pend" ] && [ "$a_cv" -lt "$a_pend" ]; then ok "activateRestore carries the vote history before deleting the pending marker (failure keeps it locked)"; else bad "activateRestore carries the vote history before deleting the pending marker (failure keeps it locked)" "carry=[$a_cv] delete=[$a_pend]"; fi
+if printf '%s\n' "$act_body" | grep -Fq 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.VOTE_JOURNAL), new File(z0Base, BackupPolicy.VOTE_JOURNAL))' && printf '%s\n' "$act_body" | grep -Fq 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.WALLET_VOTE_JOURNAL), new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL))'; then ok "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings"; else bad "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings" "journal pairs missing"; fi
+has "$BZ" 'carried.add(BackupPolicy.VOTE_JOURNAL + ".old");' "the carried voter journal is data/voter/votes.old"
+has "$BZ" 'carried.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");' "the carried wallet journal is data/wallet/z0-wallet.votes.old"
+# R3 follow-up: .old backup entries are collected/allowed/quarantined journals; activation falls
+# back to backup/<live>.old; recovery.json reports the .old files actually present.
+has "$BP" 'if (name.equals(VOTE_JOURNAL) || name.equals(VOTE_JOURNAL + ".old")) return true;' "BackupPolicy.isJournal treats data/voter/votes.old as a journal"
+count_eq "$BZ" '"data/voter/votes.old"' 2 "BackupZip allows and collects data/voter/votes.old (VOTER_FILES + collect list)"
+src_body="$(method_body "$BZ" 'private static File backupJournalSource(File prevDir, String live)')"
+if printf '%s\n' "$src_body" | grep -Fq 'new File(prevDir, "backup/" + live)' && printf '%s\n' "$src_body" | grep -Fq 'if (liveCopy.isFile()) return liveCopy;' && printf '%s\n' "$src_body" | grep -Fq 'return new File(prevDir, "backup/" + live + ".old");'; then ok "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old"; else bad "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old" "source helper missing a piece"; fi
+if printf '%s\n' "$act_body" | grep -Fq 'new File(z0Base, BackupPolicy.VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | grep -Fq 'new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | grep -Fq 'rj.append(",\"vote_history_imported\":").append(!present.isEmpty());' && printf '%s\n' "$act_body" | grep -Fq 'rj.append(",\"vote_history_files\":").append(jsonList(present));'; then ok "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)"; else bad "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)" "recovery.json fields missing"; fi
+if printf '%s\n' "$act_body" | grep -Fq 'if (present.isEmpty()) {' && printf '%s\n' "$act_body" | grep -Fq 'fresh journals are created on the next start and import the vote history from the carried .old journal' && printf '%s\n' "$act_body" | grep -Fq 'rj.append("fresh journals are created on the next start");'; then ok "the recovery.json note mentions importing the carried .old history only when an .old file is present"; else bad "the recovery.json note mentions importing the carried .old history only when an .old file is present" "note conditional missing"; fi
+cv_body="$(method_body "$BZ" 'private static boolean carryVoteHistory(File src, File liveJournal)')"
+if printf '%s\n' "$cv_body" | grep -Fq 'if (!src.isFile()) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'if (len <= 0 || len > MAX_CARRIED_VOTE_JOURNAL) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'if (liveJournal.exists() || old.exists()) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'writePrivate(old, buf);' && printf '%s\n' "$cv_body" | grep -Fq 'return true;'; then ok "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old"; else bad "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old" "carryVoteHistory body missing a piece"; fi
+# R3 follow-up: BackupManager.exportTo fails closed while a restore is pending.
+body_has "$BM" 'static String exportTo(Context ctx, Uri uri, String passphrase)' 'if (BackupZip.restorePending(base(ctx))) {' "BackupManager.exportTo refuses while a restore is pending"
+has "$BM" 'Signing is not activated yet — activate the restored signing (Settings → Backup & recovery) or reset before exporting a backup.' "BackupManager.exportTo uses the restore-pending refusal message"
+has "$UI" 'Activate the restored signing (or reset) before exporting a backup — the restored vote journals are still quarantined.' "ui.js shows the restore-pending note next to the disabled backup export button"
+has "$UI" 'inApp && !ws.restorePending' "ui.js disables the full-app backup export button while a restore is pending"
+has "$RC" 'data/wallet/z0-wallet.votes.old' "RECOVERY.md names the carried wallet vote journal path"
+has "$RC" 'fail closed' "RECOVERY.md states a damaged or other-chain votes.old fails closed"
+has "$RC" 'mv files/z0/data/voter/votes files/z0/data/voter/votes.old' "RECOVERY.md keeps the mv votes votes.old instruction"
+lacks "$RC" 'rm files/z0/data/voter/votes' "RECOVERY.md never tells the owner to delete a vote journal"
 
 echo
 echo "Android hardening contract: $PASS passed, $FAIL failed"

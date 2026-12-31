@@ -3,6 +3,7 @@ package com.gabara.z0node;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -72,6 +73,13 @@ public class MainActivity extends Activity {
      * this activity with isFinishing()==false and must not be reported as the app being left.
      */
     private boolean selfNav = false;
+    /**
+     * R1: the battery-exemption Settings prompt was launched and its return is pending. Persisted
+     * (same SharedPreferences file as DashboardActivity's lock marker) so an activity relaunch
+     * or process death while Settings is open still reports the return to the dashboard.
+     */
+    private static final String LOCK_PREFS = "z0node_lock";
+    private static final String BATTERY_PROMPT_PREF_KEY = "battery_prompt_pending";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -449,9 +457,34 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    /**
+     * R1: persist the battery-exemption Settings prompt marker so a recreated activity / new
+     * process still reports the return to the dashboard.
+     */
+    private void persistBatteryPrompt(boolean on) {
+        try {
+            getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).edit().putBoolean(BATTERY_PROMPT_PREF_KEY, on).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** R1: read AND clear the persisted battery-exemption prompt marker in one step. */
+    private boolean consumeBatteryPrompt() {
+        try {
+            SharedPreferences sp = getSharedPreferences(LOCK_PREFS, MODE_PRIVATE);
+            boolean v = sp.getBoolean(BATTERY_PROMPT_PREF_KEY, false);
+            if (v) sp.edit().putBoolean(BATTERY_PROMPT_PREF_KEY, false).apply();
+            return v;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private void requestBatteryExemption() {
         // F038/F1: the system Settings prompt is this screen's own prompt — it must not trigger
-        // the dashboard background lock when the user comes back from it.
+        // the dashboard background lock when the user comes back from it. R1: it IS a system
+        // prompt, so when it returns the dashboard must ask for the device credential again
+        // (reported to DashboardActivity through notePromptReauth()).
         selfNav = true;
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -459,12 +492,15 @@ public class MainActivity extends Activity {
                 selfNav = false;
                 return;
             }
+            persistBatteryPrompt(true);
             Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
             startActivity(i);
         } catch (Throwable t) {
             try {
+                persistBatteryPrompt(true);
                 startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             } catch (Throwable ignored) {
+                persistBatteryPrompt(false);
                 selfNav = false;
             }
         }
@@ -474,6 +510,9 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         selfNav = false;
+        // R1: only a return from the battery-exemption Settings prompt reports a prompt return
+        // (the marker is set right before that Settings launch and cleared here).
+        if (consumeBatteryPrompt()) DashboardActivity.notePromptReauth();
         handler.post(poll);
     }
 

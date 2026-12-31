@@ -18,7 +18,8 @@ logs.
 
 | Version | Status |
 |---|---|
-| `v2.2.0` (code 29) | Current official release (experimental — see the README disclaimer): automatic Storage Saver, permanent switch, honest storage figures, launcher icon, native startup screen, mobile Settings, wizard fix, in-app updates |
+| `v3.0.3` (code 33) | Current official release (experimental — see the README disclaimer): Z0 core v3.0.1 (multi-peer sync, checkpoints to block 53,000), one-time post-update replay, bounded statements cache, in-app updates, Storage Saver profiles |
+| `v3.0.0` – `v3.0.2` and `v2.2.0` (code 29) | Earlier official releases; superseded |
 | earlier pre-release candidates (`v2.2.0-rc1` … `v2.2.0-rc11`, `v2.1.0-rc1`, `v2.0.0-rc1`) | Superseded — test-signed builds; migrate with the app's encrypted backup or install the release APK on a fresh device |
 
 This is experimental software: test with an empty wallet, keep secure backups and review the
@@ -32,7 +33,12 @@ source before relying on it for significant funds.
   watch-only. The wallet passphrase is never written to disk in plaintext, never logged and never
   returned by status; it lives in dashboard memory only while the spending session is unlocked
   and is zeroized on lock. Recovery phrase, backup/recovery key and view-key outputs are returned
-  once and cleared from the form.
+  once and cleared from the form. Optional "remember passphrase": new `v2:` seals use an Android
+  Keystore key bound to the device lock (time-bound, usable 30 seconds after a device-credential
+  confirmation; saving asks for the device lock once and every unseal is armed only after a
+  verified device-lock confirmation), older `v1:` seals still open and are upgraded on the next
+  device-lock unseal or save; a screen-lock change invalidates only the saved passphrase (enter
+  the passphrase again and save it — the wallet file and passphrase are unaffected).
 - **Restricted signing.** The automatic-attestation staking daemon (`z0-wallet staking-daemon`)
   is started only after explicit consent and a fresh passphrase confirmation. The official daemon
   keeps only the staking keystore key K_s ("hot keys: attest, not spend"); the bridge then stops
@@ -59,20 +65,32 @@ source before relying on it for significant funds.
   is exposed only to that page. Device-lock protection covers the dashboard with a native lock
   screen when the screen turns off/device locks or the user leaves the app (from the dashboard,
   the Node screen or the QR scanner), and pauses WebView rendering/timers; unlock uses the
-  system credential prompt. The app's own system prompts (QR scanner, file pickers, screen-lock
-  confirmations, the Node screen, permission dialogs, battery settings) do not trigger the lock,
-  and leaving the app while one of them is on top re-locks only if the screen turned off or the
-  device locked meanwhile; the locked state survives an activity relaunch or process restart.
-  FLAG_SECURE is scoped to the locked state and one-time secret overlays (the ordinary
-  dashboard stays capturable), Recents snapshots
-  are disabled on Android 13+, and cleartext HTTP is allowed only to 127.0.0.1/localhost. Token
-  comparison and passphrase checks are constant-time, and failed passphrase confirmations are
-  throttled and persisted across restarts.
-- **Storage Saver (v2.2.0).** The only automatic configuration change writes the three
-  Storage Saver keys to `data/z0d.json` and requests a graceful restart through the existing
-  control file — only after a sustained caught-up sync on a fresh installation, never while a
-  wallet job is busy or a voting duty is recent, and never over a user's OFF decision or a custom
-  storage configuration. Pruning is irreversible; see [docs/PRUNING.md](docs/PRUNING.md).
+  system credential prompt. Returning to the dashboard from any app-launched system prompt
+  (file picker, screen-lock confirmation, Settings, notification permission dialog, the Node
+  screen's battery-optimisation prompt or the QR scanner's camera permission dialog) requires
+  the device credential again, unless a screen-lock confirmation just returned OK for that
+  sensitive action (unlock, saved-passphrase unseal or save, token recovery, restored-signing
+  activation); a cancelled confirmation locks too, and returning from the backup file picker
+  asks again. The app's own Node screen and QR scanner return without an extra lock. The locked
+  state and the pending-prompt markers survive an activity relaunch (rotation, font/display
+  size, language) or a process restart while a prompt was open; the no-second-prompt exception
+  relies on Android delivering the prompt result before the activity resumes (a device that
+  delivers it later shows an extra prompt, never a missing lock). FLAG_SECURE is scoped to the
+  locked state, one-time secret overlays and the background (set in `onPause`/`onStop`; best
+  effort on Android 9–12/API 28–32, deterministic on Android 13+ where the Recents snapshot is
+  also disabled); the ordinary foreground dashboard stays capturable. Cleartext HTTP is allowed
+  only to 127.0.0.1/localhost. Token comparison and passphrase checks are constant-time, and
+  failed passphrase confirmations are throttled and persisted across restarts.
+- **Storage Saver (v3.0.3+).** Storage Saver never modifies a storage configuration it did not
+  write: a hand-edited `data/z0d.json`, archive mode or custom pruning keys are kept unchanged
+  and Storage Saver stands down. On a fresh installation the automatic one-day profile (2,880
+  blocks + 256 MiB statements cache) is applied only after a sustained caught-up sync (at least
+  one outbound peer, recent tip, height advancing, no replay in progress), through a graceful
+  restart requested with the `run/ctl` control file and only when no wallet job is busy and no
+  voting duty is recent; an explicit ON selects the seven-day profile (20,160 blocks + 256 MiB
+  cache) and OFF selects the z0 2.2.0 stock retention (40,320 blocks, checkpoint only).
+  Pruning is irreversible; see [docs/PRUNING.md](docs/PRUNING.md) and
+  [docs/DATABASE_RECOVERY.md](docs/DATABASE_RECOVERY.md).
 - **Network exposure.** Dashboard (`127.0.0.1:8080`), JSON-RPC (`127.0.0.1:9930`), wallet RPC
   (`127.0.0.1:9940`, while unlocked) and the voter endpoint (`127.0.0.1:39771`) listen on
   loopback only. By default the P2P port (`9931`) is the only listener on the device's network
@@ -84,7 +102,12 @@ source before relying on it for significant funds.
   `run/wallet-rpc-token`, `data/p2p-identity` and the voter/wallet files are created with
   restrictive permissions. Tokens are never written to the dashboard's own logs, URLs or release
   files and are redacted from any log text the UI or APIs return; the native node screen does
-  not print the token.
+  not print the token. On Android z0d no longer writes the voter pairing code to `logs/z0d.log`
+  (`Z0_NO_PAIRING_CODE_LOG=1`: only the voter fingerprint and a pointer to the full-wallet
+  Staking & Voting → Voting → Show pairing code flow, which requires the unlocked wallet and a
+  fresh passphrase confirmation); logs written by earlier versions are scrubbed in place
+  (`z0v1:[redacted]`) by `NodeService` before z0d starts. Raw logs may still contain other
+  diagnostic text and must be redacted before sharing.
 - **Update pipeline.** `scripts/update_android.sh` verifies the APK signature and, when the
   `.sha256` sidecar is present, the APK's SHA-256 before installing (a mismatch refuses; a
   missing sidecar only prints the computed hash); it backs up the running APK, snapshots voter
@@ -104,9 +127,16 @@ source before relying on it for significant funds.
   operation is active, and an in-place update preserves wallet, voter, chain, settings and
   Storage Saver data.
 - **Encrypted app backup.** Settings → Backup & recovery exports the essential app data (wallet
-  file + staking keystore, voter key/journal, token, settings) as a PBKDF2-HMAC-SHA256 +
-  AES-256-GCM archive with an allowlist and 64 MB cap (chain DB/logs excluded); restore is only
-  offered on a fresh installation.
+  file + staking keystore, voter key and vote journals including `votes.old`, token, settings)
+  as a PBKDF2-HMAC-SHA256 + AES-256-GCM archive with an allowlist and a size cap (chain
+  DB/logs excluded); the export requires the device lock and a fresh passphrase confirmation (for
+  a full signing wallet) and is refused while a restore is pending. Restore is only offered on a
+  fresh installation, refuses an existing/used voter identity, stops the services first
+  (`quiesceForRestore`), quarantines the restored journals/staking keystore under
+  `run/previous-device/restore-<stamp>/` and stays signing-locked until the owner confirms
+  activation with the device credential; activation carries the quarantined vote journals to
+  `votes.old` / `z0-wallet.votes.old` so the new journals import the previous vote history.
+  Details: [docs/SECURITY.md](docs/SECURITY.md), [docs/RECOVERY.md](docs/RECOVERY.md).
 - **Repository hygiene.** No keystore, password, token, voter key, journal, wallet file, personal
   path, device serial or production database is committed to shipped code. Test fixtures use
   fictitious wallet and device data only. `scripts/secret_scan.sh` scans the tree, the entire

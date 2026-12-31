@@ -159,7 +159,9 @@ final class BackupPolicy {
     /** Anti-double-sign journals and their sidecars (lock/owner/broken copies). */
     static boolean isJournal(String name) {
         if (name == null) return false;
-        if (name.equals(VOTE_JOURNAL)) return true;
+        // R3 follow-up: the voter journal's .old history sibling is a journal too (like the
+        // wallet journal's .old), so a backup carrying it keeps it quarantined, never live.
+        if (name.equals(VOTE_JOURNAL) || name.equals(VOTE_JOURNAL + ".old")) return true;
         if (name.equals(WALLET_VOTE_JOURNAL) || name.startsWith(WALLET_VOTE_JOURNAL + ".")) return true;
         if (name.equals(WALLET_REGISTRATIONS) || name.startsWith(WALLET_REGISTRATIONS + ".")) return true;
         if (name.equals(WALLET_STAKESIGN) || name.startsWith(WALLET_STAKESIGN + ".")) return true;

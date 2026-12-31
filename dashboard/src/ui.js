@@ -627,6 +627,35 @@ function nativeSealed() {
     return false;
   }
 }
+/* R2 follow-up: sealed-passphrase format ("v1" | "v2" | ""); the bridge exposes only the tag. */
+function nativeSealedFormat() {
+  try {
+    return (window.Z0Native && Z0Native.sealedFormat) ? String(Z0Native.sealedFormat() || "") : "";
+  } catch (e) {
+    return "";
+  }
+}
+/* R2 follow-up: exact user-facing vault wording (kept verbatim for the docs and the selftest). */
+const VAULT_LOCK_CHANGE_ORDER = "Changing the screen lock invalidates the saved passphrase: tap Unlock with device lock once (it reports the change and removes the unusable save) or Forget saved passphrase, then enter the passphrase and save it again — the wallet file is unaffected.";
+const VAULT_V1_NOTE = "The saved passphrase was sealed by an older version without device-lock binding. It is upgraded to a device-lock-bound key the next time you unlock with the device lock (or save it again). Changing the screen lock does not invalidate the old save.";
+const VAULT_V1_SAVE_AGAIN = "Your saved passphrase uses the older format without device-lock binding. Save it again to bind it to the device lock?";
+/* Format-aware vault wording: v2 (or an unknown tag with a sealed file) keeps the current
+   device-lock-bound text plus the exact lock-change recovery order; v1 never claims binding. */
+function vaultSavedNoteHtml() {
+  if (nativeSealedFormat() === "v1") return VAULT_V1_NOTE;
+  return "A passphrase sealed by the Android Keystore (AES-256-GCM) is saved on this device. It is sealed by a Keystore key bound to the device lock: it can be unsealed only right after confirming the device lock in the app, and changing the screen lock invalidates the saved passphrase (enter the passphrase again and save it — the wallet file is unaffected). " + VAULT_LOCK_CHANGE_ORDER;
+}
+function vaultCardNoteHtml() {
+  const base = "Optional: the wallet passphrase can be saved sealed by an Android Keystore key bound to the device lock (AES-256-GCM, hardware-backed where the device has a TEE), so you unlock the wallet (or confirm sensitive actions) by confirming the device screen lock (PIN, pattern, password or biometric) in the app instead of typing the passphrase. It is never stored in plaintext. Saving asks for the device lock once; afterwards the saved passphrase can be unsealed only right after confirming the device lock in the app (the Keystore key is usable for 30 seconds after that confirmation). Changing the screen lock invalidates the saved passphrase — enter the passphrase again and save it (the wallet file itself is not affected).";
+  if (!nativeSealed()) return base;
+  if (nativeSealedFormat() === "v1") return VAULT_V1_NOTE;
+  return base + " " + VAULT_LOCK_CHANGE_ORDER;
+}
+function vaultSavedRowHtml() {
+  if (!nativeSealed()) return `<span class="mut">none</span>`;
+  if (nativeSealedFormat() === "v1") return `<span class="ok">saved (old format — not yet bound to the device lock)</span>`;
+  return `<span class="ok">saved (sealed by the Android Keystore key bound to the device lock)</span>`;
+}
 function nativeDeviceSecure() {
   try {
     return nativeHas("deviceSecure") && Z0Native.deviceSecure();
@@ -3540,7 +3569,7 @@ function viewWallet() {
         <div class="field"><label for="wu.pass">Wallet passphrase</label><input id="wu.pass" class="input" type="password" autocomplete="current-password" oninput="S.forms['wu.pass']=this.value" value="${esc(S.forms["wu.pass"] || "")}" onkeydown="if(event.key==='Enter')doUnlock()"></div>
         <div class="rowf mt12"><button class="btn btn-primary" onclick="doUnlock()" ${ws.busy ? "disabled" : ""}>${icon("unlock")}Unlock wallet</button>
         ${nativeSealed() ? `<button class="btn btn-soft" onclick="deviceUnseal()">${icon("shield-plain")}Unlock with device lock</button><button class="btn btn-ghost btn-sm" onclick="forgetSealed()">Forget saved passphrase</button>` : nativeHas("sealPassphrase") && nativeDeviceSecure() ? "" : ""}</div>
-        ${nativeSealed() ? `<div class="note mt8">A passphrase sealed by the Android Keystore (AES-256-GCM) is saved on this device; it is released only after confirming the device lock in the app first (the Keystore key itself is not tied to the screen lock).</div>` : nativeHas("sealPassphrase") ? `<div class="note mt8">Tip: after unlocking you can save the passphrase sealed by the Android Keystore${nativeDeviceSecure() ? "" : " (set a device screen lock first)"}.</div>` : ""}
+        ${nativeSealed() ? `<div class="note mt8">${esc(vaultSavedNoteHtml())}</div>` : nativeHas("sealPassphrase") ? `<div class="note mt8">Tip: after unlocking you can save the passphrase sealed by an Android Keystore key bound to the device lock (saving asks for the device lock once)${nativeDeviceSecure() ? "" : " (set a device screen lock first)"}.</div>` : ""}
         ${wl.last_error ? `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(wl.last_error)}</div></div>` : ""}
         <div class="note mt8">Provers: ${wl.prover_pa2 ? `<span class="ok">payment (pa2) ready</span>` : `<span class="warn">payment prover missing</span>`} · ${wl.prover_sa2 ? `<span class="ok">staking (sa2) ready</span>` : `<span class="warn">staking prover missing</span>`}${wl.prover_key_dir ? " · keys " + esc(wl.prover_key_dir) : ""}</div>
       </div>
@@ -3637,11 +3666,11 @@ async function doUnlock() {
     await ensureWallet(true);
     await ensureBonds(false);
     renderView(true);
-    if (nativeHas("sealPassphrase") && nativeDeviceSecure() && !nativeSealed()) {
+    if (nativeHas("sealPassphrase") && nativeDeviceSecure() && (!nativeSealed() || nativeSealedFormat() === "v1")) {
       confirmDlg({
         title: "Remember passphrase",
         icon: "shield",
-        body: "Save the wallet passphrase encrypted with this device's Android Keystore? Unlocking with the saved passphrase then requires confirming the device lock in the app first (PIN, pattern, password or biometric) — the Keystore key itself is not tied to the screen lock. You can remove it in Settings → Wallet security.",
+        body: (nativeSealed() && nativeSealedFormat() === "v1") ? VAULT_V1_SAVE_AGAIN : "Save the wallet passphrase sealed by an Android Keystore key bound to the device lock? Saving asks for your device lock (PIN, pattern, password or biometric) once; unlocking with the saved passphrase then needs a device-lock confirmation right before each unseal, and changing the screen lock invalidates the saved passphrase (just enter the passphrase again and save it — the wallet file is unaffected). You can remove it in Settings → Wallet security.",
         confirmText: "Save securely",
         cancelText: "Not now",
       }).then((ok) => {
@@ -6506,8 +6535,8 @@ function settingsWallet() {
     </div>
   </div>`;
   html += `<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("shield")}</div><h2>Device Lock &amp; Saved Passphrase</h2></div>${nativeHas("sealPassphrase")
-    ? `<div class="note">Optional: the wallet passphrase can be saved sealed by the Android Keystore (AES-256-GCM, hardware-backed where the device has a TEE) so you unlock the wallet (or confirm sensitive actions) by confirming the device screen lock (PIN, pattern, password or biometric) in the app instead of typing the passphrase. It is never stored in plaintext; unsealing always requires confirming the device lock in the app first — the Keystore key itself is not tied to the screen lock (Keystore-level user-auth binding is a tracked follow-up).</div><div class="rows tight mt8">${krow("Device screen lock", nativeDeviceSecure() ? `<span class="ok">set</span>` : `<span class="warn">not set — set one in Android Settings to enable this</span>`)}${krow("Saved passphrase", nativeSealed() ? `<span class="ok">saved (encrypted by the Android Keystore)</span>` : `<span class="mut">none</span>`)}</div>${nativeSealed() ? `<div class="rowf mt12"><button class="btn btn-ghost" onclick="forgetSealed()">${icon("trash")}Forget saved passphrase</button></div>` : ""}`
-    : `<div class="note">Available in the Gabara Z0 Node Android app: the passphrase can be saved sealed by the Android Keystore; unsealing always requires confirming the device lock in the app first. In a browser the passphrase is only ever held in the dashboard's memory while unlocked.</div>`}</div>`;
+    ? `<div class="note">${esc(vaultCardNoteHtml())}</div><div class="rows tight mt8">${krow("Device screen lock", nativeDeviceSecure() ? `<span class="ok">set</span>` : `<span class="warn">not set — set one in Android Settings to enable this</span>`)}${krow("Saved passphrase", vaultSavedRowHtml())}</div>${nativeSealed() ? `<div class="rowf mt12"><button class="btn btn-ghost" onclick="forgetSealed()">${icon("trash")}Forget saved passphrase</button></div>` : ""}`
+    : `<div class="note">Available in the Gabara Z0 Node Android app: the passphrase can be saved sealed by an Android Keystore key bound to the device lock; saving asks for the device lock once and unsealing always requires confirming the device lock in the app right before it. In a browser the passphrase is only ever held in the dashboard's memory while unlocked.</div>`}</div>`;
   return html;
 }
 function settingsStaking() {
@@ -6699,7 +6728,7 @@ function settingsAccess() {
       ${tokenBlock(false)}
     </div>
     <div class="card" id="cardLock"><div class="card-h"><div class="card-ic blue">${icon("lock")}</div><h2>Device Lock Protection</h2></div>
-      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause; unlock with your device lock. The app's own prompts (QR scanner, file picker, screen-lock confirmation, Node screen, permission dialog, battery settings) do not trigger it. Node, staking, voting and mining keep running in the background service. Turning this switch off disables all of this.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
+      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause; unlock with your device lock. Returning from any app-launched system prompt (file picker, screen-lock confirmation, Settings or permission dialog) asks for your device lock again — a successful screen-lock confirmation for a sensitive action counts as that authentication. Your own screens (Node screen, QR scanner) return without an extra lock. Node, staking, voting and mining keep running in the background service. Turning this switch off disables all of this.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
       <div class="rows tight mt8">
         ${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock uses your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — set a screen lock in Android Settings to enable device authentication <button class="btn btn-ghost btn-sm" onclick="openSecuritySettings()">Open security settings</button>` : `<span class="mut">checked inside the app</span>`)}
         ${krow("Remembered session", "You stay signed in on this device; browser sessions survive dashboard restarts (idle 12 h, absolute 24 h)")}
@@ -6750,7 +6779,8 @@ function settingsBackup() {
   <div class="card mt16"><div class="card-h"><div class="card-ic blue">${icon("upload")}</div><h2>Full App Backup (device migration)</h2><span class="sp"></span><span class="chip neutral">In the Android app</span></div>
     <div class="rows tight">${krow("What is included", "Wallet file + staking keystore, voter key and vote journal, wallet mode / auto-lock / miner settings, address book, update source, Storage Saver state and performance settings")}${krow("Not included", "Dashboard/RPC tokens and the P2P identity; the LAN voter address (run/voter.addr); device-lock settings (run/app-lock.json — the default ON applies after a restore); the per-install host id (run/machine-id); the blockchain database (<code>data/blocks.z0</code>, tens of GB, re-synced from peers; 60 GB or more of free internal storage recommended); logs; the passphrase sealed by the Android Keystore (it cannot leave the device)")}${krow("Encryption", "PBKDF2-HMAC-SHA256 + AES-256-GCM with your backup passphrase (at least 12 characters) — the passphrase is never stored")}${krow("Restore", "Available only on a fresh installation (no existing wallet, used voter identity or pending restore). Restored journals and staking keystore are kept aside under <code>run/previous-device/</code> and signing stays locked until you confirm the previous device is retired.")}${krow("Restore availability", fresh === true ? `<span class="ok">fresh installation — restore available</span>` : fresh === false ? `<span class="mut">only on a fresh installation (existing wallet, used voter identity or pending restore found)</span>` : `<span class="mut">available on a fresh installation only (checked inside the app)</span>`)}</div>
     ${ws.restorePending ? `<div class="banner warn mt12" id="bkRestorePending">${icon("shield")}<div class="bn-body"><b>Restored from backup — signing locked until you confirm the previous device is retired.</b><div class="note mt6">Preserved previous-device archive: <span class="mono tiny">${esc(String((p && p.restore_previous_dir) || "run/previous-device/"))}</span>. Voting and staking stay locked on this installation until you confirm; the preserved journals are never deleted, and fresh journals are created on the next start.</div></div></div><div class="rowf mt8"><button class="btn btn-primary" id="bkActivate" onclick="openActivateRestoreModal()">${icon("shield")}Confirm the previous device is retired…</button></div>` : ""}
-    <div class="rowf mt12"><button class="btn btn-primary" id="bkExport" onclick="openExportBackupModal()" ${inApp ? "" : "disabled title=\"Available inside the Gabara Z0 Node app\""}>${icon("download")}Export app backup</button><button class="btn btn-ghost" id="bkImport" onclick="openImportBackupModal()" ${inApp && fresh !== false && !ws.restorePending ? "" : "disabled"}>${icon("upload")}Restore app backup</button></div>
+    <div class="rowf mt12"><button class="btn btn-primary" id="bkExport" onclick="openExportBackupModal()" ${inApp && !ws.restorePending ? "" : "disabled title=\"" + (ws.restorePending ? "Activate the restored signing (or reset) before exporting a backup" : "Available inside the Gabara Z0 Node app") + "\""}>${icon("download")}Export app backup</button><button class="btn btn-ghost" id="bkImport" onclick="openImportBackupModal()" ${inApp && fresh !== false && !ws.restorePending ? "" : "disabled"}>${icon("upload")}Restore app backup</button></div>
+    ${ws.restorePending ? `<div class="note mt8" id="bkExportPendingNote">Activate the restored signing (or reset) before exporting a backup — the restored vote journals are still quarantined.</div>` : ""}
     <div class="note mt8">Used for moving to a new device or from the test-signed build to the release-signed build. Same-signing app updates keep all app data automatically.</div>
   </div>`;
 }
@@ -7375,7 +7405,7 @@ function renderWizard() {
     body += head("key", "Dashboard security", "The dashboard is reachable only on this device (127.0.0.1) and needs a per-device access token. You stay signed in on this device — no token typing every time the app opens.");
     body += `<div class="card"><div class="card-h"><div class="card-ic">${icon("key")}</div><h2>Access token</h2></div>${tokenBlock(true)}</div>`;
     body += `<div class="card mt12"><div class="card-h"><div class="card-ic blue">${icon("lock")}</div><h2>Device lock protection</h2></div>
-      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause. The app's own prompts (QR scanner, file picker, screen-lock confirmation, Node screen, permission dialog, battery settings) do not trigger it; turning this switch off disables all of this. The node, staking, voting and mining services keep running.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
+      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause. Returning from an app-launched system prompt (file picker, screen-lock confirmation, Settings or permission dialog) asks for your device lock again; the Node screen and QR scanner return without an extra lock. Turning this switch off disables all of this. The node, staking, voting and mining services keep running.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
       <div class="rows tight mt8">${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock with your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — add one in Android Settings to use device authentication` : `<span class="mut">checked inside the app</span>`)}${krow("Separate from the wallet", "Dashboard access and the wallet passphrase are independent; regenerating the token never touches funds, keys, bonds or the voter")}${krow("Forgot access token?", "Tap “Forgot access token?” on the sign-in screen and confirm your device PIN, password or biometric — it works offline")}${krow("Never exposed", "Tokens are never written to the dashboard's own logs, URLs or release files and are redacted from any log text the UI or APIs return; they stay in app-private storage")}</div>
     </div>`;
     body += foot(true, "Next", "wizNext()", false);

@@ -3,16 +3,20 @@
 # native/z0 with all Android patches applied).
 #
 # Extracts the tracked native/z0 tree from the repository (git archive HEAD -> a clean copy; no
-# target/ or untracked files), applies the eight patches in the CI order below with git apply
-# (on a copy: native/z0 itself is never modified) and runs the z0-wallet test suites:
+# target/ or untracked files), applies the nine patches in the CI order below with git apply
+# (on a copy: native/z0 itself is never modified), runs the z0-wallet test suites and then the
+# z0-node z0d bin tests (which compile and exercise the patched z0d.rs, e.g. the R4 log-privacy
+# code):
 #
 #   cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal \
 #       --test stake_signer --test stake_history --test vote_duty -- --test-threads=1
+#   cargo test --locked -p z0-node --bin z0d -- --test-threads=1
 #
-# `--all` runs every z0-wallet test target (--lib --tests) instead. On Linux/macOS the cfg(unix)
-# tests (flock(2), the CLI side-effect tests) compile and run against the exact Android lock
-# code; under Git Bash on Windows the unix-only tests are compiled out and the cross-platform
-# tests run. The z0-wallet test binaries are host programs; nothing is flashed or installed.
+# `--all` runs every z0-wallet test target (--lib --tests) instead; the z0d bin tests run in
+# both modes. On Linux/macOS the cfg(unix) tests (flock(2), the CLI side-effect tests) compile
+# and run against the exact Android lock code; under Git Bash on Windows the unix-only tests
+# are compiled out and the cross-platform tests run. The test binaries are host programs;
+# nothing is flashed or installed.
 #
 # Usage: bash tests/host/run_native_tests.sh [--all] [--keep]
 #   --keep   keep the patched temporary copy and print its path (for debugging)
@@ -25,12 +29,12 @@ for a in "$@"; do
   case "$a" in
     --all) ALL=1 ;;
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "run_native_tests.sh: unknown option $a (try --help)" >&2; exit 2 ;;
   esac
 done
 
-PATCHES=(android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety)
+PATCHES=(android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy)
 
 [ -f "$ROOT/native/z0/Cargo.toml" ] || { echo "run_native_tests.sh: native/z0 not found at $ROOT/native/z0" >&2; exit 1; }
 for p in "${PATCHES[@]}"; do
@@ -85,4 +89,9 @@ else
   echo "== cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty -- --test-threads=1"
   cargo_ test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty -- --test-threads=1
 fi
+# The z0d binary tests compile the patched z0d.rs (the R4 log-privacy code among it) and run
+# in both modes. Z0D_GIT_DESCRIBE is exported above: the extracted copy has no git repository.
+echo "== cargo test --locked -p z0-node --bin z0d -- --test-threads=1"
+cargo_ test --locked -p z0-node --bin z0d -- --test-threads=1
+echo "z0-node z0d bin tests: ok"
 echo "native tests: OK (${PATCHES[0]} .. ${PATCHES[${#PATCHES[@]}-1]}, ${#PATCHES[@]} patches)"
