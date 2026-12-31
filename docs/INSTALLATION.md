@@ -1,5 +1,7 @@
 # Installation Guide
 
+> **v3.1.0 note (release candidate, not yet published):** app **3.1.0** (versionCode 34) is the v3.1.0 remediation release candidate on the local `fix/wp1-safety` branch, awaiting the owner's approval. It is **not yet published** and the locally built release candidate is **test-signed** (not production-signed); the latest published official release remains **v3.0.3** (versionCode 33). The embedded Z0 core is unchanged at **Z0 v3.0.1** (commit `db20455`) with the ten client-side patches — no consensus change. The production v3.1.0 upgrade is signed with the official production key (the same key as v3.0.3) and installs in place from **Settings → Updates** or with `adb install -r`; see [Upgrade from v3.0.3 to v3.1.0](#upgrade-from-v303-to-v310) below, [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
+>
 > **v3.0.3 note:** the current release is app 3.0.3 (versionCode 33; Z0 core v3.0.1 — no consensus change, faster sync). Install over 3.0.2 in place from **Settings → Updates** (Android's confirmation dialog), or over 2.2.0/3.0.x with the APK (same production signing key). Back up first. The first start after a core update migrates the bundled files and reopens the stored chain from the last usable checkpoint (or the whole store when none is usable; proofs already verified are not re-checked), shown as **First replay after the core update N%** once after a core update and **Replaying saved blocks N%** after an unclean stop; a restart checkpoint is bound to the build that wrote it. Existing wallets, voter key/journal, chain data and storage settings are preserved. See [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
 
 This guide installs **Gabara Z0 Node** on an ARM64 Android tablet or phone (Android 9+, tested
@@ -26,8 +28,10 @@ on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and secur
 
 The official release is the signed APK on the
 [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases)
-(`GabaraZ0Node-v<version>-release.apk` — the current release v3.0.3 is
-`GabaraZ0Node-v3.0.3-release.apk`, versionCode 33) or an in-app update (Settings → Updates). A
+(`GabaraZ0Node-v<version>-release.apk` — the latest published release v3.0.3 is
+`GabaraZ0Node-v3.0.3-release.apk`, versionCode 33; the v3.1.0 release candidate's expected
+asset name is `GabaraZ0Node-v3.1.0-release.apk`, versionCode 34, once approved and published)
+or an in-app update (Settings → Updates). A
 build from source produces the debuggable `dist/apk/z0node.apk`; install it on the device with:
 
 ```bash
@@ -132,6 +136,45 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
   before enabling proof pruning consider keeping a pre-pruning copy if you may need old proofs.
 
 ## Updates
+
+### Upgrade from v3.0.3 to v3.1.0
+
+The v3.1.0 release candidate on `fix/wp1-safety` is not yet published; this section describes the
+production upgrade once the owner approves and publishes a production-signed v3.1.0 APK.
+
+- **In-app update (production-signed release).** Settings → Updates → **Check for Updates** →
+  **Download & verify update** → **Install update**, then confirm in the app and in Android's
+  confirmation dialog. The production v3.1.0 APK is signed with the same production key as
+  v3.0.3 (and 3.0.2, 3.0.1, 3.0.0, 2.2.0) and has versionCode 34 (> 33), so Android installs it
+  in place. Wallet file, voter key and voting journal (never rolled back or replaced), staking
+  keystore, chain data, settings, Storage Saver state and the dashboard access token are kept.
+  A running staking daemon does not block the install, but installing stops it: after the
+  update, unlock the wallet and start the staking daemon again (the Updates dialog warns about
+  this). The embedded Z0 core is unchanged at **Z0 v3.0.1 (commit `db20455`)** — no consensus
+  change — so the update does not bundle a new core and writes no new first-replay marker; a
+  3.0.3 installation already has the v3 asset/config migration complete
+  (`run/migration-v3.json`). A fresh `run/install.json` is rewritten to `fresh:false`
+  (upgraded installations are never treated as fresh, so restore stays unavailable).
+- **adb (production-signed APK over the official v3.0.3):**
+
+  ```bash
+  adb install -r GabaraZ0Node-v3.1.0-release.apk
+  ```
+
+  Same production signing key as v3.0.3, so the install succeeds and data is kept.
+- **Signing identities do not mix.** The test-signed release candidate built from this branch
+  (debug/test key) **cannot** install over the production-signed app and vice versa
+  (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); the in-app updater also refuses a differently signed
+  APK. Moving between a test-signed build and the production release requires
+  Settings → Backup & recovery → Export app backup → uninstall → install the other build →
+  Restore app backup (restore is offered on a fresh installation only and stays signing-locked
+  until the device-credential confirmation; see [RECOVERY.md](RECOVERY.md)).
+- **Before updating:** export a backup (Settings → Backup & recovery → Export app backup) and
+  keep it off the device. Never run the same voting keys on two machines.
+- **After the update:** Settings → Advanced shows app `3.1.0 (34)` with embedded core
+  `3.0.1 (gdb20455)`; the Node screen and dashboard show the node running and the same chain
+  height; the wallet balance matches; the vote journal is intact (never roll back or delete a
+  voting journal). See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) for what changed.
 
 - **Gabara App Updates** (Settings → Updates / Node → Updates) checks a GitHub Releases
   repository for a newer APK (automatic check every 12 hours while the node service runs, or

@@ -1,5 +1,7 @@
 # Device compatibility matrix
 
+> **v3.1.0 note (release candidate on `fix/wp1-safety`, versionCode 34, not yet published):** requirements are unchanged (Android 9+, ARM64, 4 GB+ RAM, 60 GB+ free recommended) and the embedded Z0 core stays v3.0.1 (commit `db20455`). The v3.1.0 release candidate was verified with host tests only (suite matrix, UI self-test, update simulation, test-signed APK build and badging); the Android runtime paths changed in v3.1.0 (device-lock screen, Keystore v2 saved-passphrase key, FLAG_SECURE/Recents, backup/restore pickers, in-app update install, mining controls, sync/watchdog behaviour) have **not** been device-acceptance-tested yet — that remains with the owner (the live tablet was not touched). See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md).
+>
 > **v3.0.0 note:** device requirements are unchanged (Android 9+, ARM64, 4 GB+ RAM, 60 GB+ free recommended). The v3.0.0 update was validated with host and fixture tests (see the release notes); the in-place update from the production-signed 2.2.0 APK was not observed on a physical device in this release run.
 >
 > **SDK levels (F117, decision D3):** the manifest keeps `minSdkVersion 28` **and

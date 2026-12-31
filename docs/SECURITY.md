@@ -1,5 +1,7 @@
 # Security model
 
+> **v3.1.0 note (release candidate on `fix/wp1-safety`, not yet published or production-signed):** the embedded core is still official Z0 v3.0.1 (commit `db20455`; `0647314` in app 3.0.0–3.0.2) — no consensus change — built from the pinned `native/z0` snapshot with the ten reviewed client-side patches in `patches/` (the v3.1.0 safety/functional remediation modifies Android app code, the dashboard, the updater, tooling, docs and native client-side patches only). The network bundle is the official `network/` (identical in the v3.0.0 and v3.0.1 release archives; manifest `app/assets/network-manifest.txt`). The app's asset migration stages and SHA-256-verifies every bundled file before an atomic rename, and each release is checked with `scripts/secret_scan.sh`; the updater still verifies SHA-256, package name, versionCode and signing identity and refuses to install during a wallet operation. The latest published release remains v3.0.3 (versionCode 33). See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md).
+>
 > **v3.0.3 note:** the embedded core is official Z0 v3.0.1 (commit `db20455`; `0647314` in app 3.0.0–3.0.2), rebuilt from the pinned `native/z0` snapshot with the reviewed patches in `patches/`; the network bundle is the official `network/` (identical in the v3.0.0 and v3.0.1 release archives; manifest `app/assets/network-manifest.txt`). The app's asset migration stages and SHA-256-verifies every bundled file before an atomic rename, and the release was checked with `scripts/secret_scan.sh`; the updater still verifies SHA-256, package name, versionCode and signing identity and refuses to install during a wallet operation.
 
 Gabara Z0 Node runs an official Z0 full node, voter, wallet, staking daemon and optional miner on
@@ -234,9 +236,11 @@ raw log files on disk are not rewritten.
   after an in-app confirmation and the system confirmation. Equal or lower versionCodes and
   differently signed packages are refused; installation is refused while a wallet operation is
   active. An in-place update preserves wallet, voter, chain, settings and Storage Saver data.
-  The released line is `2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` (the current official
-  release is v3.0.3, versionCode 33); the next planned release is v3.1.0 (remediation, not yet
-  released — production signing and publishing require the owner's approval). The updater selects the highest semantic
+  The released line is `2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` (the latest published
+  official release is v3.0.3, versionCode 33); the next release is **v3.1.0** (versionCode 34,
+  remediation) — a release candidate on the local `fix/wp1-safety` branch awaiting the owner's
+  approval, not yet published or production-signed (signing and publishing require the owner's
+  separate approval). The updater selects the highest semantic
   version among published (non-draft) releases (`vX.Y.Z`, `X.Y.Z` or `android-vX.Y.Z` tags),
   treats a release as a pre-release when GitHub flags it or its tag carries a pre-release
   suffix, offers a stable installation stable releases only, and reports a comparison it could

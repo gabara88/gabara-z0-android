@@ -11,7 +11,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 | `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) + `patches/android-log-privacy.patch` | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys; `--epoch-roots` refused unless the policy is archive mode) and bounded statements cache (background `statements-compact` thread every 10 s off the node lock, non-fatal startup compaction; companion `patches/android-statements-cache.md`); the `--voter` start line keeps the pairing code out of z0d's log when `Z0_NO_PAIRING_CODE_LOG=1` (fingerprint only; the authenticated dashboard flow and the pairing file still show the code); `z0d version` reports `3.0.1 (gdb20455)` |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch`, both get `patches/upstream-wallet-rpc-flush-save.patch` (explicit `refresh` saves unconditionally) and `patches/upstream-wallet-claim-binding-pairing.patch` (WP3 F022: the staking daemon loads the paired voter's keys at start / before every step and uses the voter's weekly key for the first claim binding) | finality voter, wallet CLI, hot-wallet JSON-RPC; journal host binding (`Z0_MACHINE_ID`), `ever_issued` voter marker, atomic staking journal with restore barrier |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
-| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.0.3` |
+| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.1.0` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
 | APK | `app/` + the nine binaries in `app/assets/bin/` + `bin/SHA256SUMS` + `bin/core-version.txt` + `config/installed-releases.json` + `app/assets/network/` + `app/assets/network-manifest.txt` + `app/assets/network-legacy.txt` + `app/libs/zxing-core-3.5.3.jar` + `app/res/` | `dist/apk/z0node.apk` (debug) or `dist/apk/z0node-release.apk` (`Z0_RELEASE=1`) |
@@ -86,7 +86,7 @@ bash scripts/build_android.sh
 
 Environment overrides: `ANDROID_NDK_HOME`, `ANDROID_API` (default 26 — the NDK API level the
 native binaries link against; the APK itself is minSdk 28 / Android 9), `RUSTUP_TOOLCHAIN`
-(default 1.96.0), `Z0_BUILD_VERSION` (default `3.0.3`), `Z0D_GIT_DESCRIBE` (default
+(default 1.96.0), `Z0_BUILD_VERSION` (default `3.1.0`), `Z0D_GIT_DESCRIBE` (default
 `gdb20455`, the upstream commit the `z0d` build reports in `z0d version` and
 `getinfo`), `Z0_CORE_VERSION` (default `3.0.1 (gdb20455)`, written to
 `app/assets/bin/core-version.txt`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
@@ -185,6 +185,115 @@ What the script does:
   APK or binaries directory. A keystore or password file left in a git-ignored location must
   still be removed by hand before sharing the folder.
 
+## Reproducible build (v3.1.0 release candidate)
+
+v3.1.0 (versionCode 34) keeps the embedded Z0 core at v3.0.1 (`gdb20455`) and adds client-side
+patches only — no consensus change. A build is reproducible when it is made from the recorded
+commit, patch stack and toolchain. Record all of these with the output hashes.
+
+**Inputs to record**
+
+- Commit: the `fix/wp1-safety` HEAD being built (v3.1.0 remediation; `git rev-parse HEAD`).
+- `Z0_BUILD_VERSION=3.1.0` (embedded as the dashboard's `run/app-version` fallback; also the
+  default in `scripts/build_android.sh` since v3.1.0).
+- `Z0D_GIT_DESCRIBE=gdb20455` (the upstream z0 v3.0.1 commit `z0d version` / `getinfo` report;
+  never this repository's own git describe).
+- `Z0_CORE_VERSION` default `3.0.1 (gdb20455)` (written to `app/assets/bin/core-version.txt`).
+- Manifest version: `app/AndroidManifest.xml` `versionName 3.1.0`, `versionCode 34`,
+  `minSdkVersion 28`, `targetSdkVersion 28`.
+
+**Toolchain versions**
+
+| Tool | Version |
+|---|---|
+| Rust | 1.96.0 + `aarch64-linux-android` target (`RUSTUP_TOOLCHAIN=1.96.0`; cargo on `PATH`) |
+| Android NDK | r28c (`ANDROID_NDK_HOME`) |
+| Android build-tools | 37.0.0 (`aapt2`, `zipalign`, `lib/d8.jar`, `lib/apksigner.jar`) |
+| JDK | 17 (`java`, `javac`, `jar`, `keytool`) |
+| Android platform | API 36 `android.jar` |
+| Host tools | bash, git, coreutils (`sha256sum`), tar, unzip, zip, gzip/xz/bzip2, iconv, Perl 5 (`Compress::Zlib`) |
+
+**The ten-patch stack** (line counts and SHA-256 of each patch at v3.1.0; applied to `native/z0`
+in this CI / host-test order by `tests/host/run_native_tests.sh`; `scripts/build_android.sh`
+applies the three `upstream-wallet-*` patches first, then `android-lock-fallbacks`, the storage
+stack, `android-journal-safety`, `android-log-privacy` and last
+`upstream-wallet-claim-binding-pairing`):
+
+| # | Patch | Lines | SHA-256 |
+|---|---|---|---|
+| 1 | `android-lock-fallbacks.patch` | 728 | `191f0971bc5142c25676f493e40ae1cd3469ec5bbdfc258e71e4358042d03034` |
+| 2 | `upstream-wallet-rpc-owner-binder.patch` | 365 | `2a64190424df9019b185b1ec0609a36255a96c9969f0c8d92658faa879d49445` |
+| 3 | `upstream-wallet-dry-run-safety.patch` | 1824 | `0845e0b719d6531e5180ea800df392a11848d2888f75c6a1c1988b2c45e67b91` |
+| 4 | `upstream-wallet-rpc-flush-save.patch` | 230 | `45bbcc35171b417aae318dcd950ee8c913d73895d34728e926dc8754a82a1fe9` |
+| 5 | `android-v3-storage.patch` | 586 | `d9d736a9667d416f88cfa77c6196911dfa60b398c42f731471cb4f12a97ef94f` |
+| 6 | `android-statements-cache.patch` | 1069 | `09a50e83cb7b2b455ad0712afbd3c3b8fdc1899c34da3fd507a171d34f69324e` |
+| 7 | `android-v3-storage-tests.patch` | 621 | `3a63d18392b308835f0aa6cfdc64f1252b115b459c6cef7d0b174445dbb584ff` |
+| 8 | `android-journal-safety.patch` | 1049 | `19497fcf6dca153547d75f40f2f33f08cd4364fde395c263a5fcea44c865b0e0` |
+| 9 | `android-log-privacy.patch` | 190 | `e1fe69c247ba7236b08c7c1330b9b7173e664c409d2f526f07ad21019de7eb93` |
+| 10 | `upstream-wallet-claim-binding-pairing.patch` | 233 | `417e7d090c765bd8db2918ada3e08617e687e04bc75de5fc98f24101cbf2be67` |
+
+Check them with `wc -l patches/*.patch` and `sha256sum patches/*.patch`. The companion notes
+(`patches/android-statements-cache.md`, `android-journal-safety.md`, `android-log-privacy.md`,
+`upstream-wallet-dry-run-safety.md`, `upstream-wallet-rpc-flush-save.md`,
+`upstream-wallet-rpc-owner-binder.md`) carry the same figures where present.
+
+**Build commands (test-signed release candidate — no production signing)**
+
+```bash
+# in a clean checkout (or copy) of the branch; native/z0 is pristine at HEAD
+export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
+export RUSTUP_TOOLCHAIN=1.96.0
+export Z0_BUILD_VERSION=3.1.0
+export Z0D_GIT_DESCRIBE=gdb20455
+export PATH="$HOME/.cargo/bin:$PATH"
+export Z0_JDK_BIN=/path/to/jdk-17/bin
+export Z0_BUILD_TOOLS_DIR=/path/to/build-tools/37.0.0
+export Z0_ANDROID_JAR=/path/to/platforms/android-36/android.jar
+bash scripts/build_android.sh      # nine ARM64 binaries -> dist/android-arm64/ + SHA256SUMS
+bash scripts/build_apk.sh          # default TEST-SIGNED -> dist/apk/z0node.apk (+ .sha256)
+```
+
+`scripts/build_android.sh` applies the patches to `native/z0` in place (idempotent); run it in a
+copy or restore `native/z0` afterwards (`git checkout -- native/z0`; the patched tree is not
+committed). `scripts/build_apk.sh` without `Z0_RELEASE` is the test-signed build
+(`app/debug.keystore`, `android:debuggable="true"`). **Production signing** (`Z0_RELEASE=1` with
+the owner-supplied release keystore and passwords) is a separate step that requires the owner's
+explicit approval; it is not part of test builds, and no keystore or password file is ever read,
+printed or committed by the test-signed build.
+
+**Verify the outputs**
+
+```bash
+(cd dist/android-arm64 && sha256sum -c SHA256SUMS)
+sha256sum -b dist/apk/z0node.apk > /tmp/apk.sha256 && diff /tmp/apk.sha256 dist/apk/z0node.apk.sha256
+"$Z0_BUILD_TOOLS_DIR/aapt2" dump badging dist/apk/z0node.apk | head -3
+#   package: name='com.gabara.z0node' versionCode='34' versionName='3.1.0'
+#   and application-debuggable (test-signed default build)
+"$Z0_BUILD_TOOLS_DIR/aapt2" dump badging dist/apk/z0node.apk | grep -E '^(minSdkVersion|targetSdkVersion):'
+#   minSdkVersion:'28' / targetSdkVersion:'28'
+"$Z0_BUILD_TOOLS_DIR/apksigner" verify --print-certs dist/apk/z0node.apk
+bash tests/host/run_native_tests.sh     # ten patches on a clean copy of native/z0 + native tests
+```
+
+`app/assets/bin/SHA256SUMS` (regenerated by `scripts/build_apk.sh`) lists the hashes of the nine
+bundled binaries, `installed-releases.json` and `core-version.txt`; the built APK embeds those
+files, so the binary hashes can be compared between two builds without unpacking the APK.
+`dist/apk/z0node.apk.sha256` holds the APK hash in the same `<hash> *<name>` form as
+`sha256sum -b`.
+
+**Honest reproducibility note.** A rebuild from the same commit with the same toolchain is
+expected to be functionally identical (`z0d version` → `3.0.1 (gdb20455)`, badging versionCode
+34 / versionName 3.1.0, same patch stack), but **byte-for-byte identical outputs are not
+guaranteed**: Rust builds can embed compiler or panic metadata, the cross-compiled C/QEMU and
+prover outputs may carry build paths or timestamps that the privacy remaps do not normalise, and
+an APK is a ZIP container whose entries carry timestamps (and its signing block can differ per
+run). Record the SHA-256 of `dist/android-arm64/*`, `dist/apk/z0node.apk(.sha256)` and the
+per-binary lines of `app/assets/bin/SHA256SUMS` for every build and compare them when rebuilding;
+a difference is not by itself a source difference — confirm by comparing the badging output,
+`core-version.txt`, `bin/SHA256SUMS` and the build logs. The release-candidate build record
+(commit, patch hashes, toolchain, commands, output hashes) is kept with the local deliverables,
+not in the repository.
+
 ## Tests
 
 ```bash
@@ -262,7 +371,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
   refuses to package an incomplete bundle. `network-legacy.txt` holds the 2.2.0 bundle's
   checksums (the migration's "known legacy file" list).
 
-### Tests (host, v3.0.3)
+### Tests (host, v3.1.0)
 
 ```bash
 (cd dashboard && cargo test --locked)                           # 128 tests on Windows (133 on unix expected; unix not run here)

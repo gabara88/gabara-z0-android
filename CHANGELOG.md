@@ -2,15 +2,18 @@
 
 All notable changes to Gabara Z0 Android. The released line follows the version progression
 `2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` (each release increments `versionCode`); the
-next planned release is **v3.1.0** (versionCode 34), whose remediation work packages are listed
-under `[Unreleased]` (local branch `fix/wp1-safety`; not yet released, signed for production or
-published). Earlier `v2.x.0-rcN` entries are pre-release history; dates are the year-month of
-the local build. The `2.2.1` / `2.2.2` / `2.3.0` progression mentioned in older entries below
-was superseded by the v3.0.0 release.
+next release is **v3.1.0** (versionCode 34), the remediation release candidate on the local
+branch `fix/wp1-safety` listed under `[3.1.0]` (not yet published on GitHub or signed for
+production — production signing and publishing require the owner's separate approval; the
+latest published release remains v3.0.3). Earlier `v2.x.0-rcN` entries are pre-release history;
+dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0` progression
+mentioned in older entries below was superseded by the v3.0.0 release.
 
 ## [Unreleased]
 
-- **v3.1.0 safety work in progress (branch `fix/wp1-safety`, not released):**
+## [3.1.0] — 2027-01-01
+
+- **v3.1.0 remediation (branch `fix/wp1-safety`; release candidate, not yet published or signed for production):**
   - Storage Saver storage-key ownership: `run/saver.auto.json` v2 records a `fingerprint` of the
     storage keys Storage Saver wrote and a one-shot `claim` for an explicit confirmed ON / profile
     choice; a `data/z0d.json` edited outside Storage Saver (archive, custom depth/cache, hand

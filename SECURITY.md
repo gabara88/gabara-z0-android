@@ -18,7 +18,8 @@ logs.
 
 | Version | Status |
 |---|---|
-| `v3.0.3` (code 33) | Current official release (experimental — see the README disclaimer): Z0 core v3.0.1 (multi-peer sync, checkpoints to block 53,000), one-time post-update replay, bounded statements cache, in-app updates, Storage Saver profiles |
+| `v3.1.0` (code 34) | **Release candidate** on the local `fix/wp1-safety` branch, awaiting the owner's approval — not yet published on GitHub and not production-signed; the locally built release candidate is test-signed. Embedded Z0 core v3.0.1 (commit `db20455`, no consensus change) plus ten client-side patches; the v3.1.0 remediation (WP1–WP4, see [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md)) |
+| `v3.0.3` (code 33) | Latest published official release (experimental — see the README disclaimer): Z0 core v3.0.1 (multi-peer sync, checkpoints to block 53,000), one-time post-update replay, bounded statements cache, in-app updates, Storage Saver profiles |
 | `v3.0.0` – `v3.0.2` and `v2.2.0` (code 29) | Earlier official releases; superseded |
 | earlier pre-release candidates (`v2.2.0-rc1` … `v2.2.0-rc11`, `v2.1.0-rc1`, `v2.0.0-rc1`) | Superseded — test-signed builds; migrate with the app's encrypted backup or install the release APK on a fresh device |
 
@@ -81,7 +82,7 @@ source before relying on it for significant funds.
   also disabled); the ordinary foreground dashboard stays capturable. Cleartext HTTP is allowed
   only to 127.0.0.1/localhost. Token comparison and passphrase checks are constant-time, and
   failed passphrase confirmations are throttled and persisted across restarts.
-- **Storage Saver (v3.0.3+).** Storage Saver never modifies a storage configuration it did not
+- **Storage Saver (v3.0.0+, storage-key ownership since v3.1.0).** Storage Saver never modifies a storage configuration it did not
   write: a hand-edited `data/z0d.json`, archive mode or custom pruning keys are kept unchanged
   and Storage Saver stands down. On a fresh installation the automatic one-day profile (2,880
   blocks + 256 MiB statements cache) is applied only after a sustained caught-up sync (at least

@@ -1,5 +1,7 @@
 # Upgrading Gabara Z0 Android to v3.0.0 (Z0 core v3.0.0)
 
+> **Later release — app 3.1.0 (versionCode 34, release candidate on `fix/wp1-safety`, not yet published):** the embedded core is unchanged from 3.0.3 (official Z0 v3.0.1, commit `db20455`, no consensus change); the ten-patch client-side stack and the v3 data layout below are unchanged. An in-place upgrade from 3.0.3 keeps wallet, voter key/journal, chain data, settings and Storage Saver state; no new core migration or first replay is triggered. The backup/restore gates and the journal `.old` carry-over are described in [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [RECOVERY.md](RECOVERY.md).
+>
 > **Later core update — app 3.0.3 (versionCode 33):** the embedded core is now Z0 v3.0.1 (upstream commit `db20455d3322b3f36a1eb6140b8a008297058d2a`, a sync-speed release with no consensus change); see [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md). The safe migration below is unchanged and runs again for the new versionCode: it restages the nine binaries, `installed-releases.json` and `core-version.txt` (hash-verified) — the network bundle is byte-identical, so nothing else changes in `data/`.
 
 This release updates the app to **3.0.0 (versionCode 30)** and replaces the embedded Z0 core:

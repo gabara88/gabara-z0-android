@@ -1,15 +1,31 @@
 # Roadmap
 
-> **v3.0.3 note:** the current release is app 3.0.3 (versionCode 33) with Z0 core v3.0.1 (commit `db20455`; no consensus change, faster sync); open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage).
+> **v3.1.0 note:** the release candidate is app **3.1.0** (versionCode 34) with Z0 core v3.0.1 (commit `db20455`, unchanged from 3.0.3; no consensus change; ten client-side patches). It is developed on the local branch `fix/wp1-safety`, is **not yet published**, and the test-signed release candidate is not production-signed — production signing and publishing require the owner's separate approval on return (see [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md)). The latest published release remains **v3.0.3** (versionCode 33). Open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage) and in the v3.1.0 release notes.
 
-Status: **v3.0.3** (versionCode 33, embedded Z0 core v3.0.1) is the current official release
-(experimental — see the README disclaimer). It runs on ARM64 Android 9+; the reference
+Status: **v3.1.0** (versionCode 34, embedded Z0 core v3.0.1) is the release candidate on the
+`fix/wp1-safety` branch awaiting owner approval — not yet published or production-signed. The
+latest published official release remains **v3.0.3** (versionCode 33, embedded Z0 core v3.0.1)
+(experimental — see the README disclaimer). The app runs on ARM64 Android 9+; the reference
 environment is a Samsung Galaxy Tab A11+ (Android 16). The released line so far is `2.2.0` →
-`3.0.0` → `3.0.1` → `3.0.2` → `3.0.3`; the next planned release is **v3.1.0** (versionCode 34),
-the remediation line whose work packages are developed locally on the `fix/wp1-safety` branch
-(not yet released or signed for production — production signing and publishing require the
-owner's separate approval). `2.2.1` / `2.2.2` / `2.3.0` are not planned; the v2.2.x line was
-superseded by v3.0.0.
+`3.0.0` → `3.0.1` → `3.0.2` → `3.0.3`; **v3.1.0** (versionCode 34) is the remediation line
+(the v3.1.0 work packages WP1–WP5 are committed locally on `fix/wp1-safety`; device acceptance
+is pending). `2.2.1` / `2.2.2` / `2.3.0` are not planned; the v2.2.x line was superseded by
+v3.0.0.
+
+## Done in v3.1.0 (release candidate, not yet published)
+
+- Ten client-side patches on the embedded Z0 v3.0.1 core (no consensus change), `Z0D_GIT_DESCRIBE=gdb20455`.
+- WP1 + follow-up safety: storage-key ownership in Storage Saver, user-action-only wallet
+  auto-lock, Keystore auth-bound vault v2 with migration, re-lock after system prompts,
+  journal `.old` carry-over, pairing-code log privacy, Recents/FLAG_SECURE, backup/restore gates,
+  kernel `flock(2)` lock fallback, fresh-auth gates, loopback-only network security config.
+- WP2: synchronisation truth and watchdog reliability (C1/C2), Storage Saver reliability,
+  statements cache, database integrity and install origin (C3), updater version selection (C4).
+- WP3: mining one-shot want semantics and configuration truth, navigation/Back bridge,
+  accessibility, staking display, claim-binding pairing patch.
+- WP4: update tooling (`update_android.sh`), update UX, secret-file sweep, documentation
+  reconciliation, CI steps. See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and
+  [CHANGELOG.md](../CHANGELOG.md).
 
 ## Done in v3.0.x
 
