@@ -573,9 +573,12 @@ click within 8 seconds, keeping the output dialog open.
 - **Solo mining is not supported on Android** (needs `z0-poold`); pool mining depends on the
   pool. Enabling the miner is a manual choice; mining uses CPU and battery.
 - **Stopping the miner**: stopping the service from the app (or the dashboard) sends the miner
-  one SIGTERM. **After an abrupt app crash (OOM/native crash) the miner can keep hashing until
-  Android restarts the service (START_STICKY or the 15-minute watchdog alarm); force-stop of
-  the app is the hard stop** for the miner.
+  one SIGTERM. The bundled `z0-miner` also watches the app process that started it (started
+  with `Z0_MINER_PARENT_WATCH=1`): if the app process dies abruptly (OOM kill / native crash)
+  the miner stops itself within about 1–2 seconds (exit code 0; `logs/miner.log` shows
+  `parent process exited; miner stopping`). **Force-stop of the app remains the hard stop**
+  for the miner (force-stop kills everything the app runs); a miner started outside the app
+  (manual / host run, without the variable) is not watched.
 
 ### Device integrations (in-app control panel only; device test pending)
 

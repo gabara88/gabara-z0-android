@@ -49,10 +49,28 @@ kept whole define the reorganisation window a node can follow.
   untouched. A restored backup carries its origin the same way, decided only from
   `run/install.json` / `run/migration-v3.json` entries the backup itself contained (a
   pre-release rc11 backup carries neither, so its restored installation is an upgrade; a fresh
-  2.2.0 backup's own `fresh:true` record is an upgrade too). Installs already hit by the older
-  behaviour (a fresh 3.0.x whose marker was rewritten with `fresh:false` before the origin was
-  recorded) cannot be proven fresh from disk and keep the stock retention until the owner
-  chooses a profile explicitly.
+  2.2.0 backup's own `fresh:true` record is an upgrade too). **Installs already hit by the older
+  behaviour (reassessment):** a fresh 3.0.x installation that received a 3.0.1–3.0.3 update
+  before `data/z0d.json` existed keeps its original `run/install.json` record
+  (`{"fresh":true,"at":…,"version":"3.0.x (NN)"}`: 3.0.0–3.0.3 wrote it once and never rewrote
+  it on an in-place update; only a restore wrote `{"fresh":false}`), so its fresh v3 origin is
+  still proven on the 3.1.0 update (`"origin":"fresh"`) and the migration leaves its
+  `data/z0d.json` untouched (`KEEP`). What the older behaviour already wrote stays: 3.0.1–3.0.3
+  created `data/z0d.json` with the legacy stock keys (`prune_depth 40320`,
+  `prune_without_finality false`) and the 3.0.x dashboard recorded `run/saver.auto.json`
+  (`auto:false`, `user:"auto"`, `profile_depth:0`), so Storage Saver shows Disabled
+  (stock-legacy) until the owner chooses a profile explicitly (the one-shot claim applies it).
+  Storage Saver does not replace that configuration on its own: the same `data/z0d.json` keys
+  and `run/saver.auto.json` state can also result from an owner hand-edit of `data/z0d.json` on
+  a fresh 3.0.x installation (3.0.x recorded no fingerprint or claim) and no persisted evidence
+  tells the two apart, so an automatic rewrite could override a user-selected retention. A
+  `{"fresh":false}` `run/install.json` that carries a 3.0.x version (a 2.2.0-rc10-or-earlier
+  upgrade, or a first start interrupted before `install.json` was written) stays
+  indistinguishable from a 2.2.0 origin and keeps the conservative legacy rule. The origin
+  proof needs no other state file: `run/saver.auto.json` v1 is written by 2.2.0-rc11 and 2.2.0
+  too (`profile_depth` is the only field 3.0.x added), and `run/migration-v3.json` is rewritten
+  `fresh:false` / `config_action:"LEGACY_STOCK"` by the same 3.0.y update in both a hit fresh
+  3.0.x install and a 2.2.0 upgrade.
 - **Disabling Storage Saver writes the stock retention profile** instead of removing the keys,
   because on z0 v3.0.0 removing them would select the one-day default. The switch therefore never
   selects a more aggressive policy. Choosing the one-day profile is an explicit, confirmed
@@ -210,6 +228,22 @@ about 6–8 days unpruned; the retained whole-proof window of 20,160 blocks is �
 pruning does not shrink. The one-day profile keeps far fewer whole proofs (≈ 2,880 × record
 size) and prunes more, at the cost of a one-day reorganisation window. These are projections,
 not guarantees.
+
+**Statements-cache effect on the projection (independent recalculation, 2026-12-31).** The
+209 MiB/day model above predates the 256 MiB statements-cache cap of the v3.0.0 profiles and
+treats the statements index as growing without bound. Recalculated from the same measured
+inputs (whole-block mean 2.16–2.5 MB; digest record mean 28.7 KB; statements growth measured
+at 92.8–107.4 MB/day, long-run mean ≈ 26.6 KB/block; checkpoint ≈ 10 MiB/day, archive
+≈ 10 MB/day, witness < 1 MB/day; 2,880 blocks/day): steady-state growth is **196–211 MB/day
+(187–201 MiB/day)** without the cap counted — the 209 MiB/day figure sits at the conservative
+high end — i.e. a **96.6–97.2 %** reduction relative to the measured unbounded full-node growth
+of 6.4–7.0 GB/day, so the published **96–97 %** projection is kept as a conservative headline.
+Once the 256 MiB cap binds (after ≈ 2.5–3.5 days at the measured statement growth), the
+statements file stops growing permanently (it oscillates between ≈ 192 and ≈ 256 MiB; each
+compaction rewrites it — write amplification, not growth), leaving digest records + checkpoint
++ archive + witness at ≈ 104 MB/day (≈ 99 MiB/day), **≈ 98.4 %** below the unbounded node. Both
+figures are projections, not measurements; the measured tablet figures are the ones listed
+above.
 
 ## How to enable
 

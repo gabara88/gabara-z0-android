@@ -1,6 +1,6 @@
 # Feature inventory — dashboard v7 (current app v3.1.0 release candidate, versionCode 34; latest published release v3.0.3; Phase 18 / v2.2.0-rc1 baseline)
 
-> **v3.1.0 note:** app 3.1.0 (versionCode 34) is the release candidate on the local `fix/wp1-safety` branch, awaiting the owner's approval — not yet published and not production-signed. It keeps the embedded Z0 core at **v3.0.1** (commit `db20455`, no consensus change) and adds the v3.1.0 remediation work packages (WP1 safety + follow-up, WP2 C1–C4, WP3, WP4) on top of the ten client-side patches; see [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md).
+> **v3.1.0 note:** app 3.1.0 (versionCode 34) is the release candidate on the local `fix/wp1-safety` branch, awaiting the owner's approval — not yet published and not production-signed. It keeps the embedded Z0 core at **v3.0.1** (commit `db20455`, no consensus change) and adds the v3.1.0 remediation work packages (WP1 safety + follow-up, WP2 C1–C4, WP3, WP4) on top of the ten client-side patches on Z0 v3.0.1 and the `miner-parent-watch` patch on z0-Miner v1.0.0; see [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md).
 >
 > **v3.0.x notes:** v3.0.0 added the Z0 v3.0.0 core (suite 5 `PA2-MAIN-D2W` at block 60,480, free short-address registration, weekly voting keys, seven-epoch claim window, participation-weighted claims at 63,360, emission reset at 72,000), the safe asset/config migration, **Replaying saved blocks N%**, separate app/embedded-core/running-core versions, the Storage retention profiles card (seven days, one day, stock) and the read-only proxy methods `getparticipation`, `getfreeregistration`, `getstakepool` (see [MIGRATION_V3.md](MIGRATION_V3.md)). v3.0.1 (app 3.0.1, versionCode 31) added the **Node screen** entry directly in the dashboard sidebar below **System** (calling `Z0Native.openNodeScreen`; on phones also **System → Services → Open node screen**) and the portal **Reload** control; v3.0.2 (code 32) fixed the in-app update confirmation; v3.0.3 (code 33) embeds Z0 core v3.0.1 (faster multi-peer sync, checkpoints to block 53,000, no consensus change). The v3.1.0 remediation is recorded in CHANGELOG `[3.1.0]`; WP4 also updated the Updates card (download retry after failure, install-outcome banner, verified-download recovery after reload, automatic-attestations warning for a running staking daemon) and the Settings → Storage profile row (rendered from the active profile).
 
@@ -13,7 +13,7 @@
 > Exited / Unbond request submitted / Ejected), the empty bond list, the Android Back bridge,
 > in-app sign-in kept on the device, unclipped Wallet More menu, wizard step 4 controls and the
 > one-day fresh-install Storage Saver wording, semantic radio cards / touch targets / WCAG AA
-> contrast, the missing circle icon, and the ten-patch native stack (paired-voter claim
+> contrast, the missing circle icon, and the ten-patch native stack on `native/z0` plus the `miner-parent-watch` patch on `native/z0-Miner` (paired-voter claim
 > binding). See CHANGELOG `[3.1.0]` and docs/USER_GUIDE.md.
 
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location

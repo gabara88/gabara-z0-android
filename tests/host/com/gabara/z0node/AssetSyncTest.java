@@ -263,6 +263,55 @@ public class AssetSyncTest {
         eq("onboardingSeed: install.json without a fresh field -> null", null, AssetSync.onboardingSeed("{\"origin\":\"fresh\"}", false, true));
     }
 
+    /**
+     * WP2 F090/F024 Phase 1 reassessment: the on-disk state of a fresh 3.0.x installation that
+     * was hit by F024 (an app update to 3.0.1-3.0.3 before data/z0d.json existed). Primary
+     * sources (tags v3.0.0-v3.0.3): NodeService.onCreate wrote run/install.json once with
+     * fresh:true and version "3.0.x (NN)" and never rewrote it on an in-place update; the
+     * 3.0.y migration wrote data/z0d.json {prune_depth:40320,prune_without_finality:false}
+     * and rewrote run/migration-v3.json with fresh:false / config_action:"LEGACY_STOCK".
+     * At the 3.1.0 start the install.json record still proves a fresh v3 origin, so the
+     * migration keeps data/z0d.json untouched (KEEP: no rewrite, no owner-setting override);
+     * the legacy-stock keys already written by 3.0.y stay until the owner chooses a profile.
+     * Genuine 2.2.0 origins (fresh:true + "2.2.0 (29)" / "2.2.0-rc11 (28)", fresh:false, or a
+     * versionless fresh:true) are never taken as fresh. A fresh:false record that carries a
+     * 3.0.x version (a 2.2.0-rc10-or-earlier upgrade, or a fresh 3.0.x first start interrupted
+     * before install.json was written) is indistinguishable and stays conservative (upgrade).
+     */
+    static void testF024HitInstallReassessment() {
+        String hitInstall300 = "{\"fresh\":true,\"at\":100,\"version\":\"3.0.0 (30)\"}";
+        String hitMarker301 = "{\"version\":\"3.0.0\",\"code\":31,\"complete\":true,\"fresh\":false,\"core\":\"3.0.1 (gdb20455)\",\"config_action\":\"LEGACY_STOCK\",\"network_installed\":0,\"network_kept\":114,\"network_modified\":[],\"network_left_alone\":[]}";
+        // The hit install's own record still proves fresh (3.0.x wrote it once; updates never
+        // rewrite it), so the 3.1.0 migration does not treat it as a 2.2.0 upgrade.
+        check("F024 hit (fresh 3.0.0 -> 3.0.1, marker fresh:false LEGACY_STOCK): install.json still proves fresh", AssetSync.freshV3Origin(hitInstall300, hitMarker301));
+        // 3.1.0 start: installJsonForStart rewrites the record with origin fresh ...
+        String rewritten = BackupPolicy.installJsonForStart(hitInstall300, true, "3.1.0 (34)", 500);
+        check("F024 hit: 3.1.0 installJsonForStart rewrites fresh:true 3.0.0 (30) -> origin fresh", rewritten != null && rewritten.contains("\"fresh\":false") && rewritten.contains("\"origin\":\"fresh\"") && rewritten.contains("\"version\":\"3.1.0 (34)\""));
+        check("F024 hit: rewritten record proves fresh v3 origin", AssetSync.freshV3Origin(rewritten, hitMarker301));
+        // ... and configAction keeps the data/z0d.json that 3.0.1-3.0.3 already wrote (it is
+        // never rewritten, silently or otherwise).
+        eq("F024 hit: configAction KEEP (legacy-stock keys already on disk are left untouched)", AssetSync.ConfigAction.KEEP, AssetSync.configAction(true, false, false, false, false));
+        eq("F024 hit: configAction KEEP for the already-written 40320/false keys", AssetSync.ConfigAction.KEEP, AssetSync.configAction(true, false, false, true, true));
+        // A fresh install of any 3.0.x release carries the same proof.
+        check("F024 hit: fresh 3.0.1 install record proves fresh", AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1,\"version\":\"3.0.1 (31)\"}", null));
+        check("F024 hit: fresh 3.0.2 install record proves fresh", AssetSync.freshV3Origin("{\"fresh\":true,\"at\":1,\"version\":\"3.0.2 (32)\"}", null));
+        // Owner-selected settings on a proven-fresh install are never touched by the migration.
+        eq("F024 reassessment: fresh origin + owner archive -> KEEP", AssetSync.ConfigAction.KEEP, AssetSync.configAction(true, true, false, false, true));
+        eq("F024 reassessment: fresh origin + owner Storage Saver profile -> KEEP", AssetSync.ConfigAction.KEEP, AssetSync.configAction(true, false, true, false, true));
+        // Genuine 2.2.0 origins stay upgrades and keep the 2.2.0 legacy stock rule.
+        String fresh220 = "{\"fresh\":true,\"at\":1,\"version\":\"2.2.0 (29)\"}";
+        String rc11 = "{\"fresh\":true,\"at\":1,\"version\":\"2.2.0-rc11 (28)\"}";
+        check("F024 reassessment: fresh 2.2.0 origin is never fresh v3 (negative)", !AssetSync.freshV3Origin(fresh220, hitMarker301));
+        check("F024 reassessment: fresh rc11 origin is never fresh v3 (negative)", !AssetSync.freshV3Origin(rc11, null));
+        String upd220 = BackupPolicy.installJsonForStart(fresh220, true, "3.1.0 (34)", 500);
+        check("F024 reassessment: 2.2.0 origin upgrade records origin upgrade", upd220 != null && upd220.contains("\"origin\":\"upgrade\""));
+        eq("F024 reassessment: 2.2.0 keyless z0d.json still gets LEGACY_STOCK", AssetSync.ConfigAction.LEGACY_STOCK, AssetSync.configAction(false, false, false, false, false));
+        // fresh:false + a 3.0.x version is ambiguous (a 2.2.0-rc10-or-earlier upgrade vs an
+        // interrupted first start of a fresh 3.0.x install): never proven fresh.
+        check("F024 reassessment: fresh:false + version 3.0.0 (30) is ambiguous -> not proven fresh", !AssetSync.freshV3Origin("{\"fresh\":false,\"at\":1,\"version\":\"3.0.0 (30)\"}", hitMarker301));
+        eq("F024 reassessment: installJsonForStart leaves a fresh:false record without origin unchanged", null, BackupPolicy.installJsonForStart("{\"fresh\":false,\"at\":1,\"version\":\"3.0.0 (30)\"}", true, "3.1.0 (34)", 500));
+    }
+
     public static void main(String[] args) {
         testManifest();
         testPlanNetwork();
@@ -271,6 +320,7 @@ public class AssetSyncTest {
         testReplayLog();
         testStagingSpaceAndReplayHealth();
         testFreshOriginAndOnboarding();
+        testF024HitInstallReassessment();
         System.out.println();
         System.out.println("AssetSync/ReplayLog tests: " + pass + " passed, " + fail + " failed");
         if (fail != 0) System.exit(1);

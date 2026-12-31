@@ -1753,6 +1753,14 @@ public class NodeService extends Service {
         // voter-key creation, not the pairing code (z0v1:...); the code is shown only through the
         // fresh-auth gated dashboard flow (Settings/Voting -> Show pairing code).
         pb.environment().put("Z0_NO_PAIRING_CODE_LOG", "1");
+        // WP2 F090 follow-up (Phase 1): z0-miner is built with patches/miner-parent-watch.patch.
+        // With Z0_MINER_PARENT_WATCH=1 it records its parent pid at startup (this app process)
+        // and stops itself with exit code 0 (logs/miner.log "parent process exited; miner
+        // stopping") within ~1-2 s of this process dying abruptly (crash / OOM), so a crashed
+        // service can never leave the miner hashing without the thermal/battery/charging
+        // guards. Only z0-miner gets the variable and its argv is unchanged; the other children
+        // ignore it and manual runs of z0-miner (without the variable) behave as before.
+        if ("z0-miner".equals(name)) pb.environment().put("Z0_MINER_PARENT_WATCH", "1");
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
         return pb.start();

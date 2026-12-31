@@ -39,8 +39,14 @@
 #                  already binds the claim to the paired voter's weekly key; no consensus
 #                  change; applied last, after android-log-privacy)
 #   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only;
-#                  upstream z0-Miner v1.0.0, unchanged: it is a pool client, the pool sets the
-#                  parent reward split)
+#                  upstream z0-Miner v1.0.0 + patches/miner-parent-watch.patch: with
+#                  Z0_MINER_PARENT_WATCH=1 (set by NodeService only for z0-miner) the miner
+#                  records its parent pid at startup and stops itself (exit code 0,
+#                  logs/miner.log "parent process exited; miner stopping") within ~1-2 s after
+#                  the app process that started it dies (crash / OOM), so a crashed service
+#                  cannot leave the miner hashing unsupervised; without the variable (manual /
+#                  host runs) the miner behaves as before; it is a pool client, the pool sets
+#                  the parent reward split)
 #   z0-dashboard   this project's dashboard + stability-test logger
 #   z0-updater     this project's release checker (dashboard Updates card)
 #   sa2-prover, pa2-prover     proving backends from the z0 repo
@@ -173,6 +179,14 @@ apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"
 # weekly key instead of treating "not loaded yet" as "no voter key". Applied last, after
 # android-log-privacy; apply_patch is idempotent (reverse-check). No consensus change.
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-claim-binding-pairing.patch"
+# WP2 F090 follow-up (Phase 1): parent-process watch for the bundled z0-miner. Applied to
+# native/z0-Miner (upstream z0-Miner v1.0.0) in the same idempotent style (reverse-check then
+# apply): with Z0_MINER_PARENT_WATCH=1 (NodeService sets it for z0-miner only; the argv is
+# unchanged) the miner records its parent pid at startup and exits with code 0, logging
+# "parent process exited; miner stopping" to logs/miner.log, within ~1-2 s of the app process
+# dying (crash / OOM). Client-side only; no consensus change; without the variable the miner
+# is unchanged. Companion: patches/miner-parent-watch.md.
+apply_patch "$ROOT/native/z0-Miner" "$ROOT/patches/miner-parent-watch.patch"
 
 echo "== z0d (z0 node v3.0.1, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2

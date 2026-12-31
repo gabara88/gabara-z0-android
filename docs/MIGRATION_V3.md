@@ -1,6 +1,6 @@
 # Upgrading Gabara Z0 Android to v3.0.0 (Z0 core v3.0.0)
 
-> **Later release — app 3.1.0 (versionCode 34, release candidate on `fix/wp1-safety`, not yet published):** the embedded core is unchanged from 3.0.3 (official Z0 v3.0.1, commit `db20455`, no consensus change); the ten-patch client-side stack and the v3 data layout below are unchanged. An in-place upgrade from 3.0.3 keeps wallet, voter key/journal, chain data, settings and Storage Saver state; no new core migration or first replay is triggered. The backup/restore gates and the journal `.old` carry-over are described in [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [RECOVERY.md](RECOVERY.md).
+> **Later release — app 3.1.0 (versionCode 34, release candidate on `fix/wp1-safety`, not yet published):** the embedded core is unchanged from 3.0.3 (official Z0 v3.0.1, commit `db20455`, no consensus change); the ten-patch client-side stack on Z0 v3.0.1 and the v3 data layout below are unchanged, plus `patches/miner-parent-watch.patch` on `native/z0-Miner` (F090: the miner stops itself when the app process dies; no consensus change). An in-place upgrade from 3.0.3 keeps wallet, voter key/journal, chain data, settings and Storage Saver state; no new core migration or first replay is triggered. The backup/restore gates and the journal `.old` carry-over are described in [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [RECOVERY.md](RECOVERY.md).
 >
 > **Later core update — app 3.0.3 (versionCode 33):** the embedded core is now Z0 v3.0.1 (upstream commit `db20455d3322b3f36a1eb6140b8a008297058d2a`, a sync-speed release with no consensus change); see [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md). The safe migration below is unchanged and runs again for the new versionCode: it restages the nine binaries, `installed-releases.json` and `core-version.txt` (hash-verified) — the network bundle is byte-identical, so nothing else changes in `data/`.
 
@@ -16,11 +16,12 @@ v3.0.0**, corrected upstream commit **`06473144918d9bb972201fb76bb689c952ef7697`
 | z0 node, wallet, wallet RPC, voter, provers | `z0-Network/z0` | tag **`v3.0.0`** = `0647314` (the release files were replaced on 30 Dec 2026: the first `970f6fa` build could stop at "loading blocks" on a node that keeps only recent proofs — use only the `0647314` build) |
 | Network bundle (`app/assets/network/`) | official `z0-3.0.0-g0647314-x86_64-linux-gnu.tar.gz` (`network/`), archive SHA-256 `59fc6ab1…7640` | 114 files; `genesis.json` SHA-256 `95d11590…618c` (identical to 2.2.0's) |
 | Desktop wallet reference (`native/z0-Wallet`) | `z0-Network/z0-Wallet` | tag `v3.0.0` (`51a7af59`) — reference snapshot only, not built for Android |
-| Miner (`native/z0-Miner`) | `z0-Network/z0-Miner` | `v1.0.0`, unchanged (latest release; pool client, the pool sets the parent reward split) |
+| Miner (`native/z0-Miner`) | `z0-Network/z0-Miner` | `v1.0.0` + client-side `patches/miner-parent-watch.patch` (pool client, the pool sets the parent reward split; launched by the app with `Z0_MINER_PARENT_WATCH=1`, the miner exits within ~1–2 s after the app process dies; without the variable unchanged; companion `patches/miner-parent-watch.md`) |
 | Voter docs (`native/z0-Voter`) | `z0-Network/z0-Voter` | docs-only repository, snapshot unchanged |
 
 Android changes stay in reviewed patches under `patches/` (the upstream snapshot is pristine):
 
+- `miner-parent-watch.patch` (companion `patches/miner-parent-watch.md`; applied to `native/z0-Miner`, not `native/z0`; F090) — parent-process watch for the bundled `z0-miner`: with `Z0_MINER_PARENT_WATCH=1` the miner records its parent pid at startup and a 1 s `getppid()` thread exits the process with code 0 (logging `parent process exited; miner stopping`) within ~1–2 s after the app process that started it dies (crash / OOM); without the variable the miner is unchanged. Client-side only, no consensus change.
 - `android-lock-fallbacks.patch` — kernel `flock(2)` locks on Android and Linux (replaces unsupported `File::try_lock`); rebased on v3.0.1, including the v3 vote-journal lock retry loop. No owner files; leftover `*.owner` files from 3.0.3 or older are ignored.
 - `upstream-wallet-rpc-owner-binder.patch` — attach the d2 owner binder when `z0-wallet-rpc` serves a hot wallet.
 - `upstream-wallet-dry-run-safety.patch` — true read-only previews for every wallet dry run (`stake --denomination/--amount/--resume`, send/send_many, consolidate, unstake: nothing written to the wallet file, staking keystore, claim keys, address book or stake queue, nothing submitted; v3's open-bond unstake dry run is upstream, the fixed-term unstake dry run is added by the patch; opening a pre-v3 legacy wallet file still runs upstream's one-time v1→v2 format upgrade before the preview), `stake --resume` with `--reconcile-existing`/`--resume-existing`, a refusal of a new `--amount` or single `--denomination` over an unfinished stake queue unless `--resume`, a refusal of an ambiguous resume whose queued entry matches a live bond already in the wallet unless a resolution flag is given, the pending queue line in `bonds`/`stake`, and reconciliation of leftover queued bonds with bonds recovered from the registry (and, with `recover-bonds --reconcile-existing`, with bonds already in the wallet).
@@ -155,10 +156,22 @@ automatic Storage Saver stays armed). A restored backup carries its origin the s
 only from `run/install.json` / `run/migration-v3.json` entries the backup itself contained
 (`run/migration-v3.json` is now part of a backup): a pre-release rc11 backup carries neither, so
 its restored installation is an upgrade and never reads the target device's own live run files
-(a fresh 2.2.0 backup's own `fresh:true` record is an upgrade too). Installs already hit by the
-older behaviour (a fresh 3.0.x whose marker was rewritten with `fresh:false` before the origin
-was recorded and without `"origin"` in `install.json`) cannot be proven fresh from disk; they
-keep the legacy-stock config until the owner chooses a profile in the app.
+(a fresh 2.2.0 backup's own `fresh:true` record is an upgrade too). **Installs already hit by
+the older behaviour (reassessment):** a fresh 3.0.x installation updated to 3.0.1–3.0.3 before
+`data/z0d.json` existed keeps its original `run/install.json` record (`"fresh":true` with
+version `"3.0.x (NN)"`; 3.0.0–3.0.3 wrote it once and never rewrote it on an in-place update),
+so on the 3.1.0 update the origin is still proven fresh, `installJsonForStart` rewrites it to
+`"origin":"fresh"`, and `configAction` is `KEEP`: the migration does not rewrite the
+`data/z0d.json` that 3.0.1–3.0.3 already created with the legacy stock keys (`prune_depth
+40320`, `prune_without_finality false`). That config and the 3.0.x `run/saver.auto.json`
+(`auto:false`, `user:"auto"`, `profile_depth:0`) stay until the owner chooses a profile in the
+app; 3.1.0 does not auto-replace them because the same file contents and v1 saver state can
+also come from an owner hand-edit on a fresh 3.0.x installation (no fingerprint or claim was
+recorded in 3.0.x) and no persisted evidence distinguishes the two. A `{"fresh":false}`
+`run/install.json` with a 3.0.x version (a 2.2.0-rc10-or-earlier upgrade, or a first start
+interrupted before `install.json` was written) is indistinguishable from a 2.2.0 origin and
+keeps the conservative legacy rule. `run/saver.auto.json` v1 is not a v3-only file (2.2.0-rc11
+and 2.2.0 write the same fields without `profile_depth`).
 
 ## The first replay after the upgrade
 

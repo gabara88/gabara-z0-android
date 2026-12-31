@@ -2,8 +2,9 @@
 # Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupPolicy, BackupZip,
 # KeeperHeartbeat, LogScrub, MinerActive, MinerGuard, NodeRpcJson, RelockPolicy, ReplayLog,
 # StoragePolicy, SyncPolicy, VaultPolicy, WatchdogPolicy):
-# JavaHelpersTest (367 checks), StoragePolicyTest (63 checks), AssetSyncTest/ReplayLog
-# (106 checks), SyncPolicyTest (102 checks, WP2 D1), NodeRpcJsonTest (97 checks, WP2 D2),
+# JavaHelpersTest (367 checks), StoragePolicyTest (63 checks),
+# AssetSyncTest/ReplayLog (121 checks, incl. the Phase 1 F024 reassessment cases),
+# SyncPolicyTest (102 checks, WP2 D1), NodeRpcJsonTest (97 checks, WP2 D2),
 # C2HelpersTest (204 checks, WP2 C2: KeeperHeartbeat, WatchdogPolicy, MinerGuard),
 # WP3HelpersTest (30 checks, WP3: MinerActive — running-argv snapshot and the CPU-workers cap /
 # applied-cap rule; the pending-restart rule lives on the dashboard side in main.rs),

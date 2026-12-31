@@ -10,7 +10,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 |---|---|---|
 | `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) + `patches/android-log-privacy.patch` | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys; `--epoch-roots` refused unless the policy is archive mode) and bounded statements cache (background `statements-compact` thread every 10 s off the node lock, non-fatal startup compaction; companion `patches/android-statements-cache.md`); the `--voter` start line keeps the pairing code out of z0d's log when `Z0_NO_PAIRING_CODE_LOG=1` (fingerprint only; the authenticated dashboard flow and the pairing file still show the code); `z0d version` reports `3.0.1 (gdb20455)` |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch`, both get `patches/upstream-wallet-rpc-flush-save.patch` (explicit `refresh` saves unconditionally) and `patches/upstream-wallet-claim-binding-pairing.patch` (WP3 F022: the staking daemon loads the paired voter's keys at start / before every step and uses the voter's weekly key for the first claim binding) | finality voter, wallet CLI, hot-wallet JSON-RPC; journal host binding (`Z0_MACHINE_ID`), `ever_issued` voter marker, atomic staking journal with restore barrier |
-| `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) | optional pool miner, off by default |
+| `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) + `patches/miner-parent-watch.patch` | optional pool miner, off by default. With `Z0_MINER_PARENT_WATCH=1` (set by `NodeService` only for `z0-miner`; argv unchanged) the miner records its parent pid at startup and stops itself (exit code 0, `logs/miner.log` line `parent process exited; miner stopping`) within ~1–2 s after the app process that started it dies (crash / OOM); without the variable (manual / host runs) it is unchanged. Companion `patches/miner-parent-watch.md` (F090) |
 | `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.1.0` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
@@ -19,8 +19,9 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 `native/` holds pristine upstream snapshots (z0 v3.0.1 at commit
 `db20455d3322b3f36a1eb6140b8a008297058d2a`, z0-Miner v1.0.0, z0-Wallet v3.0.1 desktop
 reference, z0-Voter docs-only snapshot). Do not edit them; put local changes in `patches/`.
-`scripts/build_android.sh` applies the patches to `native/z0` automatically (idempotent) before
-building. `patches/` (they apply to the v3.0.1 tree without modification; the v3.1.0 safety
+`scripts/build_android.sh` applies the patches to `native/z0` (ten-patch stack) and the
+`miner-parent-watch` patch to `native/z0-Miner` automatically (idempotent, same `apply_patch`
+helper: reverse-check then apply) before building. `patches/` (they apply to the v3.0.1 tree without modification; the v3.1.0 safety
 branch adds the four `upstream-wallet-*` patches and rewrites `android-lock-fallbacks`, the
 backup/journal cluster adds `android-journal-safety`, and the log-privacy patch
 `android-log-privacy` is the ninth patch (`upstream-wallet-claim-binding-pairing`, WP3 F022, is
@@ -58,6 +59,28 @@ vote-journal carry-over); a `native/z0` tree patched by the earlier WP1 build st
 the old journal-safety hunks, which the regenerated patch cannot reverse — restore `native/z0`
 once (`git checkout -- native/z0`) before re-running `scripts/build_android.sh` on such a tree.
 Fresh checkouts are unaffected.
+
+**Miner patch (applied to `native/z0-Miner`, not to `native/z0`; the ten-patch stack above is
+unchanged):** `patches/miner-parent-watch.patch` (763 lines, sha256
+`61663f19dd98ddd4d9b2951dca737bab2bdaa82347aef856b8608b3c44def80f`; companion
+`patches/miner-parent-watch.md`) adds the parent-process watch to upstream z0-Miner v1.0.0
+(F090): `src/miner/parent_watch.rs` (new), `pub mod parent_watch;` in `src/miner.rs`,
+`super::parent_watch::spawn_from_env();` at the top of `src/miner/cli.rs` `main()`, and the
+integration test `tests/parent_watch.rs`. With `Z0_MINER_PARENT_WATCH=1` the miner records its
+parent pid at startup and a 1 s `getppid()` thread calls `std::process::exit(0)` after logging
+`parent process exited; miner stopping` when the parent changes (the app process died);
+already re-parented at startup (ppid 0/1) stops at once; without the variable the miner
+behaves as before. On Windows hosts (host testing only; the Android build uses the Unix path)
+the watch reads the parent pid from a Toolhelp32 process snapshot and polls a `SYNCHRONIZE`
+handle opened with `OpenProcess` (`WaitForSingleObject(..., 0)`; kernel32 via `extern
+"system"`, no new crate). The integration tests include real runtime tests that
+force-kill a helper supervisor process (`TerminateProcess` / `SIGKILL`) and assert that the
+real `z0-miner` binary logs the stop line and exits within 5 s (negative control: with the
+watch disabled it keeps running until killed). It is client-side only (no consensus change) and the
+miner's argv is unchanged (`NodeService.spawn` passes only the environment variable, for
+`z0-miner` only). `scripts/build_android.sh` applies it with `apply_patch
+"$ROOT/native/z0-Miner" "$ROOT/patches/miner-parent-watch.patch"`; `run_native_tests.sh` and
+CI cover the `native/z0` stack only.
 
 ## Toolchain
 
@@ -232,10 +255,18 @@ stack, `android-journal-safety`, `android-log-privacy` and last
 | 9 | `android-log-privacy.patch` | 190 | `e1fe69c247ba7236b08c7c1330b9b7173e664c409d2f526f07ad21019de7eb93` |
 | 10 | `upstream-wallet-claim-binding-pairing.patch` | 233 | `417e7d090c765bd8db2918ada3e08617e687e04bc75de5fc98f24101cbf2be67` |
 
+**Miner patch** (applied to `native/z0-Miner`, not to `native/z0`; the ten-patch stack above is
+unchanged):
+
+| Patch | Lines | SHA-256 |
+|---|---|---|
+| `miner-parent-watch.patch` | 763 | `61663f19dd98ddd4d9b2951dca737bab2bdaa82347aef856b8608b3c44def80f` |
+
 Check them with `wc -l patches/*.patch` and `sha256sum patches/*.patch`. The companion notes
 (`patches/android-statements-cache.md`, `android-journal-safety.md`, `android-log-privacy.md`,
 `upstream-wallet-dry-run-safety.md`, `upstream-wallet-rpc-flush-save.md`,
-`upstream-wallet-rpc-owner-binder.md`) carry the same figures where present.
+`upstream-wallet-rpc-owner-binder.md`, `miner-parent-watch.md`) carry the same figures where
+present.
 
 **Build commands (test-signed release candidate — no production signing)**
 
@@ -298,12 +329,12 @@ not in the repository.
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 128 tests on Windows (133 on unix expected; unix not run here)
+(cd dashboard && cargo test --release --locked)           # 130 tests on Windows (134 on unix expected; unix not run here)
 (cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                          # 1360 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
+bash tests/host/test_android_hardening.sh                          # 1454 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
@@ -374,10 +405,10 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.1.0)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 128 tests on Windows (133 on unix expected; unix not run here)
+(cd dashboard && cargo test --locked)                           # 130 tests on Windows (134 on unix expected; unix not run here)
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                       # 1360 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
+bash tests/host/test_android_hardening.sh                       # 1454 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
 bash tests/host/test_update_health.sh                           # 20 checks

@@ -8,8 +8,8 @@
 # z0-node z0d bin tests (which compile and exercise the patched z0d.rs, e.g. the R4 log-privacy
 # code):
 #
-#   cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal \
-#       --test stake_signer --test stake_history --test vote_duty -- --test-threads=1
+#   cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer \
+#       --test stake_history --test vote_duty --test rpc_refresh_save -- --test-threads=1
 #   cargo test --locked -p z0-node --bin z0d -- --test-threads=1
 #
 # `--all` runs every z0-wallet test target (--lib --tests) instead; the z0d bin tests run in
@@ -92,8 +92,8 @@ if [ "$ALL" = "1" ]; then
   echo "== cargo test --locked -p z0-wallet --lib --tests (all targets) -- --test-threads=1"
   cargo_ test --locked -p z0-wallet --lib --tests -- --test-threads=1
 else
-  echo "== cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty -- --test-threads=1"
-  cargo_ test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty -- --test-threads=1
+  echo "== cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty --test rpc_refresh_save -- --test-threads=1"
+  cargo_ test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty --test rpc_refresh_save -- --test-threads=1
 fi
 # The z0d binary tests compile the patched z0d.rs (the R4 log-privacy code among it) and run
 # in both modes. Z0D_GIT_DESCRIBE is exported above: the extracted copy has no git repository.

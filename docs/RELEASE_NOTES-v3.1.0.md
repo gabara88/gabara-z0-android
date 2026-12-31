@@ -1,6 +1,6 @@
 # Gabara Z0 Android v3.1.0
 
-**Remediation release. App 3.1.0 (versionCode 34). Embedded Z0 core unchanged at v3.0.1 (commit `db20455`) with ten client-side patches — no consensus change.**
+**Remediation release. App 3.1.0 (versionCode 34). Embedded Z0 core unchanged at v3.0.1 (commit `db20455`) with ten client-side patches on Z0 v3.0.1 plus the `miner-parent-watch` patch on z0-Miner v1.0.0 (eleven patch files) — no consensus change.**
 
 > **Status: release candidate — not yet published.** This branch (`fix/wp1-safety`) prepares the
 > v3.1.0 release candidate and awaits the owner's approval. It has **not** been published on
@@ -22,7 +22,7 @@ is **no consensus change**, and v3.1.0 follows the same chain as 3.0.x.
 
 What did **not** change: the production signing identity across official releases (v2.2.0,
 v3.0.0–v3.0.3 and, when approved, v3.1.0), the official mainnet network bundle (114 files,
-byte-identical), `z0-miner` (upstream z0-Miner v1.0.0), the `minSdkVersion 28` /
+byte-identical), `z0-miner`'s command line and flags (upstream z0-Miner v1.0.0 plus the client-side `patches/miner-parent-watch.patch` described below; the miner is unchanged without `Z0_MINER_PARENT_WATCH=1`), the `minSdkVersion 28` /
 `targetSdkVersion 28` choice (decision D3; compiled against android-36 with build-tools 37.0.0),
 and your existing data — an in-place upgrade from v3.0.3 keeps the wallet, voter key and voting
 journal, staking keystore, chain database, settings, Storage Saver state and dashboard token.
@@ -118,7 +118,15 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
   automatic `z0d` respawns (5 per 10 min), signals a `z0d` pid at most once per start time,
   restarts a stalled node only when peers allow it, and logs a clear "still stopping … waiting,
   no second signal" line. The miner guard gets a cooldown, crash-restart budget, expected-stop
-  pid set and a visible miner state ("Mining is enabled — paused (reason)"). The service loop
+  pid set and a visible miner state ("Mining is enabled — paused (reason)"). **Miner
+  parent-process watch (F090 follow-up, `patches/miner-parent-watch.patch` on `native/z0-Miner`;
+  companion `patches/miner-parent-watch.md`):** `NodeService.spawn` sets
+  `Z0_MINER_PARENT_WATCH=1` for `z0-miner` only (argv unchanged); the miner records its parent
+  pid at startup and a 1 s `getppid()` watch thread ends the process with exit code 0, logging
+  `parent process exited; miner stopping` to `logs/miner.log`, within ~1–2 s after the app
+  process dies (crash / OOM) — a crashed service cannot leave the miner hashing without the
+  thermal/battery/charging guards. Without the variable (manual / host runs) the miner is
+  unchanged; force-stop remains the hard stop. The service loop
   survives unexpected exits with a generation-guarded restart, cleans stale `run/*.v3tmp` files,
   refreshes the heartbeat through migration waits and shows migration/blocked/unreachable panels
   with recovery actions.
@@ -138,9 +146,11 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
   `--epoch-roots` is refused unless archive mode; `epochs::produce_final` names the first pruned
   block; the compiled checkpoint constant is 53,000 and tied to the bundled
   `checkpoints/main.bin`; a new `tests/pruning_staking.rs` suite covers pruning with staking
-  witnesses. The seven-day proof retention default (20,160 blocks, projected 96–97 % reduction in
-  daily storage growth, measured results kept separate from projections in `docs/PRUNING.md`) is
-  preserved.
+  witnesses. The seven-day Storage Saver profile (20,160 blocks) is kept as the Storage Saver ON
+  profile and as the retained setting of existing installations, while a fresh v3 installation
+  auto-arms the one-day profile (2,880 blocks + 256 MiB cache) after its first sustained
+  caught-up sync; the projected 96–97 % reduction in daily storage growth is preserved (measured
+  results kept separate from projections in `docs/PRUNING.md`).
 - **Install origin and migration.** Fresh vs upgrade origin is persisted (`run/install.json`,
   `run/migration-v3.json`); an in-place update rewrites a fresh entry to `fresh:false`; a restored
   installation's origin is read only from files the backup carried; leftover wallet/prover
@@ -208,7 +218,8 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
 - **Documentation.** New `docs/API.md` (complete HTTP route table and 28-method native bridge
   reference); ARCHITECTURE, INSTALLATION, SECURITY, RECOVERY, USER_GUIDE, TROUBLESHOOTING,
   ROADMAP, BUILD_GUIDE, FEATURE_INVENTORY, COMPATIBILITY_MATRIX and the READMEs reconciled with
-  the code; native pins, ten-patch stack and v3 state files documented.
+  the code; native pins, ten-patch stack (plus the miner parent-watch patch) and v3 state files
+  documented.
 - **CI.** `.github/workflows/ci.yml` adds JDK 17 setup, the update tooling tests, API smoke,
   update simulation, v2.2.0 compatibility, an extended shell syntax check and a UI self-test job
   (on `windows-latest` with Git Bash); `android-build.yml` runs `scripts/secret_scan.sh` over the
@@ -262,7 +273,8 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
   approved: `GabaraZ0Node-v3.1.0-release.apk` and `GabaraZ0Node-v3.1.0-release.apk.sha256` (plus
   the sanitised source archive, as for earlier releases).
 - **Build record:** see the "Reproducible build" section of [BUILD_GUIDE.md](BUILD_GUIDE.md) for
-  the exact commands, toolchain versions and the ten-patch list with line counts and SHA-256.
+  the exact commands, toolchain versions and the ten-patch list (plus the miner patch) with line
+  counts and SHA-256.
   The build record for the local release candidate is kept with the local deliverables, not in
   the repository.
 
@@ -270,18 +282,32 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
 
 Executed on the Windows build host (fictitious fixtures, synthetic wallets, no device):
 
-- Dashboard Rust tests 128 passed (133 unix-only tests expected, not run here); updater Rust 13.
-- Host Java helper tests 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 (WP1–WP4 helpers and the
-  install-guard test), all passing.
-- Android hardening source-contract checks 1360; API smoke 392; UI self-test 547/547; update
+- Dashboard Rust tests 130 passed (134 on unix expected: 4 `cfg(unix)` wallet tests — the
+  shell-stub daemon cancellation and CLI argv tests — are not compiled/run on Windows);
+  updater Rust 13. The `stop_rpc_waits_for_refresh_answer_before_sigterm` test (F130) and the
+  `daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child` busy-window test (F073/F128)
+  now run on Windows.
+- Host Java helper tests 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 (WP1–WP4 helpers, the
+  install-guard test and the F024 reassessment cases), all passing.
+- Phase 1 miner patch (F090): the patched `native/z0-Miner` copy builds and tests on the host
+  (CPU-only: 32 lib tests, 7 of them new `parent_watch` unit tests incl. the Windows
+  parent-handle test, plus 5 integration tests on Windows — 1 ignored helper process — incl.
+  the real runtime tests that force-kill a supervisor process and assert the real miner exits
+  within 5 s with the watch enabled and keeps running without it; the Unix `sh`-stub
+  clean-exit integration test is Unix-only and was not run on the Windows host) and
+  cross-compiles for `aarch64-linux-android` (the Windows-only code is not compiled into the
+  Android binary); the ten-patch `native/z0` stack is unchanged.
+- Android hardening source-contract checks 1454; API smoke 392; UI self-test 547/547; update
   simulation 97; `test_update_android.sh` 217; update-health 20; v2.2.0 updater compatibility 44;
   `bash -n` over the shell scripts.
 - Native tests on a clean copy of `native/z0` with the ten patches (`run_native_tests.sh`):
-  z0-wallet and z0d bin tests on the Windows host (the `cfg(unix)` flock and CLI tests run on
-  Linux/CI, not here).
+  z0-wallet and z0d bin tests plus the `rpc_refresh_save` target on the Windows host (the
+  `cfg(unix)` flock and CLI tests run on Linux/CI, not here).
 - Privacy scan: default scan 93 checks / 0 hits; full scan with the private terms file, binaries
   and APK 108 checks / 1 known git-ignored local build-artefact hit (debug-symbol paths in the
-  local `fixture_server.exe`/`.pdb`), 0 hits on tracked files, history, binaries or APK.
+  local `fixture_server.exe`/`.pdb`), 0 hits on tracked files, history, binaries or APK; the
+  clean-tree scan (no built `fixture_server.exe`/`.pdb`) reports 108 checks / 0 hits, as the
+  WP5 verification report records.
 
 **Release-candidate build.** The test-signed release-candidate APK is built from this tree with
 `scripts/build_android.sh` and the default (test-signed) `scripts/build_apk.sh`; the build
@@ -319,7 +345,14 @@ versionCode 34, versionName 3.1.0, minSdkVersion 28, targetSdkVersion 28 and
   marker write; the marker is written before the session copy and the busy state is re-checked
   after it and immediately before commit, refusing the install if a job became busy.
 - A fresh 3.0.x install already hit by the earlier Storage Saver issue keeps the legacy stock
-  configuration until the owner picks a profile explicitly.
+  configuration until the owner picks a profile explicitly (the 3.1.0 migration still proves
+  its fresh origin from `run/install.json` and leaves `data/z0d.json` untouched; the existing
+  legacy-stock keys are not auto-replaced because the same keys and 3.0.x saver state can
+  also come from an owner hand-edit on a fresh 3.0.x install).
+- `z0-miner` stops itself within ~1–2 s after the app process dies (parent-process watch,
+  `patches/miner-parent-watch.patch`); the Android runtime behaviour has not been exercised on
+  a device yet (WP5 acceptance), and a miner started outside the app (manual runs without
+  `Z0_MINER_PARENT_WATCH=1`) is not watched.
 - Updater selections made by older in-field updaters keep their old behaviour until this release
   is installed.
 - Proof pruning is irreversible; storage figures that are not measured are labelled projections

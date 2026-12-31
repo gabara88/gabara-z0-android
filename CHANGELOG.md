@@ -14,6 +14,58 @@ mentioned in older entries below was superseded by the v3.0.0 release.
 ## [3.1.0] — 2027-01-01
 
 - **v3.1.0 remediation (branch `fix/wp1-safety`; release candidate, not yet published or signed for production):**
+  - **Phase 1 remediation (2027-01-01, audit follow-up): F090 miner parent-process watch.**
+    New `patches/miner-parent-watch.patch` (763 lines, sha256
+    `61663f19dd98ddd4d9b2951dca737bab2bdaa82347aef856b8608b3c44def80f`; companion
+    `patches/miner-parent-watch.md`) for `native/z0-Miner` (upstream z0-Miner v1.0.0, applied
+    by `scripts/build_android.sh`; client-side, no consensus change): with
+    `Z0_MINER_PARENT_WATCH=1` (set by `NodeService.spawn` for `z0-miner` only; argv unchanged)
+    the miner records its parent pid at startup, stops at once if already re-parented (ppid
+    0/1), and a dedicated 1 s `getppid()` thread calls `std::process::exit(0)` after logging
+    `parent process exited; miner stopping` when the app process dies (crash / OOM) — a crashed
+    service can no longer leave `z0-miner` hashing unsupervised. A `#[cfg(windows)]` host
+    implementation (Toolhelp32 parent snapshot + `OpenProcess`/`WaitForSingleObject(0)` handle
+    wait; kernel32 via `extern "system"`, not compiled into the Android binary) lets the same
+    semantics run on a Windows host; without the variable the miner is unchanged. Tests in
+    the patched crate: 7 `parent_watch` unit tests (incl. the Windows parent-handle test) and
+    5 integration tests on Windows (incl. the real runtime tests that force-kill a helper
+    supervisor process and assert the real miner exits within 5 s with the watch enabled and
+    keeps running without it; the Unix `sh`-stub clean-exit test is Unix-only and was not run
+    on this Windows host); the patched copy builds for the host and cross-compiles for
+    `aarch64-linux-android` (CPU-only, locked, privacy remaps). NOTICE, BUILD_GUIDE,
+    ARCHITECTURE, TROUBLESHOOTING, USER_GUIDE, COMPATIBILITY_MATRIX and MIGRATION_V3 updated.
+  - **Phase 1 extension / Phase 1B reconciliation remediation (2027-01-01, uncommitted):**
+    F073/F128: new cross-platform dashboard test
+    `daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child` (RPC, CLI commands and
+    unlock are refused with "staking daemon is starting" while the start-window flag is set;
+    the shell-stub in-flight cancellation test stays `cfg(unix)`); F130: the dashboard
+    `stop_rpc_waits_for_refresh_answer_before_sigterm` test now runs on Windows (long-running
+    `ping` child instead of Unix `sleep`), and `tests/host/run_native_tests.sh` runs the
+    `rpc_refresh_save` target of `patches/upstream-wallet-rpc-flush-save.patch` (2 tests pass
+    on Windows); dashboard Rust 128 → **130** on Windows (134 on unix expected, 4 `cfg(unix)`
+    tests not run here). Hardening contract 1360 → **1454** (+94 since the WP4 matrix: the
+    F090 parent-watch/Windows/runtime checks and the Phase 1B gap pins G1–G11: USER_GUIDE
+    45 °C clamp sentence, `exportState` on a worker thread, `restoreActivateInFlight`
+    double-tap guard, machine-id and hostless-journal wording, tracked 547-step selftest
+    report row + JSON consistency, `EXTRA_IS_SENSITIVE` / 45 s clipboard timer, kernel-lock
+    patch pins, API.md 400 rule). Documentation: `tests/ui/README.md` checked-in self-test
+    row now names the 547-step v3.1.0 report (stale 527/478 "checked-in" claims fixed, history
+    kept in past tense); `docs/PRUNING.md` statements-cache projection note (196–211 MB/day
+    without the cap → 96.6–97.2 %; ≈ 98.4 % once the 256 MiB cap binds; 96–97 % kept as the
+    conservative headline); release-notes privacy wording (108/1 matrix incl. the git-ignored
+    exe/pdb artefact; clean tree 108/0) and precise seven-day vs fresh-install one-day default
+    wording; `docs/DATABASE_RECOVERY.md` retired "hardening patch" name replaced by the
+    current patch names and the v3.1.0 test suites (see the Phase 1 extension section of
+    PHASE1A-notes.txt).
+  - **F024 reassessment (Phase 1):** the residual claim that an already-hit fresh 3.0.x install
+    cannot be proven fresh was wrong: 3.0.0–3.0.3 wrote `run/install.json` once
+    (`{"fresh":true,"version":"3.0.x (NN)"}`) and never rewrote it on update, so the 3.1.0
+    migration still proves the fresh origin (`origin:"fresh"`, `configAction` KEEP) and leaves
+    the legacy-stock `data/z0d.json` that 3.0.1–3.0.3 created untouched. No safe discriminator
+    exists to auto-replace that config (the same keys + `run/saver.auto.json` v1 state can come
+    from an owner hand-edit on a fresh 3.0.x install), so F024 stays Partially fixed until the
+    owner picks a profile. PRUNING.md / MIGRATION_V3.md corrected; `AssetSyncTest`
+    `testF024HitInstallReassessment` +15 checks (106 → 121).
   - Storage Saver storage-key ownership: `run/saver.auto.json` v2 records a `fingerprint` of the
     storage keys Storage Saver wrote and a one-shot `claim` for an explicit confirmed ON / profile
     choice; a `data/z0d.json` edited outside Storage Saver (archive, custom depth/cache, hand

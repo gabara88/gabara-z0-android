@@ -1,0 +1,763 @@
+diff --git a/src/miner.rs b/src/miner.rs
+index 78a1ffd..22b80c7 100644
+--- a/src/miner.rs
++++ b/src/miner.rs
+@@ -13,6 +13,8 @@ pub mod cli;
+ pub mod endpoint;
+ #[path = "miner/engines.rs"]
+ pub mod engines;
++#[path = "miner/parent_watch.rs"]
++pub mod parent_watch;
+ 
+ use std::collections::HashMap;
+ use std::net::SocketAddr;
+diff --git a/src/miner/cli.rs b/src/miner/cli.rs
+index d92ae50..5cc0a22 100644
+--- a/src/miner/cli.rs
++++ b/src/miner/cli.rs
+@@ -455,6 +455,10 @@ pub fn main() -> anyhow::Result<()> {
+     // The upstream engines log every search call at info level; keep them to warnings unless
+     // RUST_LOG says otherwise.
+     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,cuda_engine=warn,gpu_engine=warn")).init();
++    // Gabara Android (F090): when the app starts the miner with Z0_MINER_PARENT_WATCH=1, stop
++    // the whole process as soon as the app process that supervises it (thermal/battery/charging
++    // guards) is gone. Without the variable the watch is off and the miner behaves as before.
++    super::parent_watch::spawn_from_env();
+     let cli = Cli::parse();
+     match cli.command {
+         Some(Command::Devices { json }) => devices(json),
+diff --git a/src/miner/parent_watch.rs b/src/miner/parent_watch.rs
+new file mode 100644
+index 0000000..0f6558b
+--- /dev/null
++++ b/src/miner/parent_watch.rs
+@@ -0,0 +1,333 @@
++//! Parent-process watch for app-supervised runs (Gabara Z0 Android, F090).
++//!
++//! On Android the app starts `z0-miner` as a child process and is responsible for the thermal,
++//! battery and charging guards. If the app process disappears abruptly (crash, OOM kill), that
++//! supervision is gone while the miner would otherwise keep hashing. When the app sets
++//! `Z0_MINER_PARENT_WATCH=1` in the miner's environment, the miner records its parent pid at
++//! startup and stops the whole process as soon as its parent is gone.
++//!
++//! Without the variable (manual or host runs) the watch does nothing and the miner behaves as
++//! before. On Unix the check is a `getppid()` poll on a dedicated thread: it survives
++//! worker-thread restarts (unlike Linux `PR_SET_PDEATHSIG`, which fires when the forking thread
++//! exits), works on every Android version, and is unaffected by pid reuse (the kernel
++//! re-parents the child when the parent exits, so the returned pid changes at that moment, not
++//! when a pid number is reused later). On Windows (host testing only; the Android build uses
++//! the Unix path) a child is not re-parented, so the watch opens a `SYNCHRONIZE` handle to the
++//! parent process at startup and the same 1 s thread waits on that handle: it is signaled
++//! exactly when the parent terminates, and holding the handle keeps the pid from being reused
++//! meanwhile. The process is ended with `std::process::exit(0)` so hashing threads that do not
++//! check a stop flag cannot keep it alive.
++
++use std::time::Duration;
++
++/// Environment variable the app sets to enable the watch (`1` = enabled).
++pub const PARENT_WATCH_ENV: &str = "Z0_MINER_PARENT_WATCH";
++/// Poll interval: one `getppid()` call per second is negligible CPU.
++pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
++/// Log line written to stderr (the app appends it to logs/miner.log) when the watch stops the
++/// miner.
++pub const STOPPED_LOG: &str = "parent process exited; miner stopping";
++
++/// True when the value of `Z0_MINER_PARENT_WATCH` enables the watch (`1`; surrounding
++/// whitespace ignored). Unset, empty or any other value leaves the watch off.
++pub fn enabled_for(value: Option<&str>) -> bool {
++    match value {
++        Some(v) => v.trim() == "1",
++        None => false,
++    }
++}
++
++/// True when a watch-enabled miner was already re-parented before it could record its parent
++/// (pid 0 or 1 = init; an app process on Android/Linux is never pid 1). It then has no
++/// supervising parent and stops at once.
++pub fn orphaned_at_start(recorded_ppid: u32) -> bool {
++    recorded_ppid <= 1
++}
++
++/// The pure stop predicate: the watch is enabled and the current parent pid differs from the
++/// parent pid recorded at startup (the original parent exited and the process was re-parented).
++pub fn parent_gone(enabled: bool, recorded_ppid: u32, current_ppid: u32) -> bool {
++    enabled && current_ppid != recorded_ppid
++}
++
++/// Poll `sample` up to `max_checks` times (first immediately, then `sleep` between checks);
++/// returns the new parent pid as soon as it differs from `recorded`, or `None` when the parent
++/// never changed.
++pub fn poll_parent(recorded: u32, max_checks: u32, mut sample: impl FnMut() -> u32, mut sleep: impl FnMut()) -> Option<u32> {
++    for i in 0..max_checks {
++        if i > 0 {
++            sleep();
++        }
++        let current = sample();
++        if parent_gone(true, recorded, current) {
++            return Some(current);
++        }
++    }
++    None
++}
++
++/// Log the stop line, flush stderr and end the process with exit code 0 (hashing threads that
++/// do not check a flag cannot keep it alive).
++#[cfg(any(unix, windows))]
++fn stop_now() -> ! {
++    log::warn!("{}", STOPPED_LOG);
++    use std::io::Write;
++    let _ = std::io::stderr().flush();
++    std::process::exit(0);
++}
++
++/// The current parent pid (`getppid()`).
++#[cfg(unix)]
++fn current_ppid() -> u32 {
++    std::os::unix::process::parent_id()
++}
++
++/// Start the watch thread when `Z0_MINER_PARENT_WATCH` enables it; returns true when the
++/// process is watched. On hosts other than Unix and Windows the variable is ignored (no watch,
++/// the miner behaves as before).
++pub fn spawn_from_env() -> bool {
++    let enabled = enabled_for(std::env::var(PARENT_WATCH_ENV).ok().as_deref());
++    spawn(enabled)
++}
++
++#[cfg(unix)]
++fn spawn(enabled: bool) -> bool {
++    if !enabled {
++        return false;
++    }
++    let recorded = current_ppid();
++    if orphaned_at_start(recorded) {
++        stop_now();
++    }
++    let spawned = std::thread::Builder::new()
++        .name("parent-watch".into())
++        .spawn(move || {
++            if poll_parent(recorded, u32::MAX, current_ppid, || std::thread::sleep(POLL_INTERVAL)).is_some() {
++                stop_now();
++            }
++        });
++    match spawned {
++        Ok(_) => true,
++        Err(e) => {
++            log::warn!("parent watch: could not start the watch thread ({e})");
++            false
++        }
++    }
++}
++
++/// Windows host support (not used by the Android build, which is Unix; it lets the same watch
++/// semantics be exercised by the runtime tests on a Windows development host). A Windows child
++/// is not re-parented when its parent exits, so the parent pid is read from a Toolhelp32
++/// process snapshot at startup, a `SYNCHRONIZE` handle to it is opened once (the handle is
++/// signaled exactly when that process terminates, and holding it prevents the pid from being
++/// reused while the watch runs), and the 1 s thread waits on the handle with a zero timeout.
++/// `OpenProcess` failure at startup means there is no living parent: the miner stops at once.
++#[cfg(windows)]
++mod windows_parent {
++    pub type Handle = isize;
++
++    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
++    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
++    const SYNCHRONIZE: u32 = 0x0010_0000;
++    const WAIT_TIMEOUT: u32 = 0x102;
++    const INVALID_HANDLE_VALUE: Handle = -1;
++
++    #[repr(C)]
++    struct ProcessEntry32W {
++        dw_size: u32,
++        cnt_usage: u32,
++        th32_process_id: u32,
++        th32_default_heap_id: usize,
++        th32_module_id: u32,
++        cnt_threads: u32,
++        th32_parent_process_id: u32,
++        pc_pri_class_base: i32,
++        dw_flags: u32,
++        sz_exe_file: [u16; 260],
++    }
++
++    #[link(name = "kernel32")]
++    extern "system" {
++        fn GetCurrentProcessId() -> u32;
++        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
++        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
++        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
++        fn CloseHandle(handle: Handle) -> i32;
++        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
++        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
++    }
++
++    /// Parent pid of this process from a Toolhelp32 process snapshot; 0 when unknown.
++    pub fn parent_pid() -> u32 {
++        unsafe {
++            let me = GetCurrentProcessId();
++            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++            if snap == 0 || snap == INVALID_HANDLE_VALUE {
++                return 0;
++            }
++            let mut entry = ProcessEntry32W {
++                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
++                cnt_usage: 0,
++                th32_process_id: 0,
++                th32_default_heap_id: 0,
++                th32_module_id: 0,
++                cnt_threads: 0,
++                th32_parent_process_id: 0,
++                pc_pri_class_base: 0,
++                dw_flags: 0,
++                sz_exe_file: [0; 260],
++            };
++            let mut parent = 0;
++            if Process32FirstW(snap, &mut entry) != 0 {
++                loop {
++                    if entry.th32_process_id == me {
++                        parent = entry.th32_parent_process_id;
++                        break;
++                    }
++                    if Process32NextW(snap, &mut entry) == 0 {
++                        break;
++                    }
++                }
++            }
++            CloseHandle(snap);
++            parent
++        }
++    }
++
++    /// Open a `SYNCHRONIZE` handle to `pid`; 0 when there is no such process (parent gone).
++    pub fn open(pid: u32) -> Handle {
++        if pid == 0 {
++            return 0;
++        }
++        unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }
++    }
++
++    /// True when the process behind `handle` has terminated (the handle is signaled). A null
++    /// handle counts as gone; `WaitForSingleObject(handle, 0)` returns `WAIT_TIMEOUT` while the
++    /// process is still running.
++    pub fn exited(handle: Handle) -> bool {
++        if handle == 0 {
++            return true;
++        }
++        unsafe { WaitForSingleObject(handle, 0) != WAIT_TIMEOUT }
++    }
++
++    /// Close a handle opened by [`open`] (a no-op for a null handle).
++    pub fn close(handle: Handle) {
++        if handle != 0 {
++            unsafe {
++                CloseHandle(handle);
++            }
++        }
++    }
++}
++
++#[cfg(windows)]
++fn spawn(enabled: bool) -> bool {
++    if !enabled {
++        return false;
++    }
++    let parent = windows_parent::parent_pid();
++    let handle = windows_parent::open(parent);
++    if handle == 0 {
++        // No parent found, or it is already gone: nothing supervises this process.
++        stop_now();
++    }
++    let spawned = std::thread::Builder::new()
++        .name("parent-watch".into())
++        .spawn(move || loop {
++            std::thread::sleep(POLL_INTERVAL);
++            if windows_parent::exited(handle) {
++                windows_parent::close(handle);
++                stop_now();
++            }
++        });
++    match spawned {
++        Ok(_) => true,
++        Err(e) => {
++            log::warn!("parent watch: could not start the watch thread ({e})");
++            false
++        }
++    }
++}
++
++#[cfg(not(any(unix, windows)))]
++fn spawn(_enabled: bool) -> bool {
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn env_value_enables_only_on_one() {
++        assert!(enabled_for(Some("1")));
++        assert!(enabled_for(Some(" 1 ")));
++        assert!(!enabled_for(None));
++        assert!(!enabled_for(Some("")));
++        assert!(!enabled_for(Some("0")));
++        assert!(!enabled_for(Some("true")));
++        assert!(!enabled_for(Some("11")));
++    }
++
++    #[test]
++    fn parent_gone_only_when_enabled_and_changed() {
++        assert!(!parent_gone(true, 4242, 4242));
++        assert!(parent_gone(true, 4242, 1));
++        assert!(parent_gone(true, 4242, 700));
++        assert!(parent_gone(true, 4242, 0));
++        // Disabled (no Z0_MINER_PARENT_WATCH=1): a re-parented miner keeps running as before.
++        assert!(!parent_gone(false, 4242, 1));
++        assert!(!parent_gone(false, 4242, 4242));
++    }
++
++    #[test]
++    fn orphaned_at_start_covers_init_and_pid_zero() {
++        assert!(orphaned_at_start(0));
++        assert!(orphaned_at_start(1));
++        assert!(!orphaned_at_start(2));
++        assert!(!orphaned_at_start(4242));
++    }
++
++    #[test]
++    fn poll_returns_when_the_parent_changes() {
++        let mut seq = [4242u32, 4242, 1].into_iter();
++        let mut sleeps = 0;
++        let got = poll_parent(4242, 10, || seq.next().unwrap_or(1), || sleeps += 1);
++        assert_eq!(got, Some(1));
++        assert_eq!(sleeps, 2, "checks after the first sleep before each of them");
++    }
++
++    #[test]
++    fn poll_stays_quiet_while_the_parent_lives() {
++        let mut samples = 0;
++        let mut sleeps = 0;
++        let got = poll_parent(4242, 5, || { samples += 1; 4242 }, || sleeps += 1);
++        assert_eq!(got, None);
++        assert_eq!(samples, 5);
++        assert_eq!(sleeps, 4);
++    }
++
++    #[test]
++    fn poll_stops_immediately_when_already_reparented() {
++        let mut sleeps = 0;
++        let got = poll_parent(4242, 5, || 1, || sleeps += 1);
++        assert_eq!(got, Some(1));
++        assert_eq!(sleeps, 0);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn windows_parent_pid_is_readable_and_a_running_parent_is_not_exited() {
++        let pid = super::windows_parent::parent_pid();
++        assert!(pid != 0, "own parent pid must be readable from the process snapshot");
++        let handle = super::windows_parent::open(pid);
++        assert!(handle != 0, "the running parent process must be openable");
++        assert!(!super::windows_parent::exited(handle), "a running parent handle is not signaled");
++        super::windows_parent::close(handle);
++        // A pid that does not exist cannot be opened: OpenProcess failure = parent gone.
++        assert_eq!(super::windows_parent::open(u32::MAX - 1), 0, "a non-existent pid must fail to open");
++        assert!(super::windows_parent::exited(0), "a null handle counts as an exited parent");
++    }
++}
+diff --git a/tests/parent_watch.rs b/tests/parent_watch.rs
+new file mode 100644
+index 0000000..9ca71fd
+--- /dev/null
++++ b/tests/parent_watch.rs
+@@ -0,0 +1,390 @@
++//! F090: the parent-process watch of `z0-miner` (Gabara Z0 Android).
++//!
++//! The pure predicate is unit-tested in `src/miner/parent_watch.rs`. These integration tests
++//! drive the real binary:
++//!  - without `Z0_MINER_PARENT_WATCH=1` (and with any other value) the command line behaves
++//!    exactly as before (the watch is off);
++//!  - with `Z0_MINER_PARENT_WATCH=1` and a living parent the command line also behaves as before
++//!    (the watch never fires while the parent lives);
++//!  - on Unix, a miner whose parent process exits cleanly is re-parented, logs
++//!    "parent process exited; miner stopping" and terminates by itself;
++//!  - on Unix and Windows, a real supervisor process (this test binary re-executed as a helper)
++//!    starts the real `z0-miner` binary and is then terminated UNEXPECTEDLY (force-killed:
++//!    `TerminateProcess` / `SIGKILL`, no clean-up): with the watch enabled the miner must log
++//!    the stop line and exit on its own within a few seconds; with the watch disabled it must
++//!    keep running until the test kills it (negative control).
++
++use std::path::PathBuf;
++use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
++
++const STOPPED_LOG: &str = "parent process exited; miner stopping";
++
++fn miner() -> Command {
++    Command::new(env!("CARGO_BIN_EXE_z0-miner"))
++}
++
++/// Arguments that keep the real miner running without a pool: a CPU-only miner that tries to
++/// reach a closed loopback port and retries every 5 s forever (it never exits by itself).
++fn miner_pool_args(cmd: &mut Command) -> &mut Command {
++    cmd.args([
++        "--pool",
++        "127.0.0.1:9",
++        "--pool-cert-sha256",
++        "0000000000000000000000000000000000000000000000000000000000000000",
++        "--token",
++        "t",
++        "--account",
++        "w.r",
++        "--engine",
++        "cpu",
++        "--cpu-workers",
++        "1",
++        "--reconnect-secs",
++        "5",
++    ])
++}
++
++#[test]
++fn watch_default_off_keeps_cli_behaviour() {
++    let out = miner().env_remove("Z0_MINER_PARENT_WATCH").output().expect("run z0-miner");
++    let text = String::from_utf8_lossy(&out.stderr);
++    assert!(!out.status.success(), "no payout address must fail: {text}");
++    assert!(text.contains("--address"), "the usual usage error is printed: {text}");
++    assert!(!text.contains(STOPPED_LOG), "the watch is off without the variable: {text}");
++}
++
++#[test]
++fn watch_with_other_values_keeps_cli_behaviour() {
++    for value in ["0", "", "true", "yes"] {
++        let out = miner().env("Z0_MINER_PARENT_WATCH", value).output().expect("run z0-miner");
++        let text = String::from_utf8_lossy(&out.stderr);
++        assert!(!out.status.success(), "value {value:?}: no payout address must fail: {text}");
++        assert!(text.contains("--address"), "value {value:?}: the usual usage error is printed: {text}");
++        assert!(!text.contains(STOPPED_LOG), "value {value:?}: the watch stays off: {text}");
++    }
++}
++
++#[test]
++fn watch_enabled_with_a_living_parent_keeps_cli_behaviour() {
++    // The test process is the miner's parent and stays alive for the whole run: the watch must
++    // not fire and the command line must behave exactly as without the variable.
++    let out = miner().env("Z0_MINER_PARENT_WATCH", "1").output().expect("run z0-miner");
++    let text = String::from_utf8_lossy(&out.stderr);
++    assert!(!out.status.success(), "no payout address must fail: {text}");
++    assert!(text.contains("--address"), "the usual usage error is printed: {text}");
++    assert!(!text.contains(STOPPED_LOG), "the watch never fires while the parent lives: {text}");
++}
++
++#[cfg(unix)]
++#[test]
++fn miner_stops_itself_when_its_parent_process_exits() {
++    // A stub parent shell (`sh`) starts the miner in the background with the watch enabled,
++    // stays alive long enough for the miner to record its parent pid and start watching, then
++    // exits cleanly. The miner is re-parented (to init or the nearest subreaper) and must log
++    // the stop line and terminate by itself.
++    let dir = std::env::temp_dir().join(format!("z0-miner-parent-watch-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&dir);
++    std::fs::create_dir_all(&dir).expect("temp dir");
++    let log = dir.join("miner.log");
++    let pidfile = dir.join("miner.pid");
++    let script = r#"Z0_MINER_PARENT_WATCH=1 "$1" --pool 127.0.0.1:9 --pool-cert-sha256 0000000000000000000000000000000000000000000000000000000000000000 --token t --account w.r --engine cpu --cpu-workers 1 --reconnect-secs 5 >"$2" 2>&1 &
++echo $! >"$3"
++sleep 1.5
++exit 0"#;
++    let status = Command::new("sh")
++        .arg("-c")
++        .arg(script)
++        .arg("sh")
++        .arg(env!("CARGO_BIN_EXE_z0-miner"))
++        .arg(&log)
++        .arg(&pidfile)
++        .status()
++        .expect("run stub parent shell");
++    assert!(status.success(), "stub parent shell exits cleanly");
++    let pid: u32 = std::fs::read_to_string(&pidfile).expect("pid file").trim().parse().expect("pid");
++    // The stub parent is gone; wait for the miner to notice (first poll within a second).
++    let mut text = String::new();
++    let mut stopped = false;
++    for _ in 0..100 {
++        text = std::fs::read_to_string(&log).unwrap_or_default();
++        if text.contains(STOPPED_LOG) {
++            stopped = true;
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++    assert!(stopped, "the miner logs the stop line after its parent exits:\n{text}");
++    // The process is gone (or only a zombie waiting for init to reap it) right after the stop
++    // line: /proc/<pid>/stat field 3 is the process state, 'Z' = zombie.
++    let mut alive = true;
++    for _ in 0..50 {
++        let probe = Command::new("sh")
++            .arg("-c")
++            .arg(format!("awk '{{print $3}}' /proc/{pid}/stat 2>/dev/null"))
++            .output();
++        let state = match probe {
++            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
++            Err(_) => String::new(),
++        };
++        if state.is_empty() || state == "Z" || state == "X" {
++            alive = false;
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++    assert!(!alive, "the miner process exited after the stop line:\n{text}");
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++// ---------------------------------------------------------------------------------------------
++// Runtime tests with a real supervisor process that is terminated UNEXPECTEDLY (force-killed).
++// ---------------------------------------------------------------------------------------------
++
++#[cfg(any(unix, windows))]
++const ENV_SUPERVISOR: &str = "Z0_MINER_PARENT_WATCH_TEST_SUPERVISOR";
++#[cfg(any(unix, windows))]
++const ENV_WATCH: &str = "Z0_MINER_PARENT_WATCH_TEST_WATCH";
++#[cfg(any(unix, windows))]
++const ENV_BIN: &str = "Z0_MINER_PARENT_WATCH_TEST_BIN";
++#[cfg(any(unix, windows))]
++const ENV_LOG: &str = "Z0_MINER_PARENT_WATCH_TEST_LOG";
++#[cfg(any(unix, windows))]
++const ENV_PID: &str = "Z0_MINER_PARENT_WATCH_TEST_PID";
++#[cfg(any(unix, windows))]
++const ENV_READY: &str = "Z0_MINER_PARENT_WATCH_TEST_READY";
++
++/// Helper process body, not a test on its own: the supervisor tests below re-execute this test
++/// binary with `--exact supervisor_process_body --ignored` and the ENV_* variables. It starts
++/// the real z0-miner binary as its child (with the watch variable when WATCH=1) and stays
++/// alive until the parent test terminates it abruptly.
++#[cfg(any(unix, windows))]
++#[test]
++#[ignore = "helper process for the supervisor runtime tests; run only by those tests"]
++fn supervisor_process_body() {
++    if std::env::var_os(ENV_SUPERVISOR).is_none() {
++        // `cargo test -- --ignored` by hand: do nothing.
++        return;
++    }
++    let bin = std::env::var(ENV_BIN).expect("miner binary path");
++    let log = std::env::var(ENV_LOG).expect("log path");
++    let pidfile = std::env::var(ENV_PID).expect("pid file");
++    let ready = std::env::var(ENV_READY).expect("ready file");
++    let watch = std::env::var(ENV_WATCH).unwrap_or_default();
++    let out = std::fs::File::create(&log).expect("create miner log");
++    let err = out.try_clone().expect("clone log handle");
++    let mut cmd = Command::new(&bin);
++    if watch == "1" {
++        cmd.env("Z0_MINER_PARENT_WATCH", "1");
++    } else {
++        cmd.env_remove("Z0_MINER_PARENT_WATCH");
++    }
++    miner_pool_args(&mut cmd).stdout(out).stderr(err).stdin(Stdio::null());
++    let _miner = cmd.spawn().expect("spawn z0-miner under the supervisor");
++    std::fs::write(&pidfile, _miner.id().to_string()).expect("pid file");
++    std::fs::write(&ready, "1").expect("ready file");
++    // Stay alive (with the miner as a live child) until the test force-kills this process.
++    loop {
++        std::thread::sleep(Duration::from_secs(1));
++    }
++}
++
++#[cfg(windows)]
++mod sys {
++    #[link(name = "kernel32")]
++    extern "system" {
++        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
++        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
++        fn CloseHandle(handle: isize) -> i32;
++        fn TerminateProcess(process: isize, exit_code: u32) -> i32;
++    }
++    const SYNCHRONIZE: u32 = 0x0010_0000;
++    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
++    const PROCESS_TERMINATE: u32 = 0x0001;
++    const WAIT_TIMEOUT: u32 = 0x102;
++
++    /// True while pid is a running process (a signaled handle or a failed OpenProcess = gone).
++    pub fn process_alive(pid: u32) -> bool {
++        let h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
++        if h == 0 {
++            return false;
++        }
++        let r = unsafe { WaitForSingleObject(h, 0) };
++        unsafe { CloseHandle(h) };
++        r == WAIT_TIMEOUT
++    }
++
++    /// TerminateProcess (force-kill, no clean-up in the target).
++    pub fn kill(pid: u32) {
++        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
++        if h != 0 {
++            unsafe {
++                TerminateProcess(h, 1);
++                CloseHandle(h);
++            }
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn process_alive(pid: u32) -> bool {
++    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
++        Ok(s) => match s.rfind(')') {
++            Some(i) => {
++                let state = s[i + 1..].trim_start().chars().next().unwrap_or('Z');
++                !matches!(state, 'Z' | 'X' | 'x')
++            }
++            None => false,
++        },
++        Err(_) => false,
++    }
++}
++
++#[cfg(all(unix, not(target_os = "linux")))]
++fn process_alive(pid: u32) -> bool {
++    Command::new("sh")
++        .arg("-c")
++        .arg(format!("kill -0 {pid} 2>/dev/null"))
++        .status()
++        .map(|s| s.success())
++        .unwrap_or(false)
++}
++
++#[cfg(windows)]
++fn process_alive(pid: u32) -> bool {
++    sys::process_alive(pid)
++}
++
++#[cfg(unix)]
++fn kill_pid(pid: u32) {
++    let _ = Command::new("sh").arg("-c").arg(format!("kill -9 {pid} 2>/dev/null")).status();
++}
++
++#[cfg(windows)]
++fn kill_pid(pid: u32) {
++    sys::kill(pid);
++}
++
++/// A supervisor helper process running the real z0-miner binary as its child. Dropping it
++/// force-kills the supervisor and any surviving miner and removes its temp directory, so no
++/// child process is ever left behind.
++#[cfg(any(unix, windows))]
++struct Supervisor {
++    child: std::process::Child,
++    miner_pid: u32,
++    log: PathBuf,
++    dir: PathBuf,
++}
++
++#[cfg(any(unix, windows))]
++impl Drop for Supervisor {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++        if process_alive(self.miner_pid) {
++            kill_pid(self.miner_pid);
++            for _ in 0..50 {
++                if !process_alive(self.miner_pid) {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(100));
++            }
++        }
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++#[cfg(any(unix, windows))]
++fn spawn_supervisor(watch: bool) -> Supervisor {
++    let dir = std::env::temp_dir().join(format!(
++        "z0-miner-watch-supervisor-{}-{}",
++        std::process::id(),
++        if watch { "on" } else { "off" }
++    ));
++    let _ = std::fs::remove_dir_all(&dir);
++    std::fs::create_dir_all(&dir).expect("temp dir");
++    let log = dir.join("miner.log");
++    let pidfile = dir.join("miner.pid");
++    let ready = dir.join("ready");
++    let mut cmd = Command::new(std::env::current_exe().expect("test binary path"));
++    cmd.args(["--exact", "supervisor_process_body", "--ignored"]);
++    cmd.env(ENV_SUPERVISOR, "1")
++        .env(ENV_WATCH, if watch { "1" } else { "0" })
++        .env(ENV_BIN, env!("CARGO_BIN_EXE_z0-miner"))
++        .env(ENV_LOG, &log)
++        .env(ENV_PID, &pidfile)
++        .env(ENV_READY, &ready)
++        .env_remove("Z0_MINER_PARENT_WATCH")
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null());
++    let child = cmd.spawn().expect("spawn the supervisor helper process");
++    let deadline = Instant::now() + Duration::from_secs(20);
++    while !ready.exists() {
++        if Instant::now() > deadline {
++            let text = std::fs::read_to_string(&log).unwrap_or_default();
++            panic!("the supervisor helper did not start the miner in time:\n{text}");
++        }
++        std::thread::sleep(Duration::from_millis(50));
++    }
++    let miner_pid: u32 = std::fs::read_to_string(&pidfile).expect("pid file").trim().parse().expect("miner pid");
++    Supervisor { child, miner_pid, log, dir }
++}
++
++#[cfg(any(unix, windows))]
++fn wait_until_gone(pid: u32, timeout: Duration) -> bool {
++    let deadline = Instant::now() + timeout;
++    while Instant::now() < deadline {
++        if !process_alive(pid) {
++            return true;
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    !process_alive(pid)
++}
++
++/// Positive case: the supervisor is force-killed while the miner runs with the watch enabled.
++/// Nothing in the supervisor cleans up, so the miner can only stop by itself (parent watch).
++#[cfg(any(unix, windows))]
++#[test]
++fn miner_stops_itself_when_its_supervisor_is_force_killed() {
++    let mut sup = spawn_supervisor(true);
++    assert!(process_alive(sup.miner_pid), "the miner must be running under the supervisor before the kill");
++    // Unexpected termination of the supervisor: TerminateProcess on Windows, SIGKILL on Unix.
++    sup.child.kill().expect("force-kill the supervisor");
++    let _ = sup.child.wait();
++    let started = Instant::now();
++    let gone = wait_until_gone(sup.miner_pid, Duration::from_secs(5));
++    let elapsed = started.elapsed();
++    let log = std::fs::read_to_string(&sup.log).unwrap_or_default();
++    assert!(
++        log.contains(STOPPED_LOG),
++        "the miner must log the stop line after the supervisor was force-killed:\n{log}"
++    );
++    assert!(
++        gone,
++        "the miner must exit by itself within 5 s of the supervisor being force-killed (elapsed {elapsed:?}):\n{log}"
++    );
++}
++
++/// Negative control: the same abrupt supervisor kill with the watch disabled. The miner must
++/// keep running (the old behaviour) until the test kills it.
++#[cfg(any(unix, windows))]
++#[test]
++fn miner_keeps_running_without_the_watch_after_the_supervisor_is_force_killed() {
++    let mut sup = spawn_supervisor(false);
++    assert!(process_alive(sup.miner_pid), "the miner must be running under the supervisor before the kill");
++    sup.child.kill().expect("force-kill the supervisor");
++    let _ = sup.child.wait();
++    // Longer than the 1-2 s the watch needs: without the variable nothing must happen.
++    std::thread::sleep(Duration::from_millis(2500));
++    assert!(
++        process_alive(sup.miner_pid),
++        "without Z0_MINER_PARENT_WATCH=1 the miner must keep running after its supervisor dies"
++    );
++    let log = std::fs::read_to_string(&sup.log).unwrap_or_default();
++    assert!(!log.contains(STOPPED_LOG), "the watch is off: no stop line may be logged:\n{log}");
++    // The test stops it (and Drop guarantees no child process is left behind).
++    kill_pid(sup.miner_pid);
++    assert!(wait_until_gone(sup.miner_pid, Duration::from_secs(5)), "the test must be able to stop the miner");
++}

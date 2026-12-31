@@ -28,8 +28,12 @@ native/, app/libs/ and apply to the corresponding files and binaries:
 
   z0-Miner (CPU miner, bundled as an OPTIONAL binary, disabled by default)   native/z0-Miner/
       Apache License, Version 2.0 (see native/z0-Miner/LICENSE and native/z0-Miner/NOTICE).
-      The binary in the APK (assets/bin/z0-miner) is built unmodified from this source tree;
-      its Apache-2.0 NOTICE is preserved at native/z0-Miner/NOTICE and applies to it.
+      The binary in the APK (assets/bin/z0-miner) is built from this source tree with the
+      client-side patch patches/miner-parent-watch.patch applied by scripts/build_android.sh
+      (F090: with Z0_MINER_PARENT_WATCH=1, set by NodeService only for z0-miner, the miner
+      stops itself when the app process that started it dies; without the variable the miner
+      is unchanged); its Apache-2.0 NOTICE is preserved at native/z0-Miner/NOTICE and applies
+      to it.
 
   ZXing core 3.5.3 (optional QR-code scanning, dexed into the APK)   app/libs/
       Apache License, Version 2.0 — Copyright (c) 2007 ZXing authors

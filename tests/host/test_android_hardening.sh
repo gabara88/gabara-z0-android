@@ -1418,8 +1418,8 @@ has "$ROOT/CONTRIBUTING.md" 'pruning_staking' "CONTRIBUTING.md names the pruning
 has "$ROOT/CONTRIBUTING.md" '--node-tests' "CONTRIBUTING.md documents run_native_tests.sh --node-tests"
 lacks "$ROOT/CHANGELOG.md" 'API smoke 313 → TBD' "CHANGELOG.md has no unresolved API smoke placeholder"
 has "$ROOT/CHANGELOG.md" '125** on Windows (130 unix expected' "CHANGELOG.md qualifies the un-run unix dashboard test count"
-has "$ROOT/README.md" '133 on unix expected; unix not run here' "README.md qualifies the un-run unix dashboard test count"
-has "$ROOT/CONTRIBUTING.md" '133 on unix expected; unix not run here' "CONTRIBUTING.md qualifies the un-run unix dashboard test count"
+has "$ROOT/README.md" '134 on unix expected; unix not run here' "README.md qualifies the un-run unix dashboard test count"
+has "$ROOT/CONTRIBUTING.md" '134 on unix expected; unix not run here' "CONTRIBUTING.md qualifies the un-run unix dashboard test count"
 has "$ROOT/tests/ui/README.md" '392 checks' "tests/ui/README.md states the current API smoke count"
 has "$API" 'C3: prune error followed by a successful pass clears last_prune_error' "api_smoke checks the latest prune line classification"
 has "$API" 'C3: storage.punch_supported is a boolean or null' "api_smoke checks the tri-state punch field type"
@@ -1629,10 +1629,10 @@ lacks "$BPG" 'is applied last;' "BUILD_GUIDE.md no longer says android-log-priva
 has "$BPG" 'MinerActive' "BUILD_GUIDE.md lists MinerActive among the pure-Java helpers (review)"
 has "$ROOT/NOTICE" 'upstream-wallet-claim-binding-pairing' "NOTICE lists the tenth patch for the bundled z0 binaries (review)"
 has "$ROOT/scripts/build_android.sh" 'patches/upstream-wallet-claim-binding-pairing.patch' "build_android.sh header/body names the claim-binding patch (review)"
-has "$ROOT/tests/ui/README.md" '367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks' "tests/ui/README.md states the final Java check count (review)"
-has "$ROOT/README.md" '367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks' "README.md states the final Java check count (review)"
-has "$ROOT/CONTRIBUTING.md" '367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks' "CONTRIBUTING.md states the final Java check count (review)"
-has "$ROOT/docs/BUILD_GUIDE.md" '367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks' "BUILD_GUIDE.md states the final Java check count (review)"
+has "$ROOT/tests/ui/README.md" '367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks' "tests/ui/README.md states the final Java check count (review)"
+has "$ROOT/README.md" '367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks' "README.md states the final Java check count (review)"
+has "$ROOT/CONTRIBUTING.md" '367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks' "CONTRIBUTING.md states the final Java check count (review)"
+has "$ROOT/docs/BUILD_GUIDE.md" '367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks' "BUILD_GUIDE.md states the final Java check count (review)"
 has "$ROOT/CHANGELOG.md" 'WP3' "CHANGELOG.md has the WP3 entry"
 lacks "$UG" 'Applies to **`v2.2.0`** (versionCode 29)' "USER_GUIDE.md no longer says the guide applies to v2.2.0 (F054)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'WP3' "FEATURE_INVENTORY.md records the WP3 corrections (F054)"
@@ -1907,6 +1907,124 @@ lacks "$UG" 'Import; New address' "review #23: USER_GUIDE no longer says New add
 has "$TS" 'staking-daemon' "review #1: TROUBLESHOOTING explains the staking daemon does not block"
 has "$INS" '`--build` with `Z0_RELEASE=1` is refused before building' "review #8: INSTALLATION documents the --build release refusal"
 has "$UG" '`--build` with `Z0_RELEASE=1` is refused before' "review #8: USER_GUIDE documents the --build release refusal"
+
+# -------------------------------------------------------------------------------------------------
+# Phase 1 remediation (2027-01-01): F090 miner parent-process watch (patches/miner-parent-watch.patch,
+# NodeService env var, build wiring, docs) and the F024 reassessment (persisted origin proof, docs).
+PMW="$ROOT/patches/miner-parent-watch.patch"
+PMD="$ROOT/patches/miner-parent-watch.md"
+echo "== Phase 1: F090 miner parent-process watch + F024 reassessment (WP2 follow-up)"
+if [ -f "$PMW" ]; then ok "patches/miner-parent-watch.patch exists"; else bad "patches/miner-parent-watch.patch exists" "file missing"; fi
+if [ -f "$PMD" ]; then ok "patches/miner-parent-watch.md exists"; else bad "patches/miner-parent-watch.md exists" "file missing"; fi
+has "$PMW" 'Z0_MINER_PARENT_WATCH' "miner parent-watch patch reads Z0_MINER_PARENT_WATCH"
+has "$PMW" 'parent process exited; miner stopping' "miner parent-watch patch logs the stop line"
+has "$PMW" 'std::process::exit(0)' "miner parent-watch patch exits the whole process with code 0"
+has "$PMW" 'std::os::unix::process::parent_id()' "miner parent-watch patch reads getppid()"
+has "$PMW" 'fn parent_gone(enabled: bool, recorded_ppid: u32, current_ppid: u32) -> bool' "miner parent-watch patch has the pure stop predicate"
+has "$PMW" 'fn enabled_for(value: Option<&str>) -> bool' "miner parent-watch patch has the pure env predicate"
+has "$PMW" 'fn poll_parent(' "miner parent-watch patch has the testable poll loop"
+has "$PMW" 'fn orphaned_at_start(recorded_ppid: u32) -> bool' "miner parent-watch patch stops an already re-parented miner at startup"
+has "$PMW" 'POLL_INTERVAL: Duration = Duration::from_secs(1);' "miner parent-watch poll interval is 1 s"
+has "$PMW" 'super::parent_watch::spawn_from_env();' "miner main() starts the watch from the environment"
+has "$PMW" 'src/miner/parent_watch.rs' "miner parent-watch patch adds the watch module"
+has "$PMW" 'tests/parent_watch.rs' "miner parent-watch patch adds the integration test"
+lacks "$PMW" 'crates/z0-node' "miner parent-watch patch does not touch the z0 node consensus tree"
+has "$PMW" 'mod windows_parent' "miner parent-watch patch has the Windows host parent watch (Phase 1 extension)"
+has "$PMW" 'CreateToolhelp32Snapshot' "the Windows watch reads the parent pid from a Toolhelp32 snapshot"
+has "$PMW" 'OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)' "the Windows watch opens the parent with OpenProcess(SYNCHRONIZE)"
+has "$PMW" 'WaitForSingleObject(handle, 0) != WAIT_TIMEOUT' "the Windows watch polls the parent handle with WaitForSingleObject(0)"
+has "$PMW" '#[cfg(not(any(unix, windows)))]' "only Unix and Windows implement the watch"
+has "$PMW" 'fn miner_stops_itself_when_its_supervisor_is_force_killed' "miner parent-watch patch has the force-killed-supervisor runtime test"
+has "$PMW" 'fn miner_keeps_running_without_the_watch_after_the_supervisor_is_force_killed' "miner parent-watch patch has the watch-disabled runtime negative control"
+has "$PMW" 'fn supervisor_process_body' "miner parent-watch patch has the helper supervisor process"
+has "$PMW" 'TerminateProcess' "the runtime tests force-kill the supervisor (TerminateProcess on Windows, SIGKILL on Unix)"
+if [ "$(wc -l < "$PMW" | tr -d ' ')" = "763" ]; then ok "miner parent-watch patch is 763 lines (companion md agrees)"; else bad "miner parent-watch patch is 763 lines (companion md agrees)" "lines $(wc -l < "$PMW")"; fi
+has "$PMD" '763 lines' "miner-parent-watch.md states the patch line count"
+has "$PMD" '61663f19dd98ddd4d9b2951dca737bab2bdaa82347aef856b8608b3c44def80f' "miner-parent-watch.md states the current patch sha256"
+has "$PMD" 'parent process exited; miner stopping' "miner-parent-watch.md documents the stop line"
+has "$PMD" 'miner_stops_itself_when_its_supervisor_is_force_killed' "miner-parent-watch.md documents the force-kill runtime tests"
+has "$BPG" 'force-kill a helper supervisor process' "BUILD_GUIDE.md documents the miner force-kill runtime tests"
+has "$ROOT/scripts/build_android.sh" 'patches/miner-parent-watch.patch' "build_android.sh names the miner patch in its header"
+has "$ROOT/scripts/build_android.sh" 'apply_patch "$ROOT/native/z0-Miner" "$ROOT/patches/miner-parent-watch.patch"' "build_android.sh applies the miner parent-watch patch to native/z0-Miner"
+code_line_has "$NS" 'if ("z0-miner".equals(name))' 'pb.environment().put("Z0_MINER_PARENT_WATCH", "1");' "NodeService.spawn sets Z0_MINER_PARENT_WATCH=1 only for z0-miner"
+body_has "$NS" 'private Process spawn(String name, String[] args, File logFile)' 'Z0_MINER_PARENT_WATCH' "the miner env var is set in NodeService.spawn"
+body_lacks "$NS" 'private void startMiner(JSONObject cfg, long now)' 'PARENT_WATCH' "startMiner passes the watch through the environment, not argv"
+body_has "$NS" 'private void startMiner(JSONObject cfg, long now)' 'a.add("--address"); a.add(addr);' "startMiner keeps the documented argv (--address ...)"
+body_has "$NS" 'private void tickMiner(int n, long now)' 'in.haveSample = stateUptime > 0;' "tickMiner derives haveSample from stateUptime"
+body_has "$NS" 'private void batterySample(int z0dPid)' 'stateUptime = nowMs / 1000;' "batterySample always records stateUptime (the no-telemetry wait is bounded)"
+body_has "$NS" 'private void tick(int n)' 'batterySample(z0d);' "tick samples telemetry every 15th tick"
+body_before "$NS" 'private void tick(int n)' 'batterySample(z0d);' 'tickMiner(n, now);' "tick evaluates the miner guard after the telemetry block"
+has "$ROOT/NOTICE" 'miner-parent-watch' "NOTICE lists the miner parent-watch patch for the bundled z0-miner"
+has "$BPG" 'patches/miner-parent-watch.patch' "BUILD_GUIDE.md lists the miner parent-watch patch"
+has "$BPG" 'miner-parent-watch.md' "BUILD_GUIDE.md names the miner patch companion md"
+has "$AR" 'patches/miner-parent-watch.patch' "ARCHITECTURE.md lists the miner parent-watch patch"
+has "$AR" 'Z0_MINER_PARENT_WATCH' "ARCHITECTURE.md documents the miner parent-watch variable"
+has "$TS" 'parent process exited; miner stopping' "TROUBLESHOOTING.md documents the miner parent-watch stop line"
+has "$TS" 'Z0_MINER_PARENT_WATCH' "TROUBLESHOOTING.md documents the miner parent-watch variable"
+lacks "$TS" 'the miner may keep hashing until Android restarts' "TROUBLESHOOTING.md no longer says an orphaned miner keeps hashing"
+has "$UG" 'Z0_MINER_PARENT_WATCH' "USER_GUIDE.md documents the miner parent-watch behaviour"
+lacks "$UG" 'the miner can keep hashing until' "USER_GUIDE.md no longer says an orphaned miner can keep hashing"
+has "$ROOT/CHANGELOG.md" 'miner-parent-watch' "CHANGELOG.md records the miner parent-watch patch"
+has "$MG" 'miner-parent-watch.patch' "MIGRATION_V3.md lists the miner parent-watch patch"
+has "$PR" '**Installs already hit by the older' "PRUNING.md states the F024 reassessment (hit installs keep a fresh:true 3.0.x install.json)"
+lacks "$PR" 'cannot be proven fresh from disk' "PRUNING.md no longer claims F024-hit installs cannot be proven fresh"
+has "$MG" '**Installs already hit by' "MIGRATION_V3.md states the F024 reassessment"
+lacks "$MG" 'cannot be proven fresh from disk' "MIGRATION_V3.md no longer claims F024-hit installs cannot be proven fresh"
+has "$ROOT/tests/host/com/gabara/z0node/AssetSyncTest.java" 'testF024HitInstallReassessment' "AssetSyncTest carries the F024 reassessment cases"
+has "$ROOT/tests/host/run_java_tests.sh" 'AssetSyncTest/ReplayLog (121 checks' "run_java_tests.sh header states the AssetSyncTest count (121)"
+
+# -------------------------------------------------------------------------------------------------
+# Phase 1 extension (2027-01-01): Phase 1B reconciliation remediation (G1-G11 gap pins, the
+# Windows-runnable F073/F128 + F130 tests, the tests/ui/README checked-in 547-step report row).
+echo "== Phase 1 extension: Phase 1B reconciliation pins (G1-G11, F073/F128, F130, G9)"
+# G1: USER_GUIDE 45 C clamp wording (WP3 review #9).
+has "$UG" 'saving clamps it to the 45 °C hard ceiling, so the saved value is the effective one' "G1: USER_GUIDE says saving clamps the battery temperature limit to the 45 °C hard ceiling"
+has "$UG" 'still shown as 45 °C effective' "G1: USER_GUIDE says a stored value above 45 °C is shown as 45 °C effective"
+lacks "$UG" 'saved as 60' "G1: the old 'saved as 60' wording is gone"
+# G2: exportState (loopback HTTP) runs on a worker thread, never on the UI thread (WP1 backup review F9).
+g2="$(awk "$STRIP_AWK"'{ sub(/\r$/, ""); l = strip_comment($0); if (l ~ /BackupManager\.exportState\(DashboardActivity\.this\)/) { total++; if (p1 ~ /new Thread\(\(\) -> \{/) onthread++ } p1 = l } END { print total + 0 " " onthread + 0 }' "$DA" 2>/dev/null)"
+if [ "$g2" = "2 2" ]; then ok "G2: both BackupManager.exportState calls run inside new Thread(() -> { (worker thread, never the UI thread)"; else bad "G2: both BackupManager.exportState calls run inside new Thread(() -> { (worker thread, never the UI thread)" "total/on-thread = $g2"; fi
+body_has "$DA" 'public void exportAppBackup(final String pass)' 'new Thread(() -> {' "G2: exportAppBackup runs the export gate on a worker thread"
+body_has "$DA" 'protected void onActivityResult(int requestCode, int resultCode, Intent data)' 'final BackupManager.ExportState st = BackupManager.exportState(DashboardActivity.this);' "G2: the Keyguard-result re-check calls exportState"
+# G3: double-tap activation guard (WP1 backup review F18).
+has "$DA" 'private boolean restoreActivateInFlight = false;' "G3: DashboardActivity has the restoreActivateInFlight guard flag"
+body_has "$DA" 'public void activateRestoredSigning()' 'if (restoreActivateInFlight) return;' "G3: a second activation tap while a prompt/activation is in flight is ignored"
+body_before "$DA" 'public void activateRestoredSigning()' 'if (restoreActivateInFlight) return;' 'startChildForResult(i, REQ_RESTORE_ACTIVATE)' "G3: the guard runs before the Keyguard prompt is launched"
+body_has "$DA" 'public void activateRestoredSigning()' 'restoreActivateInFlight = true;' "G3: the in-flight flag is set before the prompt"
+# G4: USER_GUIDE machine-id wording (WP1 backup review F12/F22).
+has "$UG" 'the existing vote journal is then refused as made on another machine' "G4: USER_GUIDE says a deleted machine-id makes the existing journal refused as made on another machine"
+lacks "$UG" 'starts a new journal host binding' "G4: the old machine-id 'starts a new journal host binding' wording is gone"
+# G5: hostless (pre-update) journal wording (WP1 backup review F23).
+has "$RC" 'has no `host` field: the first open binds it' "G5: RECOVERY says a journal from v3.0.3 or older has no host field and the first open binds it"
+# G6: F130 native flush-save target is run by the default native test run; the stop_rpc test is cross-platform.
+has "$RN" '--test rpc_refresh_save' "G6: run_native_tests.sh runs the rpc_refresh_save target of upstream-wallet-rpc-flush-save.patch"
+has "$ROOT/patches/upstream-wallet-rpc-flush-save.patch" 'fn explicit_refresh_saves_within_the_sync_save_interval' "G6: the flush-save patch carries the explicit refresh test"
+if [ -f "$WRS" ] && grep -B2 '^    fn stop_rpc_waits_for_refresh_answer_before_sigterm' "$WRS" | grep -qx '    #\[cfg(unix)\]'; then bad "G6: the stop_rpc refresh-answer test is not cfg(unix) (runs on Windows too)" "cfg(unix) still gates it"; else ok "G6: the stop_rpc refresh-answer test is not cfg(unix) (runs on Windows too)"; fi
+# G7: F073/F128 Windows-runnable daemon-start busy-window test (no child process / shell stub needed).
+has "$WRS" 'fn daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child' "G7: wallet.rs has the cross-platform daemon-start busy-window test"
+if [ -f "$WRS" ] && grep -B2 '^    fn daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child' "$WRS" | grep -qx '    #\[cfg(unix)\]'; then bad "G7: the daemon-start busy-window test is not cfg(unix)" "cfg(unix) still gates it"; else ok "G7: the daemon-start busy-window test is not cfg(unix)"; fi
+if [ -f "$WRS" ] && [ "$(grep -c 'staking daemon is starting' "$WRS")" -ge 6 ]; then ok "G7: the server handlers refuse with 'staking daemon is starting' (rpc, cmd, unlock, ensure_rpc)"; else bad "G7: the server handlers refuse with 'staking daemon is starting' (rpc, cmd, unlock, ensure_rpc)" "only $(grep -c 'staking daemon is starting' "$WRS" 2>/dev/null) occurrence(s)"; fi
+# G8: kernel lock fallback (F119-F126): static pins for the patch, its tests and the docs.
+has "$ROOT/patches/android-lock-fallbacks.patch" 'pub mod os_lock;' "G8: android-lock-fallbacks.patch adds the os_lock module"
+has "$ROOT/patches/android-lock-fallbacks.patch" 'flock' "G8: android-lock-fallbacks.patch uses flock(2) on unix"
+has "$ROOT/patches/android-lock-fallbacks.patch" 'tests/os_lock.rs' "G8: android-lock-fallbacks.patch adds tests/os_lock.rs"
+has "$ROOT/patches/android-lock-fallbacks.patch" 'fn lock_module_uses_kernel_locks_only' "G8: os_lock tests assert kernel locks only"
+has "$ROOT/patches/android-lock-fallbacks.patch" 'fn no_sidecar_file_is_created_or_touched' "G8: os_lock tests assert no sidecar (.owner) file is created or touched"
+has "$ROOT/patches/android-lock-fallbacks.patch" 'fn stale_or_forged_sidecar_cannot_break_exclusion' "G8: os_lock tests assert a stale/forged sidecar cannot break exclusion"
+has "$RN" 'android-lock-fallbacks' "G8: run_native_tests.sh applies android-lock-fallbacks.patch"
+has "$AR" 'flock(2)`, kernel-released; no owner file' "G8: ARCHITECTURE describes the vote-journal lock as kernel flock(2) with no owner file"
+has "$MG" 'No owner files; leftover `*.owner` files from 3.0.3 or older are ignored' "G8: MIGRATION_V3 says no owner files exist and leftover *.owner files are ignored"
+# G9: tests/ui/README checked-in self-test row names the tracked 547-step report and the JSON agrees.
+has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 547-step v3.1.0 report**' "G9: tests/ui/README.md names the checked-in report as the 547-step v3.1.0 report"
+lacks "$ROOT/tests/ui/README.md" 'the 527-step WP3 report**' "G9: the stale '527-step WP3 report' checked-in claim is gone"
+lacks "$ROOT/tests/ui/README.md" 'is the 478-step C4 report' "G9: the stale 'is the 478-step C4 report' checked-in claim is gone"
+if grep -aq '"total":547,"passed":547,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 547-step v3.1.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 547/547/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 547/547/0 report the README row names" "tracked JSON or README mismatch"; fi
+# G10: sensitive clipboard (F095): EXTRA_IS_SENSITIVE on API 33+ and the 45 s clear timer.
+has "$DA" 'ClipDescription.EXTRA_IS_SENSITIVE' "G10: copySensitive marks the clip EXTRA_IS_SENSITIVE (API 33+)"
+has "$DA" 'private static final long CLIP_CLEAR_MS = 45_000L;' "G10: the sensitive clipboard clear timer is 45 s"
+body_has "$DA" 'public void copySensitive(final String text, final String label)' 'postDelayed(() -> clearSensitiveClip(false), CLIP_CLEAR_MS)' "G10: copySensitive schedules the 45 s clipboard clear"
+# G11: API.md transport claim (WP4 #19).
+has "$APIMD" 'A parse failure is answered with HTTP `400` only on routes that map it' "G11: API.md states the parse-failure 400 rule"
 
 echo
 echo "Android hardening contract: $PASS passed, $FAIL failed"

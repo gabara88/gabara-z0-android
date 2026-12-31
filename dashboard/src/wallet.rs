@@ -4440,6 +4440,66 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// F073/F128: while the daemon start window is open (`daemon_starting`, the flag cmd() sets
+    /// under the state lock before it drops the lock and start_daemon publishes the child), the
+    /// server-side handlers refuse RPC, CLI commands and unlock with "staking daemon is
+    /// starting". Runs on every host: no child process is spawned (the window flag is set
+    /// directly, exactly as cmd() sets it); the in-flight-spawn / stop-cancels-start half stays
+    /// in the cfg(unix) `daemon_start_window_is_busy_and_cancellable`, which needs a shell stub
+    /// binary for the daemon.
+    #[test]
+    fn daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-dstartflag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.last_activity = now();
+            st.fresh_until = now() + 100;
+            st.daemon_starting = true;
+        }
+        // The summary reports the open start window.
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("daemon_starting").and_then(|v| v.b()), Some(true));
+        // RPC (read-only and value-moving), CLI commands (read-only and a second daemon start)
+        // and unlock are all refused while the start window is open.
+        let e_rpc = w.rpc(&crate::parse_json("{\"method\":\"get_balance\",\"params\":{}}").unwrap()).unwrap_err();
+        assert!(e_rpc.contains("staking daemon is starting"), "{e_rpc}");
+        let e_transfer = w.rpc(&crate::parse_json("{\"method\":\"transfer\",\"params\":{}}").unwrap()).unwrap_err();
+        assert!(e_transfer.contains("staking daemon is starting"), "{e_transfer}");
+        let e_cmd = w.cmd(&crate::parse_json("{\"cmd\":\"bonds\",\"args\":{}}").unwrap()).unwrap_err();
+        assert!(e_cmd.contains("staking daemon is starting"), "{e_cmd}");
+        let e_start = w.cmd(&crate::parse_json("{\"cmd\":\"staking-daemon\",\"args\":{\"consent\":true}}").unwrap()).unwrap_err();
+        assert!(e_start.contains("staking daemon is starting"), "{e_start}");
+        let e_unlock = w.unlock("password123").unwrap_err();
+        assert!(e_unlock.contains("staking daemon is starting"), "{e_unlock}");
+        // The refused requests did not open a job or publish a daemon; the window stays open.
+        {
+            let st = w.st.lock().unwrap();
+            assert!(st.busy.is_none(), "no job was reserved while the start window is open");
+            assert!(st.daemon.is_none() && st.daemon_pid.is_none(), "no daemon was published");
+            assert!(st.daemon_starting, "the start window is still open");
+        }
+        // Once start_daemon clears the flag the same requests are no longer refused for it: RPC
+        // and a second daemon start then fail only because no z0-wallet binaries exist in the
+        // temp dir, and the failed start leaves the window closed again.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.daemon_starting = false;
+        }
+        let after_rpc = w.rpc(&crate::parse_json("{\"method\":\"get_balance\",\"params\":{}}").unwrap()).unwrap_err();
+        assert!(!after_rpc.contains("staking daemon is starting"), "{after_rpc}");
+        let after_start = w.cmd(&crate::parse_json("{\"cmd\":\"staking-daemon\",\"args\":{\"consent\":true}}").unwrap()).unwrap_err();
+        assert!(!after_start.contains("staking daemon is starting"), "{after_start}");
+        assert!(!w.st.lock().unwrap().daemon_starting, "a failed start_daemon closes the start window again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// F065: create / create-watch / restore reserve the busy slot atomically and block every
     /// concurrent wallet operation until the job finishes, which also clears the busy slot.
     #[cfg(unix)]
@@ -4641,8 +4701,10 @@ mod tests {
 
     /// F130 (dashboard side): stop_rpc waits for the refresh answer (8 s read timeout) before
     /// terminating the child, with no fixed 400 ms sleep; a silent server is bounded by the
-    /// timeout and the child is still terminated.
-    #[cfg(unix)]
+    /// timeout and the child is still terminated. Runs on every host: `dummy_child()` is a
+    /// long-running `sleep 30` on Unix and `ping -n 30` on Windows, and `terminate()` kills and
+    /// reaps the child on both (`pid_alive` reads /proc on Unix; on Windows it is the documented
+    /// false stub and the `st.rpc` taken / `try_wait` reaped assertions carry the check).
     #[test]
     fn stop_rpc_waits_for_refresh_answer_before_sigterm() {
         let dir = std::env::temp_dir().join(format!("z0wallet-stoprpc-{}", std::process::id()));
@@ -4664,7 +4726,7 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
             let _ = s.flush();
         });
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let child = dummy_child();
         let pid = child.id();
         {
             let mut st = w.st.lock().unwrap();
@@ -4683,7 +4745,7 @@ mod tests {
         assert!(elapsed < Duration::from_millis(400), "no fixed 400 ms sleep after the answer ({elapsed:?})");
         assert!(!pid_alive(pid), "the child is terminated and reaped");
         // terminate() reaps the child (try_wait reports the exit status).
-        let mut c2 = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut c2 = dummy_child();
         terminate(&mut c2);
         assert!(matches!(c2.try_wait(), Ok(Some(_))), "terminate waits for the child to exit");
 
@@ -4705,7 +4767,7 @@ mod tests {
                 }
             }
         });
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let child = dummy_child();
         let pid = child.id();
         {
             let mut st = w.st.lock().unwrap();
@@ -4716,6 +4778,7 @@ mod tests {
         {
             let mut st = w.st.lock().unwrap();
             w.stop_rpc(&mut st);
+            assert!(st.rpc.is_none(), "the child was taken and terminated after the timeout");
         }
         let elapsed = t0.elapsed();
         server.join().unwrap();

@@ -1,6 +1,6 @@
 # Architecture
 
-> **v3.0.3 note:** `native/z0` is Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in app 3.0.0–3.0.2); Android storage changes live in `patches/android-v3-storage.patch`, `android-statements-cache.patch` and (tests only) `android-v3-storage-tests.patch`; the ten-patch stack applied to `native/z0` is listed under [Build and patches](#build-and-patches) and `Z0D_GIT_DESCRIBE=gdb20455` embeds the core version. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
+> **v3.0.3 note:** `native/z0` is Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in app 3.0.0–3.0.2); Android storage changes live in `patches/android-v3-storage.patch`, `android-statements-cache.patch` and (tests only) `android-v3-storage-tests.patch`; the ten-patch stack applied to `native/z0` (plus `patches/miner-parent-watch.patch` applied to `native/z0-Miner`) is listed under [Build and patches](#build-and-patches) and `Z0D_GIT_DESCRIBE=gdb20455` embeds the core version. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
 >
 > **v3.1.0 remediation note:** the native bridge surface (28 `@JavascriptInterface` methods of `window.Z0Native`) and the complete dashboard HTTP route inventory are documented in `docs/API.md` ([API.md](API.md)); the manifest keeps `minSdkVersion 28` / `targetSdkVersion 28` (decision D3 — see [Android SDK levels](#android-sdk-levels--targetsdk-28-decision-d3-f117) and [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).
 
@@ -42,7 +42,7 @@ updater. Everything runs as the app's own Linux user (uid of
 | `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file) bound to this installation's `run/machine-id` via `Z0_MACHINE_ID`, `voter.json` with the never-aged `ever_issued` marker, watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
 | `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` + `patches/android-journal-safety.patch` + `patches/upstream-wallet-claim-binding-pairing.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite; the staking journal (`z0-wallet.json.stakesign`) is created with its restore barrier in one fsynced write and a barrier-less journal gets a barrier on reopen |
-| `z0-miner` | `native/z0-Miner` (CPU build) | optional pool miner (`z0-pool/1`), started by `NodeService` only when `run/miner.want` + `run/miner.json` exist and thermal/battery/charging guards allow; off by default |
+| `z0-miner` | `native/z0-Miner` (CPU build) + `patches/miner-parent-watch.patch` | optional pool miner (`z0-pool/1`), started by `NodeService` only when `run/miner.want` + `run/miner.json` exist and thermal/battery/charging guards allow; off by default. `NodeService.spawn` sets `Z0_MINER_PARENT_WATCH=1` (for `z0-miner` only; argv unchanged): the miner records its parent pid at startup and stops itself (exit code 0, `parent process exited; miner stopping`) within ~1–2 s after the app process dies (crash / OOM); without the variable unchanged (companion `patches/miner-parent-watch.md`) |
 | `pa2-prover`, `sa2-prover` | `native/z0/circuits/*/pqzk` | payment/stake proving binaries used by `z0-wallet`/`z0-wallet-rpc` (`Z0_PA2_PROVER`/`Z0_SA2_PROVER`, prover slot `run/prover.slot`) |
 | `z0-updater` | `dashboard/updater/` | checks GitHub release Atom feeds for z0 / z0-Miner / z0-Wallet every 6 h → `run/updates.json`; `--app` reads the Gabara app releases from `run/app-update-source.txt` (a missing file means the default repository `gabara88/gabara-z0-android`; an empty file means cleared) → `run/app-updates.json`, run every 12 h by `NodeService`; `--app` selects the highest semantic version among non-draft releases (`vX.Y.Z` / `X.Y.Z` / `android-vX.Y.Z` tags; at least a `major.minor` core, date-like tags rejected), treats a release as a pre-release when GitHub marks it pre-release or its tag has a pre-release suffix, offers stable releases for stable installs (only pre-releases newer → `prerelease_only`, never offered), lists unreadable tags in `ignored_tags` (valid tags are still compared and reported), and reports `update_available: null` with `version_error` (never "up to date") when the installed version is unreadable or no non-draft release tag parses |
 | `NodeService` | `app/src/.../NodeService.java` | foreground service and supervisor (see above); owns storage protection, telemetry, asset extraction, log rotation, control file handling |
@@ -271,10 +271,24 @@ other `z0d.json` keys are preserved. `run/storage.sim-mb` is an acceptance-test-
   gone or another pid runs healthy), and the records survive a manual Start/Restart while the
   pid may still be exiting (the manual-stop wildcard, used when no pid is recorded yet, is
   dropped at a manual start). Transitions are logged once (no SIGTERM every 2 s).
-  `onDestroy` stops `z0-miner` (single SIGTERM + log). Residual: after an abrupt process death
-  (OOM / native crash, no `onDestroy`) the miner may keep hashing until `START_STICKY` or the
-  15-min alarm restarts the service; `native/z0-miner` is not modified and force-stop is the
-  hard stop.
+  `onDestroy` stops `z0-miner` (single SIGTERM + log). **Parent-process watch (F090, Phase 1):**
+  `native/z0-Miner` is built with `patches/miner-parent-watch.patch` (`scripts/build_android.sh`;
+  companion `patches/miner-parent-watch.md`) and `NodeService.spawn` sets
+  `Z0_MINER_PARENT_WATCH=1` for `z0-miner` only (argv unchanged). With the variable the miner
+  records its parent pid at startup (an already re-parented start, ppid 0/1, stops at once) and
+  a 1 s `getppid()` watch thread calls `std::process::exit(0)` after logging
+  `parent process exited; miner stopping` to `logs/miner.log` as soon as the parent pid changes
+  (the app process died: crash / OOM; the kernel re-parents the child at that moment, so pid
+  reuse cannot confuse it, and the thread is independent of the hashing threads). The
+  no-telemetry wait is bounded: `tick()` samples battery/thermal telemetry on ticks
+  `n % 15 == 1` (the second tick, ~2 s after the loop starts) and `batterySample()` always sets
+  `stateUptime`, so an adopted miner is evaluated by the guards within about 2 s; the
+  thermal/battery/charging guards themselves remain in `NodeService` (every 2 s, battery/thermal
+  sampled every 30 s). Residual limits: force-stop kills the app UID's processes (hard stop);
+  a miner started outside the app (manual / host runs without the variable) has no watch; the
+  watch fires on the next poll after the process is scheduled again (during deep sleep nothing
+  runs). The Android runtime behaviour (process death → miner exit) is not exercised on a
+  device yet (WP5 acceptance).
 - **Wallet lifecycle**: the dashboard spawns `z0-wallet-rpc` (and CLI jobs / the staking daemon)
   as its own children while the wallet is unlocked and sends them `SIGTERM` on lock. **v2.2
   restricted signing:** starting the staking daemon needs `consent:true` + fresh auth; after the
@@ -534,6 +548,19 @@ node or wallet RPC, so it responds in milliseconds even while `/api/status` wait
   `upstream-wallet-claim-binding-pairing` (both orders apply cleanly to the pristine snapshot:
   the Android build uses the `build_android.sh` order and the host native tests / CI use the
   CI order).
+- `patches/miner-parent-watch.patch` (companion
+  [`patches/miner-parent-watch.md`](../patches/miner-parent-watch.md); F090, Phase 1) applies
+  to `native/z0-Miner` (upstream z0-Miner v1.0.0), not to `native/z0`, and is not part of the
+  ten-patch stack: `scripts/build_android.sh` applies it with the same idempotent `apply_patch`
+  helper (reverse-check, then apply). It adds `src/miner/parent_watch.rs` (`pub mod
+  parent_watch;` in `src/miner.rs`, `spawn_from_env()` at the top of `cli::main()`, integration
+  tests in `tests/parent_watch.rs`): with `Z0_MINER_PARENT_WATCH=1` (set by `NodeService.spawn`
+  only for `z0-miner`; argv unchanged) the miner records its parent pid (`getppid()`) at
+  startup, stops at once if already re-parented (ppid 0/1), and a dedicated thread polls
+  `getppid()` every second and ends the whole process with `std::process::exit(0)` after
+  logging `parent process exited; miner stopping` when the parent changes (the app process
+  died). Without the variable — and on non-Unix hosts — the miner is unchanged. Client-side
+  only: no consensus, network, RPC, hash or argument-parsing change.
 - `patches/android-lock-fallbacks.patch` adds file-lock fallbacks for Android to the z0-wallet
   crate (used by `z0-voter`, `z0-wallet` and `z0-wallet-rpc`): `os_lock` calls `flock(2)` on the
   open file descriptor on unix (Android and Linux; Rust's `File::try_lock` is unsupported on

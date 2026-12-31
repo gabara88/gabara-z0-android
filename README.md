@@ -14,7 +14,7 @@
 Run a Z0 node on your phone or tablet, even when your PC is off. Manage your wallet, staking, voting and optional pool mining in one dashboard.
 
 > [!NOTE]
-> **v3.1.0 release candidate — remediation (versionCode 34), not yet published.** App **3.1.0** is the v3.1.0 remediation release candidate on the local `fix/wp1-safety` branch, awaiting the owner's approval. It is **not yet published on GitHub** (the latest published release remains **v3.0.3**), and the locally built release candidate is **test-signed** — the production-signed release is prepared separately and requires the owner's separate approval. The embedded Z0 core is unchanged at **v3.0.1** (commit `db20455`; no consensus change) plus ten client-side patches. v3.1.0 fixes audit findings across security and safety (wallet auto-lock tied to user actions, Keystore auth-bound saved-passphrase vault v2 with v1 migration, re-lock after system prompts, backup/restore gates, voting-journal `.old` carry-over, pairing-code log privacy, Recents/FLAG_SECURE, kernel file-lock fallback, fresh-auth gates, loopback-only network security config), synchronisation truth and watchdog reliability, Storage Saver storage-key ownership and database recovery, updater version selection, update tooling and install UX, mining controls, bond statuses, the Android Back button and accessibility. When published, the production upgrade from v3.0.3 is signed with the same official key and installs in place (wallet, voter key and vote journal, chain data, settings and Storage Saver state kept). See [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md) — expected asset name `GabaraZ0Node-v3.1.0-release.apk` once published — and the earlier [docs/RELEASE_NOTES-v3.0.3.md](docs/RELEASE_NOTES-v3.0.3.md), [docs/RELEASE_NOTES-v3.0.2.md](docs/RELEASE_NOTES-v3.0.2.md), [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md), [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
+> **v3.1.0 release candidate — remediation (versionCode 34), not yet published.** App **3.1.0** is the v3.1.0 remediation release candidate on the local `fix/wp1-safety` branch, awaiting the owner's approval. It is **not yet published on GitHub** (the latest published release remains **v3.0.3**), and the locally built release candidate is **test-signed** — the production-signed release is prepared separately and requires the owner's separate approval. The embedded Z0 core is unchanged at **v3.0.1** (commit `db20455`; no consensus change) plus ten client-side patches on Z0 v3.0.1 and the `miner-parent-watch` patch on z0-Miner v1.0.0. v3.1.0 fixes audit findings across security and safety (wallet auto-lock tied to user actions, Keystore auth-bound saved-passphrase vault v2 with v1 migration, re-lock after system prompts, backup/restore gates, voting-journal `.old` carry-over, pairing-code log privacy, Recents/FLAG_SECURE, kernel file-lock fallback, fresh-auth gates, loopback-only network security config), synchronisation truth and watchdog reliability, Storage Saver storage-key ownership and database recovery, updater version selection, update tooling and install UX, mining controls, bond statuses, the Android Back button and accessibility. When published, the production upgrade from v3.0.3 is signed with the same official key and installs in place (wallet, voter key and vote journal, chain data, settings and Storage Saver state kept). See [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md) — expected asset name `GabaraZ0Node-v3.1.0-release.apk` once published — and the earlier [docs/RELEASE_NOTES-v3.0.3.md](docs/RELEASE_NOTES-v3.0.3.md), [docs/RELEASE_NOTES-v3.0.2.md](docs/RELEASE_NOTES-v3.0.2.md), [docs/RELEASE_NOTES-v3.0.1.md](docs/RELEASE_NOTES-v3.0.1.md), [docs/RELEASE_NOTES-v3.0.0.md](docs/RELEASE_NOTES-v3.0.0.md) and [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md).
 
 ![The white G sits above a closed eye when spending is locked. The eye opens when spending is unlocked.](docs/images/gabara/wallet-eye.gif)
 
@@ -101,7 +101,7 @@ In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara A
 
 ## Install and build from source
 
-**Current release: `v3.1.0` (versionCode 34) — release candidate on branch `fix/wp1-safety`, awaiting owner approval; not yet published on GitHub and not production-signed. The latest published release remains `v3.0.3` (versionCode 33).** Embedded core: Z0 v3.0.1 (commit `db20455`, unchanged from 3.0.3; no consensus change) plus ten client-side patches. The test-signed release candidate was built and tested on the host with fictitious fixtures; device acceptance of the v3.1.0 Android runtime paths (device-lock/Keystore prompts, Recents/FLAG_SECURE, SAF backup/restore, in-app update install, mining controls, sync/watchdog behaviour) is pending — the live tablet was not touched. The v2.2.0 build was tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development, where 3.0.0 → 3.0.2 was installed with `adb install -r`; the in-app update to 3.0.3 on a physical device (Settings → Updates with Android's confirmation dialog) and the v3.0.0 in-place update from the signed v2.2.0 APK were not observed before that release (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
+**Current release: `v3.1.0` (versionCode 34) — release candidate on branch `fix/wp1-safety`, awaiting owner approval; not yet published on GitHub and not production-signed. The latest published release remains `v3.0.3` (versionCode 33).** Embedded core: Z0 v3.0.1 (commit `db20455`, unchanged from 3.0.3; no consensus change) plus ten client-side patches on Z0 v3.0.1 and the `miner-parent-watch` patch on z0-Miner v1.0.0. The test-signed release candidate was built and tested on the host with fictitious fixtures; device acceptance of the v3.1.0 Android runtime paths (device-lock/Keystore prompts, Recents/FLAG_SECURE, SAF backup/restore, in-app update install, mining controls, sync/watchdog behaviour) is pending — the live tablet was not touched. The v2.2.0 build was tested on one Samsung Galaxy Tab A11+ (ARM64, Android 16) during development, where 3.0.0 → 3.0.2 was installed with `adb install -r`; the in-app update to 3.0.3 on a physical device (Settings → Updates with Android's confirmation dialog) and the v3.0.0 in-place update from the signed v2.2.0 APK were not observed before that release (see [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) and the release notes for the substitute tests). This is an independent community project, unaffiliated with the official Z0 development team.
 
 Build the APK from this repository (see [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md)) and install it on an ARM64 Android 9+ device, then follow [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -167,16 +167,18 @@ patches/             Android patches: lock fallbacks, v3 storage (hole punch, pr
                      (owner binder, dry-run safety, refresh flush-save, claim-binding pairing);
                      journal safety (Z0_MACHINE_ID vote-journal host binding, ever_issued voter
                      marker, atomic staking journal with restore barrier); log privacy (ten
-                     patches listed in CI / host-test order; scripts/build_android.sh applies
-                     the three upstream-wallet-* patches first, then the rest)
+                     patches on native/z0 listed in CI / host-test order; scripts/build_android.sh
+                     applies the three upstream-wallet-* patches first, then the rest); plus
+                     miner-parent-watch (F090: z0-miner stops itself when the app process dies;
+                     applied to native/z0-Miner; companion patches/miner-parent-watch.md)
 scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java, update_android.sh,
                      secret_scan.sh (+ scan_image_meta.pl, utf16_extract.pl, find_archives.pl),
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
-tests/host/          pure-Java helper tests (367) + StoragePolicy (63) + AssetSync/ReplayLog (106)
+tests/host/          pure-Java helper tests (367) + StoragePolicy (63) + AssetSync/ReplayLog (121)
                      + SyncPolicy (102) + NodeRpcJson (97) + C2Helpers (204: KeeperHeartbeat, WatchdogPolicy, MinerGuard) + WP3Helpers (30: MinerActive) + WP4Helpers (41: AppUpdate busy/outcome/verified helpers) + WP4InstallGuard (45: AppUpdateManager.install() against Android stubs and a loopback mock);
-                     Android hardening source contract (1360); update-health (20); update_android.sh
+                     Android hardening source contract (1454); update-health (20); update_android.sh
                      host tests (217: replay, stopped node, wallet-busy guard, offline check); published v2.2.0
                      updater compatibility (44); run_native_tests.sh (the 10-patch native stack on a
                      clean copy: z0-wallet lib + os_lock/stake_journal/stake_signer/stake_history/
@@ -201,10 +203,10 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 128 tests on Windows (133 on unix expected; unix not run here)
+(cd dashboard && cargo test --release --locked)          # 130 tests on Windows (134 on unix expected; unix not run here)
 (cd dashboard/updater && cargo test --release --locked)  # 13 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                          # 1360 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 121 + 102 + 97 + 204 + 30 + 41 + 45 checks
+bash tests/host/test_android_hardening.sh                          # 1454 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests)
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (frozen v2.2.0 snapshots)

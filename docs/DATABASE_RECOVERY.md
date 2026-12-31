@@ -96,8 +96,10 @@ The storage stack was exercised on disposable mainnet store copies and dev-netwo
 
 - full replay without checkpoint, with `archive/`, `witness/` and the statements index rebuilt
   from `blocks.z0` — identical state to the original node;
-- reorg replay across pruned blocks — the hardening patch restores losing-branch bodies from
-  stored digests and checks them against the block id;
+- reorg replay across pruned blocks — the pruning code restores losing-branch bodies from
+  stored digests and checks them against the block id (on v3.1.0 this lives in
+  `patches/android-v3-storage.patch`; the v2.2.0 `android-prune-hardening` patch was retired
+  with z0 v3.0.0, whose upstream pruning includes digest-form replay);
 - pruning interrupted by SIGKILL with a pending journal — recovery finishes the journal on the
   next start and the following pass continues from the cursor without redo or skip;
 - official unmodified node replaying and serving a pruned store identically, and rebuilding a
@@ -107,3 +109,11 @@ The storage stack was exercised on disposable mainnet store copies and dev-netwo
 
 These tests ran on copies and fixtures, not as a substitute for keeping your own verified
 backups.
+
+The scenarios above are the v2.2.0-era validation record. The v3.1.0 (z0 v3.0.1) equivalents
+are the `pruning_staking` integration suite (`crates/z0-node/tests/pruning_staking.rs`, added
+by `patches/android-v3-storage-tests.patch`: pruning with the staking/witness RPCs, replay of
+the pruned store, bounded statements cache on the reopened node, and the z0d `--epoch-roots`
+refusal without archive mode) and the statements-cache tests from
+`patches/android-statements-cache.patch` (`statements_cache` integration suite and the
+`statements::` unit tests; see `patches/android-statements-cache.md`).
