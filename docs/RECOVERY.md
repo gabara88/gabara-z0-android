@@ -133,9 +133,11 @@ adb shell run-as com.gabara.z0node sha256sum files/z0/data/voter/voter.key     #
 adb shell run-as com.gabara.z0node sh -c 'echo start > files/z0/run/ctl'
 ```
 
-The running voter takes the journal lock and updates `votes.lock.owner` to its pid; a stale owner
-file from the old device is harmless. Do not restore `run/` from another device (it contains the
-old dashboard token and state files); the app recreates them.
+The running voter holds the vote-journal lock (`flock(2)` on `votes.lock`) for as long as it
+runs; the kernel releases it when the voter exits or crashes, so no lock owner file exists to go
+stale. A leftover `votes.lock.owner` from v3.0.3 or older is ignored (it can be deleted). Do not
+restore `run/` from another device (it contains the old dashboard token and state files); the
+app recreates them.
 
 ## 5a. Wallet backup, restore and recovery (v2.1.0-rc1; UI updated in v2.2.0-rc1)
 

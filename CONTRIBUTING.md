@@ -37,7 +37,7 @@ consensus rules, block format and network protocol live upstream in
 (cd dashboard && cargo test --release --locked)            # 45 unit tests
 (cd dashboard/updater && cargo test --release --locked)    # 4 tests
 Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 71 + 57 checks
-bash tests/host/test_update_health.sh                       # 18 checks
+bash tests/host/test_update_health.sh                       # 20 checks
 
 # 2. UI self-test and API smoke (fictitious fixtures; see tests/ui/README.md)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server

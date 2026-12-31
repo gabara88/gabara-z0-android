@@ -74,6 +74,12 @@ jobs:
       - name: Build ARM64 binaries (scripts/build_android.sh)
         run: bash scripts/build_android.sh
 
+      # Type-check/link the z0-wallet lock regression tests for the real target (bionic flock
+      # declaration, unsafe extern block, cfg(unix) tests). native/z0 is already patched above.
+      - name: Compile wallet lock tests for aarch64-linux-android
+        run: |
+          bash -c '. scripts/android_env.sh && cd native/z0 && cargo test --no-run --locked -p z0-wallet --test os_lock --test stake_journal --target aarch64-linux-android'
+
       - name: Prepare optional release signing key
         id: signing
         env:

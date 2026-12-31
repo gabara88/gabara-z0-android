@@ -20,8 +20,9 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 `db20455d3322b3f36a1eb6140b8a008297058d2a`, z0-Miner v1.0.0, z0-Wallet v3.0.1 desktop
 reference, z0-Voter docs-only snapshot). Do not edit them; put local changes in `patches/`.
 `scripts/build_android.sh` applies the patches to `native/z0` automatically (idempotent) before
-building. `patches/` (they apply to the v3.0.1 tree without modification; the three
-`upstream-wallet-*` patches are added by the v3.1.0 safety branch, the other four are unchanged
+building. `patches/` (they apply to the v3.0.1 tree without modification; the v3.1.0 safety
+branch adds the three `upstream-wallet-*` patches and rewrites `android-lock-fallbacks`, while
+`android-v3-storage`, `android-statements-cache` and `android-v3-storage-tests` are unchanged
 since v3.0.0): `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
 `upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`, `android-v3-storage`,
 `android-statements-cache`, `android-v3-storage-tests` (the 2.2.0 patches `android-prune-punch` and
@@ -151,7 +152,7 @@ What the script does:
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupZip, StoragePolicy, AssetSync/ReplayLog)
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
-bash tests/host/test_update_health.sh                              # 18 checks
+bash tests/host/test_update_health.sh                              # 20 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
@@ -217,7 +218,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 (cd dashboard && cargo test --locked)                           # 73 tests on Windows (78 on unix)
 (cd dashboard/updater && cargo test --locked)                   # 4 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
-bash tests/host/test_update_health.sh                           # 18 checks
+bash tests/host/test_update_health.sh                           # 20 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 353 steps
@@ -233,5 +234,47 @@ Upstream and patch tests on the host: `cargo test -p z0-wallet --lib --bins --te
 `tests/stripped_sync.rs` and `tests/statements_cache.rs` need a Linux/macOS host),
 `cargo test -p z0-node --test statements_cache --test payment_suites`,
 `cargo test -p z0-ledger --lib --test duty_weighted_claims --test weekly_keys --test staking`.
+`patches/android-lock-fallbacks.patch` adds `crates/z0-wallet/tests/os_lock.rs` and
+`stake_journal::zero_length_and_damaged_journals_restart_the_daemon_in_the_same_process`; running
+`cargo test -p z0-wallet --test os_lock --test stake_journal -- --test-threads=1` gives 18 tests
+on the Windows host and 20 on a Linux/unix host (the `#[cfg(unix)]` flock(2) branch and the
+Unix-only cases run only there).
 The CI workflow (`ci.yml`) checks that the seven patches apply cleanly in sequence to the
-pristine `native/z0` copy.
+pristine `native/z0` copy, and its `wallet-lock-tests` job runs `--lib --test os_lock --test
+stake_journal --test stake_signer --test stake_history --test vote_duty` on the Linux host, where
+the same `cfg(unix)` flock(2) code the Android build ships is compiled and executed (including
+the blocking `os_lock::lock` path through the prover-slot unit tests and the anchor lock).
+The job was authored with the lock patch; its first GitHub run is still to be observed.
+
+### Android lock tests (emulator, manual — never the live tablet)
+
+On Android the wallet's file locks are `flock(2)` through bionic. The adb steps below run the
+test binary as the `shell` user, which verifies the bionic/kernel flock behaviour on Android but
+does **not** exercise the app's own process environment (an app-process seccomp filter could in
+principle refuse `flock`; the code fails safe — the voter/daemon refuse to start with an error
+instead of double-signing). For that reason a release should also confirm, on the same throwaway
+emulator, that the installed app itself takes its locks: a throwaway debug build with a
+throwaway wallet where `z0-voter` and the staking daemon actually open `data/voter/votes`
+(`votes.lock`) and `stakesign` under the app uid without a lock error (the app's own logs show
+the voter/daemon running). Never use the owner's live tablet. Steps:
+
+```bash
+# 1. Build the patched native/z0 (scripts/build_android.sh applies patches/) and the test binary
+export ANDROID_NDK_HOME=/path/to/android-ndk-r28c RUSTUP_TOOLCHAIN=1.96.0
+bash scripts/build_android.sh
+. scripts/android_env.sh
+(cd native/z0 && cargo test --no-run --locked -p z0-wallet --test os_lock --target aarch64-linux-android)
+# 2. Run the os_lock test binary on the emulator (also covers two-process zombie and hard-link)
+BIN=$(ls native/z0/target/aarch64-linux-android/debug/deps/os_lock-* | grep -v '\.d$' | head -1)
+adb push "$BIN" /data/local/tmp/z0-oslock-test
+adb shell chmod 755 /data/local/tmp/z0-oslock-test
+adb shell TMPDIR=/data/local/tmp /data/local/tmp/z0-oslock-test --test-threads=1
+# 3. Raw bionic flock probe: same-process second open and a child process must fail to lock
+(cd tests/locktest && cargo build --release --locked --target aarch64-linux-android)
+adb push tests/locktest/target/aarch64-linux-android/release/locktest /data/local/tmp/
+adb shell /data/local/tmp/locktest /data/local/tmp/locktest.lock
+```
+
+All `os_lock` tests must pass on the emulator, and `locktest` must print `child flock -> -1`
+(the child cannot take the lock the parent holds). The Android build workflow compiles the same
+test binary with `cargo test --no-run` for `aarch64-linux-android`; it does not run it.

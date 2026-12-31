@@ -186,7 +186,7 @@ deletes the file), `answer <request> <out>` (offline key request), and `run [--n
 - `voter.key`: 32 random bytes (hex, 0600); identity ML-DSA-87 derived from it.
 - Files in the voter dir: `voter.key`, `voter.json` (`chain_id`, `issued`, `counted`), `votes`
   (journal, line-JSON `z0-vote-journal` with header + records, atomic rewrite, lock file),
-  `votes.lock`, `votes.lock.owner` (pid of the running voter).
+  `votes.lock` (held with `flock(2)` by the running voter while it lives).
 
 ### 3.2 Wallet-side (the official staking daemon does registration & keys)
 

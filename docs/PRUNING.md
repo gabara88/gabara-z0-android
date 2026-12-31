@@ -105,9 +105,10 @@ without its holes) and then prune passes every 10 minutes.
   atomic rename; a miss is rebuilt from the block store on the read that needs it). Off by
   default (stock unbounded). In the Storage Saver and one-day profiles the cap is 256 MiB. The
   one-time startup compaction is separate from prune savings and never added to them.
-- **`patches/android-lock-fallbacks.patch`:** owner-file locks on Android (Rust's
+- **`patches/android-lock-fallbacks.patch`:** kernel `flock(2)` locks on Android and Linux (Rust's
   `File::try_lock` is unsupported on `aarch64-linux-android`); used by the wallet journals, the
-  prover slot and the voter's vote journal (including the v3 lock retry loop and journal drop).
+  prover slot and the voter's vote journal. Locks are released by the kernel on close, crash or
+  SIGTERM; no owner files.
 
 ## Measured results and projections
 

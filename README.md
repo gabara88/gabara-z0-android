@@ -170,7 +170,7 @@ scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
 tests/host/          pure-Java helper tests (86) + StoragePolicy (57) + AssetSync/ReplayLog (71);
-                     update-health (18); published v2.2.0 updater compatibility (44)
+                     update-health (20); published v2.2.0 updater compatibility (44)
 tests/ui/            UI harness: fixture server + fictitious fixtures, 353-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
@@ -190,7 +190,7 @@ assets/              project icon
 (cd dashboard && cargo test --release --locked)          # 73 tests on Windows (78 on unix)
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 86 + 57 + 71 checks
-bash tests/host/test_update_health.sh                              # 18 checks
+bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```

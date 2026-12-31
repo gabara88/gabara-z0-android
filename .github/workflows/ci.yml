@@ -2,8 +2,9 @@ name: ci
 
 # Host-side checks that need no Android device: dashboard and updater unit tests, the hole-punch
 # test tool on an ext4 runner directory and on tmpfs, a private-key / keystore check of the
-# source tree, patch applicability and a shell syntax check. (The full privacy scan is
-# scripts/secret_scan.sh.)
+# source tree, patch applicability and a shell syntax check, and the wallet file-lock regression
+# tests on the Linux host (the same cfg(unix) flock(2) code the Android build ships). (The full
+# privacy scan is scripts/secret_scan.sh.)
 # Authored 2026-12-28 — not yet executed on a GitHub runner.
 
 
@@ -67,3 +68,36 @@ jobs:
 
       - name: Shell syntax check
         run: for f in scripts/*.sh; do bash -n "$f"; done
+
+  # z0-wallet's Android lock code is cfg(unix): on the Linux host the os_lock and stake_journal
+  # test binaries compile and run the exact flock(2) path the Android build uses. Separate job so
+  # the host-tests budget is not affected (cargo test builds the wallet's dev-dependencies).
+  wallet-lock-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      Z0D_GIT_DESCRIBE: gdb20455
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust 1.96.0
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustc +1.96.0 --version
+
+      - name: Apply patch stack to a pristine copy
+        run: |
+          rm -rf "$RUNNER_TEMP/z0-lockcheck"
+          cp -R native/z0 "$RUNNER_TEMP/z0-lockcheck"
+          cd "$RUNNER_TEMP/z0-lockcheck"
+          for p in android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests; do
+            git apply --check "$GITHUB_WORKSPACE/patches/$p.patch"
+            git apply "$GITHUB_WORKSPACE/patches/$p.patch"
+            echo "ok $p"
+          done
+
+      - name: Lock regression tests (host Linux = Android flock path)
+        # os_lock + stake_journal cover try_lock/unlock and the journal restarts; the lib unit
+        # tests (prover_slot) exercise the blocking os_lock::lock path and stake_signer /
+        # stake_history / vote_duty cover the remaining call sites.
+        run: cd "$RUNNER_TEMP/z0-lockcheck" && cargo +1.96.0 test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty -- --test-threads=1

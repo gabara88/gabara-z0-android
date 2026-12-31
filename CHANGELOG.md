@@ -69,6 +69,22 @@ history; dates are the year-month of the local build.
     node), 2 new `stake.rs` + 1 `address_book.rs` unit tests, 6 cross-platform + 2 `cfg(unix)`
     dashboard Rust tests (73 on the Windows host, 78 on unix), 20 new UI self-test steps (353
     total).
+  - Android file locks (`patches/android-lock-fallbacks.patch` rewritten): `os_lock` now takes
+    the kernel `flock(2)` lock on the opened file descriptor on unix (Android and Linux; one
+    audited `#[allow(unsafe_code)]` module, crate lint `forbid` → `deny`) and keeps the std file
+    lock elsewhere; the `<file>.owner` sidecar (pid file, `/proc` liveness check, path-keyed
+    name, Drop-only release, ignored write errors) is removed. Locks are atomic, inode-based
+    (hard links share them) and released by the kernel on close, crash, SIGKILL or SIGTERM; a
+    failed journal open releases the lock, so the staking daemon can move a zero-length or
+    damaged journal aside and restart in the same process; unlocking by a non-holder is a
+    no-op; a lock error is returned, never reported as acquired. `scripts/update_android.sh`
+    health check now requires a single `z0-voter` pid and `data/voter/votes.lock` instead of
+    `votes.lock.owner` (leftover `*.owner` files from ≤3.0.3 are ignored); docs updated. Tests:
+    new `z0-wallet` `tests/os_lock.rs` (13 on unix, 12 on Windows) and
+    `stake_journal::zero_length_and_damaged_journals_restart_the_daemon_in_the_same_process`
+    (18 tests on the Windows host, 20 on unix); new CI job `wallet-lock-tests` (Ubuntu host
+    runs the same `cfg(unix)` flock code as Android) and an android-build `cargo test --no-run`
+    compile step for `aarch64-linux-android`; update-health 20 checks.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

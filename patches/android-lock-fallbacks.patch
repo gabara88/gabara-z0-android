@@ -1,8 +1,19 @@
 diff --git a/crates/z0-wallet/src/lib.rs b/crates/z0-wallet/src/lib.rs
-index d339b78..683b1c4 100644
+index d339b78..4f47042 100644
 --- a/crates/z0-wallet/src/lib.rs
 +++ b/crates/z0-wallet/src/lib.rs
-@@ -37,6 +37,7 @@ pub mod light;
+@@ -27,7 +27,9 @@
+ //!
+ //! See `docs/wallet.md`.
+ 
+-#![forbid(unsafe_code)]
++// GABARA-ANDROID: `deny`, not `forbid`, so the one audited flock(2) wrapper in `os_lock.rs` can
++// carry a single scoped lint exception. Every other module is still rejected at compile time.
++#![deny(unsafe_code)]
+ 
+ pub mod address;
+ pub mod address_book;
+@@ -37,6 +39,7 @@ pub mod light;
  pub mod mnemonic;
  pub mod node;
  pub mod note_split;
@@ -12,30 +23,25 @@ index d339b78..683b1c4 100644
  pub mod prover_slot;
 diff --git a/crates/z0-wallet/src/os_lock.rs b/crates/z0-wallet/src/os_lock.rs
 new file mode 100644
-index 0000000..82c5e9a
+index 0000000..da666e3
 --- /dev/null
 +++ b/crates/z0-wallet/src/os_lock.rs
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,85 @@
 +//! GABARA-ANDROID: exclusive file locks that also work on Android.
 +//!
 +//! Rust's `File::try_lock` / `File::lock` / `File::unlock` are not implemented for
-+//! `aarch64-linux-android` (Rust 1.96 returns `ErrorKind::Unsupported`), which made the z0
-+//! wallet's journals, the prover slot and the voter's vote journal refuse to run on Android.
-+//! This module keeps the standard-library file lock on every other target and, on Android
-+//! only, emulates an exclusive lock with an *owner file*: `<file>.owner`, created with
-+//! `O_EXCL`, holding the holder's pid. An owner file whose pid is no longer alive is stale and
-+//! is replaced. `unlock` / `unlock_path` remove the owner file; holders call them from their
-+//! `Drop`.
++//! `aarch64-linux-android` (Rust 1.96 returns `ErrorKind::Unsupported`). On unix (Android and
++//! Linux) this module calls `flock(2)` on the already-open file descriptor: the same kernel
++//! lock std takes on other unix targets, atomic and inode-based (hard links share it),
++//! released by the kernel when the descriptor is closed or the process dies (crash, SIGKILL,
++//! SIGTERM; a zombie holds no lock). Nothing else is written, so nothing can leak on an error
++//! path or go stale after a crash. Non-unix targets keep the std file lock.
 +//!
 +//! Advisory only, like flock: a process that does not use these functions is not excluded.
++//! A lock error is returned as `Err` and is never treated as acquired.
 +
-+#[cfg(not(target_os = "android"))]
-+use std::fs::File;
-+#[cfg(not(target_os = "android"))]
-+use std::path::Path;
-+
-+#[cfg(not(target_os = "android"))]
-+pub fn try_lock(file: &File, _path: &Path) -> std::io::Result<bool> {
++#[cfg(not(unix))]
++pub fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
 +    match file.try_lock() {
 +        Ok(()) => Ok(true),
 +        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
@@ -43,143 +49,117 @@ index 0000000..82c5e9a
 +    }
 +}
 +
-+#[cfg(not(target_os = "android"))]
-+pub fn lock(file: &File, _path: &Path) -> std::io::Result<()> {
++#[cfg(not(unix))]
++pub fn lock(file: &std::fs::File) -> std::io::Result<()> {
 +    file.lock()
 +}
 +
-+#[cfg(not(target_os = "android"))]
-+pub fn unlock(file: &File, _path: &Path) {
-+    let _ = file.unlock();
++#[cfg(not(unix))]
++pub fn unlock(file: &std::fs::File) -> std::io::Result<()> {
++    file.unlock()
 +}
 +
-+/// Remove the Android owner file of `path` (no-op elsewhere).
-+#[cfg(not(target_os = "android"))]
-+pub fn unlock_path(_path: &Path) {}
++#[cfg(unix)]
++#[allow(unsafe_code)] // the only unsafe code in this crate; see the crate lint in lib.rs and the guard test
++mod unix {
++    use std::fs::File;
++    use std::io;
++    use std::os::unix::io::AsRawFd;
 +
-+#[cfg(target_os = "android")]
-+mod android {
-+    use std::fs::{File, OpenOptions};
-+    use std::io::Write;
-+    use std::path::{Path, PathBuf};
-+    use std::time::Duration;
++    // flock(2) operation bits: Linux, Android (bionic) and the BSDs agree (libc 0.2.191
++    // linux_like/mod.rs:1015-1017; NDK r28c sys/file.h + asm-generic/fcntl.h).
++    const LOCK_EX: i32 = 2;
++    const LOCK_NB: i32 = 4;
++    const LOCK_UN: i32 = 8;
 +
-+    fn owner_path(path: &Path) -> PathBuf {
-+        let mut name = path.file_name().unwrap_or_default().to_os_string();
-+        name.push(".owner");
-+        path.with_file_name(name)
++    unsafe extern "C" {
++        fn flock(fd: i32, operation: i32) -> i32;
 +    }
 +
-+    /// `Ok(true)` = acquired, `Ok(false)` = another live holder has it.
-+    pub fn try_lock(_file: &File, path: &Path) -> std::io::Result<bool> {
-+        let owner = owner_path(path);
-+        for _ in 0..3 {
-+            match OpenOptions::new().write(true).create_new(true).open(&owner) {
-+                Ok(mut f) => {
-+                    let _ = f.write_all(std::process::id().to_string().as_bytes());
-+                    let _ = f.sync_all();
-+                    return Ok(true);
-+                }
-+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-+                    let pid: Option<u32> = std::fs::read_to_string(&owner).ok().and_then(|s| s.trim().parse().ok());
-+                    // A live /proc entry (our own pid included) means the owner is still there.
-+                    let alive = pid.is_some_and(|p| Path::new(&format!("/proc/{p}")).exists());
-+                    if !alive {
-+                        let _ = std::fs::remove_file(&owner);
-+                        continue;
-+                    }
-+                    return Ok(false);
-+                }
-+                Err(e) => return Err(e),
-+            }
-+        }
-+        Ok(false)
-+    }
-+
-+    pub fn lock(file: &File, path: &Path) -> std::io::Result<()> {
++    fn flock_op(file: &File, operation: i32) -> io::Result<()> {
 +        loop {
-+            if try_lock(file, path)? {
++            // SAFETY: `file` owns a valid open fd for the duration of the call.
++            if unsafe { flock(file.as_raw_fd(), operation) } == 0 {
 +                return Ok(());
 +            }
-+            std::thread::sleep(Duration::from_millis(50));
++            let e = io::Error::last_os_error();
++            if e.kind() != io::ErrorKind::Interrupted {
++                return Err(e);
++            }
 +        }
 +    }
 +
-+    pub fn unlock(_file: &File, path: &Path) {
-+        unlock_path(path);
++    /// `Ok(true)` = acquired; `Ok(false)` = held by another open file description or process;
++    /// `Err` = lock unavailable (ENOSYS/ENOTSUP/EPERM/...): fail safe, never reported as
++    /// acquired.
++    pub fn try_lock(file: &File) -> io::Result<bool> {
++        match flock_op(file, LOCK_EX | LOCK_NB) {
++            Ok(()) => Ok(true),
++            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
++            Err(e) => Err(e),
++        }
 +    }
 +
-+    pub fn unlock_path(path: &Path) {
-+        let _ = std::fs::remove_file(owner_path(path));
++    /// Blocking exclusive lock; EINTR retried.
++    pub fn lock(file: &File) -> io::Result<()> {
++        flock_op(file, LOCK_EX)
++    }
++
++    pub fn unlock(file: &File) -> io::Result<()> {
++        flock_op(file, LOCK_UN)
 +    }
 +}
 +
-+#[cfg(target_os = "android")]
-+pub use android::{lock, try_lock, unlock, unlock_path};
++#[cfg(unix)]
++pub use unix::{lock, try_lock, unlock};
 diff --git a/crates/z0-wallet/src/prover_slot.rs b/crates/z0-wallet/src/prover_slot.rs
-index 5cf0418..a78d971 100644
+index 5cf0418..7a1e569 100644
 --- a/crates/z0-wallet/src/prover_slot.rs
 +++ b/crates/z0-wallet/src/prover_slot.rs
-@@ -25,6 +25,8 @@ pub struct ProverSlot {
- #[derive(Debug)]
- pub struct SlotGuard {
-     file: Option<File>,
-+    /// GABARA-ANDROID: the slot file's path, needed by the Android lock fallback (`os_lock`).
-+    path: Option<PathBuf>,
- }
- 
- impl SlotGuard {
-@@ -37,7 +39,9 @@ impl SlotGuard {
+@@ -37,7 +37,7 @@ impl SlotGuard {
  impl Drop for SlotGuard {
      fn drop(&mut self) {
          if let Some(f) = self.file.take() {
 -            let _ = f.unlock();
-+            if let Some(p) = &self.path {
-+                crate::os_lock::unlock(&f, p);
-+            }
++            let _ = crate::os_lock::unlock(&f);
          }
      }
  }
-@@ -68,25 +72,25 @@ impl ProverSlot {
- 
-     /// Wait for the slot. `waiting` is called once if another job holds it.
+@@ -70,12 +70,12 @@ impl ProverSlot {
      pub fn acquire(&self, waiting: &mut dyn FnMut()) -> Result<SlotGuard, WalletError> {
--        let Some(path) = &self.path else { return Ok(SlotGuard { file: None }) };
-+        let Some(path) = &self.path else { return Ok(SlotGuard { file: None, path: None }) };
+         let Some(path) = &self.path else { return Ok(SlotGuard { file: None }) };
          let f = Self::open(path)?;
 -        match f.try_lock() {
 -            Ok(()) => return Ok(SlotGuard { file: Some(f) }),
 -            Err(std::fs::TryLockError::WouldBlock) => waiting(),
 -            Err(std::fs::TryLockError::Error(e)) => return Err(WalletError::Format(format!("prover slot {}: {e}", path.display()))),
-+        match crate::os_lock::try_lock(&f, path) {
-+            Ok(true) => return Ok(SlotGuard { file: Some(f), path: Some(path.clone()) }),
++        match crate::os_lock::try_lock(&f) {
++            Ok(true) => return Ok(SlotGuard { file: Some(f) }),
 +            Ok(false) => waiting(),
 +            Err(e) => return Err(WalletError::Format(format!("prover slot {}: {e}", path.display()))),
          }
 -        f.lock().map_err(|e| WalletError::Format(format!("prover slot {}: {e}", path.display())))?;
--        Ok(SlotGuard { file: Some(f) })
-+        crate::os_lock::lock(&f, path).map_err(|e| WalletError::Format(format!("prover slot {}: {e}", path.display())))?;
-+        Ok(SlotGuard { file: Some(f), path: Some(path.clone()) })
++        crate::os_lock::lock(&f).map_err(|e| WalletError::Format(format!("prover slot {}: {e}", path.display())))?;
+         Ok(SlotGuard { file: Some(f) })
      }
  
-     /// Take the slot only if it is free now.
+@@ -83,10 +83,10 @@ impl ProverSlot {
      pub fn try_acquire(&self) -> Result<Option<SlotGuard>, WalletError> {
--        let Some(path) = &self.path else { return Ok(Some(SlotGuard { file: None })) };
-+        let Some(path) = &self.path else { return Ok(Some(SlotGuard { file: None, path: None })) };
+         let Some(path) = &self.path else { return Ok(Some(SlotGuard { file: None })) };
          let f = Self::open(path)?;
 -        match f.try_lock() {
 -            Ok(()) => Ok(Some(SlotGuard { file: Some(f) })),
 -            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
 -            Err(std::fs::TryLockError::Error(e)) => Err(WalletError::Format(format!("prover slot {}: {e}", path.display()))),
-+        match crate::os_lock::try_lock(&f, path) {
-+            Ok(true) => Ok(Some(SlotGuard { file: Some(f), path: Some(path.clone()) })),
++        match crate::os_lock::try_lock(&f) {
++            Ok(true) => Ok(Some(SlotGuard { file: Some(f) })),
 +            Ok(false) => Ok(None),
 +            Err(e) => Err(WalletError::Format(format!("prover slot {}: {e}", path.display()))),
          }
      }
  }
 diff --git a/crates/z0-wallet/src/stake_history.rs b/crates/z0-wallet/src/stake_history.rs
-index 583d7e7..a518041 100644
+index 583d7e7..0317af1 100644
 --- a/crates/z0-wallet/src/stake_history.rs
 +++ b/crates/z0-wallet/src/stake_history.rs
 @@ -31,7 +31,7 @@
@@ -191,75 +171,16 @@ index 583d7e7..a518041 100644
  use std::io::{self, Read, Seek, SeekFrom, Write};
  use std::path::Path;
  
-@@ -159,6 +159,8 @@ impl From<io::Error> for HistoryError {
- /// A failed write poisons the owner. Recovery requires a fresh open and a trusted tip.
- pub struct StakeHistory {
-     file: File,
-+    /// GABARA-ANDROID: the journal's path, for the Android lock fallback (`os_lock`) on drop.
-+    path: std::path::PathBuf,
-     reservations: BTreeMap<ReservationKey, SigningBinding>,
-     votes: BTreeMap<VoteIdentity, ReservationKey>,
-     /// Highest restore barrier per chain.
-@@ -167,6 +169,14 @@ pub struct StakeHistory {
-     poisoned: bool,
+@@ -414,10 +414,11 @@ fn supported() -> Result<(), HistoryError> {
  }
  
-+/// GABARA-ANDROID: releases the Android owner file (and is a no-op elsewhere: closing the file
-+/// releases the standard-library lock).
-+impl Drop for StakeHistory {
-+    fn drop(&mut self) {
-+        crate::os_lock::unlock_path(&self.path);
-+    }
-+}
-+
- impl StakeHistory {
-     /// Provision a new history. This refuses any existing path and is not a recovery API.
-     /// The caller must establish that this signing identity has never signed previously.
-@@ -181,12 +191,13 @@ impl StakeHistory {
-             options.mode(0o600);
-         }
-         let mut file = options.open(path)?;
--        lock(&file)?;
-+        lock(&file, path)?;
-         file.write_all(HEADER)?;
-         file.sync_all()?;
-         sync_parent(path)?;
-         Ok(Self {
-             file,
-+            path: path.to_path_buf(),
-             reservations: BTreeMap::new(),
-             votes: BTreeMap::new(),
-             barriers: BTreeMap::new(),
-@@ -218,7 +229,7 @@ impl StakeHistory {
-             return Err(HistoryError::Corrupt);
-         }
-         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
--        lock(&file)?;
-+        lock(&file, path)?;
-         let length = file.metadata()?.len();
-         if length > MAX_FILE_BYTES {
-             return Err(HistoryError::LimitExceeded);
-@@ -271,7 +282,7 @@ impl StakeHistory {
-         file.sync_all()?;
-         sync_parent(path)?;
-         file.seek(SeekFrom::End(0))?;
--        Ok(Self { file, reservations, votes, barriers, tip, poisoned: false })
-+        Ok(Self { file, path: path.to_path_buf(), reservations, votes, barriers, tip, poisoned: false })
-     }
- 
-     pub fn tip(&self) -> HistoryTip {
-@@ -413,11 +424,12 @@ fn supported() -> Result<(), HistoryError> {
-     if cfg!(any(unix, windows)) { Ok(()) } else { Err(HistoryError::UnsupportedPlatform) }
- }
- 
--fn lock(file: &File) -> Result<(), HistoryError> {
+ fn lock(file: &File) -> Result<(), HistoryError> {
 -    match file.try_lock() {
 -        Ok(()) => Ok(()),
 -        Err(TryLockError::WouldBlock) => Err(HistoryError::Busy),
 -        Err(TryLockError::Error(error)) => Err(HistoryError::Io(error)),
-+fn lock(file: &File, path: &Path) -> Result<(), HistoryError> {
-+    // GABARA-ANDROID: `os_lock` keeps the std file lock elsewhere and uses an owner file on Android.
-+    match crate::os_lock::try_lock(file, path) {
++    // GABARA-ANDROID: flock(2) on unix (Android, Linux), std file lock elsewhere.
++    match crate::os_lock::try_lock(file) {
 +        Ok(true) => Ok(()),
 +        Ok(false) => Err(HistoryError::Busy),
 +        Err(error) => Err(HistoryError::Io(error)),
@@ -267,7 +188,7 @@ index 583d7e7..a518041 100644
  }
  
 diff --git a/crates/z0-wallet/src/stake_signer.rs b/crates/z0-wallet/src/stake_signer.rs
-index 45328f1..d0980c7 100644
+index 45328f1..694c5d4 100644
 --- a/crates/z0-wallet/src/stake_signer.rs
 +++ b/crates/z0-wallet/src/stake_signer.rs
 @@ -27,7 +27,7 @@
@@ -279,44 +200,16 @@ index 45328f1..d0980c7 100644
  use std::io::{Read, Write};
  use std::path::{Path, PathBuf};
  
-@@ -363,7 +363,7 @@ impl DurableAnchor {
-             options.mode(0o600);
-         }
-         let mut file = options.open(&path).map_err(|_| SigningError::AnchorUnavailable)?;
--        anchor_lock(&file)?;
-+        anchor_lock(&file, &path)?;
-         let directory_file = File::open(&directory.path).map_err(|_| SigningError::AnchorUnavailable)?;
-         file.write_all(ANCHOR_HEADER).and_then(|_| file.write_all(&identity))
-             .and_then(|_| file.sync_all()).and_then(|_| directory_file.sync_all())
-@@ -383,7 +383,7 @@ impl DurableAnchor {
-         }
-         let mut file = OpenOptions::new().read(true).write(true).open(&path)
-             .map_err(|_| SigningError::AnchorUnavailable)?;
--        anchor_lock(&file)?;
-+        anchor_lock(&file, &path)?;
-         let length = file.metadata().map_err(|_| SigningError::AnchorUnavailable)?.len();
-         if length < PREFIX_BYTES as u64
-             || length > PREFIX_BYTES as u64 + ANCHOR_RECORD_BYTES as u64 * MAX_HISTORY_ENTRIES as u64
-@@ -490,11 +490,20 @@ impl DurableAnchor {
-     }
+@@ -491,10 +491,11 @@ impl DurableAnchor {
  }
  
--fn anchor_lock(file: &File) -> Result<(), SigningError> {
+ fn anchor_lock(file: &File) -> Result<(), SigningError> {
 -    match file.try_lock() {
 -        Ok(()) => Ok(()),
 -        Err(TryLockError::WouldBlock) => Err(SigningError::AnchorBusy),
 -        Err(TryLockError::Error(_)) => Err(SigningError::AnchorUnavailable),
-+/// GABARA-ANDROID: releases the Android owner file of the anchor when it is dropped (no-op on
-+/// other targets, where closing the file releases the lock).
-+impl Drop for DurableAnchor {
-+    fn drop(&mut self) {
-+        crate::os_lock::unlock_path(&self.path);
-+    }
-+}
-+
-+fn anchor_lock(file: &File, path: &Path) -> Result<(), SigningError> {
-+    // GABARA-ANDROID: `os_lock` keeps the std file lock elsewhere and uses an owner file on Android.
-+    match crate::os_lock::try_lock(file, path) {
++    // GABARA-ANDROID: flock(2) on unix (Android, Linux), std file lock elsewhere.
++    match crate::os_lock::try_lock(file) {
 +        Ok(true) => Ok(()),
 +        Ok(false) => Err(SigningError::AnchorBusy),
 +        Err(_) => Err(SigningError::AnchorUnavailable),
@@ -324,31 +217,512 @@ index 45328f1..d0980c7 100644
  }
  
 diff --git a/crates/z0-wallet/src/vote_duty.rs b/crates/z0-wallet/src/vote_duty.rs
-index f1760e2..192a70a 100644
+index f1760e2..09ccd00 100644
 --- a/crates/z0-wallet/src/vote_duty.rs
 +++ b/crates/z0-wallet/src/vote_duty.rs
-@@ -220,6 +220,14 @@ fn lock_path(path: &Path) -> PathBuf {
-     path.with_file_name(name)
- }
- 
-+/// GABARA-ANDROID: `os_lock` releases the Android owner file (and unlocks the file elsewhere)
-+/// when the journal is dropped.
-+impl Drop for VoteJournal {
-+    fn drop(&mut self) {
-+        crate::os_lock::unlock(&self._lock, &lock_path(&self.path));
-+    }
-+}
-+
- impl VoteJournal {
-     /// Open `path`, or create it with a fresh random installation id. A damaged journal, or one
-     /// made on another machine, is refused.
-@@ -234,7 +242,8 @@ impl VoteJournal {
+@@ -234,7 +234,9 @@ impl VoteJournal {
          // A program this process has just started holds a copy of an open lock for a moment,
          // until it runs its own image.
          let mut tries = 0;
 -        while lock.try_lock().is_err() {
-+        // GABARA-ANDROID: `os_lock` = std file lock elsewhere, owner file on Android.
-+        while !crate::os_lock::try_lock(&lock, &lock_path(path))? {
++        // GABARA-ANDROID: flock(2) on unix (Android, Linux), std file lock elsewhere. A lock
++        // system error is returned at once (fail safe), never treated as busy.
++        while !crate::os_lock::try_lock(&lock)? {
              tries += 1;
              if tries == LOCK_TRIES {
                  return Err(jerr("locked: another voting duty uses this journal"));
+diff --git a/crates/z0-wallet/tests/os_lock.rs b/crates/z0-wallet/tests/os_lock.rs
+new file mode 100644
+index 0000000..d68e5d6
+--- /dev/null
++++ b/crates/z0-wallet/tests/os_lock.rs
+@@ -0,0 +1,454 @@
++//! Regression tests for the Android file-lock replacement (`z0_wallet::os_lock`) and its
++//! consumers. On unix (Linux CI, Android) these run the same `flock(2)` path the Android build
++//! uses; on Windows they run the standard-library file lock (`LockFileEx`).
++//!
++//! The lock is a property of the open file, not of a file next to it: nothing is written,
++//! hard links share the lock, a dead holder (even an unreaped zombie) holds nothing, and a
++//! failed open releases the lock before the error is returned.
++
++use std::fs::{File, OpenOptions};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use z0_wallet::os_lock;
++
++static NEXT: AtomicU64 = AtomicU64::new(0);
++
++/// A unique temporary directory for one test, removed when the test ends.
++struct Tmp(PathBuf);
++
++impl Tmp {
++    fn new(name: &str) -> Self {
++        let dir = std::env::temp_dir().join(format!(
++            "z0-oslock-{name}-{}-{}",
++            std::process::id(),
++            NEXT.fetch_add(1, Ordering::Relaxed)
++        ));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        Self(dir)
++    }
++
++    fn path(&self, file: &str) -> PathBuf {
++        self.0.join(file)
++    }
++}
++
++impl Drop for Tmp {
++    fn drop(&mut self) {
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            // A test may have made the directory read-only; restore the mode so cleanup works.
++            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
++        }
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// Open (creating if needed) the lock file read-write, as the wallet's lock users do.
++fn open_rw(path: &Path) -> File {
++    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap()
++}
++
++/// The owner-file sidecar name the old Android fallback used: `<file>.owner`.
++fn sidecar(path: &Path) -> PathBuf {
++    let mut name = path.file_name().unwrap_or_default().to_os_string();
++    name.push(".owner");
++    path.with_file_name(name)
++}
++
++#[test]
++fn exclusive_lock_blocks_a_second_open_and_is_released_on_drop() {
++    let t = Tmp::new("exclusive");
++    let p = t.path("lock");
++    let f1 = open_rw(&p);
++    assert!(os_lock::try_lock(&f1).unwrap(), "the first open acquires");
++    let f2 = open_rw(&p);
++    assert!(!os_lock::try_lock(&f2).unwrap(), "a second open of the same path must not acquire while the first holds it");
++    assert!(!os_lock::try_lock(&f2).unwrap(), "still held on a second attempt");
++    drop(f1);
++    assert!(os_lock::try_lock(&f2).unwrap(), "released when the holder's file is closed");
++    drop(f2);
++    let f3 = open_rw(&p);
++    assert!(os_lock::try_lock(&f3).unwrap(), "free again after the second holder closes");
++    drop(f3);
++}
++
++#[test]
++fn stale_or_forged_sidecar_cannot_break_exclusion() {
++    let t = Tmp::new("forged");
++    let p = t.path("lock");
++    let sc = sidecar(&p);
++    let f1 = open_rw(&p);
++    assert!(os_lock::try_lock(&f1).unwrap());
++    let f2 = open_rw(&p);
++    let own_pid = std::process::id().to_string();
++    for content in [&b"999999999"[..], own_pid.as_bytes(), b"", b"garbage"] {
++        std::fs::write(&sc, content).unwrap();
++        assert!(!os_lock::try_lock(&f2).unwrap(), "sidecar {:?} must not affect the kernel lock", String::from_utf8_lossy(content));
++        assert_eq!(std::fs::read(&sc).unwrap(), content, "the sidecar is neither modified nor removed");
++    }
++    drop(f1);
++    assert!(os_lock::try_lock(&f2).unwrap(), "acquired once the holder drops");
++    assert_eq!(std::fs::read(&sc).unwrap(), b"garbage", "the stale sidecar is left untouched");
++    drop(f2);
++}
++
++#[test]
++fn unlock_of_a_non_holder_does_not_release_another_holders_lock() {
++    let t = Tmp::new("unlock");
++    let p = t.path("lock");
++    let f1 = open_rw(&p);
++    assert!(os_lock::try_lock(&f1).unwrap());
++    let f2 = open_rw(&p);
++    assert!(!os_lock::try_lock(&f2).unwrap());
++    let _ = os_lock::unlock(&f2);
++    let f3 = open_rw(&p);
++    assert!(!os_lock::try_lock(&f3).unwrap(), "unlock by a non-holder must not release another holder's lock");
++    assert!(!os_lock::try_lock(&f2).unwrap(), "and the non-holder still does not hold it");
++    drop(f1);
++    assert!(os_lock::try_lock(&f3).unwrap(), "the real holder's drop releases the lock");
++    drop(f3);
++    drop(f2);
++}
++
++#[test]
++fn hard_link_alias_is_the_same_lock() {
++    let t = Tmp::new("hardlink");
++    let a = t.path("lock");
++    let b = t.path("alias");
++    let f1 = open_rw(&a);
++    assert!(os_lock::try_lock(&f1).unwrap());
++    std::fs::hard_link(&a, &b).unwrap();
++    let f2 = open_rw(&b);
++    assert!(!os_lock::try_lock(&f2).unwrap(), "a hard link is the same inode, so it is the same lock");
++    drop(f1);
++    assert!(os_lock::try_lock(&f2).unwrap(), "acquired through the alias once the holder drops");
++    drop(f2);
++}
++
++#[test]
++fn a_live_unrelated_pid_in_a_stale_sidecar_does_not_block() {
++    let t = Tmp::new("stalepid");
++    let p = t.path("lock");
++    let sc = sidecar(&p);
++    let own_pid = std::process::id().to_string();
++    std::fs::write(&sc, &own_pid).unwrap();
++    let f = open_rw(&p);
++    assert!(os_lock::try_lock(&f).unwrap(), "a free lock is acquired although a stale sidecar names a live process");
++    drop(f);
++    assert_eq!(std::fs::read_to_string(&sc).unwrap(), own_pid, "the stale sidecar is ignored, not rewritten");
++}
++
++/// Helper process for `zombie_holder_does_not_hold_the_lock`: started by that test with
++/// `Z0_OS_LOCK_CHILD_PATH` set, it takes the lock, says so on stdout and holds it until the
++/// parent kills it. Run as an ordinary test it returns at once.
++#[test]
++fn child_lock_holder() {
++    let Ok(path) = std::env::var("Z0_OS_LOCK_CHILD_PATH") else { return };
++    let f = open_rw(Path::new(&path));
++    let held = os_lock::try_lock(&f).unwrap();
++    println!("Z0_CHILD_LOCKED={held}");
++    let _ = std::io::Write::flush(&mut std::io::stdout());
++    if held {
++        std::thread::sleep(std::time::Duration::from_secs(60));
++    }
++    drop(f);
++}
++
++/// Kills and reaps the helper child on every exit path (including a panicking assertion), so a
++/// failed run never leaves a 60 s sleeper behind.
++struct ChildGuard(std::process::Child);
++impl Drop for ChildGuard {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++
++#[test]
++fn zombie_holder_does_not_hold_the_lock() {
++    let t = Tmp::new("zombie");
++    let p = t.path("lock");
++    let mut child = ChildGuard(
++        std::process::Command::new(std::env::current_exe().unwrap())
++            .arg("--exact")
++            .arg("child_lock_holder")
++            .arg("--nocapture")
++            .env("Z0_OS_LOCK_CHILD_PATH", &p)
++            .stdin(std::process::Stdio::null())
++            .stdout(std::process::Stdio::piped())
++            .stderr(std::process::Stdio::null())
++            .spawn()
++            .expect("spawn the child lock holder"),
++    );
++    let mut reader = std::io::BufReader::new(child.0.stdout.take().unwrap());
++    let mut locked = false;
++    let mut seen = String::new();
++    {
++        use std::io::BufRead;
++        let mut line = String::new();
++        loop {
++            line.clear();
++            match reader.read_line(&mut line) {
++                Ok(0) | Err(_) => break,
++                Ok(_) => {
++                    if let Some(pos) = line.find("Z0_CHILD_LOCKED=") {
++                        locked = line[pos + "Z0_CHILD_LOCKED=".len()..].trim() == "true";
++                        seen = line.trim().to_string();
++                        break;
++                    }
++                }
++            }
++        }
++    }
++    assert!(locked, "the child process did not acquire the lock (last line: {seen:?})");
++    let probe = open_rw(&p);
++    assert!(!os_lock::try_lock(&probe).unwrap(), "the live child holds the lock");
++    child.0.kill().expect("kill the child process");
++    // The child is deliberately NOT reaped yet: it stays a zombie until wait() below. The
++    // kernel releases the lock when the process dies, before any wait.
++    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++    let mut acquired = false;
++    while std::time::Instant::now() < deadline {
++        if os_lock::try_lock(&probe).unwrap() {
++            acquired = true;
++            break;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(20));
++    }
++    let _ = child.0.wait();
++    assert!(acquired, "the kernel releases the lock when the holder dies, before the child is reaped");
++    drop(probe);
++}
++
++#[test]
++fn failed_stake_history_open_releases_the_lock_and_recovery_succeeds() {
++    use z0_wallet::stake_history::{HistoryError, HistoryTip, StakeHistory};
++    let t = Tmp::new("stake-history");
++    let p = t.path("stakesign");
++    // A damaged journal: the failed open releases the lock, so a retry in the same process
++    // reports the real error instead of Busy.
++    std::fs::write(&p, b"Z0-STAKE-HISTORY-v1\nBAD").unwrap();
++    assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Corrupt)));
++    assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Corrupt)), "a retry is not Busy");
++    assert!(matches!(StakeHistory::open(&p, Some(HistoryTip::empty())), Err(HistoryError::Corrupt)));
++    // A zero-length journal (crash between create and header write): same recovery as the daemon.
++    std::fs::write(&p, b"").unwrap();
++    assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Corrupt)));
++    assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Corrupt)), "a retry is not Busy");
++    let aside = t.path("stakesign.broken");
++    std::fs::rename(&p, &aside).unwrap();
++    let h = StakeHistory::create_new(&p).expect("create_new succeeds after the damaged journal is moved aside");
++    assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Busy)), "a second open while held is Busy");
++    drop(h);
++    let h = StakeHistory::open(&p, Some(HistoryTip::empty())).expect("opens again after the holder drops");
++    assert!(matches!(StakeHistory::open_self_anchored(&p), Err(HistoryError::Busy)), "held again");
++    drop(h);
++}
++
++#[test]
++fn failed_vote_journal_open_releases_the_lock() {
++    use z0_wallet::vote_duty::VoteJournal;
++    const CHAIN: [u8; 32] = [0x42; 32];
++    let t = Tmp::new("vote");
++    let p = t.path("wallet.votes");
++    std::fs::write(&p, b"garbage without a newline").unwrap();
++    for attempt in 0..2 {
++        let e = VoteJournal::open_or_create(&p, CHAIN).err().expect("a damaged journal is refused").to_string();
++        assert!(e.contains("damaged"), "attempt {attempt}: {e}");
++        assert!(!e.contains("locked"), "attempt {attempt}: the lock was leaked and reported as held: {e}");
++    }
++    // Another damage shape: a header line that is not a journal header.
++    std::fs::write(&p, b"not json\n").unwrap();
++    let e = VoteJournal::open_or_create(&p, CHAIN).err().expect("a bad header is refused").to_string();
++    assert!(e.contains("damaged"), "{e}");
++    assert!(!e.contains("locked"), "{e}");
++    // Removing the damaged file lets a fresh journal be created in the same process.
++    std::fs::remove_file(&p).unwrap();
++    let j = VoteJournal::open_or_create(&p, CHAIN).expect("a fresh journal after removing the damaged file");
++    let e = VoteJournal::open_or_create(&p, CHAIN).err().expect("a second live journal is refused").to_string();
++    assert!(e.contains("locked: another voting duty uses this journal"), "{e}");
++    drop(j);
++    drop(VoteJournal::open_or_create(&p, CHAIN).expect("opens again after the first journal is dropped"));
++}
++
++#[test]
++fn no_sidecar_file_is_created_or_touched() {
++    let t = Tmp::new("nosidecar");
++    let p = t.path("lock");
++    let sc = sidecar(&p);
++    let f = open_rw(&p);
++    assert!(os_lock::try_lock(&f).unwrap());
++    assert!(!sc.exists(), "acquiring the lock must not create a <file>.owner file");
++    let _ = os_lock::unlock(&f);
++    drop(f);
++    assert!(!sc.exists(), "releasing the lock must not leave a <file>.owner file");
++    let mut names: Vec<String> = std::fs::read_dir(&t.0).unwrap()
++        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
++    names.sort();
++    assert_eq!(names, ["lock"], "only the locked file exists in the directory");
++    std::fs::write(&sc, b"old").unwrap();
++    let f = open_rw(&p);
++    assert!(os_lock::try_lock(&f).unwrap());
++    let _ = os_lock::unlock(&f);
++    drop(f);
++    assert_eq!(std::fs::read(&sc).unwrap(), b"old", "a pre-existing <file>.owner is neither modified nor removed");
++}
++
++#[cfg(unix)]
++#[test]
++fn locking_does_not_need_a_writable_directory() {
++    use std::os::unix::fs::PermissionsExt;
++    let t = Tmp::new("readonly-dir");
++    let p = t.path("lock");
++    drop(open_rw(&p));
++    std::fs::set_permissions(&t.0, std::fs::Permissions::from_mode(0o555)).unwrap();
++    // Root ignores directory permissions: nothing to test then (the guard restores the mode).
++    if OpenOptions::new().write(true).create_new(true).open(t.path("probe")).is_ok() {
++        let _ = std::fs::remove_file(t.path("probe"));
++        return;
++    }
++    let f = OpenOptions::new().read(true).write(true).open(&p).expect("the existing lock file opens read-write");
++    assert!(os_lock::try_lock(&f).unwrap(), "the lock works in a directory that cannot be written");
++    let f2 = OpenOptions::new().read(true).write(true).open(&p).unwrap();
++    assert!(!os_lock::try_lock(&f2).unwrap(), "the lock still excludes");
++    drop(f);
++    assert!(os_lock::try_lock(&f2).unwrap());
++    drop(f2);
++    drop(t);
++}
++
++/// Removes line comments, (nested) block comments and keeps string literals, so the static guards
++/// look at code and are not satisfied by prose in doc comments. Best-effort byte scan (the
++/// patterns checked are ASCII).
++fn strip_comments(src: &str) -> String {
++    let b = src.as_bytes();
++    let mut out = String::with_capacity(src.len());
++    let mut i = 0;
++    while i < b.len() {
++        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
++            while i < b.len() && b[i] != b'\n' {
++                i += 1;
++            }
++        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
++            i += 2;
++            let mut depth = 1;
++            while i + 1 < b.len() && depth > 0 {
++                if b[i] == b'/' && b[i + 1] == b'*' {
++                    depth += 1;
++                    i += 2;
++                } else if b[i] == b'*' && b[i + 1] == b'/' {
++                    depth -= 1;
++                    i += 2;
++                } else {
++                    i += 1;
++                }
++            }
++            out.push(' ');
++        } else if b[i] == b'"' {
++            out.push('"');
++            i += 1;
++            while i < b.len() {
++                let ch = b[i];
++                out.push(ch as char);
++                i += 1;
++                if ch == b'\\' && i < b.len() {
++                    out.push(b[i] as char);
++                    i += 1;
++                } else if ch == b'"' {
++                    break;
++                }
++            }
++        } else {
++            out.push(b[i] as char);
++            i += 1;
++        }
++    }
++    out
++}
++
++#[test]
++fn lock_module_uses_kernel_locks_only() {
++    let src = include_str!("../src/os_lock.rs");
++    let code = strip_comments(&src);
++    assert!(code.contains("unsafe extern \"C\""), "os_lock must declare the C flock(2) binding in code");
++    assert!(code.contains("flock(file.as_raw_fd()"), "os_lock must call flock(2) on the open file descriptor in code");
++    for forbidden in ["/proc", ".owner", "remove_file", "create_new"] {
++        assert!(!code.contains(forbidden), "os_lock.rs code must not contain {forbidden:?}");
++    }
++}
++
++fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
++    let Ok(entries) = std::fs::read_dir(dir) else { return };
++    for entry in entries.flatten() {
++        let path = entry.path();
++        if path.is_dir() {
++            rust_files(&path, out);
++        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
++            out.push(path);
++        }
++    }
++}
++
++#[test]
++fn unsafe_code_is_confined_to_the_flock_wrapper() {
++    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
++    // A test binary pushed to an Android device runs without the crate sources (only compile-time
++    // include_str! content travels with it); the source guard above still runs there.
++    let Ok(lib) = std::fs::read_to_string(manifest.join("src/lib.rs")) else {
++        println!("crate sources not present at {}; source-file scan skipped", manifest.display());
++        return;
++    };
++    assert!(lib.contains("#![deny(unsafe_code)]"), "the crate lint must be deny, with one scoped exception");
++    assert!(!lib.contains("#![forbid(unsafe_code)]"), "forbid would reject the audited flock(2) wrapper");
++    let mut files = Vec::new();
++    rust_files(&manifest.join("src"), &mut files);
++    assert!(files.len() > 10, "expected to scan the crate sources, found {}", files.len());
++    let with_allow: Vec<PathBuf> = files.iter()
++        .filter(|p| lint_suppressions_of_unsafe_code(&std::fs::read_to_string(p).unwrap()) > 0)
++        .cloned()
++        .collect();
++    assert_eq!(with_allow.len(), 1, "the scoped lint exception must be in exactly one file: {with_allow:?}");
++    assert!(with_allow[0].ends_with("src/os_lock.rs"), "the exception must be in src/os_lock.rs, found {:?}", with_allow[0]);
++}
++
++/// Counts `allow(unsafe_code)` / `expect(unsafe_code)` lint suppressions anywhere in an attribute
++/// list of `src` (comments stripped, whitespace ignored), so other spellings such as
++/// `#[allow(unused, unsafe_code)]` or `#[expect(unsafe_code)]` are caught too.
++fn lint_suppressions_of_unsafe_code(src: &str) -> usize {
++    let code = strip_comments(src);
++    let c: Vec<char> = code.chars().filter(|ch| !ch.is_whitespace()).collect();
++    let needle: Vec<char> = "unsafe_code".chars().collect();
++    let mut n = 0;
++    let mut i = 0;
++    while i + needle.len() <= c.len() {
++        if c[i..i + needle.len()] == needle[..] {
++            let mut j = i;
++            let mut depth = 0i32;
++            while j > 0 {
++                j -= 1;
++                match c[j] {
++                    ')' => depth += 1,
++                    '(' => {
++                        if depth == 0 {
++                            let head: String = c[..j].iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
++                            if head.ends_with("allow") || head.ends_with("expect") {
++                                n += 1;
++                            }
++                            break;
++                        }
++                        depth -= 1;
++                    }
++                    ']' | ';' | '{' | '}' => break,
++                    _ => {}
++                }
++            }
++            i += needle.len();
++        } else {
++            i += 1;
++        }
++    }
++    n
++}
+diff --git a/crates/z0-wallet/tests/stake_journal.rs b/crates/z0-wallet/tests/stake_journal.rs
+index ce9d03d..5c83596 100644
+--- a/crates/z0-wallet/tests/stake_journal.rs
++++ b/crates/z0-wallet/tests/stake_journal.rs
+@@ -202,6 +202,30 @@ fn daemon_journal_start_rule() {
+     assert!(daemon_log_path(&t2.wallet()).exists());
+ }
+ 
++/// A zero-length journal (a crash between create and header write) and a damaged journal each
++/// make the daemon move the journal aside and start a new one with a restore barrier in the
++/// same process: the failed open must release the journal lock. A later start opens the new
++/// journal normally.
++#[test]
++fn zero_length_and_damaged_journals_restart_the_daemon_in_the_same_process() {
++    let t = Tmp::new();
++    let w = t.wallet();
++    let mut node = FakeNode { height: 20 * 1440 + 5, genesis_time: far_future() };
++    std::fs::write(journal_path(&w), b"").unwrap();
++    let (d, s) = start(&w, &mut node).expect("zero-length journal is moved aside and restarted");
++    assert!(s.new_journal && s.note.contains("refused"), "{}", s.note);
++    assert_eq!(s.barrier, Some(20));
++    drop(d);
++    let jp = journal_path(&w);
++    std::fs::write(&jp, b"Z0-STAKE-HISTORY-v1\ntruncated").unwrap();
++    let (d, s) = start(&w, &mut node).expect("damaged journal restarts in the same process");
++    assert!(s.new_journal, "{}", s.note);
++    drop(d);
++    let (d, s) = start(&w, &mut node).unwrap();
++    assert!(!s.new_journal, "{}", s.note);
++    drop(d);
++}
++
+ /// A journal the wallet cannot read (a file error, not damage) is kept, not replaced: the start
+ /// fails and the next one opens it as before.
+ #[cfg(unix)]

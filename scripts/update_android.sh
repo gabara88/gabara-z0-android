@@ -159,7 +159,7 @@ health_cmp() {
 # prints the failing reason on stdout and returns non-zero when the node is not healthy.
 wait_healthy() {
   local pre_h="$1" pre_chain="$2" pre_proto="$3" exp_z0d_sha="$4" exp_ver="$5" timeout="$6"
-  local t0=$SECONDS reason="" ok_streak=0 info height tip version chain proto peers pids z v d owner bin_sha cur_ver bad svc_tail svc_size since starts ratel
+  local t0=$SECONDS reason="" ok_streak=0 info height tip version chain proto peers pids z v d bin_sha cur_ver bad svc_tail svc_size since starts ratel
   while [ $((SECONDS - t0)) -lt "$timeout" ]; do
     reason=""
     info=$(rpc getinfo 2>/dev/null)
@@ -176,8 +176,11 @@ wait_healthy() {
       { [ -n "$z" ] && [ -n "$v" ] && [ -n "$d" ]; } || reason="process missing (z0d=$z voter=$v dashboard=$d)"
     fi
     if [ -z "$reason" ]; then
-      owner=$(dev "run-as $PKG cat files/z0/data/voter/votes.lock.owner")
-      [ "$owner" = "$v" ] || reason="voter journal lock owner $owner != voter pid $v"
+      # Kernel file locks: the running z0-voter holds flock(2) on votes.lock for its whole life
+      # (Voter::open fails and the process exits if the journal is locked) and the kernel
+      # releases it when the process dies; there is no owner-pid file any more.
+      case "$v" in *" "*) reason="more than one z0-voter running ($v)";; esac
+      [ -n "$reason" ] || [ "$(dev "run-as $PKG sh -c 'test -f files/z0/data/voter/votes.lock && echo yes'")" = "yes" ] || reason="voter journal lock file missing (voter has not opened the vote journal)"
     fi
     if [ -z "$reason" ] && [ -n "$exp_z0d_sha" ]; then
       bin_sha=$(dev_sha files/z0/bin/z0d)

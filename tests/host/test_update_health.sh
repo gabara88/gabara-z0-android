@@ -53,5 +53,11 @@ expect_reason "partial baseline (no protocol) still rejects height regression" "
 if grep -q 'reason=$(health_cmp "$pre_h" "$pre_chain" "$pre_proto"' "$SCRIPT"; then ok "wait_healthy uses health_cmp()"; else bad "wait_healthy does not call health_cmp()"; fi
 if grep -q 'installing without a pre-install baseline' "$SCRIPT"; then ok "deploy records an unknown pre-install baseline"; else bad "deploy unknown-baseline path missing"; fi
 
+# The voter's journal lock is a kernel flock(2) on votes.lock (no votes.lock.owner sidecar any
+# more): the health check must not depend on the removed owner file, and must require exactly
+# one z0-voter process plus the votes.lock file instead.
+if grep -q 'votes.lock.owner' "$SCRIPT"; then bad "update_android.sh still depends on the removed votes.lock.owner file"; else ok "update_android.sh does not read votes.lock.owner"; fi
+if grep -q 'files/z0/data/voter/votes.lock' "$SCRIPT" && grep -q 'more than one z0-voter running' "$SCRIPT"; then ok "update_android.sh checks votes.lock and a single voter pid"; else bad "update_android.sh lacks the kernel-lock health check"; fi
+
 echo "update health test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -37,7 +37,7 @@ updater. Everything runs as the app's own Linux user (uid of
 | Component | Source | Role |
 |---|---|---|
 | `z0d` | `native/z0` + `patches/android-prune-punch.patch` + `patches/android-prune-hardening.patch` + `patches/android-statements-cache.patch` | official node (z0 v2.0.0, patched): P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
-| `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file and owner pid, watcher over `z0d.log` |
+| `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file), watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
 | `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite |
 | `z0-miner` | `native/z0-Miner` (CPU build) | optional pool miner (`z0-pool/1`), started by `NodeService` only when `run/miner.want` + `run/miner.json` exist and thermal/battery/charging guards allow; off by default |
@@ -58,7 +58,7 @@ bin/     z0d z0-voter z0-dashboard z0-updater z0-wallet z0-wallet-rpc z0-miner p
          (extracted from APK assets when the APK's lastUpdateTime changes, tracked in run/assets.stamp)
 data/    blocks.z0 blocks.z0.statements blocks.z0.prune checkpoint.z0
          genesis.json peers.txt p2p-identity rpc-token installed-releases.json
-         voter/{voter.key, voter.json, votes, votes.lock, votes.lock.owner}
+         voter/{voter.key, voter.json, votes, votes.lock}
          wallet/ (absent in voting-only mode; z0-wallet.json, optional .voter pairing file, export/)
          verifier-cache/ epoch-roots/ payment-suites/ stake-suites/ witness/ archive/
          (genesis.json, payment-suites/, stake-suites/, epoch-roots/ are extracted from the APK
@@ -225,7 +225,11 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 - `native/` holds pristine upstream snapshots: z0 `v2.0.0` (`20fab19`), z0-Miner `v1.0.0`
   (`f8e739e`), z0-Wallet `v2.1.0` (`722c0cb`), z0-Voter (`40889d7`).
 - `patches/android-lock-fallbacks.patch` adds file-lock fallbacks for Android to the z0-wallet
-  crate (used by `z0-voter`, `z0-wallet` and `z0-wallet-rpc`).
+  crate (used by `z0-voter`, `z0-wallet` and `z0-wallet-rpc`): `os_lock` calls `flock(2)` on the
+  open file descriptor on unix (Android and Linux; Rust's `File::try_lock` is unsupported on
+  `aarch64-linux-android`) and the std file lock elsewhere; the kernel releases the lock on
+  close, crash or SIGTERM and no sidecar files are written (`lib.rs` lint `forbid` → `deny`
+  with one audited `#[allow(unsafe_code)]` module).
 - `patches/android-prune-punch.patch` adds the Android hole-punch branch, the runtime capability
   probe, truthful reclaimed-byte accounting and tests to `z0-node` (see
   [PRUNING.md](PRUNING.md)).
