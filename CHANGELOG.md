@@ -65,10 +65,10 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     and has no wallet access. Dark and Light themes, all layouts and colours are unchanged; only
     the old ring/conic-gradient badge and black disc CSS were replaced (`ui.css` `.hero-ring`
     rules). No new themes, buttons, permissions, assets or services.
-  - `tests/ui/selftest.js` eye checks now inspect rendered canvas pixels (open iris, closed lids,
-    transition) and the new badge geometry; the state-mapping, rapid-change, idle-rAF, return-
-    from-background, reduced-motion and teardown steps are kept. The tracked self-test report is
-    regenerated (547/547).
+  - `tests/ui/selftest.js` eye checks now inspect rendered canvas pixels (open iris, closed lids;
+    the probe reports a mid-transition frame as "transition") and the new badge geometry; the
+    state-mapping, rapid-change, idle-rAF, return-from-background, reduced-motion and teardown
+    steps are kept. The tracked self-test report is regenerated (547/547).
   - Published screenshots regenerated with the Eclipse eye (`tests/ui/capture_v310.ps1`), and
     `docs/images/gabara/wallet-eye.gif` is replaced by a new animated demonstration of the
     Eclipse eye produced from the real component (`tests/ui/capture_eye_gif.ps1`). Eye docs
