@@ -3,15 +3,20 @@
 # StoragePolicy): JavaHelpersTest (see its final total line), StoragePolicyTest (57 checks) and
 # AssetSyncTest (71 checks). These classes have no Android imports, so they compile and run on a
 # normal JDK 17.
-# Usage: bash tests/host/run_java_tests.sh   (needs Z0_JDK_BIN or tools/android/ext/jdk-*/bin)
+# Usage: bash tests/host/run_java_tests.sh
+#   needs a JDK 17: Z0_JDK_BIN, <repo>/tools/android/ext/jdk-*/bin, or javac on PATH (CI runners).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 JDK="${Z0_JDK_BIN:-}"
 if [ -z "$JDK" ]; then
   for d in "$ROOT"/tools/android/ext/jdk-*/bin; do [ -d "$d" ] && JDK="$d" && break; done
 fi
+if [ -z "$JDK" ] && command -v javac >/dev/null 2>&1; then
+  # A JDK on PATH (e.g. the GitHub ubuntu-latest runner): use its bin directory.
+  JDK="$(cd "$(dirname "$(command -v javac)")" && pwd)"
+fi
 fx() { if [ -f "$1.exe" ]; then echo "$1.exe"; else echo "$1"; fi; }
-[ -n "$JDK" ] && [ -d "$JDK" ] || { echo "run_java_tests.sh: JDK not found (set Z0_JDK_BIN)" >&2; exit 1; }
+[ -n "$JDK" ] && [ -d "$JDK" ] || { echo "run_java_tests.sh: JDK not found (set Z0_JDK_BIN or put javac on PATH)" >&2; exit 1; }
 JAVAC="$(fx "$JDK/javac")"; JAVA="$(fx "$JDK/java")"
 OUT="$ROOT/logs/host-java-tests"
 rm -rf "$OUT"; mkdir -p "$OUT"

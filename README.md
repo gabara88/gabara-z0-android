@@ -173,7 +173,9 @@ config/              example configuration (z0d pruning/archive, voter.addr, sto
                      installed-releases.json)
 tests/host/          pure-Java helper tests (280) + StoragePolicy (57) + AssetSync/ReplayLog (71);
                      Android hardening source contract (129); update-health (20); published v2.2.0
-                     updater compatibility (44)
+                     updater compatibility (44); run_native_tests.sh (the 8-patch native stack on a
+                     clean copy: z0-wallet lib + os_lock/stake_journal/stake_signer/stake_history/
+                     vote_duty tests)
 tests/ui/            UI harness: fixture server + fictitious fixtures, 386-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
@@ -196,6 +198,7 @@ Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 
 bash tests/host/test_android_hardening.sh                          # 129 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
+bash tests/host/run_native_tests.sh                                 # 8-patch native stack: z0-wallet tests on a clean patched copy
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 

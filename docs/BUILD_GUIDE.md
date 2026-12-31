@@ -154,6 +154,7 @@ What the script does:
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, StoragePolicy, AssetSync/ReplayLog)
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
 bash tests/host/test_android_hardening.sh                          # 129 Android source-contract checks
+bash tests/host/run_native_tests.sh                                # 8-patch native stack: z0-wallet tests on a clean patched copy
 bash tests/host/test_update_health.sh                              # 20 checks
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
@@ -221,6 +222,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 (cd dashboard/updater && cargo test --locked)                   # 4 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
 bash tests/host/test_android_hardening.sh                       # 129 Android source-contract checks
+bash tests/host/run_native_tests.sh                             # 8-patch native stack: z0-wallet tests on a clean patched copy
 bash tests/host/test_update_health.sh                           # 20 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
@@ -229,6 +231,14 @@ bash tests/ui/api_smoke.sh                                      # 276 checks
 bash tests/ui/update_sim_test.sh                                # 45 checks
 ```
 
+The one-command form is `bash tests/host/run_native_tests.sh`: it extracts a clean copy of
+`native/z0` from the repository (`git archive HEAD`), applies the eight patches in CI order with
+`git apply` (the repository's `native/z0` is never modified) and runs
+`cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer
+--test stake_history --test vote_duty -- --test-threads=1` (the CI `wallet-lock-tests` job runs
+the same script; `--all` runs every `z0-wallet` test target, and `--keep` keeps the patched copy).
+On the Windows host the cross-platform tests run (190 lib tests, os_lock 12, stake_journal 8,
+vote_duty 6); the `#[cfg(unix)]` flock(2) and CLI side-effect tests run on Linux/macOS and in CI.
 Upstream and patch tests on the host: `cargo test -p z0-wallet --lib --bins --test stake_dry_run
 --test stake_preview --test exchange_rpc --test rpc_refresh_save --test vote_duty --test stake_journal`
 (189 lib tests on the Windows host, 201 including the unix-only ones, plus the binder,

@@ -38,6 +38,7 @@ consensus rules, block format and network protocol live upstream in
 (cd dashboard/updater && cargo test --release --locked)    # 4 tests
 Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
 bash tests/host/test_android_hardening.sh                   # 129 Android source-contract checks
+bash tests/host/run_native_tests.sh                             # 8-patch native stack: z0-wallet tests on a clean patched copy
 bash tests/host/test_update_health.sh                       # 20 checks
 
 # 2. UI self-test and API smoke (fictitious fixtures; see tests/ui/README.md)

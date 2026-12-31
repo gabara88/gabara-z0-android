@@ -1,11 +1,14 @@
 name: ci
 
-# Host-side checks that need no Android device: dashboard and updater unit tests, the hole-punch
-# test tool on an ext4 runner directory and on tmpfs, a private-key / keystore check of the
-# source tree, patch applicability and a shell syntax check, and the wallet file-lock regression
-# tests on the Linux host (the same cfg(unix) flock(2) code the Android build ships). (The full
-# privacy scan is scripts/secret_scan.sh.)
-# Authored 2026-12-28 — not yet executed on a GitHub runner.
+# Host-side checks that need no Android device: dashboard and updater unit tests, the pure-Java
+# helper tests, the hole-punch test tool on an ext4 runner directory and on tmpfs, a private-key /
+# keystore check of the source tree, patch applicability, the Android hardening source contract
+# (manifest/NSC, FLAG_SECURE/background lock, unseal guard, docs) and a shell syntax check; the
+# wallet-lock-tests job runs tests/host/run_native_tests.sh — the eight-patch stack applied to a
+# clean copy of native/z0 and the z0-wallet test suites on Linux (the same cfg(unix) flock(2)
+# code the Android build ships). (The full privacy scan is scripts/secret_scan.sh.)
+# Authored 2026-12-28; extended for the WP1 safety patch 2026-12-31. Not yet executed on a GitHub
+# runner — the same suites run on the Windows host (validation logs).
 
 
 on:
@@ -34,6 +37,9 @@ jobs:
 
       - name: Updater unit tests
         run: (cd dashboard/updater && cargo +1.96.0 test --locked)
+
+      - name: Pure-Java helper tests (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, StoragePolicy, AssetSync, ReplayLog)
+        run: bash tests/host/run_java_tests.sh
 
       - name: Hole-punch test tool — build and run (ext4 work dir)
         run: |
@@ -88,19 +94,9 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal
           rustc +1.96.0 --version
 
-      - name: Apply patch stack to a pristine copy
-        run: |
-          rm -rf "$RUNNER_TEMP/z0-lockcheck"
-          cp -R native/z0 "$RUNNER_TEMP/z0-lockcheck"
-          cd "$RUNNER_TEMP/z0-lockcheck"
-          for p in android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety; do
-            git apply --check "$GITHUB_WORKSPACE/patches/$p.patch"
-            git apply "$GITHUB_WORKSPACE/patches/$p.patch"
-            echo "ok $p"
-          done
-
-      - name: Lock regression tests (host Linux = Android flock path)
-        # os_lock + stake_journal cover try_lock/unlock and the journal restarts; the lib unit
-        # tests (prover_slot) exercise the blocking os_lock::lock path and stake_signer /
-        # stake_history / vote_duty cover the remaining call sites.
-        run: cd "$RUNNER_TEMP/z0-lockcheck" && cargo +1.96.0 test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty -- --test-threads=1
+      - name: Native patch-stack tests (host Linux = Android flock path)
+        # tests/host/run_native_tests.sh extracts a clean native/z0 copy (git archive), applies the
+        # eight patches in CI order and runs the z0-wallet suites: the lib unit tests (os_lock::lock,
+        # prover_slot, vote_duty, stake_daemon, wallet_rpc, voter ...) and the os_lock /
+        # stake_journal / stake_signer / stake_history / vote_duty test binaries (--test-threads=1).
+        run: bash tests/host/run_native_tests.sh

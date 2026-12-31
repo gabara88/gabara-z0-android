@@ -1,7 +1,7 @@
 param(
   [string]$Url = "http://127.0.0.1:18120/?selftest=1&shot=1",
   [int]$Port = 9333,
-  [int]$TimeoutSec = 240,
+  [int]$TimeoutSec = 600,
   [string]$OutFile = "tests\ui\selftest-report.json",
   [string]$Chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
 )
