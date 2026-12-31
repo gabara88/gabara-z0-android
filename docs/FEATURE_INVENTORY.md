@@ -2,10 +2,22 @@
 
 > **v3.0.0 note:** new in this release: Z0 v3.0.0 core (suite 5 `PA2-MAIN-D2W` at block 60,480, free short-address registration, weekly voting keys, seven-epoch claim window, participation-weighted claims at 63,360, emission reset at 72,000), the safe asset/config migration, **Replaying saved blocks N%**, separate app/embedded-core/running-core versions, the Storage retention profiles card (seven days, one day, stock) and the read-only proxy methods `getparticipation`, `getfreeregistration`, `getstakepool`. See [MIGRATION_V3.md](MIGRATION_V3.md).
 
+> **WP3 (v3.1.0) note:** application functionality fixes — one-shot mining (Stop miner clears
+> `run/miner.want`; enabled → paused state), saved-vs-active miner configuration
+> (`run/miner.active.json`, pending-restart marker), documented z0 mainnet reward-address
+> validation (an all-upper Receive-QR address is saved in lower case), https-only pool site,
+> effective 45 °C guard limit and CPU-workers cap (reported only when it applies), honest
+> Thermal Protection card and hashrate freshness/chart, bond status classification (Exitable /
+> Exited / Unbond request submitted / Ejected), the empty bond list, the Android Back bridge,
+> in-app sign-in kept on the device, unclipped Wallet More menu, wizard step 4 controls and the
+> one-day fresh-install Storage Saver wording, semantic radio cards / touch targets / WCAG AA
+> contrast, the missing circle icon, and the ten-patch native stack (paired-voter claim
+> binding). See CHANGELOG `[Unreleased]` and docs/USER_GUIDE.md.
+
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
 in the v2.2.0-rc1 dashboard (v7, 8 sections) and lists what is new. Each row was checked against
 the UI source (`dashboard/src/ui.js`), the API smoke test (`tests/ui/api_smoke.sh`) and the UI
-self-test (`tests/ui/selftest.js`, 301 steps).
+self-test (`tests/ui/selftest.js`, 527 steps — 478 at WP2 C4 plus the 48 WP3 steps and 1 WP3 review-fix step).
 
 **Nothing was removed.** Endpoints, wallet modes, confirmations and safety rules are unchanged;
 new requirements (CSRF header, fresh re-authentication for value-moving actions, explicit consent
@@ -73,10 +85,10 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Bonds list (`parseBonds`, `loadBonds`) | My Bonds (bond cards: id, amount, activation epoch, status, claims, missed, est. reward `≈`) + Overview preview; cached `/api/wallet/bonds` |
 | Stake with dry-run + confirm (`previewStake`, `confirmStake`) | Staking → Stake modal (same flow + fresh-auth) |
 | Unstake (`doUnstake`), Withdraw (`doWithdraw`), Recover (`doRecoverBonds`) | My Bonds → per-bond Unbond; Manage bonds modal (all / bond / amount / withdraw / recover) |
-| Staking daemon start/stop (`startDaemon`, `stopDaemon`) | Overview daemon card: Start automatic attestations (consent dialog + fresh-auth → restricted mode) / Stop; Stop also available in Advanced |
+| Staking daemon start/stop (`startDaemon`, `stopDaemon`) | Overview daemon card: Start automatic attestations (consent dialog + fresh-auth → restricted mode) / Stop daemon (the Stop control lives on the Overview daemon card; Settings → Staking automation only sets the policy) |
 | — (new) | Composition donut (active / pending / unbonding / exited), epoch window progress, next activation estimate |
 | — (new) | Voting-readiness checklist & explanation |
-| Raw daemon log (`wlog`) | Staking → Advanced → Advanced Details (expandable wallet/daemon log, link to Diagnostics) |
+| Raw daemon log (`wlog`) | Staking → Overview → Advanced Details (expandable daemon log); the full wallet/daemon logs are in System → Diagnostics & Logs |
 
 ### Voting (v6) → Staking & Voting (v7)
 | Capability (v6) | v7 location |
@@ -109,7 +121,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Capability (v6) | v7 location |
 |---|---|
 | Node status, height, sync, peers, uptime, version | Node & Storage → Node |
-| — (new) | Sync progress bar (current vs network height), network health |
+| — (new) | Sync state tile and the one sync-state vocabulary, the core replay banner (with the real running/embedded core version), the stall report wording, the keeper/watchdog tri-state and the migration banner (WP2). There is no separate progress bar (current vs network height); height, peers and tip age are shown as values and charts. |
 
 ### Storage & Pruning (v6) → Node & Storage (v7)
 | Capability (v6) | v7 location |
@@ -131,7 +143,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Capability (v6) | v7 location |
 |---|---|
 | Log viewers (`renderLogs`, `loadWalletLogs`: dashboard, service, z0d, wallet, daemon logs) | System → Diagnostics & Logs: file selector (same whitelisted logs), level filter, search, limit, refresh |
-| — (new) | Search highlighting, total/matched counts, jump to Diagnostics from Staking → Advanced |
+| — (new) | Search highlighting and total/matched counts. The daemon log is expandable in Staking → Overview → Advanced Details; the full logs live in System → Diagnostics & Logs (there is no jump link from Staking → Advanced). |
 
 ### Updates (v6) → Node & Storage → Updates (v7)
 | Capability | v7 location |

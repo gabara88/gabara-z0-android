@@ -21,6 +21,17 @@
 //!        "prerelease_only" newer v4.0.0-rc1 not offered to a stable install;
 //!        "failed" a network error report). Both &history= and &update= are query parameters
 //!        of GET /__state (there is no /__config route).
+//!        WP3 mining/bond fixtures (also query parameters of GET /__state, reset by &set=):
+//!        &minerpending=1 (running miner whose saved config — new address, rig tab-b22,
+//!        8 threads — differs from the active args; perf cap low), &minerwaiting=1 (want=true,
+//!        not running, no telemetry yet), &minerlastrun=1 (stopped with the last run's share
+//!        counters and no hashrate), &minerlow=1 (0.004 MH/s CPU rate), &minerhist=mixed (the
+//!        last 8 history samples are stopped-period samples with a stale hashrate),
+//!        &bonds=empty (zero bonds: the cached list and the `bonds` CLI print the header and
+//!        "no bonds") and &notel=1 (no thermal/battery telemetry). POST /api/miner/config
+//!        mirrors the dashboard validation (the synthetic fixtures/address-valid*.txt
+//!        addresses only, https:// pool site only; a rejected save logs
+//!        "miner_config:rejected" and stores nothing).
 //!   GET  /__log            -> {"actions":[...]}  what the page asked the backend to do
 //!   POST /__reset          -> clear the action log and jobs
 
@@ -56,7 +67,26 @@ const LOG_SERVICE: &str = include_str!("fixtures/service.log");
 const LOGO_JPG: &[u8] = include_bytes!("../../dashboard/src/ui_logo.jpg");
 const PERF_DEFAULT: &str = r#"{"profile":"auto","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}"#;
 const PERF_DEFAULT_VALUE: &str = r#"{"profile":"auto","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}"#;
-const MINER_ON: &str = r#"{"running":true,"pid":22222,"uptime_secs":5400,"configured":true,"hashrate_mh":0.42,"shares_sent":128,"shares_ok":124,"shares_bad":4,"z0_blocks":0,"config":{"address":"z012fixtureaddress000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","pool_site":"https://pool.z0.network","rig":"tab-a11","cpu_workers":1,"temp_limit_c":40,"charging_only":true},"want":true,"paused":false,"paused_reason":null,"paused_detail":null,"paused_since":null,"rate_limited":false}"#;
+/// WP3 F033: synthetic well-formed z0 mainnet addresses (fixtures/address-valid*.txt; Bech32m,
+/// z01…, 2873 characters, synthetic content — never a real wallet address).
+const ADDRESS_VALID: &str = include_str!("fixtures/address-valid.txt");
+const ADDRESS_VALID2: &str = include_str!("fixtures/address-valid2.txt");
+/// WP3 F004/F005/F035/F088: the running-miner status (official z0-miner output values), with
+/// the saved config, the active spawn arguments (run/miner.active.json), pending_restart and
+/// the effective CPU workers the dashboard now reports.
+fn miner_on_json() -> String {
+    let a = ADDRESS_VALID.trim();
+    format!(
+        concat!(
+            r#"{{"running":true,"pid":22222,"uptime_secs":5400,"configured":true,"hashrate_mh":0.42,"hashrate_fresh":true,"shares_sent":128,"shares_ok":124,"shares_bad":4,"z0_blocks":0,"#,
+            r#""config":{{"address":"{a}","pool_site":"https://pool.z0.network","rig":"tab-a11","cpu_workers":1,"temp_limit_c":40,"charging_only":true}},"#,
+            r#""active":{{"address":"{a}","pool_site":"https://pool.z0.network","rig":"tab-a11","cpu_workers":1,"effective_workers":1,"perf_cap":null,"perf_profile":null,"pid":22222,"at":1798460000}},"#,
+            r#""pending_restart":false,"effective_workers":1,"perf_cap":null,"perf_profile":null,"temp_limit_effective":40,"#,
+            r#""want":true,"paused":false,"paused_reason":null,"paused_detail":null,"paused_since":null,"rate_limited":false}}"#
+        ),
+        a = a
+    )
+}
 const MINER_OFF: &str = r#"{"running":false,"pid":null,"uptime_secs":null,"configured":false,"hashrate_mh":null,"shares_sent":null,"shares_ok":null,"shares_bad":null,"z0_blocks":null,"config":null,"want":false,"paused":false,"paused_reason":null,"paused_detail":null,"paused_since":null,"rate_limited":false}"#;
 const ADDR_DEFAULT: &str = r#"[{"label":"Pool payout","address":"z01poolfixtureaddress0000000000000000000000000000000000000000000000"},{"label":"Alice (example)","address":"z01alicefixtureaddress000000000000000000000000000000000000000000000"}]"#;
 
@@ -247,6 +277,23 @@ struct St {
     keeper: u8,
     cpu_source: &'static str,
     miner_paused: Option<&'static str>,
+    // WP3 fixture flags (F004/F005/F035/F036/F088): enabled-waiting (want, no telemetry yet),
+    // pending-restart saved config differing from the active args, stopped-with-last-run
+    // counters, low CPU hashrate (0.004 MH/s) and a history with stopped stale samples.
+    miner_waiting: bool,
+    miner_pending: bool,
+    miner_lastrun: bool,
+    miner_low: bool,
+    miner_hist_mixed: bool,
+    /// WP3 F005: saved config posted via POST /api/miner/config while the miner runs
+    /// (compared with the active args -> pending_restart); None = the fixture config.
+    miner_saved: Option<String>,
+    /// WP3 F074: the wallet has zero bonds (`&bonds=empty`): the bonds CLI and the cached list
+    /// return the header and "no bonds".
+    bonds_empty: bool,
+    /// WP3 F035: no thermal/battery telemetry yet (`&notel=1`): thermal_status and
+    /// battery_temp_c are null in the status (the Thermal Protection card must show "—").
+    notel: bool,
     keeper_hist: &'static str,
     hist_cpu: Option<u32>,
     // WP2 C2 (F032) migration fixture ("&migration=pending|blocked"): the status reports a
@@ -356,6 +403,14 @@ impl St {
             keeper: 0,
             cpu_source: "z0d",
             miner_paused: None,
+            miner_waiting: false,
+            miner_pending: false,
+            miner_lastrun: false,
+            miner_low: false,
+            miner_hist_mixed: false,
+            miner_saved: None,
+            bonds_empty: false,
+            notel: false,
             keeper_hist: "",
             hist_cpu: None,
             migration: None,
@@ -383,6 +438,14 @@ impl St {
         self.keeper = 0;
         self.cpu_source = "z0d";
         self.miner_paused = None;
+        self.miner_waiting = false;
+        self.miner_pending = false;
+        self.miner_lastrun = false;
+        self.miner_low = false;
+        self.miner_hist_mixed = false;
+        self.miner_saved = None;
+        self.bonds_empty = false;
+        self.notel = false;
         self.keeper_hist = "";
         self.hist_cpu = None;
         self.migration = None;
@@ -534,8 +597,105 @@ fn status_json(st: &St) -> String {
     if st.wizard {
         rep(&mut s, "\"onboarding\":{\"done\":true", "\"onboarding\":{\"done\":false");
     }
-    if st.miner_on {
-        rep(&mut s, MINER_OFF, MINER_ON);
+    // WP3 F004/F005/F035/F036/F088: the miner status block — the running fixture plus the WP3
+    // fixture flags, built first and injected in one replace of the base MINER_OFF object.
+    let mut mj: String = if st.miner_on { miner_on_json() } else { MINER_OFF.to_string() };
+    if st.miner_lastrun {
+        // Stopped miner that has a previous run's counters; hashrate is null (F036: status only
+        // reports a hashrate while the miner runs and its log line is fresh).
+        mj = mj
+            .replace("\"configured\":false", "\"configured\":true")
+            .replace("\"shares_sent\":null", "\"shares_sent\":128")
+            .replace("\"shares_ok\":null", "\"shares_ok\":124")
+            .replace("\"shares_bad\":null", "\"shares_bad\":4")
+            .replace("\"z0_blocks\":null", "\"z0_blocks\":0");
+    }
+    if st.miner_low && st.miner_on {
+        mj = mj.replace("\"hashrate_mh\":0.42", "\"hashrate_mh\":0.004");
+    }
+    if let Some(saved) = &st.miner_saved {
+        if st.miner_on && st.miner_paused.is_none() {
+            // Saved config posted while the miner runs: the saved values become miner.config and
+            // pending_restart is true when an argv field differs from the active spawn args.
+            let s_addr = jstr_field(saved, "address").unwrap_or_default().trim().to_string();
+            let s_site = { let v = jstr_field(saved, "pool_site").unwrap_or_default().trim().to_string(); if v.is_empty() { "https://pool.z0.network".to_string() } else { v } };
+            let s_rig = { let v = jstr_field(saved, "rig").unwrap_or_default().trim().to_string(); if v.is_empty() { "rig1".to_string() } else { v } };
+            let s_work = jnum_field(saved, "cpu_workers").map(|v| (v as i64).clamp(1, 64)).unwrap_or(1);
+            let s_temp = (jnum_field(saved, "temp_limit_c").unwrap_or(40.0) as i64).clamp(30, 45);
+            let s_charge = jbool_field(saved, "charging_only").unwrap_or(true);
+            let pending = s_addr != ADDRESS_VALID.trim() || s_site != "https://pool.z0.network" || s_rig != "tab-a11" || s_work != 1;
+            let cfg = format!(
+                "{{\"address\":{},\"pool_site\":{},\"rig\":{},\"cpu_workers\":{},\"temp_limit_c\":{},\"charging_only\":{}}}",
+                jstr(&s_addr), jstr(&s_site), jstr(&s_rig), s_work, s_temp, s_charge
+            );
+            let a = ADDRESS_VALID.trim();
+            let old_cfg = format!("{{\"address\":\"{a}\",\"pool_site\":\"https://pool.z0.network\",\"rig\":\"tab-a11\",\"cpu_workers\":1,\"temp_limit_c\":40,\"charging_only\":true}}");
+            mj = mj.replacen(&old_cfg, &cfg, 1);
+            if pending {
+                mj = mj.replace("\"pending_restart\":false", "\"pending_restart\":true");
+            }
+        }
+    }
+    if st.miner_pending && st.miner_on {
+        // WP3 F005/F088: saved config edited while running (new address, rig, 8 threads) and a
+        // Performance profile cap: the running process keeps the active args (1 thread).
+        let a = ADDRESS_VALID.trim();
+        let b = ADDRESS_VALID2.trim();
+        let old_cfg = format!("{{\"address\":\"{a}\",\"pool_site\":\"https://pool.z0.network\",\"rig\":\"tab-a11\",\"cpu_workers\":1,\"temp_limit_c\":40,\"charging_only\":true}}");
+        let new_cfg = format!("{{\"address\":\"{b}\",\"pool_site\":\"https://pool.z0.network\",\"rig\":\"tab-b22\",\"cpu_workers\":8,\"temp_limit_c\":40,\"charging_only\":true}}");
+        mj = mj.replacen(&old_cfg, &new_cfg, 1);
+        mj = mj.replace("\"pending_restart\":false", "\"pending_restart\":true");
+        mj = mj.replace("\"effective_workers\":1,\"perf_cap\":null,\"perf_profile\":null,\"temp_limit_effective\":40", "\"effective_workers\":1,\"perf_cap\":1,\"perf_profile\":\"low\",\"temp_limit_effective\":40");
+    }
+    if st.miner_waiting {
+        // WP3 F004: enabled (want=true), NOT running, not paused yet — the guard waits for the
+        // first battery/thermal sample before starting an enabled miner.
+        if st.miner_on {
+            mj = mj
+                .replace("\"running\":true", "\"running\":false")
+                .replace("\"pid\":22222", "\"pid\":null")
+                .replace("\"uptime_secs\":5400", "\"uptime_secs\":null")
+                .replace("\"hashrate_mh\":0.42", "\"hashrate_mh\":null")
+                .replace("\"hashrate_fresh\":true", "\"hashrate_fresh\":false");
+            mj = null_object_field(&mj, "active");
+        }
+        mj = mj
+            .replace("\"want\":false", "\"want\":true")
+            .replace("\"paused_reason\":null", "\"paused_reason\":\"no_telemetry\"")
+            .replace("\"paused_detail\":null", "\"paused_detail\":\"waiting for the first battery/thermal sample\"");
+    }
+    if let Some(mp) = st.miner_paused {
+        let (reason, detail, rl) = match mp {
+            "thermal" => ("thermal", "thermal status 3", false),
+            "rate_limited" => ("rate_limited", "miner exited 5 times in 10 min - next automatic start in 420 s; press Start to retry now", true),
+            _ => ("not_charging", "not charging (charging-only mining)", false),
+        };
+        if st.miner_on {
+            mj = mj
+                .replace("\"running\":true", "\"running\":false")
+                .replace("\"pid\":22222", "\"pid\":null")
+                .replace("\"uptime_secs\":5400", "\"uptime_secs\":null")
+                .replace("\"hashrate_mh\":0.42", "\"hashrate_mh\":null")
+                .replace("\"hashrate_mh\":0.004", "\"hashrate_mh\":null")
+                .replace("\"hashrate_fresh\":true", "\"hashrate_fresh\":false");
+            mj = null_object_field(&mj, "active");
+        } else {
+            mj = mj.replace("\"want\":false", "\"want\":true");
+        }
+        mj = mj
+            .replace("\"paused\":false", "\"paused\":true")
+            .replace("\"paused_reason\":null", &format!("\"paused_reason\":{}", jstr(reason)))
+            .replace("\"paused_detail\":null", &format!("\"paused_detail\":{}", jstr(detail)))
+            .replace("\"paused_since\":null", &format!("\"paused_since\":{}", now().saturating_sub(60)));
+        if rl {
+            mj = mj.replace("\"rate_limited\":false", "\"rate_limited\":true");
+        }
+    }
+    rep(&mut s, MINER_OFF, &mj);
+    if st.notel {
+        // WP3 F035: no battery-thermal telemetry yet (the guard waits); the UI must show "—".
+        rep(&mut s, "\"battery_temp_c\":28.899999618530273", "\"battery_temp_c\":null");
+        rep(&mut s, "\"thermal_status\":0", "\"thermal_status\":null");
     }
     // WP2 C2 (D3/F083/F034): keeper tri-state + heartbeat age, CPU source and miner paused fields.
     match st.keeper {
@@ -595,31 +755,6 @@ fn status_json(st: &St) -> String {
         1 => rep(&mut s, "\"fs_type\":\"f2fs\",\"punch_supported\":true,", "\"fs_type\":\"f2fs\",\"punch_supported\":null,"),
         2 => rep(&mut s, "\"fs_type\":\"f2fs\",\"punch_supported\":true,", "\"fs_type\":\"f2fs\",\"punch_supported\":false,"),
         _ => {}
-    }
-    if let Some(mp) = st.miner_paused {
-        let (reason, detail, rl) = match mp {
-            "thermal" => ("thermal", "thermal status 3", false),
-            "rate_limited" => ("rate_limited", "miner exited 5 times in 10 min - next automatic start in 420 s; press Start to retry now", true),
-            _ => ("not_charging", "not charging (charging-only mining)", false),
-        };
-        let cur = if st.miner_on { MINER_ON } else { MINER_OFF };
-        let mut o = cur.to_string();
-        if st.miner_on {
-            o = o.replace("\"running\":true", "\"running\":false");
-            o = o.replace("\"pid\":22222", "\"pid\":null");
-            o = o.replace("\"uptime_secs\":5400", "\"uptime_secs\":null");
-            o = o.replace("\"hashrate_mh\":0.42", "\"hashrate_mh\":null");
-        } else {
-            o = o.replace("\"want\":false", "\"want\":true");
-        }
-        o = o.replace("\"paused\":false", "\"paused\":true");
-        o = o.replace("\"paused_reason\":null", &format!("\"paused_reason\":{}", jstr(reason)));
-        o = o.replace("\"paused_detail\":null", &format!("\"paused_detail\":{}", jstr(detail)));
-        o = o.replace("\"paused_since\":null", &format!("\"paused_since\":{}", now().saturating_sub(60)));
-        if rl {
-            o = o.replace("\"rate_limited\":false", "\"rate_limited\":true");
-        }
-        rep(&mut s, cur, &o);
     }
     rep(&mut s, &format!("\"lock_minutes\":15"), &format!("\"lock_minutes\":{}", st.lock_minutes as u64));
     rep(&mut s, PERF_DEFAULT, &st.perf);
@@ -991,7 +1126,9 @@ fn history_json(st: &St, hours: u64) -> String {
         let pat = format!("\"t\":{t}");
         o = o.replacen(&pat, &format!("\"t\":{t2}"), 1);
         if st.miner_on {
-            o = o.replace("\"miner\":false", "\"miner\":true,\"hashrate\":0.42");
+            // WP3 F036: &minerlow=1 scales every running sample to 0.004 MH/s (4 KH/s CPU rate).
+            let hr = if st.miner_low { "0.004" } else { "0.42" };
+            o = o.replace("\"miner\":false", &format!("\"miner\":true,\"hashrate\":{hr}"));
         }
         pts.push((t2, o));
     }
@@ -1022,6 +1159,15 @@ fn history_json(st: &St, hours: u64) -> String {
         out[n - 2].1 = set_json_field(&out[n - 2].1, "progress_stalled", "false");
         out[n - 1].1 = set_json_field(&out[n - 1].1, "stalled", "false");
         out[n - 1].1 = set_json_field(&out[n - 1].1, "progress_stalled", "true");
+    }
+    // WP3 F036: &minerhist=mixed makes the last 8 samples stopped-period samples that still
+    // carry a stale hashrate (legacy history lines written after Stop): the Hashrate History
+    // chart must plot only miner=true samples and end before the stop.
+    if st.miner_hist_mixed && out.len() > 12 {
+        let n = out.len();
+        for (_, o) in out.iter_mut().skip(n - 8) {
+            *o = o.replace("\"miner\":true,\"hashrate\":", "\"miner\":false,\"hashrate\":");
+        }
     }
     // WP2 C2 (D3): keeper history samples for the Reliability keeper-down counter. "unknown"
     // puts null (not reported: never counted) into every point; "down" puts an explicit false.
@@ -1057,6 +1203,34 @@ fn history_json(st: &St, hours: u64) -> String {
         "{{\"now\":{nowu},\"hours\":{hours},\"interval_secs\":{interval},\"max_points\":480,\"total_points\":{total},\"first_t\":{first},\"last_t\":{last},\"points\":[{}]}}",
         body.join(",")
     )
+}
+
+/// WP3 fixture: replace a top-level object field `"key":{...}` of a flat JSON object string by
+/// `"key":null` (brace-matched, so nested objects are removed completely).
+fn null_object_field(obj: &str, key: &str) -> String {
+    let pat = format!("\"{}\":{{", key);
+    let Some(p) = obj.find(&pat) else { return obj.to_string() };
+    let start = p + pat.len() - 1;
+    let b = obj.as_bytes();
+    let mut depth = 0i32;
+    let mut end = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for i in start..b.len() {
+        let c = b[i];
+        if in_str {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => { depth -= 1; if depth == 0 { end = Some(i); break; } }
+            _ => {}
+        }
+    }
+    let Some(e) = end else { return obj.to_string() };
+    format!("{}\"{}\":null{}", &obj[..p], key, &obj[e + 1..]) // obj[..p] ends before the key's opening quote, so this emits "key":null
 }
 
 /// Set a top-level field of a flat JSON object string (replacing any existing value, else
@@ -1304,12 +1478,29 @@ fn bonds_txt(queue: bool) -> String {
     s
 }
 
-fn job_json(payload: &str, id: u64, queue: bool, ambig: bool) -> String {
+/// WP3 F074: a wallet with zero bonds — the `bonds` CLI prints the header and "no bonds".
+fn bonds_txt_ex(queue: bool, empty: bool) -> String {
+    if empty {
+        let mut out = String::new();
+        for l in BONDS_TXT.lines() {
+            out.push_str(l);
+            out.push('\n');
+            if l.starts_with("height ") {
+                break;
+            }
+        }
+        out.push_str("no bonds\n");
+        return out;
+    }
+    bonds_txt(queue)
+}
+
+fn job_json(payload: &str, id: u64, queue: bool, ambig: bool, bonds_empty: bool) -> String {
     let cmd = jstr_field(payload, "cmd").unwrap_or_default();
     let args = payload.split("\"args\":").nth(1).unwrap_or("{}").trim_end_matches('}').to_string();
     let dry = jbool_field(payload, "dry_run").unwrap_or(false);
     let (out, sensitive) = if cmd == "bonds" {
-        (bonds_txt(queue), false)
+        (bonds_txt_ex(queue, bonds_empty), false)
     } else {
         demo_cmd_output(&cmd, &args, ambig)
     };
@@ -1536,7 +1727,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             respond(&mut s, "200 OK", "application/json", &j);
         }
         ("GET", "/api/wallet/bonds") => {
-            let out = bonds_txt(st.lock().unwrap().stake_queue);
+            let out = { let g = st.lock().unwrap(); bonds_txt_ex(g.stake_queue, g.bonds_empty) };
             let j = format!("{{\"at\":{},\"out\":{}}}", now() - 120, jstr(&out));
             respond(&mut s, "200 OK", "application/json", &j);
         }
@@ -1571,12 +1762,48 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             respond(&mut s, "200 OK", "application/json", &j);
         }
         ("POST", "/api/miner/config") => {
-            {
-                let mut g = st.lock().unwrap();
-                g.miner_cfg = body.clone();
-                g.actions.push("miner_config".into());
+            // WP3 F033/F087: the fixture mirrors the dashboard's validation — the documented
+            // z0 mainnet address format (z01…, 2873 characters, valid checksum: the synthetic
+            // fixtures/address-valid*.txt) and an https:// pool site (http:// is refused).
+            // WP3 review fix (F033): like the dashboard, all-lower and all-upper input are
+            // accepted and the address is STORED in canonical lower case (z0-miner's "z01"
+            // prefix check is case-sensitive); mixed case is refused.
+            let addr_raw = jstr_field(&body, "address").unwrap_or_default();
+            let addr = addr_raw.trim().to_string();
+            let addr_lc = addr.to_ascii_lowercase();
+            let (lower, upper) = (addr.bytes().any(|b| b.is_ascii_lowercase()), addr.bytes().any(|b| b.is_ascii_uppercase()));
+            let site = jstr_field(&body, "pool_site").unwrap_or_default();
+            let site = site.trim().to_string();
+            let err = if addr.is_empty() {
+                Some("mining needs a reward address (copy it from your wallet's Receive page)".to_string())
+            } else if lower && upper {
+                Some("the reward address mixes upper and lower case".to_string())
+            } else if addr_lc != ADDRESS_VALID.trim() && addr_lc != ADDRESS_VALID2.trim() {
+                Some("the reward address is not a complete z0 mainnet address (mainnet addresses start with z01 and have 2873 characters with a valid checksum — copy it again from your wallet's Receive page)".to_string())
+            } else if !site.is_empty() && (!site.starts_with("https://") || site.len() <= "https://".len()) {
+                Some("pool site must start with https:// — http:// is not accepted because the pool configuration and your reward address would be sent in clear text".to_string())
+            } else {
+                None
+            };
+            match err {
+                Some(e) => {
+                    st.lock().unwrap().actions.push("miner_config:rejected".into());
+                    respond(&mut s, "200 OK", "application/json", &format!("{{\"error\":{}}}", jstr(&e)));
+                }
+                None => {
+                    // The stored config carries the canonical lower-case address.
+                    let stored = if addr != addr_lc { body.replace(&addr, &addr_lc) } else { body.clone() };
+                    {
+                        let mut g = st.lock().unwrap();
+                        g.miner_cfg = stored.clone();
+                        if g.miner_on && g.miner_paused.is_none() {
+                            g.miner_saved = Some(stored.clone());
+                        }
+                        g.actions.push("miner_config".into());
+                    }
+                    respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"config\":{}}}", if stored.trim().is_empty() { "{}" } else { &stored }));
+                }
             }
-            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"config\":{}}}", if body.trim().is_empty() { "{}" } else { &body }));
         }
         ("GET", "/api/onboarding") => {
             let g = st.lock().unwrap();
@@ -1994,7 +2221,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                     return;
                 }
             }
-            let j = job_json(&payload, id, g.stake_queue, g.stake_ambig);
+            let j = job_json(&payload, id, g.stake_queue, g.stake_ambig, g.bonds_empty);
             drop(g);
             respond(&mut s, "200 OK", "application/json", &j);
         }
@@ -2077,6 +2304,28 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                     "rate_limited" => Some("rate_limited"),
                     _ => None,
                 };
+            }
+            // WP3 fixture flags (F004/F005/F035/F036/F088): see the St fields.
+            if let Some(v) = q.get("minerwaiting") {
+                g.miner_waiting = v == "1";
+            }
+            if let Some(v) = q.get("minerpending") {
+                g.miner_pending = v == "1";
+            }
+            if let Some(v) = q.get("minerlastrun") {
+                g.miner_lastrun = v == "1";
+            }
+            if let Some(v) = q.get("minerlow") {
+                g.miner_low = v == "1";
+            }
+            if let Some(v) = q.get("minerhist") {
+                g.miner_hist_mixed = v == "mixed";
+            }
+            if let Some(v) = q.get("bonds") {
+                g.bonds_empty = v == "empty";
+            }
+            if let Some(v) = q.get("notel") {
+                g.notel = v == "1";
             }
             if let Some(kh) = q.get("keeperhist") {
                 g.keeper_hist = match kh.as_str() { "unknown" => "unknown", "down" => "down", _ => "" };

@@ -276,6 +276,8 @@ const S = {
   filters: { tx: "all", txq: "", txRange: "all" },
   charts: {},
   lastRender: { key: "", at: 0 },
+  // WP3 F001: previous in-app locations for the Back bridge (window.z0Back).
+  navStack: [],
   wizard: { step: 0, profile: "node-voter", mode: "full", open: false, dismissed: false, completed: false, wallet: "skip", walletCreated: false, svc: { node: true, miner: false } },
   // Phase 22: access token (fetched on demand, never stored), app-lock, app-update and
   // device permission state.
@@ -960,17 +962,24 @@ async function loadAccessToken() {
   S.sec.bits = r.bits;
   return r;
 }
+/* WP3 F012: the token block and the device-lock switch are rendered in Settings → Access &
+   security and again in wizard step 4 (inside #overlay). Refresh whichever is on screen: the
+   view behind and, when the wizard is open, the wizard itself (rerenderLive routes there). */
+function refreshAccessSurfaces() {
+  renderView(true);
+  rerenderLive(["access"]);
+}
 async function toggleTokenShow() {
   if (S.sec.shown) {
     S.sec.shown = false;
     S.sec.token = null;
-    renderView(true);
+    refreshAccessSurfaces();
     return;
   }
   try {
     await loadAccessToken();
     S.sec.shown = true;
-    renderView(true);
+    refreshAccessSurfaces();
   } catch (e) {
     toast(e.message, "bad");
   }
@@ -999,7 +1008,7 @@ async function regenerateAccessToken() {
     S.sec.bits = r.token_bits || 256;
     toast("New " + (r.token_bits || 256) + "-bit token generated — old token and sessions invalidated", "ok", 2800);
     await refreshStatus(true);
-    renderView(true);
+    refreshAccessSurfaces();
   } catch (e) {
     toast(e.message, "bad");
   }
@@ -1016,6 +1025,12 @@ function recoverTokenWithDevice() {
     toast("Device lock is not available", "bad");
   }
 }
+async function toggleAppLock() {
+  // WP3 F012: the switch target is computed from the CURRENT state at click time, never from a
+  // value captured in an older render, so it toggles both ways in the wizard and in Settings.
+  const cur = S.appLock && S.appLock.lock_on_screen_off === false ? false : true;
+  await saveAppLock(!cur);
+}
 async function saveAppLock(v) {
   try {
     S.appLock = await postJ("/api/app-lock", { lock_on_screen_off: !!v });
@@ -1023,7 +1038,7 @@ async function saveAppLock(v) {
   } catch (e) {
     toast(e.message, "bad");
   }
-  renderView(true);
+  refreshAccessSurfaces();
 }
 function requestNotifications() {
   if (nativeHas("requestNotifications")) Z0Native.requestNotifications();
@@ -2504,9 +2519,64 @@ function proverReadinessHtml(ws) {
     </div>
     <div class="note mt8">${y.pa2Ready && y.sa2Ready ? "Both provers are configured. Payments and bonds are only sent after Preview (dry run) and manual confirmation." : "A missing prover blocks the matching operation; Preview explains the failure and Confirm stays disabled."}</div></div>`;
 }
+/* WP3 F021: bond status from the leading label of the z0-wallet `bonds` state text (the CLI
+   prints exactly: submitted, pending activation, active, unlocking, exitable, exiting, exited,
+   slashed, ejected (unstake to get the coins back); open bonds may read "unstake requested",
+   and a submitted exit appends " (exit from epoch N, height H)"). The previous substring tests
+   turned exitable/exited into "unbonding" ("exited" contains "exit"), left "unstake requested"
+   as "active" and showed ejected bonds as "Slashed". Ordered leading-word matches; anything
+   unrecognised is "unknown" (never silently "active"). */
+function classifyBondStatus(state) {
+  const s = String(state == null ? "" : state).trim().toLowerCase();
+  if (/^ejected\b/.test(s)) return "ejected";
+  if (/^slashed\b/.test(s)) return "slashed";
+  if (/^exited\b/.test(s)) return "exited";
+  if (/^exitable\b/.test(s)) return "exitable";
+  if (/^exiting\b/.test(s)) return "unbonding";
+  if (/^unlocking\b/.test(s)) return "unbonding";
+  if (/^unstake requested\b/.test(s)) return "unstake_requested";
+  if (/^pending activation\b/.test(s)) return "pending";
+  if (/^submitted\b/.test(s)) return "submitted";
+  if (/^active\b/.test(s)) return "active";
+  return "unknown";
+}
+/* WP3 F021: one label / tone / style table for bond rows and cards. Exitable and exited are
+   their own states (the owner is told to withdraw); an unbond request that is submitted but
+   not mined yet is its own state (not Active, no Unbond button); ejected is not Slashed and
+   keeps the Unbond action (the CLI: "ejected (unstake to get the coins back)"). */
+const BOND_STATUS_META = {
+  active: { label: "Active", tone: "ok", lr: "" },
+  pending: { label: "Pending activation", tone: "warn", lr: "amber" },
+  submitted: { label: "Submitted", tone: "warn", lr: "amber" },
+  unbonding: { label: "Unbonding", tone: "violet", lr: "violet" },
+  exitable: { label: "Exitable — ready to withdraw", tone: "violet", lr: "violet" },
+  exited: { label: "Exited", tone: "neutral", lr: "neutral" },
+  unstake_requested: { label: "Unbond request submitted", tone: "warn", lr: "amber" },
+  ejected: { label: "Ejected", tone: "bad", lr: "red" },
+  slashed: { label: "Slashed", tone: "bad", lr: "red" },
+  unknown: { label: "Unknown state", tone: "neutral", lr: "neutral" },
+};
+function bondMeta(b) {
+  return BOND_STATUS_META[(b && b.status) || "unknown"] || BOND_STATUS_META.unknown;
+}
+function bondStatusTail(st) {
+  return st === "unbonding"
+    ? "in exit wait"
+    : st === "exitable"
+      ? "ready — withdraw below"
+      : st === "exited"
+        ? "exited — withdraw below"
+        : st === "unstake_requested"
+          ? "waiting for the unbond to be mined"
+          : st === "ejected"
+            ? "unstake to get the coins back"
+            : st === "slashed"
+              ? "forfeited"
+              : "unlock to unbond";
+}
 function parseBonds(text) {
   if (!text) return null;
-  const out = { count: 0, list: [], total: 0, active: 0, pending: 0, unbonding: 0, exited: 0, claimed: 0, claims: 0, missed: 0, header: null, raw: text, height: null, epoch: null, estSum: 0, queueCount: 0, queueText: "", queueLine: "", queue: [], valid: false };
+  const out = { count: 0, list: [], total: 0, active: 0, pending: 0, unbonding: 0, exitable: 0, exited: 0, unstakeRequested: 0, ejected: 0, slashed: 0, other: 0, claimed: 0, claims: 0, missed: 0, header: null, raw: text, height: null, epoch: null, estSum: 0, queueCount: 0, queueText: "", queueLine: "", queue: [], valid: false, empty: false };
   const hre = /height\s+(\d+)\s+epoch\s+(\d+);\s+window\s+(\d+)\.\.(\d+)\s+\((open|not open yet)\);\s+eligible weight\s+([\d,\.]+)\s+Z0/;
   for (const line of String(text).split("\n")) {
     let m = line.match(hre);
@@ -2551,21 +2621,19 @@ function parseBonds(text) {
         state = mm[2].trim();
       }
     } else {
-      mm = rest.match(/term\s+(\d+)\s+epochs\s+(\d+)\.\.(\d+)\s+exit from\s+(\d+)\s+(.*?)\s+claims/);
+      // The line regex above consumed the "term" keyword: for fixed-term bonds `rest` starts
+      // with the term length (e.g. "   4  epochs 16..19  exit from 20  active  claims ...").
+      // WP3 F021: this used to require a second literal "term", so term bonds never parsed
+      // (their state stayed empty and they fell through to the default "active").
+      mm = rest.match(/^\s*(\d+)\s+epochs\s+(\d+)\.\.(\d+)\s+exit from\s+(\d+)\s+(.*?)\s+claims/);
       if (mm) {
         term = +mm[1];
         activation = +mm[2];
         state = mm[5].trim();
       }
     }
-    const st = state.toLowerCase();
-    let status = "active";
-    if (st.includes("pending")) status = "pending";
-    else if (st.includes("submitted")) status = "submitted";
-    else if (st.includes("unbond") || st.includes("unlock") || st.includes("exiting") || st.includes("exit")) status = "unbonding";
-    else if (st.includes("exited")) status = "exited";
-    else if (st.includes("slash") || st.includes("eject")) status = "slashed";
-    else if (st.includes("active")) status = "active";
+    // WP3 F021: classify from the leading status label the CLI prints (see classifyBondStatus).
+    const status = classifyBondStatus(state);
     const b = {
       index: idx,
       denom,
@@ -2586,7 +2654,12 @@ function parseBonds(text) {
     if (status === "active") out.active += denom;
     else if (status === "pending" || status === "submitted") out.pending += denom;
     else if (status === "unbonding") out.unbonding += denom;
-    else out.exited += denom;
+    else if (status === "exitable") out.exitable += denom;
+    else if (status === "exited") out.exited += denom;
+    else if (status === "unstake_requested") out.unstakeRequested += denom;
+    else if (status === "ejected") out.ejected += denom;
+    else if (status === "slashed") out.slashed += denom;
+    else out.other += denom;
     out.claimed += b.claimed;
     out.claims += b.claims;
     out.missed += b.missed;
@@ -2597,6 +2670,9 @@ function parseBonds(text) {
   // is not a bond list: `valid` lets a valid EMPTY list (0 bonds, 0 queued) replace an older
   // queue-only S.bonds so the Unfinished stake banner clears when the queue is emptied.
   out.valid = !!(out.header || out.count || out.queueCount || /^\s*no bonds\s*$/m.test(String(text)));
+  // WP3 F074: a valid list with zero bonds is the "No bonds yet" state (stored in S.bonds like
+  // any other list, so the CLI is not re-run on every tab load just because the count is 0).
+  out.empty = !!(out.valid && out.count === 0);
   return out;
 }
 async function ensureBonds(force) {
@@ -3005,7 +3081,7 @@ function renderNav() {
   }
   const bn = $("bottomNav");
   if (bn) {
-    bn.innerHTML = NAV.map((n) => `<button class="bn-item ${S.tab === n.id ? "on" : ""}" onclick="openTab('${n.id}')" aria-label="${esc(n.label)}">${icon(n.icon)}<span class="bn-l">${esc(n.short)}</span></button>`).join("");
+    bn.innerHTML = NAV.map((n) => `<button class="bn-item ${S.tab === n.id ? "on" : ""}" onclick="openTab('${n.id}')" aria-label="${esc(n.label)}" aria-current="${S.tab === n.id ? "page" : "false"}">${icon(n.icon)}<span class="bn-l">${esc(n.short)}</span></button>`).join("");
   }
 }
 function openNodeScreen() {
@@ -3103,8 +3179,19 @@ function parseHash() {
   const p = h.split("/");
   return { tab: p[0], sub: p[1] || null };
 }
-function openTab(tab, sub, opts) {
-  if (!NAV.some((n) => n.id === tab)) tab = "overview";
+const TAB_DEFAULT_SUB = { staking: "overview", node: "node", system: "resources", settings: "wallet" };
+const NAV_STACK_MAX = 40;
+function navPush() {
+  // WP3 F001: remember where we were so Android Back can return to the previous tab/sub-page.
+  if (!S.navStack) S.navStack = [];
+  const cur = { tab: S.tab, sub: (S.sub && S.sub[S.tab]) || null };
+  const top = S.navStack[S.navStack.length - 1];
+  if (!top || top.tab !== cur.tab || (top.sub || null) !== (cur.sub || null)) {
+    S.navStack.push(cur);
+    if (S.navStack.length > NAV_STACK_MAX) S.navStack.shift();
+  }
+}
+function navGo(tab, sub, opts) {
   S.tab = tab;
   if (sub) S.sub[tab] = sub;
   closeMenus();
@@ -3117,7 +3204,14 @@ function openTab(tab, sub, opts) {
   if (!opts || !opts.keepScroll) window.scrollTo({ top: 0, behavior: "auto" });
   loadTabData(tab);
 }
+function openTab(tab, sub, opts) {
+  if (!NAV.some((n) => n.id === tab)) tab = "overview";
+  // WP3 F001: every forward navigation (not a Back restore) is pushed on the Back stack.
+  if ((!opts || opts.fromBack !== true) && S.status && (S.tab !== tab || (sub && sub !== S.sub[S.tab]))) navPush();
+  navGo(tab, sub, opts);
+}
 function openSub(sub) {
+  if (S.status && S.sub[S.tab] !== sub) navPush();
   S.sub[S.tab] = sub;
   try {
     history.replaceState(null, "", "#/" + S.tab + "/" + sub);
@@ -3125,6 +3219,48 @@ function openSub(sub) {
   renderView(true);
   loadTabData(S.tab);
 }
+/* WP3 F001: Android Back bridge. DashboardActivity.onBackPressed calls window.z0Back() through
+   evaluateJavascript; true means the page consumed the press: an open menu closes, an open
+   dialog closes (same as Cancel), the setup wizard steps back (never dismissed by Back at step
+   1), the wizard sub-page order is restored, then the previous tab / sub-page, else a sub-page
+   falls back to its tab's default and any other tab to Overview. At the top level (Overview)
+   it returns false so Android falls back to WebView history and then leaves the app. */
+window.z0Back = function () {
+  try {
+    if (Array.from(document.querySelectorAll(".menu")).some((m) => !m.classList.contains("hidden"))) {
+      closeMenus();
+      return true;
+    }
+    const ov = $("overlay");
+    if (ov && (overlayKind === "wizard" || (S.wizard.open && ov.querySelector(".wiz-modal")))) {
+      if (S.wizard.step > 0) wizBack();
+      return true; // never leave the app while the wizard is open
+    }
+    if (overlayKind === "dialog" || (ov && ov.innerHTML.trim() !== "")) {
+      closeOverlay();
+      return true;
+    }
+    if (S.navStack && S.navStack.length) {
+      const prev = S.navStack.pop();
+      const tab = NAV.some((n) => n.id === prev.tab) ? prev.tab : "overview";
+      const sub = tab !== "overview" ? prev.sub || TAB_DEFAULT_SUB[tab] || null : null;
+      navGo(tab, sub, { fromBack: true });
+      return true;
+    }
+    if (S.tab && S.tab !== "overview") {
+      const dflt = TAB_DEFAULT_SUB[S.tab];
+      if (dflt && S.sub[S.tab] && S.sub[S.tab] !== dflt) {
+        navGo(S.tab, dflt, { fromBack: true });
+        return true;
+      }
+      navGo("overview", null, { fromBack: true });
+      return true;
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+};
 /* <details> blocks: keep them open (or closed) across view re-renders. Use detAttr(key) in the
    opening tag; the ontoggle handler records the user's choice in S.openDet[key]. */
 function detAttr(key) {
@@ -3701,7 +3837,7 @@ function viewWallet() {
     <button class="btn btn-ghost btn-lg" onclick="openAddressModal()">${icon("qr")}My Address</button>
     <button class="btn btn-ghost btn-lg" onclick="scrollToId('txHistory')">${icon("activity")}Transactions</button>
     <div class="dropdown qa-more" data-menu style="display:flex"><button class="btn btn-ghost btn-lg btn-block" onclick="toggleMenu(event,'moreMenu')">${icon("more")}More ${icon("chev-down")}</button>
-      <div class="menu hidden" id="moreMenu" style="right:auto;left:0">
+      <div class="menu hidden" id="moreMenu">
         <button onclick="closeMenus();doBackup()" ${!unlocked || ws.watchOnly ? "disabled" : ""}>${icon("download")}Export backup + recovery key</button>
         <button onclick="closeMenus();doShowPhrase()" ${!unlocked || ws.watchOnly ? "disabled" : ""}>${icon("key")}Show recovery phrase</button>
         <button onclick="closeMenus();doExportViewKey(false)" ${!unlocked ? "disabled" : ""}>${icon("eye")}Export view key</button>
@@ -3745,7 +3881,7 @@ function viewWallet() {
   const backupTxt = wl.last_backup_at ? "Last backup on this device: " + fmtDay(wl.last_backup_at) : "No backup exported on this device yet";
   html += `<div class="split-even mt16">
     <div class="card"><div class="card-h"><div class="card-ic">${icon("qr")}</div><h2>Wallet Address</h2><span class="sp"></span><button class="link-btn" onclick="openAddressModal()">Expand ${icon("external", "sm")}</button></div>
-      <div class="rowf"><div class="addr-chip" style="flex:1"><span class="a">${esc(showAddr || "loading address…")}</span>${long ? `<button class="icon-mini" title="Copy full address" onclick="copyText(this.dataset.v)" data-v="${esc(long)}">${icon("copy")}</button>` : ""}</div><button class="btn btn-soft btn-sm" onclick="openReceive()">${icon("qr")}QR</button></div>
+      <div class="rowf"><div class="addr-chip" style="flex:1"><span class="a">${esc(showAddr || "loading address…")}</span>${long ? `<button class="icon-mini" title="Copy full address" aria-label="Copy full address" onclick="copyText(this.dataset.v)" data-v="${esc(long)}">${icon("copy")}</button>` : ""}</div><button class="btn btn-soft btn-sm" onclick="openReceive()">${icon("qr")}QR</button></div>
       <div class="note mt8">${shortA ? `Short address: <span class="mono">${esc(shortAddr(shortA, 14, 10))}</span> · ${esc(addr.short_state || "unknown")}${addr.short_registered === "True" ? " · registered" : ""} · ` : ""}Payments are private; share the full address or a <code>z0:</code> request.</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic blue">${icon("shield")}</div><h2>Security &amp; Backup</h2></div>
@@ -3787,11 +3923,11 @@ function viewWallet() {
   // ADDRESS BOOK + MY ADDRESSES
   const book = S.addrBook || [];
   const bookHtml = book.length
-    ? `<div class="list">${book.slice(0, 4).map((c) => `<div class="lrow"><div class="lr-ic neutral">${icon("user")}</div><div class="lr-main"><div class="lr-t">${esc(c.label)}</div><div class="lr-s mono">${esc(shortAddr(c.address, 12, 8))}</div></div><div class="lr-right"><button class="icon-mini" title="Copy address" onclick="copyText(this.dataset.v)" data-v="${esc(c.address)}">${icon("copy")}</button></div></div>`).join("")}</div>`
+    ? `<div class="list">${book.slice(0, 4).map((c) => `<div class="lrow"><div class="lr-ic neutral">${icon("user")}</div><div class="lr-main"><div class="lr-t">${esc(c.label)}</div><div class="lr-s mono">${esc(shortAddr(c.address, 12, 8))}</div></div><div class="lr-right"><button class="icon-mini" title="Copy address" aria-label="Copy address" onclick="copyText(this.dataset.v)" data-v="${esc(c.address)}">${icon("copy")}</button></div></div>`).join("")}</div>`
     : `<div class="empty">${icon("book")}<b>No saved contacts</b><span>Save the people or services you pay often, then pick them by name in Send.</span></div>`;
   const subaddrs = (S.extra.addrs && S.extra.addrs.addresses) || [];
   const subHtml = subaddrs.length
-    ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Label</th><th>Address</th><th class="num">Balance</th><th></th></tr></thead><tbody>${subaddrs.map((a) => `<tr><td>${esc(String(a.index))}</td><td>${esc(a.label || "—")}</td><td class="mono" style="font-size:11.5px">${esc(shortAddr(a.address || "", 12, 8))}</td><td class="num">${esc(fmtZ0(a.balance, 2))}</td><td class="num"><button class="icon-mini" title="Copy address" onclick="copyText(this.dataset.v)" data-v="${esc(a.address || "")}">${icon("copy")}</button></td></tr>`).join("")}</tbody></table></div>`
+    ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Label</th><th>Address</th><th class="num">Balance</th><th></th></tr></thead><tbody>${subaddrs.map((a) => `<tr><td>${esc(String(a.index))}</td><td>${esc(a.label || "—")}</td><td class="mono" style="font-size:11.5px">${esc(shortAddr(a.address || "", 12, 8))}</td><td class="num">${esc(fmtZ0(a.balance, 2))}</td><td class="num"><button class="icon-mini" title="Copy address" aria-label="Copy address" onclick="copyText(this.dataset.v)" data-v="${esc(a.address || "")}">${icon("copy")}</button></td></tr>`).join("")}</tbody></table></div>`
     : `<div class="loading"><span class="spinner"></span>Loading addresses…</div>`;
   html += `<div class="split-even mt16">
     <div class="card"><div class="card-h"><div class="card-ic violet">${icon("book")}</div><h2>Address Book</h2><span class="sp"></span><button class="btn btn-soft btn-sm" onclick="openAddressBook()">${icon("plus")}Manage</button></div>${bookHtml}</div>
@@ -3988,7 +4124,7 @@ function openReceive() {
      <div class="split-even">
        <div style="text-align:center"><div id="rcvQr">${long ? `<div class="loading"><span class="spinner"></span>Generating QR…</div>` : `<div class="empty">${icon("lock")}<b>Address locked</b><span>${ws.unlocked ? "Loading address…" : "Unlock the wallet to show your address QR."}</span></div>`}</div></div>
        <div>
-         ${long ? `<div class="field"><label>Primary address (short)</label><div class="addr-chip"><span class="a">${esc(shortAddr(long, 12, 8))}</span><button class="icon-mini" title="Copy full address" onclick="copyText(this.dataset.v)" data-v="${esc(long)}">${icon("copy")}</button><button class="icon-mini" title="Show full address" onclick="openAddressModal()">${icon("external")}</button></div></div>` : ""}
+         ${long ? `<div class="field"><label>Primary address (short)</label><div class="addr-chip"><span class="a">${esc(shortAddr(long, 12, 8))}</span><button class="icon-mini" title="Copy full address" aria-label="Copy full address" onclick="copyText(this.dataset.v)" data-v="${esc(long)}">${icon("copy")}</button><button class="icon-mini" title="Show full address" aria-label="Show full address" onclick="openAddressModal()">${icon("external")}</button></div></div>` : ""}
          ${shortA ? `<div class="note mt8">Short address: <span class="mono">${esc(shortAddr(shortA, 16, 10))}</span> · ${esc(addr.short_state || "")}</div>` : ""}
          <div class="field mt12"><label for="rq.amt">Amount (Z0, optional)</label><input id="rq.amt" class="input" inputmode="decimal" oninput="S.forms['rq.amt']=this.value" value="${esc(S.forms["rq.amt"] || "")}" placeholder="0.0"></div>
          <div class="frow mt8"><div class="field"><label for="rq.label">Label (optional)</label><input id="rq.label" class="input" oninput="S.forms['rq.label']=this.value" value="${esc(S.forms["rq.label"] || "")}"></div><div class="field"><label for="rq.msg">Message (optional)</label><input id="rq.msg" class="input" oninput="S.forms['rq.msg']=this.value" value="${esc(S.forms["rq.msg"] || "")}"></div></div>
@@ -4033,7 +4169,7 @@ function openAddressModal() {
        <div id="addrView">
        ${long ? `<div class="field"><label>Full primary address</label><pre class="code" id="addrFull">${esc(long)}</pre><div class="rowf"><button class="btn btn-soft btn-sm" id="addrCopyFull" onclick="copyText(document.getElementById('addrFull').textContent,'Full address copied')">${icon("copy")}Copy full address</button><button class="btn btn-ghost btn-sm" id="addrShowQr" onclick="addrToggleQr(true)">${icon("qr")}Show full QR code</button></div></div>
        ${shortA ? `<div class="rows tight mt12">${krow("Short address", `<span class="mono" id="addrShort">${esc(shortA)}</span> <button class="btn btn-soft btn-sm" id="addrCopyShort" title="Copy the short payable address" onclick="copyText(this.dataset.v,'Short address copied')" data-v="${esc(shortA)}">${icon("copy")}Copy short address</button>`)}${krow("State", esc(addr.short_state || "—") + (addr.short_registered === "True" ? " · registered" : ""))}</div>` : ""}` : `<div class="empty">${icon("lock")}<b>Address unavailable</b><span>Unlock the wallet to read your address from the hot wallet.</span></div>`}
-       ${subaddrs.length ? `<h3 style="font-size:13px;margin:14px 0 6px">Subaddresses</h3><div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Label</th><th>Address (short)</th><th class="num">Balance</th><th></th></tr></thead><tbody>${subaddrs.map((a) => `<tr><td>${esc(String(a.index))}</td><td>${esc(a.label || "—")}</td><td class="mono" style="font-size:11.5px">${esc(shortAddr(a.address || "", 12, 8))}</td><td class="num">${esc(fmtZ0(a.balance, 2))}</td><td class="num"><button class="icon-mini" title="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(a.address || "")}">${icon("copy")}</button></td></tr>`).join("")}</tbody></table></div>` : ""}
+       ${subaddrs.length ? `<h3 style="font-size:13px;margin:14px 0 6px">Subaddresses</h3><div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Label</th><th>Address (short)</th><th class="num">Balance</th><th></th></tr></thead><tbody>${subaddrs.map((a) => `<tr><td>${esc(String(a.index))}</td><td>${esc(a.label || "—")}</td><td class="mono" style="font-size:11.5px">${esc(shortAddr(a.address || "", 12, 8))}</td><td class="num">${esc(fmtZ0(a.balance, 2))}</td><td class="num"><button class="icon-mini" title="Copy" aria-label="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(a.address || "")}">${icon("copy")}</button></td></tr>`).join("")}</tbody></table></div>` : ""}
        </div>
        <div id="addrQrView" style="display:none;text-align:center">
          <div class="don-label" style="text-align:center">Full QR code</div>
@@ -4283,9 +4419,9 @@ function openTxDetail(i) {
          ${isReward || t.kind === "staking" ? krow("Spent", t.spent ? `<span class="chip neutral">spent</span>` : `<span class="chip ok">unspent</span>`) : ""}
        </div>
        ${matureHtml}
-       ${addr ? `<div class="field mt12"><label>${t.type === "in" ? "Receiving" : "Recipient"} address</label><div class="addr-chip"><span class="a">${esc(shortAddr(addr, 16, 10))}</span><button class="icon-mini" title="Copy full address" onclick="copyText(this.dataset.v)" data-v="${esc(addr)}">${icon("copy")}</button></div></div>` : ""}
-       ${t.commitment ? `<div class="field mt12"><label>Note commitment</label><div class="addr-chip"><span class="a">${esc(shortHash(t.commitment, 18))}</span><button class="icon-mini" title="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(t.commitment)}">${icon("copy")}</button></div></div>` : ""}
-       ${t.id ? `<div class="field mt12"><label>Payment id</label><div class="addr-chip"><span class="a">${esc(t.id)}</span><button class="icon-mini" title="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(t.id)}">${icon("copy")}</button></div></div>` : ""}
+       ${addr ? `<div class="field mt12"><label>${t.type === "in" ? "Receiving" : "Recipient"} address</label><div class="addr-chip"><span class="a">${esc(shortAddr(addr, 16, 10))}</span><button class="icon-mini" title="Copy full address" aria-label="Copy full address" onclick="copyText(this.dataset.v)" data-v="${esc(addr)}">${icon("copy")}</button></div></div>` : ""}
+       ${t.commitment ? `<div class="field mt12"><label>Note commitment</label><div class="addr-chip"><span class="a">${esc(shortHash(t.commitment, 18))}</span><button class="icon-mini" title="Copy" aria-label="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(t.commitment)}">${icon("copy")}</button></div></div>` : ""}
+       ${t.id ? `<div class="field mt12"><label>Payment id</label><div class="addr-chip"><span class="a">${esc(t.id)}</span><button class="icon-mini" title="Copy" aria-label="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(t.id)}">${icon("copy")}</button></div></div>` : ""}
      </div>
      <div class="modal-foot"><button class="btn btn-ghost" onclick="closeOverlay()">Close</button></div>`,
     "wide"
@@ -4299,7 +4435,7 @@ async function openAddressBook() {
 function renderAddressBookModal() {
   const book = S.addrBook || [];
   const rows = book.length
-    ? book.map((c, i) => `<div class="lrow"><div class="lr-ic neutral">${icon("user")}</div><div class="lr-main"><div class="lr-t">${esc(c.label)}</div><div class="lr-s mono">${esc(shortAddr(c.address, 18, 10))}</div></div><div class="lr-right"><div class="rowf" style="gap:4px"><button class="icon-mini" title="Copy address" onclick="copyText(this.dataset.v)" data-v="${esc(c.address)}">${icon("copy")}</button><button class="icon-mini" title="Use in Send" onclick="closeOverlay();S.forms['sd.to']=this.dataset.v;openSend()" data-v="${esc(c.address)}">${icon("send")}</button><button class="icon-mini" title="Delete contact" onclick="deleteContact(${i})">${icon("trash")}</button></div></div></div>`).join("")
+    ? book.map((c, i) => `<div class="lrow"><div class="lr-ic neutral">${icon("user")}</div><div class="lr-main"><div class="lr-t">${esc(c.label)}</div><div class="lr-s mono">${esc(shortAddr(c.address, 18, 10))}</div></div><div class="lr-right"><div class="rowf" style="gap:4px"><button class="icon-mini" title="Copy address" aria-label="Copy address" onclick="copyText(this.dataset.v)" data-v="${esc(c.address)}">${icon("copy")}</button><button class="icon-mini" title="Use in Send" aria-label="Use in Send" onclick="closeOverlay();S.forms['sd.to']=this.dataset.v;openSend()" data-v="${esc(c.address)}">${icon("send")}</button><button class="icon-mini" title="Delete contact" aria-label="Delete contact" onclick="deleteContact(${i})">${icon("trash")}</button></div></div></div>`).join("")
     : `<div class="empty">${icon("book")}<b>No contacts yet</b><span>Add a name and a z0 address to reuse it when sending.</span></div>`;
   openOverlay(
     `${modalHead("Address Book", "book", "Saved names for addresses you pay. Stored only on this device in the dashboard's data folder (public addresses, no keys).")}
@@ -4675,12 +4811,20 @@ function stakingOverview() {
   // bonds preview + voting readiness
   const preview = bonds ? bonds.list.slice(0, 4) : [];
   const cc = chartColors();
+  // WP3 F021: the composition donut counts every state truthfully — Unbonding is only the exit
+  // wait (exiting / unlocking); exitable and exited bonds have their own slice and are never
+  // counted as "Unbonding". Rows with a zero amount are hidden except the three base slices.
   const compSegs = bonds
     ? [
         { label: "Active", value: bonds.active, color: cc.em },
         { label: "Pending activation", value: bonds.pending, color: cc.amber },
-        { label: "Unbonding", value: bonds.unbonding, color: cc.violet },
-      ]
+        { label: "Unbonding (exit wait)", value: bonds.unbonding, color: cc.violet },
+        { label: "Exitable — ready to withdraw", value: bonds.exitable || 0, color: cc.blue },
+        { label: "Exited", value: bonds.exited || 0, color: cc.mut },
+        { label: "Unbond request submitted", value: bonds.unstakeRequested || 0, color: cc.amber },
+        { label: "Ejected", value: bonds.ejected || 0, color: cc.red },
+        { label: "Slashed", value: bonds.slashed || 0, color: cc.red },
+      ].filter((s, i) => i < 3 || (s.value || 0) > 0)
     : [];
   const compHtml = bonds
     ? `<div class="donut-wrap mb12">${donutSvg(compSegs, fmtAmt(bonds.total || 0, 0), "bonded Z0")}<div class="donut-legend">${compSegs.map((s) => `<div class="dl"><span><i style="background:${s.color}"></i>${esc(s.label)}</span><b class="tnum">${esc(fmtZ0(s.value || 0, 2))}</b></div>`).join("")}<div class="dl"><span class="mut">Total bonded</span><b class="tnum">${esc(fmtZ0(bonds.total, 2))}</b></div></div></div>`
@@ -4709,13 +4853,15 @@ function stakingOverview() {
 function bondRow(b) {
   const ws = walletState();
   const st = b.status;
-  const tone = st === "active" ? "ok" : st === "pending" || st === "submitted" ? "warn" : st === "unbonding" ? "violet" : "neutral";
-  const label = st === "active" ? "Active" : st === "pending" ? "Pending" : st === "submitted" ? "Submitted" : st === "unbonding" ? "Unbonding" : st === "exited" ? "Exited" : "Slashed";
-  const canUnbond = (st === "active" || st === "pending" || st === "submitted") && ws.unlocked && !ws.watchOnly && !ws.busy;
+  const meta = bondMeta(b);
+  // WP3 F021: Unbond is offered for active / pending / submitted bonds AND ejected bonds (the
+  // CLI's "ejected (unstake to get the coins back)"); never for an unbond request already
+  // submitted (unstake_requested / unbonding) or for exitable / exited / slashed bonds.
+  const canUnbond = (st === "active" || st === "pending" || st === "submitted" || st === "ejected") && ws.unlocked && !ws.watchOnly && !ws.busy;
   return `<div class="lrow">
-    <div class="lr-ic ${st === "active" ? "" : st === "pending" || st === "submitted" ? "amber" : st === "unbonding" ? "violet" : "neutral"}">${icon("box")}</div>
+    <div class="lr-ic ${meta.lr}">${icon("box")}</div>
     <div class="lr-main"><div class="lr-t">Bond #${esc(String(b.index))} <span class="mut" style="font-weight:500">· ${esc(fmtZ0(b.denom, 2))}</span></div><div class="lr-s">Activation epoch ${esc(String(b.activation == null ? "—" : b.activation))} · rewards ${esc(fmtZ0(b.claimed, 6))}${b.claims ? ` (${b.claims} claim${b.claims === 1 ? "" : "s"})` : ""} · missed ${esc(String(b.missed))}${b.est ? " · est ~" + esc(fmtZ0(b.est, 6)) + "/epoch" : ""}</div></div>
-    <div class="lr-right"><span class="chip ${tone}">${esc(label)}</span>${canUnbond ? `<button class="btn btn-ghost btn-sm" onclick="unbondBond(${b.index})">Unbond</button>` : `<span class="tiny mut">${st === "unbonding" ? "in exit wait" : st === "exited" ? "exited" : "unlock to unbond"}</span>`}</div>
+    <div class="lr-right"><span class="chip ${meta.tone}">${esc(meta.label)}</span>${canUnbond ? `<button class="btn btn-ghost btn-sm" onclick="unbondBond(${b.index})">Unbond</button>` : `<span class="tiny mut">${esc(bondStatusTail(st))}</span>`}</div>
   </div>`;
 }
 function stakingBonds() {
@@ -4734,11 +4880,15 @@ function stakingBonds() {
   const active = bonds ? bonds.list.filter((b) => b.status === "active") : [];
   const pending = bonds ? bonds.list.filter((b) => b.status === "pending" || b.status === "submitted") : [];
   const unbonding = bonds ? bonds.list.filter((b) => b.status === "unbonding") : [];
-  const other = bonds ? bonds.list.filter((b) => !["active", "pending", "submitted", "unbonding"].includes(b.status)) : [];
+  // WP3 F021: exitable and exited bonds are counted apart from Unbonding (exit wait).
+  const exitable = bonds ? bonds.list.filter((b) => b.status === "exitable") : [];
+  const exited = bonds ? bonds.list.filter((b) => b.status === "exited") : [];
+  const other = bonds ? bonds.list.filter((b) => !["active", "pending", "submitted", "unbonding", "exitable", "exited"].includes(b.status)) : [];
   html += `<div class="stats">
     ${statCard({ icon: "layers", k: "Active", v: bonds ? fmtZ0(bonds.active, 2) : "—", s: active.length + " bond(s)", tone: "" })}
     ${statCard({ icon: "clock", k: "Pending activation", v: bonds ? fmtZ0(bonds.pending, 2) : "—", s: pending.length + " bond(s)", tone: "amber" })}
-    ${statCard({ icon: "rotate-ccw", k: "Unbonding", v: bonds ? fmtZ0(bonds.unbonding, 2) : "—", s: unbonding.length + " bond(s)", tone: "violet" })}
+    ${statCard({ icon: "rotate-ccw", k: "Unbonding", v: bonds ? fmtZ0(bonds.unbonding, 2) : "—", s: unbonding.length + " bond(s) · exit wait", tone: "violet" })}
+    ${statCard({ icon: "rotate-ccw", k: "Exitable / Exited", v: bonds ? fmtZ0((bonds.exitable || 0) + (bonds.exited || 0), 2) : "—", s: bonds ? exitable.length + " ready to withdraw · " + exited.length + " exited" : "—", tone: "blue" })}
     ${statCard({ icon: "gift", k: "Rewards earned", v: bonds ? fmtZ0(bonds.claimed, 6) : "—", s: bonds ? bonds.claims + " claim(s) · " + bonds.missed + " missed" : "—", tone: "blue" })}
   </div>`;
   html += `<div class="rowf mt16"><button class="btn btn-primary" onclick="openStakeModal()" ${ws.watchOnly ? "disabled title=\"Watch-only wallets cannot stake\"" : (!ws.unlocked ? "title=\"Unlock the wallet to stake\"" : "")}>${icon("plus")}Stake Z0</button><button class="btn btn-ghost" onclick="openManageBonds()" ${ws.watchOnly ? "disabled title=\"Watch-only wallets cannot stake\"" : (!ws.unlocked ? "title=\"Unlock the wallet to stake\"" : "")}>${icon("sliders")}Unstake / withdraw / recover…</button><button class="btn btn-ghost" onclick="ensureBonds(true)" ${S.bondsLoading ? "disabled" : ""}>${icon("refresh")}Refresh bonds${S.bondsLoading ? " …" : ""}</button><span class="sp"></span>${bonds ? `<span class="note">${bonds.header ? "height " + fmtN(bonds.header.height) + " · epoch " + bonds.header.epoch + " · eligible " + fmtZ0(bonds.header.eligible, 2) : ""}${S.bondsAt ? " · updated " + fmtAgo(S.bondsAt) : ""}</span>` : ""}</div>`;
@@ -4753,11 +4903,14 @@ function stakingBonds() {
   } else {
     const card = (b) => {
       const st = b.status;
-      const tone = st === "active" ? "ok" : st === "pending" || st === "submitted" ? "warn" : st === "unbonding" ? "violet" : "neutral";
-      const label = st === "active" ? "Active" : st === "pending" ? "Pending activation" : st === "submitted" ? "Submitted" : st === "unbonding" ? "Unbonding" : st === "exited" ? "Exited" : "Slashed";
-      const canUnbond = (st === "active" || st === "pending" || st === "submitted") && ws.unlocked && !ws.watchOnly && !ws.busy;
-      return `<div class="bond ${st === "active" ? "" : st === "pending" || st === "submitted" ? "pending" : st === "unbonding" ? "unbonding" : "exited"}" title="${esc(b.raw)}">
-        <div class="bond-h"><div class="card-ic ${st === "active" ? "" : st === "pending" || st === "submitted" ? "amber" : st === "unbonding" ? "violet" : "neutral"}">${icon("box")}</div><div class="bid">Bond #${esc(String(b.index))}</div><span class="chip ${tone}">${esc(label)}</span><div class="bamt">${esc(fmtZ0(b.denom, 2))}</div></div>
+      const meta = bondMeta(b);
+      // WP3 F021: the same status table as bondRow (exitable / exited say "withdraw below",
+      // an unmined unbond request has no Unbond button, ejected is not Slashed and can be
+      // unstaked from here).
+      const bondCls = st === "pending" || st === "submitted" || st === "unstake_requested" ? "pending" : st === "unbonding" || st === "exitable" ? "unbonding" : st === "slashed" || st === "ejected" ? "slashed" : st === "exited" ? "exited" : "";
+      const canUnbond = (st === "active" || st === "pending" || st === "submitted" || st === "ejected") && ws.unlocked && !ws.watchOnly && !ws.busy;
+      return `<div class="bond ${bondCls}" data-bond-status="${esc(st)}" title="${esc(b.raw)}">
+        <div class="bond-h"><div class="card-ic ${meta.lr}">${icon("box")}</div><div class="bid">Bond #${esc(String(b.index))}</div><span class="chip ${meta.tone}">${esc(meta.label)}</span><div class="bamt">${esc(fmtZ0(b.denom, 2))}</div></div>
         <div class="bond-meta">
           <div><div class="bm-k">Activation epoch</div><div class="bm-v">${esc(String(b.activation == null ? "—" : b.activation))}${b.term ? ` · term ${esc(String(b.term))} epochs` : " · open-ended"}</div></div>
           <div><div class="bm-k">Status detail</div><div class="bm-v">${esc(b.state || "—")}</div></div>
@@ -4766,7 +4919,7 @@ function stakingBonds() {
           <div><div class="bm-k">Estimated reward</div><div class="bm-v">${b.est != null ? "~" + esc(fmtZ0(b.est, 6)) + " / epoch" : "—"}</div></div>
           <div><div class="bm-k">Bond index</div><div class="bm-v">#${esc(String(b.index))}</div></div>
         </div>
-        <div class="bond-f"><span class="note" style="flex:1">${b.est != null ? "Estimate from current network parameters (CLI), not a promise." : ""}</span>${canUnbond ? `<button class="btn btn-ghost btn-sm" onclick="unbondBond(${b.index})">${icon("minus")}Unbond</button>` : `<span class="tiny mut">${st === "unbonding" ? "exit wait in progress" : st === "exited" ? "exited — withdraw below" : "unlock to unbond"}</span>`}</div>
+        <div class="bond-f"><span class="note" style="flex:1">${b.est != null ? "Estimate from current network parameters (CLI), not a promise." : ""}</span>${canUnbond ? `<button class="btn btn-ghost btn-sm" onclick="unbondBond(${b.index})">${icon("minus")}Unbond</button>` : `<span class="tiny mut">${st === "unbonding" ? "exit wait in progress" : esc(bondStatusTail(st))}</span>`}</div>
       </div>`;
     };
     html += `<div class="mt16"><div class="card-h"><h2 style="font-size:14px">${esc("All bonds")}</h2><span class="card-sub">${bonds.count} bond(s) · ${esc(fmtZ0(bonds.total, 2))} bonded</span></div><div class="bonds">${bonds.list.map(card).join("")}</div></div>`;
@@ -5589,75 +5742,115 @@ async function claimRewardsAction() {
 /* ------------------------------------------------------------------------------------------------
    16. MINING
    ------------------------------------------------------------------------------------------------ */
+/* WP3 F004/F005/F035/F088: helpers for the one-shot miner state, the running-vs-saved config
+   and the guard wording (shared by the Mining page, Settings -> Mining and the tests). */
+function minerIsEnabled(m) {
+  // D2 one-shot semantics: "enabled" = run/miner.want exists (status miner.want, read from the
+  // live file). Payloads without want fall back to the guard's paused flag.
+  return !!(m && (m.want === true || (m.want === undefined && m.paused === true)));
+}
+/* WP3: the default pool site (https only), a plain constant so template literals never carry a
+   bare URL with "//" in them. */
+const MINER_DEFAULT_SITE = "https://pool.z0.network";
+function minerReasonLabel(r) {
+  return r === "not_charging" ? "not charging" : r === "thermal" ? "thermal status limit" : r === "battery_temp" ? "battery temperature limit" : r === "rate_limited" ? "restart rate limit" : r === "not_configured" ? "no reward address" : String(r || "paused");
+}
+function minerLimit(m, cfg) {
+  // WP3 F035: the effective battery-temperature limit (hard ceiling 45 C) the guard applies.
+  return m && m.temp_limit_effective != null ? num(m.temp_limit_effective, 45) : Math.min(num(cfg && cfg.temp_limit_c, 40), 45);
+}
+function minerGuardSummary(m) {
+  // Truthful Thermal Protection summary from the service's own guard state: "Not mining" when
+  // nothing is enabled/running, "Paused (reason)" only when the service paused an enabled
+  // miner, "OK" only while it runs. Missing telemetry is shown as "—", never as 0 C.
+  const st = S.status || {};
+  const y = st.system || {};
+  const cfg = (m && m.config && typeof m.config === "object" ? m.config : null) || {};
+  const thermal = numOrNull(y.thermal_status);
+  const btemp = numOrNull(y.battery_temp_c);
+  const limit = minerLimit(m, cfg);
+  const tel = (thermal != null ? "thermal " + thermal : "thermal —") + " · battery " + (btemp != null ? btemp.toFixed(1) + " °C" : "—");
+  const enabled = minerIsEnabled(m);
+  if (m && m.running) return { v: "OK", s: "mining · " + tel + " (effective limit " + limit + " °C)", tone: "" };
+  if (enabled && m.paused === true) {
+    const r = m.paused_reason;
+    const v = r === "thermal" ? "Paused (thermal)" : r === "battery_temp" ? "Paused (battery)" : r === "not_charging" ? "Paused (not charging)" : r === "rate_limited" ? "Paused (rate limit)" : r === "not_configured" ? "Paused (no reward address)" : "Paused";
+    const extra = r === "not_charging" || r === "thermal" || r === "battery_temp" ? " · effective limit " + limit + " °C" : "";
+    return { v: v, s: String(m.paused_detail || m.paused_reason || "") + extra, tone: r === "thermal" ? "red" : "amber" };
+  }
+  if (enabled) return { v: "Waiting to start", s: String(m.paused_detail || m.paused_reason || "waiting for the miner guard / telemetry"), tone: "amber" };
+  return { v: "Not mining", s: "miner stopped · " + tel + " (effective limit " + limit + " °C)", tone: "neutral" };
+}
 function viewMining() {
   const s = S.status || {};
   const m = s.miner || {};
-  const y = s.system || {};
-  const cfg = (m.config && typeof m.config === "object" ? m.config : null) || S.extra.minerCfg || {};
+  const cfg = (m.config && typeof m.config === "object" ? m.config : null) || {};
+  const active = m.active && typeof m.active === "object" ? m.active : null;
   const configured = !!(cfg && cfg.address);
+  const enabled = minerIsEnabled(m);
+  const paused = enabled && !m.running && m.paused === true;
+  const waiting = enabled && !m.running && m.paused !== true;
+  const pending = m.running === true && m.pending_restart === true && !!active;
+  const limit = minerLimit(m, cfg);
   const hist = (S.history && S.history.points) || [];
-  const hr = hist.filter((p) => p && p.hashrate != null && (p.miner === true || p.hashrate > 0));
-  S.charts["mineHash"] = { kind: "line", spec: { series: [{ points: hr.map((p) => [p.t, p.hashrate]), color: chartColors().em, fill: true }], leftFmt: (v) => v.toFixed(2) + " MH/s", zero: true } };
+  // WP3 F036: only samples recorded while the miner ran are plotted (no flat line after Stop /
+  // a guard pause), and the axis uses the same adaptive H/s-KH/s-MH/s format as the card.
+  const hr = hist.filter((p) => p && p.hashrate != null && p.miner === true);
+  S.charts["mineHash"] = { kind: "line", spec: { series: [{ points: hr.map((p) => [p.t, p.hashrate]), color: chartColors().em, fill: true }], leftFmt: (v) => fmtHashrate(v), zero: true } };
   const hasHr = hr.length >= 2;
   let html = pageHead("Mining", "Optional pool miner (official z0-miner, QPoW CPU) — disabled by default and independent of the node, staking and voting.", "");
-  // WP2 C2 (F034): a paused miner (thermal/battery/charging guard, no telemetry yet, missing
-  // configuration or crash rate limit) shows why; "Mining is stopped." only when it is neither
-  // running nor paused.
-  if (m.paused === true || (m.want === true && !m.running)) {
-    html += `<div class="banner warn mb12" data-miner-paused>${icon("alert")}<div class="bn-body"><b>Mining paused.</b> ${esc(String(m.paused_detail || m.paused_reason || "waiting for the first battery/thermal sample"))}${m.rate_limited === true ? " · next automatic start is rate-limited; press Start to retry now" : ""}</div></div>`;
+  // WP3 F004 (D2, one-shot mining): enabled = run/miner.want exists; a guard pause is
+  // "enabled — paused (<reason>)" and resumes when the condition clears; Stop miner cancels the
+  // request (also while the miner is not running) and the miner then never restarts by itself.
+  if (paused) {
+    html += `<div class="banner warn mb12" data-miner-paused>${icon("alert")}<div class="bn-body"><b>Mining is enabled — paused (${esc(minerReasonLabel(m.paused_reason))}).</b> ${esc(String(m.paused_detail || m.paused_reason || "waiting for the first battery/thermal sample"))} It resumes automatically when the condition clears${m.rate_limited === true ? "; automatic restarts are rate-limited — press Start to retry now" : ""}. Press <b>Stop miner</b> to cancel mining.</div></div>`;
+  } else if (waiting) {
+    html += `<div class="banner warn mb12" data-miner-paused data-miner-waiting>${icon("alert")}<div class="bn-body"><b>Mining is enabled — waiting to start.</b> ${esc(String(m.paused_detail || m.paused_reason || "starting the miner"))}. Press <b>Stop miner</b> to cancel mining.</div></div>`;
   } else if (!m.running) {
-    html += `<div class="banner info mb12">${icon("info")}<div class="bn-body"><b>Mining is stopped.</b> Staking, voting and node synchronization always take priority on this tablet. Mining never starts by itself — configure a reward address and press Start.</div></div>`;
+    html += `<div class="banner info mb12">${icon("info")}<div class="bn-body"><b>Mining is stopped.</b> Configure a reward address and press Start. Mining never starts by itself, and a stopped miner stays stopped across charger changes, reboots, app updates and Stop all services.</div></div>`;
   }
-  const thermal = num(y.thermal_status);
-  const btemp = num(y.battery_temp_c);
-  const limit = num(cfg.temp_limit_c, 40);
-  let guardTxt = "—";
-  let guardTone = "";
-  if (thermal != null) {
-    if (thermal >= 3) {
-      guardTxt = "Thermal status " + thermal + " — miner paused by the app";
-      guardTone = "red";
-    } else if (btemp != null && btemp >= limit) {
-      guardTxt = "Battery " + btemp.toFixed(1) + " °C ≥ limit " + limit + " °C — paused";
-      guardTone = "amber";
-    } else {
-      guardTxt = "OK · thermal " + thermal + " · battery " + (btemp != null ? btemp.toFixed(1) + " °C" : "—") + " (limit " + limit + " °C)";
-    }
+  if (pending) {
+    html += `<div class="banner warn mb12" data-miner-pending>${icon("refresh")}<div class="bn-body"><b>Saved miner settings are pending — press Restart to apply them.</b> The running miner (pid ${esc(String(m.pid || "?"))}) still uses its current arguments: reward address <span class="mono tiny">${esc(shortAddr(String(active.address || ""), 14, 8))}</span>, pool ${esc(String(active.pool_site || "https://pool.z0.network"))}, rig ${esc(String(active.rig || "rig1"))}, ${esc(String(active.cpu_workers != null ? active.cpu_workers : 1))} configured thread(s). Temperature limit and charging-only changes apply immediately without a restart.</div></div>`;
   }
-  // WP2 C2 (F034): the app's own pause reason/detail wins over the UI's thermal/battery guess.
-  const appGuard = m.paused === true && (m.paused_reason === "thermal" || m.paused_reason === "battery_temp");
-  const guardV = appGuard ? "Paused (app)" : guardTone === "red" ? "Paused (thermal)" : guardTone === "amber" ? "Paused (battery)" : thermal != null ? "OK" : "—";
-  const guardS = appGuard ? String(m.paused_detail || (m.paused_reason === "thermal" ? "thermal limit reached" : "battery temperature limit reached")) : guardTxt;
-  const guardCardTone = appGuard ? (m.paused_reason === "thermal" ? "red" : "amber") : guardTone;
+  const guard = minerGuardSummary(m);
   html += `<div class="stats">
-    ${statCard({ icon: "hammer", k: "Miner Process", v: m.running ? "Running" : m.paused === true ? "Paused" : "Stopped", s: m.running ? "pid " + (m.pid || "?") + (m.uptime_secs != null ? " · " + fmtDur(m.uptime_secs) : "") : m.paused === true ? "paused · " + esc(String(m.paused_detail || m.paused_reason || "waiting")) : configured ? "configured · not started" : "not configured", tone: m.running ? "" : m.paused === true ? "amber" : "neutral" })}
-    ${statCard({ icon: "zap", k: "Hashrate", v: m.hashrate_mh != null ? fmtHashrate(m.hashrate_mh) : "—", s: m.running ? (m.hashrate_mh != null ? "reported by z0-miner (live log)" : "waiting for the miner's first report") : "miner stopped", tone: "blue" })}
-    ${statCard({ icon: "check-circle", k: "Shares", v: m.shares_ok != null ? fmtN(m.shares_ok) + " accepted" : "—", s: m.shares_sent != null ? fmtN(m.shares_sent) + " sent · " + fmtN(m.shares_bad || 0) + " rejected" : m.running ? "hashing · no share sent yet" : "no share report yet", tone: "violet" })}
-    ${statCard({ icon: "box", k: "z0 Blocks Found", v: m.z0_blocks != null ? fmtN(m.z0_blocks) : "—", s: "pool report", tone: "amber" })}
-    ${statCard({ icon: "thermo", k: "Thermal Protection", v: guardV, s: esc(guardS), tone: guardCardTone })}
+    ${statCard({ icon: "hammer", k: "Miner Process", v: m.running ? "Running" : paused ? "Paused" : waiting ? "Enabled — starting" : "Stopped", s: m.running ? "pid " + esc(String(m.pid || "?")) + (m.uptime_secs != null ? " · " + esc(fmtDur(m.uptime_secs)) : "") + (pending ? " · saved changes pending restart" : "") : paused ? "enabled — paused (" + esc(minerReasonLabel(m.paused_reason)) + ") · " + esc(String(m.paused_detail || "")) : waiting ? "enabled — " + esc(String(m.paused_detail || m.paused_reason || "waiting to start")) : configured ? "configured · not started" : "not configured", tone: m.running ? "" : paused || waiting ? "amber" : "neutral" })}
+    ${statCard({ icon: "zap", k: "Hashrate", v: m.hashrate_mh != null ? fmtHashrate(m.hashrate_mh) : "—", s: m.running ? (m.hashrate_mh != null ? "reported by z0-miner (live log, last 60 s)" : "no live report from z0-miner in the last 60 s") : m.shares_sent != null ? "miner stopped · last run only" : "miner stopped", tone: "blue" })}
+    ${statCard({ icon: "check-circle", k: "Shares", v: m.shares_ok != null ? fmtN(m.shares_ok) + " accepted" : "—", s: m.shares_sent != null ? fmtN(m.shares_sent) + " sent · " + fmtN(m.shares_bad || 0) + " rejected" + (m.running ? "" : " · last run") : m.running ? "hashing · no share sent yet" : "no share report yet", tone: "violet" })}
+    ${statCard({ icon: "box", k: "z0 Blocks Found", v: m.z0_blocks != null ? fmtN(m.z0_blocks) : "—", s: m.z0_blocks != null && !m.running ? "pool report · last run" : "pool report", tone: "amber" })}
+    ${statCard({ icon: "thermo", k: "Thermal Protection", v: esc(guard.v), s: esc(guard.s), tone: guard.tone })}
   </div>`;
-  const chartHtml = `<div class="grid g2 mt16">${chartCard("mineHash", "Hashrate History", "zap", "", hasHr, `<b>${m.running ? "Collecting hashrate history" : "No hashrate history"}</b><span>${m.running ? "The chart draws after a few one-minute samples." : "Start the miner to record hashrate samples; the chart appears once at least two samples exist."}</span>`, `<span>${icon("zap", "sm")} Reported hashrate (MH/s), one sample per minute while the miner runs</span>`, "")}
+  const siteSaved = String(cfg.pool_site || "https://pool.z0.network");
+  const rigSaved = String(cfg.rig || "rig1");
+  const addrSaved = String(cfg.address || "");
+  const siteActive = active ? String(active.pool_site || "https://pool.z0.network") : "";
+  const rigActive = active ? String(active.rig || "rig1") : "";
+  const addrActive = active ? String(active.address || "") : "";
+  const workActive = active && active.cpu_workers != null ? Number(active.cpu_workers) : null;
+  const pendNote = (saved, cur) => (pending && String(saved) !== String(cur) ? ` <span class="warn">· saved: ${esc(String(saved))} (pending restart)</span>` : "");
+  const chartHtml = `<div class="grid g2 mt16">${chartCard("mineHash", "Hashrate History", "zap", "", hasHr, `<b>${m.running ? "Collecting hashrate history" : "No hashrate history"}</b><span>${m.running ? "The chart draws after a few one-minute samples." : "Start the miner to record hashrate samples; the chart appears once at least two samples exist."}</span>`, `<span>${icon("zap", "sm")} Reported hashrate (auto units: H/s · KH/s · MH/s), one sample per minute while the miner runs</span>`, "")}
     <div class="card"><div class="card-h"><div class="card-ic blue">${icon("cloud")}</div><h2>Pool &amp; Worker Status</h2></div>
       <div class="rows tight">
-        ${krow("Pool site", cfg.pool_site ? esc(String(cfg.pool_site)) : `https://pool.z0.network <span class="mut">(default)</span>`)}
-        ${krow("Worker (rig)", esc(String(cfg.rig || "rig1")))}
-        ${krow("Reward address", cfg.address ? `<span class="mono tiny">${esc(shortAddr(String(cfg.address), 14, 8))}</span> <button class="icon-mini" title="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(String(cfg.address))}">${icon("copy")}</button>` : `<span class="warn">not set</span>`)}
-        ${krow("CPU workers", cfg.cpu_workers != null ? esc(String(cfg.cpu_workers)) + " thread(s)" : "1")}
+        ${krow("Pool site", active ? `${esc(siteActive)}${pendNote(siteSaved, siteActive)}` : (cfg.pool_site ? esc(String(cfg.pool_site)) : `${esc(MINER_DEFAULT_SITE)} <span class="mut">(default)</span>`))}
+        ${krow("Worker (rig)", active ? `${esc(rigActive)}${pendNote(rigSaved, rigActive)}` : esc(rigSaved))}
+        ${krow("Reward address", active ? `<span class="mono tiny">${esc(shortAddr(addrActive, 14, 8))}</span> <button class="icon-mini" title="Copy" aria-label="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(addrActive)}">${icon("copy")}</button>${pending && addrSaved !== addrActive ? ` <span class="warn">· saved: <span class="mono tiny">${esc(shortAddr(addrSaved, 14, 8))}</span> (pending restart)</span>` : ""}` : cfg.address ? `<span class="mono tiny">${esc(shortAddr(addrSaved, 14, 8))}</span> <button class="icon-mini" title="Copy" aria-label="Copy" onclick="copyText(this.dataset.v)" data-v="${esc(addrSaved)}">${icon("copy")}</button>` : `<span class="warn">not set</span>`)}
+        ${krow("CPU workers", `${esc(String(m.effective_workers != null ? m.effective_workers : (cfg.cpu_workers != null ? cfg.cpu_workers : 1)))} thread(s)${m.perf_cap != null ? ` <span class="warn">· capped to ${esc(String(m.perf_cap))} by performance profile ${esc(String(m.perf_profile || ""))}</span> (configured ${esc(String(cfg.cpu_workers != null ? cfg.cpu_workers : 1))})` : ""}${pending && workActive != null && Number(cfg.cpu_workers || 1) !== workActive ? ` <span class="warn">· saved: ${esc(String(cfg.cpu_workers))} (pending restart)</span>` : ""}`)}
         ${krow("Charging only", cfg.charging_only === false ? "no" : "yes")}
-        ${krow("Last share report", m.shares_sent != null ? `${fmtN(m.shares_sent)} sent · ${fmtN(m.shares_ok)} accepted · ${fmtN(m.shares_bad)} rejected` : "—")}
+        ${krow("Battery temperature limit", `${esc(String(limit))} °C effective (hard ceiling 45 °C)${num(cfg.temp_limit_c, 40) > 45 ? ` — saved ${esc(String(cfg.temp_limit_c))} °C is capped to 45 °C` : ""}`)}
+        ${krow("Last share report", m.shares_sent != null ? `${fmtN(m.shares_sent)} sent · ${fmtN(m.shares_ok)} accepted · ${fmtN(m.shares_bad)} rejected${m.running ? "" : " · last run"}` : "—")}
       </div>
-      <div class="rowf mt12"><button class="btn btn-primary" onclick="ctl('miner-start','Start the pool miner with the saved configuration?')" ${!configured || m.running ? "disabled" : ""}>${icon("play")}Start miner</button><button class="btn btn-ghost" onclick="ctl('miner-restart','Restart the miner?')" ${!configured ? "disabled" : ""}>${icon("refresh")}Restart</button><button class="btn btn-danger" onclick="ctl('miner-stop','Stop the miner?', true)" ${!m.running ? "disabled" : ""}>${icon("square")}Stop miner</button></div>
-      <div class="note mt8">The app stops the miner automatically when Android thermal status ≥ 3, when the battery reaches the configured temperature limit, or (if chosen) when the tablet is not charging. Node and voter always take priority.</div>
+      <div class="rowf mt12"><button class="btn btn-primary" onclick="ctl('miner-start','Start the pool miner with the saved configuration?')" ${!configured || m.running ? "disabled" : ""}>${icon("play")}Start miner</button><button class="btn btn-ghost" onclick="ctl('miner-restart','Restart the miner?${pending ? " The pending saved configuration is applied." : ""}')" ${!configured ? "disabled" : ""}>${icon("refresh")}Restart${pending ? " to apply" : ""}</button><button class="btn btn-danger" onclick="ctl('miner-stop','Stop the miner? Mining is disabled and will not restart by itself.', true)" ${!(enabled || m.running) ? "disabled" : ""}>${icon("square")}Stop miner</button></div>
+      <div class="note mt8">The app stops the miner while Android thermal status ≥ 3, while the battery is at or above the effective limit (${esc(String(limit))} °C, hard ceiling 45 °C), or (if chosen) while the tablet is not charging. Mining shares the tablet's CPU with the node, voter and dashboard — keep CPU threads low (1–2) so staking and voting stay responsive. The guard is evaluated every 2 s, but battery and thermal telemetry is sampled every 30 s, so a guard can take up to about 30 s to react.</div>
     </div>
   </div>`;
   html += chartHtml;
   html += `<div class="split mt16">
-    <div class="card"><div class="card-h"><div class="card-ic">${icon("sliders")}</div><h2>Miner Configuration</h2></div>
-      <div class="field"><label for="mc.addr">Reward address (your wallet address — copy it from the Wallet tab)</label><input id="mc.addr" class="input mono" oninput="S.forms['mc.addr']=this.value" value="${esc(String(formOr("mc.addr", cfg.address || "")))}" placeholder="z0…"></div>
+    <div class="card"><div class="card-h"><div class="card-ic">${icon("sliders")}</div><h2>Miner Configuration</h2>${pending ? `<span class="sp"></span><span class="chip warn">Saved — pending restart</span>` : ""}</div>
+      <div class="field"><label for="mc.addr">Reward address (your wallet's mainnet z01… address — copy it from the Wallet tab; validated before saving)</label><input id="mc.addr" class="input mono" oninput="S.forms['mc.addr']=this.value" value="${esc(String(formOr("mc.addr", cfg.address || "")))}" placeholder="z01…"></div>
       <div class="frow mt12"><div class="field"><label for="mc.site">Pool site (https URL)</label><input id="mc.site" class="input" oninput="S.forms['mc.site']=this.value" value="${esc(String(formOr("mc.site", cfg.pool_site || "https://pool.z0.network")))}"></div><div class="field"><label for="mc.rig">Rig name (worker suffix)</label><input id="mc.rig" class="input" oninput="S.forms['mc.rig']=this.value" value="${esc(String(formOr("mc.rig", cfg.rig || "rig1")))}"></div></div>
-      <div class="frow3 mt12"><div class="field"><label for="mc.workers">CPU threads (1–64)</label><input id="mc.workers" class="input" inputmode="numeric" oninput="S.forms['mc.workers']=this.value" value="${esc(String(formOr("mc.workers", cfg.cpu_workers != null ? String(cfg.cpu_workers) : "1")))}"></div><div class="field"><label for="mc.temp">Pause above battery temp (°C, 30–70)</label><input id="mc.temp" class="input" inputmode="numeric" oninput="S.forms['mc.temp']=this.value" value="${esc(String(formOr("mc.temp", cfg.temp_limit_c != null ? String(cfg.temp_limit_c) : "40")))}"></div><div class="field"><label>Charging only</label><label class="check" style="min-height:42px"><input type="checkbox" ${formOr("mc.charge", cfg.charging_only !== false) ? "checked" : ""} onchange="S.forms['mc.charge']=this.checked"> mine only while charging</label></div></div>
+      <div class="frow3 mt12"><div class="field"><label for="mc.workers">CPU threads (1–64; the Performance profile can cap them)</label><input id="mc.workers" class="input" inputmode="numeric" oninput="S.forms['mc.workers']=this.value" value="${esc(String(formOr("mc.workers", cfg.cpu_workers != null ? String(cfg.cpu_workers) : "1")))}"></div><div class="field"><label for="mc.temp">Pause above battery temp (°C, 30–45; hard ceiling 45 °C)</label><input id="mc.temp" class="input" inputmode="numeric" oninput="S.forms['mc.temp']=this.value" value="${esc(String(formOr("mc.temp", cfg.temp_limit_c != null ? String(cfg.temp_limit_c) : "40")))}"></div><div class="field"><label>Charging only</label><label class="check" style="min-height:42px"><input type="checkbox" ${formOr("mc.charge", cfg.charging_only !== false) ? "checked" : ""} onchange="S.forms['mc.charge']=this.checked"> mine only while charging</label></div></div>
       <div class="rowf mt12"><button class="btn btn-primary" onclick="saveMinerCfg()">${icon("check")}Save configuration</button></div>
-      <div class="note mt8">Saving writes <code>run/miner.json</code>; the miner is not started automatically.</div>
+      <div class="note mt8">Saving writes <code>run/miner.json</code>; the miner is not started automatically. ${pending ? "The running miner keeps its current arguments until you press Restart: reward address, pool site, rig and CPU threads need a restart; temperature limit and charging-only apply live." : "Reward address, pool site, rig and CPU threads are validated as z0-miner expects (an all-upper reward address from the Receive QR is accepted and saved in lower case); the pool site must be an https address — plain http would send the pool configuration and your reward address in clear text)."}</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic amber">${icon("coins")}</div><h2>Mining Rewards</h2></div>
       <div class="rows tight">${krow("Reward account", S.extra.reward ? (S.extra.reward.registered ? `<span class="ok">registered</span>` : `<span class="warn">not registered</span>`) : "unlock the wallet to load")}${krow("Claimable now", S.extra.reward ? fmtZ0(S.extra.reward.claimable || 0, 8) : "—")}${krow("Total credits", S.extra.reward ? fmtZ0(S.extra.reward.total || 0, 8) : "—")}</div>
@@ -5669,24 +5862,34 @@ function viewMining() {
 }
 async function saveMinerCfg() {
   try {
+    // WP3 F005/F033: untouched fields keep the SAVED configuration (not an empty string): the
+    // form prefills the saved run/miner.json, so saving after editing only one field must send
+    // the saved reward address / pool / rig / limit for the ones the owner did not touch.
+    const c0 = ((S.status && S.status.miner && S.status.miner.config && typeof S.status.miner.config === "object") ? S.status.miner.config : null) || {};
+    const val = (k, d) => String(S.forms[k] !== undefined ? S.forms[k] : formOr(k, d)).trim();
     const cfg = {
-      address: String(S.forms["mc.addr"] !== undefined ? S.forms["mc.addr"] : formOr("mc.addr", "")).trim(),
-      pool_site: String(S.forms["mc.site"] !== undefined ? S.forms["mc.site"] : "https://pool.z0.network").trim(),
-      rig: String(S.forms["mc.rig"] !== undefined ? S.forms["mc.rig"] : "rig1").trim(),
-      cpu_workers: parseInt(S.forms["mc.workers"] !== undefined ? S.forms["mc.workers"] : "1", 10) || 1,
-      temp_limit_c: parseInt(S.forms["mc.temp"] !== undefined ? S.forms["mc.temp"] : "40", 10) || 40,
-      charging_only: S.forms["mc.charge"] !== undefined ? !!S.forms["mc.charge"] : true,
+      address: val("mc.addr", c0.address || ""),
+      pool_site: val("mc.site", c0.pool_site || "https://pool.z0.network"),
+      rig: val("mc.rig", c0.rig || "rig1"),
+      cpu_workers: parseInt(S.forms["mc.workers"] !== undefined ? S.forms["mc.workers"] : (c0.cpu_workers != null ? String(c0.cpu_workers) : "1"), 10) || 1,
+      temp_limit_c: parseInt(S.forms["mc.temp"] !== undefined ? S.forms["mc.temp"] : (c0.temp_limit_c != null ? String(c0.temp_limit_c) : "40"), 10) || 40,
+      charging_only: S.forms["mc.charge"] !== undefined ? !!S.forms["mc.charge"] : c0.charging_only !== false,
     };
     const r = await postJ("/api/miner/config", cfg);
     S.extra.minerCfg = r.config || cfg;
     ["mc.addr", "mc.site", "mc.rig", "mc.workers", "mc.temp", "mc.charge"].forEach((k) => delete S.forms[k]);
-    toast("Miner configuration saved", "ok");
     await refreshStatus(true);
+    // WP3 F005: saving while the miner runs never restarts it silently; the new argv fields
+    // stay pending until the owner presses Restart. Live fields apply immediately.
+    const st = (S.status && S.status.miner) || {};
+    if (st.running === true && st.pending_restart === true) toast("Miner configuration saved — press Restart on the Mining page to apply the new reward address / pool site / rig / CPU threads (temperature limit and charging-only apply immediately)", "ok", 5600);
+    else toast("Miner configuration saved", "ok");
     renderView(true);
   } catch (e) {
     toast(e.message, "bad");
   }
 }
+
 
 /* ------------------------------------------------------------------------------------------------
    17. NODE & STORAGE
@@ -6735,9 +6938,9 @@ function settingsWallet() {
   const mode = ws.mode;
   const fresh = num(wl.fresh_secs_left, 0);
   let html = `<div class="card"><div class="card-h"><div class="card-ic">${icon("wallet")}</div><h2>Wallet Mode</h2></div>
-    <div class="opt ${mode === "voting-only" ? "on" : ""}" onclick="setMode('voting-only')"><b>Voting-only <span class="mut" style="font-weight:400">· default and safest</span></b><span>The node and finality voter run with their own voter key; no wallet on this tablet, no spending keys. Pair a wallet from the PC if you want it to vote with bond keys.</span></div>
-    <div class="opt ${mode === "full" ? "on" : ""}" onclick="setMode('full')"><b>Full local wallet</b><span>The encrypted official wallet file lives on the tablet. Create or import a wallet, send Z0, stake, claim rewards and run the staking daemon (restricted signing).</span></div>
-    <div class="opt ${mode === "external" ? "on" : ""}" onclick="setMode('external')"><b>External wallet signing (watch-only)</b><span>Import a view key exported from your signing wallet. Balances and history on the tablet; every signing operation stays on the PC.</span></div>
+    <button type="button" class="opt ${mode === "voting-only" ? "on" : ""}" role="radio" aria-checked="${!!(mode === "voting-only")}" onclick="setMode('voting-only')"><b>Voting-only <span class="mut" style="font-weight:400">· default and safest</span></b><span>The node and finality voter run with their own voter key; no wallet on this tablet, no spending keys. Pair a wallet from the PC if you want it to vote with bond keys.</span></button>
+    <button type="button" class="opt ${mode === "full" ? "on" : ""}" role="radio" aria-checked="${!!(mode === "full")}" onclick="setMode('full')"><b>Full local wallet</b><span>The encrypted official wallet file lives on the tablet. Create or import a wallet, send Z0, stake, claim rewards and run the staking daemon (restricted signing).</span></button>
+    <button type="button" class="opt ${mode === "external" ? "on" : ""}" role="radio" aria-checked="${!!(mode === "external")}" onclick="setMode('external')"><b>External wallet signing (watch-only)</b><span>Import a view key exported from your signing wallet. Balances and history on the tablet; every signing operation stays on the PC.</span></button>
     <div class="note mt8">Switching mode locks the wallet and stops the wallet session and staking daemon first. The encrypted wallet file is left in place.</div>
   </div>`;
   html += `<div class="split mt16">
@@ -6815,8 +7018,16 @@ function settingsMining() {
   const s = S.status || {};
   const m = s.miner || {};
   const cfg = (m.config && typeof m.config === "object" ? m.config : null) || {};
-  return `<div class="card"><div class="card-h"><div class="card-ic">${icon("hammer")}</div><h2>Mining Settings</h2><span class="sp"></span><span class="chip ${m.running ? "ok" : "neutral"}">${m.running ? "Running" : "Stopped"}</span></div>
-    <div class="rows tight">${krow("Enabled", "disabled by default — never starts automatically")}${krow("Pool site", cfg.pool_site ? esc(String(cfg.pool_site)) : "https://pool.z0.network (default)")}${krow("CPU threads", cfg.cpu_workers != null ? esc(String(cfg.cpu_workers)) : "1")}${krow("Battery temperature limit", (cfg.temp_limit_c != null ? esc(String(cfg.temp_limit_c)) : "40") + " °C")}${krow("Charging only", cfg.charging_only === false ? "no" : "yes")}${krow("Thermal guard", "auto-pause at Android thermal status ≥ 3")}</div>
+  const enabled = minerIsEnabled(m);
+  const paused = enabled && !m.running && m.paused === true;
+  const stateTxt = m.running ? "Running" : paused ? "Enabled — paused" : enabled ? "Enabled — starting" : "Stopped";
+  const stateChip = m.running ? "ok" : enabled ? "warn" : "neutral";
+  const pending = m.running === true && m.pending_restart === true ? `<div class="banner warn mt8" data-miner-pending>${icon("refresh")}<div class="bn-body">Saved settings are pending — press <b>Restart</b> on the Mining page to apply the new reward address, pool site, rig or CPU threads. Temperature limit and charging-only apply immediately.</div></div>` : "";
+  const limit = minerLimit(m, cfg);
+  const eff = m.effective_workers != null ? m.effective_workers : (cfg.cpu_workers != null ? cfg.cpu_workers : 1);
+  return `<div class="card"><div class="card-h"><div class="card-ic">${icon("hammer")}</div><h2>Mining Settings</h2><span class="sp"></span><span class="chip ${stateChip}">${stateTxt}</span></div>
+    <div class="rows tight">${krow("Enabled", enabled ? `mining is enabled (run/miner.want)${paused ? ` — paused (${esc(minerReasonLabel(m.paused_reason))})` : m.running ? " · running" : ""} — press <b>Stop miner</b> on the Mining page to disable it` : "off by default — press Start on the Mining page; mining stays enabled until you press Stop miner (a guard pause resumes automatically) and a stopped miner never restarts by itself")}${krow("Pool site", cfg.pool_site ? esc(String(cfg.pool_site)) : "https://pool.z0.network (default)")}${krow("CPU threads", `${esc(String(eff))} effective${m.perf_cap != null ? ` — capped by performance profile ${esc(String(m.perf_profile || ""))} from ${esc(String(cfg.cpu_workers != null ? cfg.cpu_workers : 1))} configured` : (cfg.cpu_workers != null ? ` (configured ${esc(String(cfg.cpu_workers))})` : "")}`)}${krow("Battery temperature limit", esc(String(limit)) + " °C effective (hard ceiling 45 °C)")}${krow("Charging only", cfg.charging_only === false ? "no" : "yes")}${krow("Thermal guard", "auto-pause at Android thermal status ≥ 3; telemetry is sampled every 30 s")}</div>
+    ${pending}
     <div class="rowf mt12"><button class="btn btn-primary" onclick="openTab('mining')">${icon("hammer")}Open Mining</button></div>
   </div>`;
 }
@@ -6827,7 +7038,7 @@ function settingsAppearance() {
     <div class="rowf mt12"><button class="btn ${t === "dark" ? "btn-primary" : "btn-ghost"}" onclick="setThemeChoice('dark')">${icon("moon")}Dark</button><button class="btn ${t === "light" ? "btn-primary" : "btn-ghost"}" onclick="setThemeChoice('light')">${icon("sun")}Light</button></div>
     <div class="rows tight mt12">${krow("Sidebar (desktop)", `<button class="btn btn-ghost btn-sm" onclick="toggleSidebar();renderView(true)">${S.prefs.collapsed ? "Expand sidebar" : "Collapse sidebar"}</button>`)}${krow("Motion", "Animations are short and light; the system 'reduce motion' setting is respected automatically.")}${krow("Assets", "All icons, styles and charts are bundled locally — no CDN, no external fonts, no internet requests.")}</div>
   </div>
-  <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Layout</h2></div><div class="rows tight">${krow("Desktop", "Fixed sidebar (collapsible to an icon rail) + top status bar")}${krow("Tablet", "Sidebar or bottom navigation depending on width; touch-friendly 40–52 px targets")}${krow("Phone", "Bottom navigation with all eight sections; single-column cards")}${krow("Accessibility", "High-contrast text, visible focus rings, semantic buttons, ARIA labels on icon buttons")}</div></div></div>`;
+  <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Layout</h2></div><div class="rows tight">${krow("Desktop", "Fixed sidebar (collapsible to an icon rail) + top status bar")}${krow("Tablet", "Sidebar or bottom navigation depending on width; touch targets at least 40 px (primary actions 50–52 px)")}${krow("Phone", "Bottom navigation with all eight sections; single-column cards")}${krow("Accessibility", "WCAG AA text contrast in both themes, visible focus rings, semantic buttons and radio cards, ARIA labels on icon buttons, aria-current on the active navigation item")}</div></div></div>`;
 }
 function settingsAlerts() {
   const a = S.prefs.alerts || {};
@@ -6969,7 +7180,7 @@ function settingsAccess() {
       ${tokenBlock(false)}
     </div>
     <div class="card" id="cardLock"><div class="card-h"><div class="card-ic blue">${icon("lock")}</div><h2>Device Lock Protection</h2></div>
-      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause; unlock with your device lock. Returning from any app-launched system prompt (file picker, screen-lock confirmation, Settings or permission dialog) asks for your device lock again — a successful screen-lock confirmation for a sensitive action counts as that authentication. Your own screens (Node screen, QR scanner) return without an extra lock. Node, staking, voting and mining keep running in the background service. Turning this switch off disables all of this.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
+      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause; unlock with your device lock. Returning from any app-launched system prompt (file picker, screen-lock confirmation, Settings or permission dialog) asks for your device lock again — a successful screen-lock confirmation for a sensitive action counts as that authentication. Your own screens (Node screen, QR scanner) return without an extra lock. Node, staking, voting and mining keep running in the background service. Turning this switch off disables all of this.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="toggleAppLock()"></button></div></div>
       <div class="rows tight mt8">
         ${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock uses your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — set a screen lock in Android Settings to enable device authentication <button class="btn btn-ghost btn-sm" onclick="openSecuritySettings()">Open security settings</button>` : `<span class="mut">checked inside the app</span>`)}
         ${krow("Remembered session", "You stay signed in on this device; browser sessions survive dashboard restarts (idle 12 h, absolute 24 h)")}
@@ -6986,16 +7197,18 @@ function settingsAccess() {
         ${krow("Secrets", "wallet passphrase only in memory while unlocked; tokens redacted from logs; no TLS off-loopback")}
         ${krow("Build", `${esc(String(s.app_version || "—"))} · embedded core ${esc(String(s.core_version || "—"))} · dashboard v7 · upstream z0 ${esc(String(s.upstream_z0_version || "—"))}`)}
       </div>
-      <div class="rowf mt12"><a class="btn btn-ghost" href="/classic">Open classic dashboard (v5)</a><a class="btn btn-ghost" href="/logout">${icon("lock")}Log out</a></div>
+      ${nativeHas("openNodeScreen") || nativeHas("setSensitiveScreen")
+        ? `<div class="note mt12" data-inapp-session><b>You stay signed in on this device.</b> The app keeps the dashboard session and restores it when you reopen the app — signing out and the classic dashboard link are for desktop browsers only. Use the native Node screen for service controls.</div>`
+        : `<div class="rowf mt12"><a class="btn btn-ghost" href="/classic">Open classic dashboard (v5)</a><a class="btn btn-ghost" href="/logout">${icon("lock")}Log out</a></div>`}
     </div>
     <div class="card"><div class="card-h"><div class="card-ic red">${icon("power")}</div><h2>Stop All Services</h2></div>
-      <div class="note">Stops the Z0 node, finality voter, wallet / staking daemon, dashboard and miner on this device. Nothing is deleted: the blockchain database, wallet files, voter key and voting journal, bonds and settings stay in place. Open the Gabara Z0 Node app again (bring it back to the screen) to restart the node service.</div>
+      <div class="note">Stops the Z0 node, finality voter, wallet / staking daemon, dashboard and miner on this device. Nothing is deleted: the blockchain database, wallet files, voter key and voting journal, bonds and settings stay in place. Stopping also cancels a pending miner enable request, so the miner will not restart by itself. Open the Gabara Z0 Node app again (bring it back to the screen) to restart the node service.</div>
       <div class="rowf mt12"><button class="btn btn-danger" id="stopAllBtn" onclick="stopAllServices()">${icon("square")}Stop all services</button></div>
     </div>
   </div>`;
 }
 async function stopAllServices() {
-  const ok = await confirmDlg({ title: "Stop all services", icon: "power", danger: true, confirmText: "Stop all services", body: "Stop the node, voter, wallet / staking, dashboard and miner now?<br><br>Nothing is deleted. Automatic attestations and voting stop while the services are down; open the Gabara Z0 Node app again (bring it back to the screen) to restart the node service." });
+  const ok = await confirmDlg({ title: "Stop all services", icon: "power", danger: true, confirmText: "Stop all services", body: "Stop the node, voter, wallet / staking, dashboard and miner now? A pending miner enable request is cancelled too, so the miner will not restart by itself.<br><br>Nothing is deleted. Automatic attestations and voting stop while the services are down; open the Gabara Z0 Node app again (bring it back to the screen) to restart the node service." });
   if (!ok) return;
   try {
     if (nativeHas("stopAllServices")) Z0Native.stopAllServices();
@@ -7036,7 +7249,7 @@ function settingsAdvanced() {
       <div class="note mt8">The first-time setup walks through device compatibility, permissions and background settings, wallet creation / import / skip, dashboard security and the services to start. Re-running it never changes the blockchain data, wallet files, voter identity or bonds.</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic amber">${icon("shield")}</div><h2>Signing &amp; Release</h2></div>
-      <div class="rows tight">${krow("Release", `${esc(String(s.app_version || "—"))} — official release (experimental, not security-audited)`)}${krow("Official release build", "the v2.2.0 APK is non-debuggable and signed with the production release keystore (<code>scripts/build_apk.sh</code> <code>Z0_RELEASE=1</code>); every official release uses the same key, and future releases install in place via the in-app updater without touching app data (wallet, voter key/journal, chain data, settings, Storage Saver state, token)")}${krow("Test-signed / sideload builds", "debuggable development builds use a different signing identity and cannot install over an official release (or vice versa); moving between them needs the encrypted backup (Settings → Backup &amp; recovery)")}${krow("Provers", `${ws.wl.prover_pa2 ? "pa2 ✓" : "pa2 ✗"} · ${ws.wl.prover_sa2 ? "sa2 ✓" : "sa2 ✗"}`)}</div>
+      <div class="rows tight">${krow("Release", `${esc(String(s.app_version || "—"))} — official release (experimental, not security-audited)`)}${krow("Official release build", `the official release APK (app ${esc(String(s.app_version || "—"))}) is non-debuggable and signed with the production release keystore (<code>scripts/build_apk.sh</code> <code>Z0_RELEASE=1</code>); every official release uses the same key, and future releases install in place via the in-app updater without touching app data (wallet, voter key/journal, chain data, settings, Storage Saver state, token)`)}${krow("Test-signed / sideload builds", "debuggable development builds use a different signing identity and cannot install over an official release (or vice versa); moving between them needs the encrypted backup (Settings → Backup &amp; recovery)")}${krow("Provers", `${ws.wl.prover_pa2 ? "pa2 ✓" : "pa2 ✗"} · ${ws.wl.prover_sa2 ? "sa2 ✓" : "sa2 ✗"}`)}</div>
       <div class="note mt8">The dashboard never sends data off the device. It loads no external fonts, scripts or images.</div>
     </div>
   </div>`;
@@ -7163,7 +7376,7 @@ function settingsPerformance() {
   const eff = perfPollSecs();
   const reduce = perfReduceAnim();
   const cap = d.profile === "low" ? 1 : d.profile === "balanced" ? 2 : (d.profile === "custom" && d.miner_max_workers !== null && d.miner_max_workers !== "" ? Math.round(num(d.miner_max_workers, 64)) : null);
-  const opt = PERF_CHOICES.map(([id, name, desc]) => `<div class="opt ${d.profile === id ? "on" : ""}" onclick="setPerfChoice('${id}')"><b>${esc(name)}</b><span>${esc(desc)}</span></div>`).join("");
+  const opt = PERF_CHOICES.map(([id, name, desc]) => `<button type="button" class="opt ${d.profile === id ? "on" : ""}" role="radio" aria-checked="${!!(d.profile === id)}" onclick="setPerfChoice('${id}')"><b>${esc(name)}</b><span>${esc(desc)}</span></button>`).join("");
   let custom = "";
   if (d.profile === "custom") {
     custom = `<div class="rows tight mt12">
@@ -7296,7 +7509,7 @@ function systemDevice() {
     </div>
     <div class="card"><div class="card-h"><div class="card-ic">${icon("shield")}</div><h2>Feature Compatibility</h2></div>
       <div class="table-wrap"><table class="tbl"><thead><tr><th>Feature</th><th>This device</th><th>Notes</th></tr></thead><tbody>
-        <tr><td><b>Full node (z0d)</b></td><td>${chip(abiOk === false ? false : (freeKb != null && freeKb < 10 * 1048576 ? null : true), "Supported", "Unsupported CPU", "Limited")}</td><td>${abiOk === false ? "Needs an ARM64 (arm64-v8a) device." : (freeGb != null && freeGb < 60 ? `Only ${fmtBytes(freeGb * 1e9)} free — below the 60 GB or more recommended for an unpruned mainnet node (requirements grow as the blockchain grows).` : "ARM64 binaries bundled. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full sync (older proofs beyond 20,160 blocks may be pruned).")}</td></tr>
+        <tr><td><b>Full node (z0d)</b></td><td>${chip(abiOk === false ? false : (freeKb != null && freeKb < 10 * 1048576 ? null : true), "Supported", "Unsupported CPU", "Limited")}</td><td>${abiOk === false ? "Needs an ARM64 (arm64-v8a) device." : (freeGb != null && freeGb < 60 ? `Only ${fmtBytes(freeGb * 1e9)} free — below the 60 GB or more recommended for an unpruned mainnet node (requirements grow as the blockchain grows).` : "ARM64 binaries bundled. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full sync with the one-day profile (2,880 blocks, about one day; older proofs beyond that may be pruned). You can switch to the seven-day profile (20,160 blocks) in Node &amp; Storage → Storage → Storage retention profiles.")}</td></tr>
         <tr><td><b>Finality voting</b></td><td>${chip(abiOk === false ? false : true, "Supported", "Unsupported CPU", "—")}</td><td>z0-voter is spawned by z0d; voter key &amp; journal stay on this device.</td></tr>
         <tr><td><b>Wallet (send / receive)</b></td><td>${chip(abiOk === false ? false : true, "Supported", "Unsupported CPU", "—")}</td><td>Official z0-wallet / z0-wallet-rpc bundles (restricted to loopback).</td></tr>
         <tr><td><b>Staking &amp; rewards</b></td><td>${chip(abiOk === false ? false : true, "Supported", "Unsupported CPU", "—")}</td><td>Unbond exit takes 8 epochs on mainnet.</td></tr>
@@ -7577,7 +7790,7 @@ function renderWizard() {
         ${krow("Storage free", freeGb != null ? freeGb.toFixed(1) + " GB" : "—")}
       </div>
       ${abiOk === false ? `<div class="banner bad mt12">${icon("alert")}<div class="bn-body"><b>This device's CPU is not supported.</b> Gabara Z0 Node needs an ARM64 (arm64-v8a) device; the node, voter, wallet and miner binaries cannot run here, so the node will not be started.</div></div>` : abiOk === true ? `<div class="banner ok mt12">${icon("check-circle")}<div class="bn-body"><b>This device is compatible.</b> The Z0 node, finality voter, wallet and miner run natively on ARM64 — no Termux, ADB, Python, Rust, Docker, root or PC needed.</div></div>` : ""}
-      ${freeGb != null && freeGb < 60 ? `<div class="banner warn mt8">${icon("drive")}<div class="bn-body">Free storage is ${freeGb.toFixed(1)} GB. An unpruned node keeps the whole chain on this device and keeps growing. 60 GB or more of free internal storage is recommended for an unpruned node — requirements grow as the blockchain grows. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full synchronisation; the app warns below 30 / 20 / 10 / 5 GB and stops the node gracefully below 5 GB (resuming above 8 GB).</div></div>` : `<div class="note mt8">An unpruned node stores the whole chain on this device and keeps growing. 60 GB or more of free internal storage is recommended for an unpruned node — requirements grow as the blockchain grows. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full synchronisation (older proofs beyond 20,160 blocks may be pruned; no network finality needed). It can be switched off at any time in Settings → Storage. The app warns below 30 / 20 / 10 / 5 GB free and stops gracefully below 5 GB (resuming above 8 GB). The mainnet network bundle (genesis, suites, epoch roots) is inside the APK; only normal peer syncing uses the network.</div>`}
+      ${freeGb != null && freeGb < 60 ? `<div class="banner warn mt8">${icon("drive")}<div class="bn-body">Free storage is ${freeGb.toFixed(1)} GB. An unpruned node keeps the whole chain on this device and keeps growing. 60 GB or more of free internal storage is recommended for an unpruned node — requirements grow as the blockchain grows. On a fresh installation Gabara Storage Saver is enabled by default: after the first full synchronisation it arms the one-day profile (2,880 blocks, about one day; older proofs beyond that may be pruned; no network finality needed). You can switch to the seven-day profile (20,160 blocks) in Node &amp; Storage → Storage → Storage retention profiles. The app warns below 30 / 20 / 10 / 5 GB and stops the node gracefully below 5 GB (resuming above 8 GB).</div></div>` : `<div class="note mt8">An unpruned node stores the whole chain on this device and keeps growing. 60 GB or more of free internal storage is recommended for an unpruned node — requirements grow as the blockchain grows. On a fresh installation Gabara Storage Saver is enabled by default and activates automatically after the first full synchronisation with the one-day profile (2,880 blocks, about one day; older proofs beyond that may be pruned; no network finality needed). You can switch to the seven-day profile (20,160 blocks) — or turn Storage Saver off — at any time in Node &amp; Storage → Storage → Storage retention profiles. The app warns below 30 / 20 / 10 / 5 GB free and stops gracefully below 5 GB (resuming above 8 GB). The mainnet network bundle (genesis, suites, epoch roots) is inside the APK; only normal peer syncing uses the network.</div>`}
     </div>`;
     if (nativeHas("importAppBackup") && fresh !== false) {
       body += `<div class="card mt12"><div class="card-h"><div class="card-ic">${icon("upload")}</div><h2>Restoring an existing installation?</h2></div><div class="note">Moving from another device, or from the test-signed build to the release-signed build? Restore the encrypted app backup (wallet, voter key and vote journal, settings). Available only while this installation has no existing wallet or used voter identity; journals are kept aside until you confirm the previous device is retired.</div><div class="rowf mt12"><button class="btn btn-soft" onclick="openImportBackupModal();overlayOnClose=()=>setTimeout(()=>{if(S.wizard.open)renderWizard()},0)">${icon("upload")}Restore from backup…</button></div></div>`;
@@ -7619,9 +7832,9 @@ function renderWizard() {
       body += foot(true, "Next", "wizNext()", false);
     } else {
       const choice = S.wizard.wallet || "skip";
-      body += `<div class="opt ${choice === "create" ? "on" : ""}" onclick="wizWalletChoice('create')"><b>Create a new wallet on this device</b><span>Generates a fresh encrypted wallet with a 24-word recovery phrase that is shown once. You choose the passphrase (at least 8 characters).</span></div>
-        <div class="opt ${choice === "import" ? "on" : ""}" onclick="wizWalletChoice('import')"><b>Import an existing wallet</b><span>Restore from your 24-word recovery phrase (and birthday height if you know it). Restoring from a backup file is on the Wallet tab.</span></div>
-        <div class="opt ${choice === "skip" ? "on" : ""}" onclick="wizWalletChoice('skip')"><b>Skip for now — voting-only</b><span>No wallet on this device. Recommended if you keep funds on another device. You can create or import a wallet later in Settings → Wallet security.</span></div>`;
+      body += `<button type="button" class="opt ${choice === "create" ? "on" : ""}" role="radio" aria-checked="${!!(choice === "create")}" onclick="wizWalletChoice('create')"><b>Create a new wallet on this device</b><span>Generates a fresh encrypted wallet with a 24-word recovery phrase that is shown once. You choose the passphrase (at least 8 characters).</span></button>
+        <button type="button" class="opt ${choice === "import" ? "on" : ""}" role="radio" aria-checked="${!!(choice === "import")}" onclick="wizWalletChoice('import')"><b>Import an existing wallet</b><span>Restore from your 24-word recovery phrase (and birthday height if you know it). Restoring from a backup file is on the Wallet tab.</span></button>
+        <button type="button" class="opt ${choice === "skip" ? "on" : ""}" role="radio" aria-checked="${!!(choice === "skip")}" onclick="wizWalletChoice('skip')"><b>Skip for now — voting-only</b><span>No wallet on this device. Recommended if you keep funds on another device. You can create or import a wallet later in Settings → Wallet security.</span></button>`;
       if (choice === "create") {
         body += `<div class="card mt12"><div class="card-h"><div class="card-ic">${icon("wallet")}</div><h2>New wallet passphrase</h2></div>
           <div class="frow"><div class="field"><label for="wzPass">Passphrase (at least 8 characters)</label><input id="wzPass" class="input" type="password" autocomplete="new-password" oninput="S.forms['wz.pass']=this.value" value="${esc(String(formOr("wz.pass", "")))}"></div><div class="field"><label for="wzPass2">Repeat passphrase</label><input id="wzPass2" class="input" type="password" autocomplete="new-password" oninput="S.forms['wz.pass2']=this.value" value="${esc(String(formOr("wz.pass2", "")))}"></div></div>
@@ -7646,7 +7859,7 @@ function renderWizard() {
     body += head("key", "Dashboard security", "The dashboard is reachable only on this device (127.0.0.1) and needs a per-device access token. You stay signed in on this device — no token typing every time the app opens.");
     body += `<div class="card"><div class="card-h"><div class="card-ic">${icon("key")}</div><h2>Access token</h2></div>${tokenBlock(true)}</div>`;
     body += `<div class="card mt12"><div class="card-h"><div class="card-ic blue">${icon("lock")}</div><h2>Device lock protection</h2></div>
-      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause. Returning from an app-launched system prompt (file picker, screen-lock confirmation, Settings or permission dialog) asks for your device lock again; the Node screen and QR scanner return without an extra lock. Turning this switch off disables all of this. The node, staking, voting and mining services keep running.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
+      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause. Returning from an app-launched system prompt (file picker, screen-lock confirmation, Settings or permission dialog) asks for your device lock again; the Node screen and QR scanner return without an extra lock. Turning this switch off disables all of this. The node, staking, voting and mining services keep running.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="toggleAppLock()"></button></div></div>
       <div class="rows tight mt8">${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock with your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — add one in Android Settings to use device authentication` : `<span class="mut">checked inside the app</span>`)}${krow("Separate from the wallet", "Dashboard access and the wallet passphrase are independent; regenerating the token never touches funds, keys, bonds or the voter")}${krow("Forgot access token?", "Tap “Forgot access token?” on the sign-in screen and confirm your device PIN, password or biometric — it works offline")}${krow("Never exposed", "Tokens are never written to the dashboard's own logs, URLs or release files and are redacted from any log text the UI or APIs return; they stay in app-private storage")}</div>
     </div>`;
     body += foot(true, "Next", "wizNext()", false);

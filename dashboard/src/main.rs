@@ -424,6 +424,229 @@ fn miner_guard_view(mstate: &J) -> Vec<(String, J)> {
     ]
 }
 
+/// WP3 F004 (D2, one-shot mining): the miner guard view with the "want" flag taken from
+/// run/miner.want — the authoritative file the service deletes on Stop miner / stop-all /
+/// service destroy — instead of the 30 s manager.state sample. Without want the miner is
+/// stopped, never "paused": the guard's stale pause fields are cleared.
+fn miner_state_fields(mstate: &J, want: bool) -> Vec<(String, J)> {
+    let mut v = miner_guard_view(mstate);
+    let set = |v: &mut Vec<(String, J)>, k: &str, val: J| {
+        if let Some(e) = v.iter_mut().find(|(n, _)| n == k) {
+            e.1 = val;
+        }
+    };
+    set(&mut v, "want", J::Bool(want));
+    if !want {
+        set(&mut v, "paused", J::Bool(false));
+        set(&mut v, "paused_reason", J::Null);
+        set(&mut v, "paused_detail", J::Null);
+        set(&mut v, "paused_since", J::Null);
+        set(&mut v, "rate_limited", J::Bool(false));
+    }
+    v
+}
+
+/// WP3 F005: the argv fields of a saved run/miner.json (or the active-args file), normalized
+/// the same way the service spawns z0-miner: trimmed address, default pool site / rig, workers
+/// clamped to 1..64. None when the object has no reward address.
+fn miner_argv_fields(j: &J) -> Option<(String, String, String, u32)> {
+    let addr = j.get("address").and_then(|v| v.s()).map(|s| s.trim().to_string()).unwrap_or_default();
+    if addr.is_empty() {
+        return None;
+    }
+    let site = j.get("pool_site").and_then(|v| v.s()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "https://pool.z0.network".into());
+    let rig = j.get("rig").and_then(|v| v.s()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "rig1".into());
+    let workers = (j.get("cpu_workers").and_then(|v| v.f()).unwrap_or(1.0) as u64).clamp(1, 64) as u32;
+    Some((addr, site, rig, workers))
+}
+
+/// WP3 F005: true when any argv field (reward address, pool site, rig, configured CPU workers)
+/// of the saved config differs from the arguments the running miner was spawned with. Live
+/// fields (temp_limit_c, charging_only) never require a restart.
+fn miner_restart_pending(saved: &J, active: &J) -> bool {
+    match (miner_argv_fields(saved), miner_argv_fields(active)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// WP3 F088: the Performance profile's miner worker cap (the same rule as
+/// NodeService.perfMinerCap: low = 1, balanced = 2, custom = miner_max_workers; other profiles
+/// do not cap).
+fn perf_miner_cap(perf: &J) -> Option<(u32, String)> {
+    let prof = perf.get("profile").and_then(|v| v.s()).unwrap_or("auto");
+    match prof {
+        "low" => Some((1, "low".into())),
+        "balanced" => Some((2, "balanced".into())),
+        "custom" => perf.get("miner_max_workers").and_then(|v| v.f()).map(|m| (m as u64).clamp(1, 64) as u32).map(|c| (c, "custom".into())),
+        _ => None,
+    }
+}
+
+/// WP3 review fix (F088): effective workers of the running miner and the profile cap ONLY when
+/// it actually reduced the configured workers — (effective_workers, perf_cap, perf_profile).
+/// run/miner.active.json is written by NodeService with perf_cap/perf_profile already cleared
+/// when the configured workers fit the cap (MinerActive.appliedCap); this second check also
+/// drops a cap recorded by an older active file whose effective_workers equals cpu_workers, so
+/// the dashboard never says "capped" when nothing was capped (same rule as the stopped state).
+fn active_miner_workers(a: &J) -> (u32, Option<u32>, Option<String>) {
+    let configured = (a.get("cpu_workers").and_then(|v| v.f()).unwrap_or(1.0) as u64).clamp(1, 64) as u32;
+    let eff = a.get("effective_workers").and_then(|v| v.f()).map(|x| (x as u64).clamp(1, 64) as u32).unwrap_or(configured);
+    let cap = a.get("perf_cap").and_then(|v| v.f()).map(|x| x as u32).filter(|x| *x > 0);
+    let prof = a.get("perf_profile").and_then(|v| v.s()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    match cap {
+        Some(c) if eff < configured => (eff, Some(c), prof),
+        _ => (eff, None, None),
+    }
+}
+
+/// WP3 review fix (F035): a numeric reading from run/manager.state; a negative value (-1 is
+/// what NodeService wrote before the first sample: thermal, battery_temp, free_mb) is "unknown"
+/// (None), never a temperature.
+fn mstate_reading(mstate: &J, k: &str) -> Option<f64> {
+    mstate.get(k).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// WP3 F035: the effective battery-temperature limit of the miner guard: the configured value
+/// clamped to 30..45 °C (the service's hard 45 °C ceiling).
+fn miner_temp_limit_effective(cfg: Option<&J>) -> f64 {
+    cfg.and_then(|c| c.get("temp_limit_c")).and_then(|v| v.f()).map(|t| t.clamp(30.0, 45.0)).unwrap_or(40.0)
+}
+
+const MINER_LOG_FRESH_SECS: i64 = 60;
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// WP3 F036: the UTC timestamp at the start of a z0-miner log line ("[2026-01-01T00:00:10Z INFO
+/// ...]") as unix seconds; None when the line carries no such timestamp.
+fn parse_log_utc(line: &str) -> Option<i64> {
+    let s = line.trim_start().strip_prefix('[')?;
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        return None;
+    }
+    let num = |a: usize, n: usize| -> Option<i64> { std::str::from_utf8(&b[a..a + n]).ok()?.parse::<i64>().ok() };
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, se) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&se) {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se)
+}
+
+/// WP3 F036: miner.log tail -> (hashrate MH/s, shares sent, accepted, rejected, z0 blocks,
+/// fresh). `fresh` is true only when a hashrate line exists and its own UTC timestamp (else the
+/// log file's mtime, `mtime`) is within MINER_LOG_FRESH_SECS of `now` — a stopped or hung miner
+/// never reports an old hashrate as live.
+fn parse_miner_log_status(mlog: &str, now: i64, mtime: Option<i64>) -> (Option<f64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, bool) {
+    let mut hashrate_mh = None;
+    let mut line_ts: Option<i64> = None;
+    for line in mlog.lines() {
+        if let Some(h) = parse_hashrate_mh(line) {
+            hashrate_mh = Some(h);
+            line_ts = parse_log_utc(line);
+        }
+    }
+    let (_, sent, ok, bad, zblk) = parse_miner_log(mlog);
+    let ts = line_ts.or(mtime);
+    let fresh = hashrate_mh.is_some() && ts.map_or(false, |t| {
+        let age = now - t;
+        age <= MINER_LOG_FRESH_SECS && age >= -5
+    });
+    (hashrate_mh, sent, ok, bad, zblk, fresh)
+}
+
+/// Bech32 / Bech32m polymod over 5-bit values (BIP-173 / BIP-350).
+fn bech32_polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [0x3b6a_57b2, 0x2650_8e6d, 0x1ea1_19fa, 0x3d42_33dd, 0x2a14_62b3];
+    let mut chk: u32 = 1;
+    for &v in values {
+        let b = chk >> 25;
+        chk = ((chk & 0x1ff_ffff) << 5) ^ (v as u32);
+        for (i, g) in GEN.iter().enumerate() {
+            if (b >> i) & 1 != 0 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
+}
+
+fn bech32_charset_val(c: char) -> Option<u8> {
+    "qpzry9x8gf2tvdw0s3jn54khce6mua7l".find(c).map(|i| i as u8)
+}
+
+/// WP3 F033: validate a reward address against the documented z0 mainnet address format
+/// (native/z0 crates/z0-address: Bech32m, hrp "z0", separator '1', 6 checksum characters; the
+/// single address version 0x01 carries the 1789-byte receive identity, so a mainnet address is
+/// exactly 2873 characters: "z01" + 2864 data characters + 6 checksum characters, the first
+/// data character 'q'). z0-miner itself only checks the case-sensitive "z01" prefix
+/// (native/z0-Miner endpoint.rs check_address: `address.starts_with("z01")`, Network::Main)
+/// and relies on the pool to refuse anything else, so a bad or truncated address used to save
+/// silently and fail in the miner's log; this holds the documented format instead (it does not
+/// re-run the F4Jumble / ML-KEM capability decode, which only the official wallet and node can
+/// do). Case follows z0-address's decoder: addresses are encoded in lower case, all-lower or
+/// all-upper is accepted (the wallet's Receive QR is upper case for QR alphanumeric mode —
+/// z0-address qr_text), mixed case is refused; write_miner_config then STORES the canonical
+/// lower-case form, because z0-miner's prefix test is case-sensitive and an upper-case address
+/// saved verbatim would be rejected by the miner (WP3 review fix, F033).
+fn validate_z0_mainnet_address(address: &str) -> Result<(), String> {
+    let a = address.trim();
+    if a.is_empty() {
+        return Err("mining needs a reward address (copy it from your wallet's Receive page)".into());
+    }
+    if a.len() > 4296 {
+        return Err("the reward address is too long".into());
+    }
+    if !a.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("the reward address contains unexpected characters".into());
+    }
+    let lower = a.to_ascii_lowercase();
+    let upper = a.to_ascii_uppercase();
+    if a != lower && a != upper {
+        return Err("the reward address mixes upper and lower case".into());
+    }
+    if !lower.starts_with("z01") {
+        return Err(if lower.starts_with("z0t1") || lower.starts_with("z0dev1") {
+            "this is a test-network address (z0t1… / z0dev1…) — the pool miner needs a mainnet reward address starting with z01".into()
+        } else {
+            "the reward address is not a z0 mainnet address (mainnet addresses start with z01)".into()
+        });
+    }
+    if lower.len() != 2873 {
+        return Err(format!("the reward address is not a complete z0 mainnet address ({} characters; a mainnet address has 2873 characters — copy it again from your wallet's Receive page)", a.len()));
+    }
+    let data_part = &lower[3..];
+    let mut vals: Vec<u8> = Vec::with_capacity(data_part.len());
+    for (i, c) in data_part.chars().enumerate() {
+        match bech32_charset_val(c) {
+            Some(v) => vals.push(v),
+            None => return Err(format!("the reward address has an invalid character '{}' at position {}", c, i + 4)),
+        }
+    }
+    let hrp = b"z0";
+    let mut input: Vec<u8> = Vec::with_capacity(2 * hrp.len() + 1 + vals.len());
+    input.extend(hrp.iter().map(|c| c >> 5));
+    input.push(0);
+    input.extend(hrp.iter().map(|c| c & 31));
+    input.extend_from_slice(&vals);
+    if bech32_polymod(&input) != 0x2bc8_30a3 {
+        return Err("the reward address checksum is wrong (a typo, or the address is incomplete) — copy it again from your wallet's Receive page".into());
+    }
+    if vals[0] != 0 {
+        return Err("the reward address is not a z0 mainnet address of the documented format (address version 1)".into());
+    }
+    Ok(())
+}
+
 fn cmd_out(prog: &str, args: &[&str]) -> String {
     std::process::Command::new(prog)
         .args(args)
@@ -3064,7 +3287,7 @@ fn status(b: &Arc<Base>) -> String {
         bat.lines().find(|l| l.trim_start().starts_with(k)).and_then(|l| l.split(':').nth(1)).map(|s| s.trim().to_string())
     };
     let bat_level = bfield("level:").and_then(|s| s.parse::<f64>().ok()).or_else(|| mnum("battery_level"));
-    let bat_temp = bfield("temperature:").and_then(|s| s.parse::<f64>().ok()).map(|t| t / 10.0).or_else(|| mnum("battery_temp"));
+    let bat_temp = bfield("temperature:").and_then(|s| s.parse::<f64>().ok()).map(|t| t / 10.0).filter(|t| *t >= 0.0).or_else(|| mstate_reading(&mstate, "battery_temp"));
     let bat_status = bfield("status:").and_then(|s| s.parse::<u32>().ok()).map(|s| match s {
         2 => "charging",
         3 => "discharging",
@@ -3112,7 +3335,7 @@ fn status(b: &Arc<Base>) -> String {
             }
         }
     }
-    let tstatus = tstatus.or_else(|| mnum("thermal"));
+    let tstatus = tstatus.or_else(|| mstate_reading(&mstate, "thermal"));
 
     // --- wifi ip ---
     let ipout = if on_android { String::new() } else { cmd_out("ip", &["-o", "-4", "addr", "show", "wlan0"]) };
@@ -3142,14 +3365,56 @@ fn status(b: &Arc<Base>) -> String {
     votes_lines.dedup();
     let last_vote = zlog.lines().rev().find(|l| l.trim_start().starts_with("key ")).unwrap_or("").trim().to_string();
     let voter_waiting = zlog.lines().rev().take(50).any(|l| l.contains("waiting for z0d"));
-    // miner hashrate / shares from logs/miner.log (real z0-miner output only — see the parser)
-    let mlog = tail_file(&root.join("logs/miner.log"), 40_000);
-    let (hashrate_mh, m_sent, m_ok, m_bad, m_z0blk) = parse_miner_log(&mlog);
-    let miner_has_address = fs::read_to_string(root.join("run/miner.json"))
+    // miner hashrate / shares from logs/miner.log (real z0-miner output only — see the parser).
+    // WP3 F036: the hashrate is reported only while the miner is running AND its last status
+    // line is fresh (<= 60 s); share counters are kept but labelled as the last run in the UI.
+    let mlog_path = root.join("logs/miner.log");
+    let mlog_mtime = fs::metadata(&mlog_path)
+        .and_then(|m| m.modified())
         .ok()
-        .and_then(|s| parse_json(&s).ok())
-        .and_then(|j| j.get("address").and_then(|v| v.s()).map(|a| !a.trim().is_empty()))
-        .unwrap_or(false);
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    let mlog = tail_file(&mlog_path, 40_000);
+    let (mr_hashrate_mh, m_sent, m_ok, m_bad, m_z0blk, m_fresh) = parse_miner_log_status(&mlog, now_c2 as i64, mlog_mtime);
+    let miner_running = !miner_pids.is_empty();
+    let hashrate_mh = if miner_running && m_fresh { mr_hashrate_mh } else { None };
+    // WP3 F004 (D2): run/miner.want is the owner's enabled request (one-shot: Stop miner,
+    // stop-all and service destroy delete it); the live file is authoritative over the
+    // manager.state sample.
+    let miner_want = root.join("run/miner.want").exists();
+    // WP3 F005: saved config (run/miner.json) vs the arguments the running miner was spawned
+    // with (run/miner.active.json, written by NodeService.startMiner).
+    let opt_json = |name: &str| -> Option<J> { fs::read_to_string(root.join(name)).ok().and_then(|s| parse_json(&s).ok()) };
+    let miner_cfg_j: Option<J> = opt_json("run/miner.json");
+    let miner_has_address = miner_cfg_j.as_ref().and_then(|j| j.get("address")).and_then(|v| v.s()).map(|a| !a.trim().is_empty()).unwrap_or(false);
+    let miner_active: Option<J> = match opt_json("run/miner.active.json") {
+        Some(a) if miner_running => {
+            let pid_ok = match a.get("pid").and_then(|v| v.f()) {
+                Some(p) if p > 0.0 => miner_pids.first().map(|m| *m as f64 == p).unwrap_or(false),
+                _ => true,
+            };
+            let has_addr = a.get("address").and_then(|v| v.s()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+            if pid_ok && has_addr { Some(a) } else { None }
+        }
+        _ => None,
+    };
+    let miner_pending_restart = match (&miner_cfg_j, &miner_active) {
+        (Some(c), Some(a)) if miner_running => miner_restart_pending(c, a),
+        _ => false,
+    };
+    let perf_j = perf_load(root);
+    // WP3 F088: the effective CPU workers (configured, capped by the Performance profile).
+    let saved_workers = miner_cfg_j.as_ref().map(|c| (c.get("cpu_workers").and_then(|v| v.f()).unwrap_or(1.0) as u64).clamp(1, 64) as u32).unwrap_or(1);
+    let (eff_workers, perf_cap, perf_cap_profile) = if let Some(a) = &miner_active {
+        // WP3 review fix (F088): the active file's cap counts only when it reduced the workers.
+        active_miner_workers(a)
+    } else {
+        match perf_miner_cap(&perf_j) {
+            Some((cap, prof)) if cap < saved_workers => (cap, Some(cap), Some(prof)),
+            _ => (saved_workers, None, None),
+        }
+    };
+    let miner_temp_limit = miner_temp_limit_effective(miner_cfg_j.as_ref());
 
     // finality from getinfo
     let fin = info.as_ref().and_then(|i| i.get("finality"));
@@ -3557,21 +3822,36 @@ fn status(b: &Arc<Base>) -> String {
     let os = |v: &str| if v.is_empty() { J::Null } else { J::Str(v.to_string()) };
 
     let mut miner_obj = vec![
-        ("running".into(), J::Bool(!miner_pids.is_empty())),
+        ("running".into(), J::Bool(miner_running)),
         ("pid".into(), o(miner_pids.first().map(|p| *p as f64))),
         // On Android /proc/uptime is unreadable to apps, so the app's watchdog writes miner
         // uptimes into manager.state (used only when the pid matches and the sample is fresh).
         ("uptime_secs".into(), o(miner_uptime)),
-        ("configured".into(), J::Bool(!cmd_args(root).is_empty() || miner_has_address)),
+        // WP3 F089: configured = run/miner.json carries a reward address (the legacy
+        // run/miner.args file is no longer written or read for this flag).
+        ("configured".into(), J::Bool(miner_has_address)),
         ("hashrate_mh".into(), o(hashrate_mh)),
+        ("hashrate_fresh".into(), J::Bool(miner_running && m_fresh && hashrate_mh.is_some())),
         ("shares_sent".into(), m_sent.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("shares_ok".into(), m_ok.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("shares_bad".into(), m_bad.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("z0_blocks".into(), m_z0blk.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
-        ("config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
+        ("config".into(), miner_cfg_j.clone().unwrap_or(J::Null)),
+        // (saved run/miner.json; null when absent or unparseable)
+        // WP3 F005: the argv the running miner was spawned with (null when no miner runs) and
+        // whether the saved config differs from it (a Restart is needed to apply the change).
+        ("active".into(), miner_active.clone().unwrap_or(J::Null)),
+        ("pending_restart".into(), J::Bool(miner_pending_restart)),
+        // WP3 F088: effective CPU workers and the Performance profile that capped them.
+        ("effective_workers".into(), J::Num(eff_workers as f64)),
+        ("perf_cap".into(), perf_cap.map(|c| J::Num(c as f64)).unwrap_or(J::Null)),
+        ("perf_profile".into(), perf_cap_profile.map(J::Str).unwrap_or(J::Null)),
+        // WP3 F035: effective battery-temperature limit (configured value clamped to 30..45 °C).
+        ("temp_limit_effective".into(), J::Num(miner_temp_limit)),
     ];
-    // WP2 F034: want / paused / paused_reason / paused_detail / paused_since / rate_limited
-    miner_obj.extend(miner_guard_view(&mstate));
+    // WP2 F034 + WP3 F004: want (from run/miner.want) / paused / paused_reason /
+    // paused_detail / paused_since / rate_limited.
+    miner_obj.extend(miner_state_fields(&mstate, miner_want));
 
     let obj = J::Obj(vec![
         ("now".into(), J::Num(now_unix() as f64)),
@@ -3653,12 +3933,14 @@ fn status(b: &Arc<Base>) -> String {
         ])),
         ("miner".into(), J::Obj(miner_obj)),
         ("miner_config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
+        // WP3 F005: true while the saved config differs from the running miner's spawn args.
+        ("miner_config_pending_restart".into(), J::Bool(miner_pending_restart)),
         ("onboarding".into(), json_or_null(fs::read_to_string(root.join("run/onboarding.json")).ok())),
         ("wallet".into(), wallet_json),
         ("staking".into(), staking_rpc.clone().unwrap_or(J::Null)),
         // Phase 21: hardware/OS details written by NodeService into manager.state.
         ("device".into(), mstate.get("device").cloned().unwrap_or(J::Null)),
-        ("perf".into(), perf_load(root)),
+        ("perf".into(), perf_j),
         ("wallet_legacy".into(), J::Obj(vec![
             ("want".into(), J::Bool(wallet_want)),
             ("file".into(), J::Bool(wallet_file)),
@@ -3702,10 +3984,6 @@ fn status(b: &Arc<Base>) -> String {
         ("error_lines".into(), J::Arr(err_lines.iter().map(|s| J::Str(s.to_string())).collect())),
     ]);
     obj.to_json()
-}
-
-fn cmd_args(root: &Path) -> String {
-    fs::read_to_string(root.join("run/miner.args")).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4368,26 +4646,34 @@ fn jreply(s: &mut TcpStream, r: Result<String, String>) {
 }
 
 /// Validate and store `run/miner.json` for the optional pool miner (NodeService reads it).
+/// WP3 F033: the reward address must match the documented z0 mainnet address format (Bech32m
+/// z01…, 2873 characters, valid checksum) and is stored in the canonical lower-case form
+/// (z0-address encodes lower case and z0-miner's prefix check is case-sensitive, so an
+/// all-upper address pasted from the Receive QR is accepted and saved as its lower-case form;
+/// WP3 review fix). WP3 F087: the pool site must be an https:// URL (or
+/// empty for the default) — the miner sends the pool configuration request and the reward
+/// address registration to it, so http:// would expose them in clear text. WP3 F035: the
+/// battery-temperature limit is clamped to the service's 30..45 °C range (hard ceiling 45 °C).
 fn write_miner_config(root: &Path, j: &J) -> Result<String, String> {
     let s = |k: &str| j.get(k).and_then(|v| v.s()).map(|x| x.trim().to_string());
     let b = |k: &str, d: bool| j.get(k).and_then(|v| v.b()).unwrap_or(d);
     let address = s("address").unwrap_or_default();
-    if address.is_empty() {
-        return Err("mining needs a reward address (copy it from your wallet's Receive page)".into());
-    }
-    if address.len() > 4300 || !address.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("the reward address contains unexpected characters".into());
-    }
+    validate_z0_mainnet_address(&address)?;
+    // Canonical lower case: z0-miner checks address.starts_with("z01") case-sensitively.
+    let address = address.to_ascii_lowercase();
     let pool_site = s("pool_site").filter(|x| !x.is_empty()).unwrap_or_else(|| "https://pool.z0.network".into());
-    if pool_site.len() > 200 || !(pool_site.starts_with("https://") || pool_site.starts_with("http://")) || !pool_site.chars().all(|c| c.is_ascii_alphanumeric() || ".:/_-".contains(c)) {
-        return Err("pool site must be an http(s) URL (letters, digits, . : / _ - only)".into());
+    if pool_site.len() > 200 || !pool_site.chars().all(|c| c.is_ascii_alphanumeric() || ".:/_-".contains(c)) {
+        return Err("pool site must be an https:// URL (letters, digits, . : / _ - only)".into());
+    }
+    if !pool_site.starts_with("https://") || pool_site.len() <= "https://".len() {
+        return Err("pool site must start with https:// — http:// is not accepted because the pool configuration and your reward address would be sent in clear text".into());
     }
     let rig = s("rig").filter(|x| !x.is_empty()).unwrap_or_else(|| "rig1".into());
     if rig.len() > 24 || !rig.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err("rig name: up to 24 letters, digits, _ or -".into());
     }
     let cpu_workers = (j.get("cpu_workers").and_then(|v| v.f()).unwrap_or(1.0) as u64).clamp(1, 64);
-    let temp_limit_c = (j.get("temp_limit_c").and_then(|v| v.f()).unwrap_or(40.0) as u64).clamp(30, 70);
+    let temp_limit_c = (j.get("temp_limit_c").and_then(|v| v.f()).unwrap_or(40.0) as u64).clamp(30, 45);
     let charging_only = b("charging_only", true);
     let obj = J::Obj(vec![
         ("address".into(), J::Str(address)),
@@ -4513,7 +4799,7 @@ pre{background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px
 .errlist{color:#ffb3ad}.big{font-size:20px;font-weight:600}
 .muted{color:var(--mut);font-size:12px}input.tok{padding:7px;border-radius:8px;border:1px solid var(--bd);background:#0d1117;color:var(--fg)}
 </style></head><body>
-<header><h1>Gabara z0 Node</h1><span id="ver" class="muted"></span><span id="clock" class="muted"></span><a href="/logout" class="btn" style="text-decoration:none">Log out</a></header>
+<header><h1>Gabara z0 Node</h1><span id="ver" class="muted"></span><span id="clock" class="muted"></span><a href="/logout" id="logoutLink" class="btn" style="text-decoration:none">Log out</a></header>
 <main>
 <div class="ctl">
   <button class="btn pri" onclick="ctl('start')">Start node</button>
@@ -4553,6 +4839,8 @@ function kvRow(a){return a===true?row('Keeper watchdog','<span class="ok">runnin
 function card(t,body){return `<div class="card"><h2>${esc(t)}</h2>${body}</div>`}
 function fmtBytes(kb){if(!kb)return '—';const u=['KB','MB','GB','TB'];let i=0,v=kb;while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(i?1:0)+' '+u[i]}
 function fmtDur(s){if(s==null)return '—';s=Math.floor(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'}
+function fmtHr(mh){const v=Number(mh);if(mh==null||!isFinite(v)||v<0)return '—';if(v>=0.1)return v.toFixed(2)+' MH/s';if(v>=0.001)return (v*1000).toFixed(v*1000>=100?1:2)+' KH/s';if(v>0)return Math.round(v*1e6).toLocaleString()+' H/s';return '0 H/s'}
+if(window.Z0Native&&$('logoutLink'))$('logoutLink').style.display='none';
 function z0(atoms){if(atoms==null)return '—';return (atoms/1e8).toLocaleString(undefined,{maximumFractionDigits:2})+' Z0'}
 async function ctl(a){try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Z0-CSRF':CSRF},body:JSON.stringify({action:a})});if(!r.ok)throw 0}catch(e){alert('control failed')}}
 async function wjob(cmd){
@@ -4638,9 +4926,13 @@ async function tick(){
     +row('Temps', ts)
     +row('Power', y.ac_powered?'AC powered':(y.usb_powered?'USB powered':'battery only'), batOk?'ok':'bad')
   );
-  h+=card('Miner (optional)', row('Miner process', m.running?'<span class="ok">running</span>':(m.paused?'<span class="warn">paused</span> — '+esc(m.paused_detail||m.paused_reason||''):'<span class="mut">stopped</span>'))
-    +row('Configured', m.configured?'<span class="ok">yes (run/miner.args)</span>':'<span class="mut">no</span>')
-    +row('Hashrate', m.hashrate_mh!=null?m.hashrate_mh.toFixed(2)+' MH/s':'—')
+  h+=card('Miner (optional)', row('Miner process', m.running?'<span class="ok">running</span>':(m.want?(m.paused?'<span class="warn">enabled — paused</span> — '+esc(m.paused_detail||m.paused_reason||''):'<span class="warn">enabled — waiting to start</span>'+(m.paused_detail?' — '+esc(m.paused_detail):'')):'<span class="mut">stopped</span>'))
+    +row('Configured', m.configured?'<span class="ok">yes (run/miner.json)</span>':'<span class="mut">no</span>')
+    +row('Hashrate', m.hashrate_mh!=null?esc(fmtHr(m.hashrate_mh)):'—')
+    +row('Shares (last run)', m.shares_sent!=null?esc(String(m.shares_sent))+' sent · '+esc(String(m.shares_ok))+' accepted · '+esc(String(m.shares_bad))+' rejected':'—')
+    +(m.active&&m.active.address?row('Active reward address', esc(String(m.active.address).slice(0,14))+'…'+esc(String(m.active.address).slice(-8))+' · rig '+esc(String(m.active.rig||'rig1'))):'')
+    +(m.pending_restart?row('Saved changes','<span class="warn">pending — press Restart on the Mining page to apply</span>'):'')
+    +row('CPU workers', esc(String(m.effective_workers!=null?m.effective_workers:(m.config&&m.config.cpu_workers)||1))+(m.perf_cap!=null?' (capped by profile '+esc(String(m.perf_profile||''))+'; configured '+esc(String((m.config&&m.config.cpu_workers)||''))+')':(m.config&&m.config.cpu_workers!=null?' configured':'')))
   );
   {
     const u=s.updates||null;
@@ -5558,6 +5850,299 @@ mod security_tests {
         // Not pending: never blocked, no reason/note.
         assert_eq!(migration_view(true, false, true, "why", "note", false), (false, false, String::new(), String::new()));
         assert_eq!(MANAGER_STATE_FRESH_SECS, 90);
+    }
+
+    // ---- WP3 F004 / F005 / F033 / F035 / F036 / F087 / F088 ----
+
+    /// A synthetic, well-formed z0 mainnet address (Bech32m, hrp z0, version 1, 1789 fill
+    /// bytes): 2873 characters starting z01q. Never a real wallet address.
+    fn synth_z0_address(fill: u8) -> String {
+        const CS: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let mut bytes = vec![1u8];
+        bytes.extend(std::iter::repeat(fill).take(1789));
+        let mut vals: Vec<u8> = Vec::with_capacity(2864);
+        let (mut acc, mut bits) = (0u32, 0u32);
+        for b in bytes {
+            acc = (acc << 8) | b as u32;
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                vals.push(((acc >> bits) & 31) as u8);
+            }
+        }
+        assert_eq!((vals.len(), bits), (2864, 0));
+        let mut input: Vec<u8> = vec![b'z' >> 5, b'0' >> 5, 0, b'z' & 31, b'0' & 31];
+        input.extend_from_slice(&vals);
+        input.extend_from_slice(&[0u8; 6]);
+        let pm = bech32_polymod(&input) ^ 0x2bc8_30a3;
+        let mut s = String::from("z01");
+        for v in vals {
+            s.push(CS[v as usize] as char);
+        }
+        for i in 0..6 {
+            s.push(CS[((pm >> (5 * (5 - i))) & 31) as usize] as char);
+        }
+        assert_eq!(s.len(), 2873);
+        assert!(s.starts_with("z01q"));
+        s
+    }
+
+    #[test]
+    fn wp3_validate_z0_mainnet_address_accepts_only_the_documented_format() {
+        let a = synth_z0_address(0x11);
+        assert_eq!(validate_z0_mainnet_address(&a), Ok(()));
+        // z0-address decoding accepts all-upper case (the Receive QR's alphanumeric mode,
+        // qr_text); write_miner_config stores the canonical lower-case form because z0-miner's
+        // "z01" prefix check is case-sensitive (checked in the write_miner_config test below).
+        assert_eq!(validate_z0_mainnet_address(&a.to_ascii_uppercase()), Ok(()));
+        // Mixed case, garbage, test-network and dev-network addresses are refused.
+        let mixed = format!("{}{}{}", &a[..100], a[100..101].to_ascii_uppercase(), &a[101..]);
+        assert!(validate_z0_mainnet_address(&mixed).unwrap_err().contains("mixes upper and lower case"));
+        assert!(validate_z0_mainnet_address("hello").unwrap_err().contains("not a z0 mainnet address"));
+        assert!(validate_z0_mainnet_address("").unwrap_err().contains("needs a reward address"));
+        let t = validate_z0_mainnet_address("z0t1qqqqqq").unwrap_err();
+        assert!(t.contains("test-network"), "{t}");
+        let dev = validate_z0_mainnet_address("z0dev1qqqqq").unwrap_err();
+        assert!(dev.contains("test-network"), "{dev}");
+        // A truncated copy of a valid address is refused (length before checksum).
+        let cut = &a[..2860];
+        assert!(validate_z0_mainnet_address(cut).unwrap_err().contains("2873"));
+        // A single changed checksum character is refused by the Bech32m checksum.
+        let mut bad = a.clone().into_bytes();
+        let last = *bad.last().unwrap();
+        let n = bad.len();
+        bad[n - 1] = if last == b'q' { b'p' } else { b'q' };
+        let bad = String::from_utf8(bad).unwrap();
+        assert!(validate_z0_mainnet_address(&bad).unwrap_err().contains("checksum"));
+        // A data character outside the Bech32 charset ('b') of the right length is refused.
+        let mut invalid = a.clone().into_bytes();
+        invalid[10] = b'b';
+        let invalid = String::from_utf8(invalid).unwrap();
+        assert!(validate_z0_mainnet_address(&invalid).unwrap_err().contains("invalid character"));
+        // A different version byte (first data value != 0) is refused even with a valid checksum.
+        let cs = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let mut vals: Vec<u8> = a[3..a.len() - 6].bytes().map(|c| cs.iter().position(|x| *x == c).unwrap() as u8).collect();
+        vals[0] = 1;
+        let mut input: Vec<u8> = vec![b'z' >> 5, b'0' >> 5, 0, b'z' & 31, b'0' & 31];
+        input.extend_from_slice(&vals);
+        input.extend_from_slice(&[0u8; 6]);
+        let pm = bech32_polymod(&input) ^ 0x2bc8_30a3;
+        let mut v2 = String::from("z01");
+        for v in vals {
+            v2.push(cs[v as usize] as char);
+        }
+        for i in 0..6 {
+            v2.push(cs[((pm >> (5 * (5 - i))) & 31) as usize] as char);
+        }
+        assert!(validate_z0_mainnet_address(&v2).unwrap_err().contains("documented format"));
+    }
+
+    #[test]
+    fn wp3_write_miner_config_validates_address_and_https_pool() {
+        let dir = std::env::temp_dir().join(format!("z0-wp3-miner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let good = synth_z0_address(0x22);
+        let post = |addr: &str, site: &str, temp: f64| parse_json(&format!(r#"{{"address":"{addr}","pool_site":"{site}","rig":"rig1","cpu_workers":2,"temp_limit_c":{temp},"charging_only":true}}"#)).unwrap();
+        // F033: an invalid / test / truncated / mixed-case address is refused and nothing is saved.
+        let mixed = format!("{}{}{}", &good[..100], good[100..101].to_ascii_uppercase(), &good[101..]);
+        for bad in ["hello".to_string(), "z0t1qqqqqq".to_string(), good[200..].to_string(), mixed.clone()] {
+            let e = write_miner_config(&dir, &post(&bad, "https://pool.z0.network", 40.0)).unwrap_err();
+            assert!(!e.is_empty());
+            assert!(!dir.join("run/miner.json").exists(), "an invalid address must not be saved");
+        }
+        assert!(write_miner_config(&dir, &post(&mixed, "https://pool.z0.network", 40.0)).unwrap_err().contains("mixes upper and lower case"));
+        // Wrong length: one character short and one character too many.
+        let short = &good[..good.len() - 1];
+        assert!(write_miner_config(&dir, &post(short, "https://pool.z0.network", 40.0)).unwrap_err().contains("2873"));
+        assert!(write_miner_config(&dir, &post(&format!("{good}q"), "https://pool.z0.network", 40.0)).unwrap_err().contains("2873"));
+        // F087: http:// (clear-text pool config + address registration) is refused.
+        let e = write_miner_config(&dir, &post(&good, "http://pool.example", 40.0)).unwrap_err();
+        assert!(e.contains("https://"), "{e}");
+        let e = write_miner_config(&dir, &post(&good, "https://", 40.0)).unwrap_err();
+        assert!(e.contains("https://"), "{e}");
+        assert!(!dir.join("run/miner.json").exists());
+        // A valid address with https:// is accepted; F035: the temperature limit is clamped to 45.
+        let ok = write_miner_config(&dir, &post(&good, "https://pool.example", 60.0)).unwrap();
+        assert!(ok.contains("\"ok\":true"), "{ok}");
+        let saved = parse_json(&fs::read_to_string(dir.join("run/miner.json")).unwrap()).unwrap();
+        assert_eq!(saved.get("temp_limit_c").and_then(|v| v.f()), Some(45.0));
+        assert_eq!(saved.get("address").and_then(|v| v.s()), Some(good.as_str()));
+        assert_eq!(saved.get("pool_site").and_then(|v| v.s()), Some("https://pool.example"));
+        // 20 °C is clamped up to 30 °C; an empty pool site falls back to the https default.
+        let ok = write_miner_config(&dir, &post(&good, "", 20.0)).unwrap();
+        assert!(ok.contains("https://pool.z0.network"), "{ok}");
+        let saved = parse_json(&fs::read_to_string(dir.join("run/miner.json")).unwrap()).unwrap();
+        assert_eq!(saved.get("temp_limit_c").and_then(|v| v.f()), Some(30.0));
+        // WP3 review fix (F033): an all-upper address (the wallet's Receive QR) is accepted and
+        // STORED in the canonical lower case — z0-miner's check_address requires the lower-case
+        // "z01" prefix, so saving it verbatim made the miner refuse to start.
+        let upper = good.to_ascii_uppercase();
+        assert_eq!(validate_z0_mainnet_address(&upper), Ok(()));
+        let ok = write_miner_config(&dir, &post(&upper, "https://pool.example", 40.0)).unwrap();
+        assert!(ok.contains("\"ok\":true"), "{ok}");
+        let raw = fs::read_to_string(dir.join("run/miner.json")).unwrap();
+        let saved = parse_json(&raw).unwrap();
+        let stored = saved.get("address").and_then(|v| v.s()).unwrap_or("");
+        assert_eq!(stored, good.as_str(), "an upper-case address is stored lower-case");
+        assert!(stored.starts_with("z01"), "the stored address passes z0-miner's case-sensitive z01 prefix check");
+        assert!(!raw.contains(&upper), "the upper-case form never reaches run/miner.json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wp3_status_reports_missing_telemetry_as_null_not_minus_one() {
+        // WP3 review fix (F035): NodeService wrote thermal -1 / battery_temp -1.0 into
+        // manager.state at every service start (before the first sample); status() must report
+        // null ("—" in the UI) for those, never -1 °C, and pass real readings through.
+        let dir = std::env::temp_dir().join(format!("z0-wp3-telemetry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(dir.join("run/manager.state"), r#"{"updated":1700000000,"thermal":-1,"battery_temp":-1.0,"free_mb":-1}"#).unwrap();
+        let b = Arc::new(Base {
+            root: dir.clone(),
+            token: String::new(),
+            dash_token: Mutex::new(String::new()),
+            csrf: "test".into(),
+            sessions: Mutex::new(HashMap::new()),
+            sessions_saved: Mutex::new(0),
+            login_fails: Mutex::new((0, 0)),
+            ui_html: String::new(),
+            classic_html: String::new(),
+            cpu: Mutex::new(None),
+            storage: StorageMon::default(),
+            wallet: Arc::new(wallet::WalletMon::new(&dir)),
+            saver_lock: Mutex::new(()),
+            progress: Mutex::new(HeightProgress::default()),
+            first_seen: Mutex::new(FirstSeen::default()),
+        });
+        let st = parse_json(&status(&b)).unwrap();
+        let sys = |st: &J, k: &str| st.get("system").and_then(|s| s.get(k)).cloned();
+        assert_eq!(sys(&st, "thermal_status"), Some(J::Null), "thermal -1 must be reported as null, not -1");
+        assert_eq!(sys(&st, "battery_temp_c"), Some(J::Null), "battery_temp -1.0 must be reported as null, not -1 °C");
+        // A real sample still passes through unchanged.
+        fs::write(dir.join("run/manager.state"), r#"{"updated":1700000000,"thermal":2,"battery_temp":37.5}"#).unwrap();
+        let st = parse_json(&status(&b)).unwrap();
+        assert_eq!(sys(&st, "thermal_status").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(sys(&st, "battery_temp_c").and_then(|v| v.f()), Some(37.5));
+        let _ = fs::remove_dir_all(&dir);
+        // The pure rule: negative and non-finite values are "unknown", 0 is a real reading.
+        let m = parse_json(r#"{"thermal":-1,"battery_temp":-1.0,"free_mb":-1,"ok":0}"#).unwrap();
+        assert_eq!(mstate_reading(&m, "thermal"), None);
+        assert_eq!(mstate_reading(&m, "battery_temp"), None);
+        assert_eq!(mstate_reading(&m, "free_mb"), None);
+        assert_eq!(mstate_reading(&m, "ok"), Some(0.0));
+        assert_eq!(mstate_reading(&parse_json(r#"{"thermal":null}"#).unwrap(), "thermal"), None);
+    }
+
+    #[test]
+    fn wp3_miner_state_fields_want_file_is_authoritative() {
+        let paused = parse_json(r#"{"miner_state":{"want":true,"paused":true,"reason":"not_charging","detail":"not charging (charging-only mining)","paused_since":123,"rate_limited":false}}"#).unwrap();
+        let get = |v: &Vec<(String, J)>, k: &str| v.iter().find(|(a, _)| a == k).map(|(_, x)| x.clone());
+        // want present (run/miner.want exists): guard pause passes through.
+        let v = miner_state_fields(&paused, true);
+        assert_eq!(get(&v, "want"), Some(J::Bool(true)));
+        assert_eq!(get(&v, "paused"), Some(J::Bool(true)));
+        assert_eq!(get(&v, "paused_reason").and_then(|x| x.s().map(|s| s.to_string())), Some("not_charging".to_string()));
+        // want removed (Stop miner / stop-all deleted run/miner.want): not paused even while the
+        // 30 s manager.state sample still carries the old guard pause.
+        let v = miner_state_fields(&paused, false);
+        assert_eq!(get(&v, "want"), Some(J::Bool(false)));
+        assert_eq!(get(&v, "paused"), Some(J::Bool(false)));
+        assert_eq!(get(&v, "paused_reason"), Some(J::Null));
+        assert_eq!(get(&v, "paused_detail"), Some(J::Null));
+        assert_eq!(get(&v, "paused_since"), Some(J::Null));
+        assert_eq!(get(&v, "rate_limited"), Some(J::Bool(false)));
+        // A stale manager.state wanting the miner cannot turn want on when the file is gone.
+        let v = miner_state_fields(&parse_json(r#"{"miner_state":{"want":true,"paused":false}}"#).unwrap(), false);
+        assert_eq!(get(&v, "want"), Some(J::Bool(false)));
+    }
+
+    #[test]
+    fn wp3_miner_restart_pending_compares_argv_fields_only() {
+        let saved = parse_json(r#"{"address":"z01aaa","pool_site":"https://pool.z0.network","rig":"rig1","cpu_workers":2,"temp_limit_c":40,"charging_only":true}"#).unwrap();
+        let active = parse_json(r#"{"address":"z01aaa","pool_site":"https://pool.z0.network","rig":"rig1","cpu_workers":2,"effective_workers":2,"perf_cap":null,"perf_profile":null,"pid":99,"at":1700000000}"#).unwrap();
+        assert!(!miner_restart_pending(&saved, &active));
+        // Live fields never require a restart.
+        let live = parse_json(r#"{"address":"z01aaa","pool_site":"https://pool.z0.network","rig":"rig1","cpu_workers":2,"temp_limit_c":60,"charging_only":false}"#).unwrap();
+        assert!(!miner_restart_pending(&live, &active));
+        // Each argv field change is pending.
+        for j in [
+            r#"{"address":"z01bbb","pool_site":"https://pool.z0.network","rig":"rig1","cpu_workers":2}"#,
+            r#"{"address":"z01aaa","pool_site":"https://other.example","rig":"rig1","cpu_workers":2}"#,
+            r#"{"address":"z01aaa","pool_site":"https://pool.z0.network","rig":"rig2","cpu_workers":2}"#,
+            r#"{"address":"z01aaa","pool_site":"https://pool.z0.network","rig":"rig1","cpu_workers":4}"#,
+        ] {
+            assert!(miner_restart_pending(&parse_json(j).unwrap(), &active), "{j}");
+        }
+        // Defaults are normalized the same way the service spawns: empty site/rig are the defaults.
+        let d1 = parse_json(r#"{"address":"z01aaa"}"#).unwrap();
+        let d2 = parse_json(r#"{"address":"z01aaa","pool_site":"","rig":"","cpu_workers":1}"#).unwrap();
+        assert!(!miner_restart_pending(&d1, &d2));
+        // A saved config without an address is never "pending" (the miner cannot be running).
+        assert!(!miner_restart_pending(&parse_json(r#"{"address":""}"#).unwrap(), &active));
+    }
+
+    #[test]
+    fn wp3_perf_cap_and_effective_temp_limit() {
+        let cap = |s: &str| perf_miner_cap(&parse_json(s).unwrap());
+        assert_eq!(cap(r#"{"profile":"low"}"#), Some((1, "low".to_string())));
+        assert_eq!(cap(r#"{"profile":"balanced"}"#), Some((2, "balanced".to_string())));
+        assert_eq!(cap(r#"{"profile":"custom","miner_max_workers":3}"#), Some((3, "custom".to_string())));
+        assert_eq!(cap(r#"{"profile":"custom","miner_max_workers":null}"#), None);
+        assert_eq!(cap(r#"{"profile":"custom","miner_max_workers":100}"#), Some((64, "custom".to_string())));
+        assert_eq!(cap(r#"{"profile":"auto"}"#), None);
+        assert_eq!(cap(r#"{"profile":"high"}"#), None);
+        let tl = |s: &str| miner_temp_limit_effective(Some(&parse_json(s).unwrap()));
+        assert_eq!(tl(r#"{"temp_limit_c":60}"#), 45.0);
+        assert_eq!(tl(r#"{"temp_limit_c":20}"#), 30.0);
+        assert_eq!(tl(r#"{"temp_limit_c":40}"#), 40.0);
+        assert_eq!(tl("{}"), 40.0);
+        assert_eq!(miner_temp_limit_effective(None), 40.0);
+        // WP3 review fix (F088): the active file's cap counts only when it reduced the workers.
+        let aw = |s: &str| active_miner_workers(&parse_json(s).unwrap());
+        assert_eq!(aw(r#"{"cpu_workers":8,"effective_workers":1,"perf_cap":1,"perf_profile":"low"}"#), (1, Some(1), Some("low".to_string())));
+        assert_eq!(aw(r#"{"cpu_workers":8,"effective_workers":2,"perf_cap":2,"perf_profile":"balanced"}"#), (2, Some(2), Some("balanced".to_string())));
+        // Configured workers already <= the profile cap: never reported as capped (the old
+        // active file recorded perf_cap 1 / "low" with cpu_workers 1, effective 1).
+        assert_eq!(aw(r#"{"cpu_workers":1,"effective_workers":1,"perf_cap":1,"perf_profile":"low"}"#), (1, None, None));
+        assert_eq!(aw(r#"{"cpu_workers":2,"effective_workers":2,"perf_cap":2,"perf_profile":"balanced"}"#), (2, None, None));
+        assert_eq!(aw(r#"{"cpu_workers":4,"effective_workers":4,"perf_cap":null,"perf_profile":null}"#), (4, None, None));
+        assert_eq!(aw(r#"{"cpu_workers":4,"effective_workers":4}"#), (4, None, None));
+        // A cap recorded without a drop in workers is ignored even if a profile name is present.
+        assert_eq!(aw(r#"{"cpu_workers":2,"effective_workers":2,"perf_cap":1,"perf_profile":"low"}"#), (2, None, None));
+    }
+
+    #[test]
+    fn wp3_miner_log_status_freshness_and_utc_timestamps() {
+        assert_eq!(parse_log_utc("[1970-01-01T00:00:00Z INFO x] 1 KH/s"), Some(0));
+        assert_eq!(parse_log_utc("[2026-01-01T00:00:00Z INFO x]"), Some(1_767_225_600));
+        assert_eq!(parse_log_utc("no timestamp [INFO] 1 KH/s"), None);
+        assert_eq!(parse_log_utc("[2026-13-01T00:00:00Z]"), None);
+        let line = |ts: &str| format!("[{ts} INFO  z0_miner::miner::cli] 240.50 KH/s (avg 238.75 KH/s, up 600s) | shares sent 12 ok 12 bad 0 | quantus blocks 0 | z0 blocks 0\n");
+        let now = 1_767_225_600;
+        // Fresh: the last status line is 30 s old.
+        let log = format!("{}{}", line("2025-12-31T23:59:30Z"), line("2026-01-01T00:00:00Z"));
+        let (h, sent, ok, bad, z, fresh) = parse_miner_log_status(&log, now + 30, None);
+        assert_eq!((h, sent, ok, bad, z, fresh), (Some(0.2405), Some(12), Some(12), Some(0), Some(0), true));
+        // Stale: the last status line is 61 s old (the caller also requires the miner to run).
+        let (h, _, _, _, _, fresh) = parse_miner_log_status(&log, now + 61, None);
+        assert_eq!((h, fresh), (Some(0.2405), false));
+        // No timestamp on the status line -> the log file mtime decides.
+        let old = " 240.50 KH/s | shares sent 12 ok 12 bad 0 | quantus blocks 0 | z0 blocks 0\n";
+        assert!(parse_miner_log_status(old, now, Some(now - 30)).5);
+        assert!(!parse_miner_log_status(old, now, Some(now - 61)).5);
+        assert!(!parse_miner_log_status(old, now, None).5);
+        // No status line at all: nothing is reported, never fresh.
+        let (h, _, _, _, _, fresh) = parse_miner_log_status("[2026-01-01T00:00:00Z INFO] connecting to pool", now, Some(now));
+        assert_eq!((h, fresh), (None, false));
+        // A tiny CPU rate survives the parser unchanged (0.004 MH/s = 4 KH/s).
+        let tiny = format!("[{} INFO z0_miner] 4.00 KH/s (avg 4.00 KH/s, up 10s) | shares sent 0 ok 0 bad 0 | quantus blocks 0 | z0 blocks 0\n", "2026-01-01T00:00:00Z");
+        let (h, _, _, _, _, fresh) = parse_miner_log_status(&tiny, now, None);
+        assert!(fresh);
+        assert!((h.unwrap() - 0.004).abs() < 1e-12);
     }
 }
 

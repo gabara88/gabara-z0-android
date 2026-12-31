@@ -4,7 +4,7 @@ name: ci
 # helper tests, the hole-punch test tool on an ext4 runner directory and on tmpfs, a private-key /
 # keystore check of the source tree, patch applicability, the Android hardening source contract
 # (manifest/NSC, FLAG_SECURE/background lock, unseal guard, docs) and a shell syntax check; the
-# wallet-lock-tests job runs tests/host/run_native_tests.sh — the nine-patch stack applied to a
+# wallet-lock-tests job runs tests/host/run_native_tests.sh — the ten-patch stack applied to a
 # clean copy of native/z0 and the z0-wallet + z0d bin test suites on Linux (the same cfg(unix)
 # flock(2) code the Android build ships). (The full privacy scan is scripts/secret_scan.sh.)
 # Authored 2026-12-28; extended for the WP1 safety patch 2026-12-31. Not yet executed on a GitHub
@@ -61,7 +61,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/z0-patchcheck"
           cp -R native/z0 "$RUNNER_TEMP/z0-patchcheck"
           cd "$RUNNER_TEMP/z0-patchcheck"
-          for p in android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy; do
+          for p in android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy upstream-wallet-claim-binding-pairing; do
             git apply --check "$GITHUB_WORKSPACE/patches/$p.patch"
             git apply "$GITHUB_WORKSPACE/patches/$p.patch"
             echo "ok $p"
@@ -96,7 +96,7 @@ jobs:
 
       - name: Native patch-stack tests (host Linux = Android flock path)
         # tests/host/run_native_tests.sh extracts a clean native/z0 copy (git archive), applies the
-        # nine patches in CI order and runs the z0-wallet suites: the lib unit tests (os_lock::lock,
+        # ten patches in CI order and runs the z0-wallet suites: the lib unit tests (os_lock::lock,
         # prover_slot, vote_duty, stake_daemon, wallet_rpc, voter ...) and the os_lock /
         # stake_journal / stake_signer / stake_history / vote_duty test binaries and the z0-node z0d
         # bin tests (--test-threads=1). --node-tests also runs the z0-node storage suites added by

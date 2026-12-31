@@ -60,7 +60,9 @@ line is suppressed.
 
 ## Ordering
 
-The ninth patch, applied **last**: generated against the tree with the other eight patches
+The ninth patch of the ten-patch stack (the tenth and last is
+`upstream-wallet-claim-binding-pairing`, applied after it; WP3 F022), applied **last of the
+patches that touch `z0d.rs`**: generated against the tree with the other eight patches
 (`android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
 `upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`, `android-v3-storage`,
 `android-statements-cache`, `android-v3-storage-tests`, `android-journal-safety`) applied in CI
@@ -74,15 +76,19 @@ eight applied, and its three hunks do not overlap theirs: the module doc around 
 block at the end of the file.
 
 - `scripts/build_android.sh` applies it right after `android-journal-safety`
-  (`apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"`). Its order
+  (`apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"`), then applies
+  `upstream-wallet-claim-binding-pairing.patch` after it. Its order
   differs from the CI order only in where `android-lock-fallbacks` sits
   (owner-binder, dry-run-safety, flush-save, lock-fallbacks, v3-storage, statements-cache,
-  v3-storage-tests, journal-safety, log-privacy); both orders apply cleanly to a fresh
-  `native/z0` and produce identical trees.
-- `.github/workflows/ci.yml` lists it last in the patch-stack apply loop; the
-  `wallet-lock-tests` job runs `tests/host/run_native_tests.sh`, whose `PATCHES` array ends with
-  it and which now also runs the `z0-node` z0d bin tests.
-- `NOTICE`, `docs/BUILD_GUIDE.md` and `docs/MIGRATION_V3.md` list it as the ninth patch.
+  v3-storage-tests, journal-safety, log-privacy, claim-binding-pairing); both orders apply
+  cleanly to a fresh `native/z0` and produce identical trees.
+- `.github/workflows/ci.yml` lists it after `android-journal-safety` in the patch-stack apply
+  loop (the tenth patch `upstream-wallet-claim-binding-pairing` follows it); the
+  `wallet-lock-tests` job runs `tests/host/run_native_tests.sh`, whose `PATCHES` array lists it
+  ninth and ends with `upstream-wallet-claim-binding-pairing`, and which now also runs the
+  `z0-node` z0d bin tests.
+- `NOTICE`, `docs/BUILD_GUIDE.md` and `docs/MIGRATION_V3.md` list it as the ninth of ten patches
+  (`upstream-wallet-claim-binding-pairing` is the tenth, applied after it).
 
 ## Tests
 
@@ -129,7 +135,7 @@ shell:
 Android compile check (scripts/android_env.sh, NDK r28c, Rust 1.96.0):
 `cargo check --locked -p z0-node --bin z0d --target aarch64-linux-android` → exit 0.
 
-`bash tests/host/run_native_tests.sh` (the `wallet-lock-tests` job) applies the nine patches to
+`bash tests/host/run_native_tests.sh` (the `wallet-lock-tests` job) applies the ten patches to
 a clean copy, runs the z0-wallet suites and then
 `cargo test --locked -p z0-node --bin z0d -- --test-threads=1`: lib 194, os_lock 12,
 stake_journal 8, vote_duty 8 (stake_history and stake_signer compile with 0 tests on the

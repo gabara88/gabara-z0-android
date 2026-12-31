@@ -108,7 +108,10 @@ pub fn history_point(status_json: &str) -> Option<String> {
         ("dash_up", num(sel(s, "dashboard_uptime_secs"))),
         ("uptime", num(sel(s, "uptime_secs"))),
         ("miner", flag(sel(m, "running"))),
-        ("hashrate", num(sel(m, "hashrate_mh"))),
+        // WP3 F036: a sample taken while the miner is NOT running never records a hashrate
+        // (the chart plots running periods only; a stale value used to be copied for minutes
+        // after Stop / a guard pause).
+        ("hashrate", if matches!(sel(m, "running"), Some(J::Bool(true))) { num(sel(m, "hashrate_mh")) } else { J::Null }),
         ("net_up", flag(sel(s, "network_up"))),
         ("restarts", num(sel(s, "restarts_z0d"))),
         ("wallet_unlocked", flag(sel(w, "unlocked"))),
@@ -632,6 +635,30 @@ mod tests {
         let absent = r#"{"now":1798460738,"system":{"cpu_percent":10.0}}"#;
         let j3 = parse_json(&history_point(absent).unwrap()).unwrap();
         assert_eq!(j3.get("keeper_alive"), Some(&J::Null));
+    }
+
+    /// WP3 F036: a history sample recorded while the miner is not running never carries a
+    /// hashrate (no flat line continuing after Stop / a guard pause); a running miner's fresh
+    /// hashrate is kept.
+    #[test]
+    fn history_point_never_records_hashrate_while_the_miner_is_stopped() {
+        let stopped = r#"{"now":1798460738,"miner":{"running":false,"hashrate_mh":0.42,"shares_sent":12,"shares_ok":12}}"#;
+        let j = parse_json(&history_point(stopped).unwrap()).unwrap();
+        assert_eq!(j.get("miner"), Some(&J::Bool(false)));
+        assert_eq!(j.get("hashrate"), Some(&J::Null), "stopped: hashrate must be null even if the status carried a stale value");
+        let running = r#"{"now":1798460738,"miner":{"running":true,"hashrate_mh":0.42,"shares_sent":12,"shares_ok":12}}"#;
+        let j2 = parse_json(&history_point(running).unwrap()).unwrap();
+        assert_eq!(j2.get("miner"), Some(&J::Bool(true)));
+        assert_eq!(j2.get("hashrate").and_then(|v| v.f()), Some(0.42));
+        // A running miner with a stale log reports hashrate_mh null in status -> null in history.
+        let stale = r#"{"now":1798460738,"miner":{"running":true,"hashrate_mh":null}}"#;
+        let j3 = parse_json(&history_point(stale).unwrap()).unwrap();
+        assert_eq!(j3.get("miner"), Some(&J::Bool(true)));
+        assert_eq!(j3.get("hashrate"), Some(&J::Null));
+        // A missing miner block records null, never a number.
+        let j4 = parse_json(&history_point(r#"{"now":1798460738}"#).unwrap()).unwrap();
+        assert_eq!(j4.get("miner"), Some(&J::Null));
+        assert_eq!(j4.get("hashrate"), Some(&J::Null));
     }
 
     #[test]

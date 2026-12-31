@@ -374,13 +374,26 @@ public class DashboardActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-                return !isLoopback(String.valueOf(req.getUrl()));
+                String url = String.valueOf(req.getUrl());
+                if (!isLoopback(url)) return true;
+                // WP3 F010: in the Android app /logout must never strand the WebView on the token
+                // sign-in page: keep the device session and reload the dashboard instead.
+                if (isLogoutUrl(url)) {
+                    inAppLogoutBlocked();
+                    return true;
+                }
+                return false;
             }
 
             @Override
             @SuppressWarnings("deprecation")
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return !isLoopback(url);
+                if (!isLoopback(url)) return true;
+                if (isLogoutUrl(url)) {
+                    inAppLogoutBlocked();
+                    return true;
+                }
+                return false;
             }
 
             @Override
@@ -1108,11 +1121,54 @@ public class DashboardActivity extends Activity {
 
     private void syncTokenFromFile() {
         String t = readToken();
-        if (!t.isEmpty() && !t.equals(lastToken)) {
+        if (t.isEmpty()) return;
+        boolean changed = !t.equals(lastToken);
+        if (changed) {
             setCookieToken(t);
             lastToken = t;
-            if (web != null) web.loadUrl(ORIGIN + "/");
         }
+        // WP3 F010: the in-app WebView must never be stranded on the token sign-in page. When
+        // the z0dash cookie is missing (cleared, expired, or removed by a logout response seen
+        // outside the /logout interceptor) the device token is re-applied from the app-private
+        // file on resume and the page is reloaded to sign in again — reopening the app after a
+        // logout, with or without a device screen lock, restores the session as designed.
+        String cookie = null;
+        try {
+            cookie = CookieManager.getInstance().getCookie(ORIGIN + "/");
+        } catch (Throwable ignored) {
+        }
+        boolean missing = cookie == null || !cookie.contains("z0dash=");
+        if (missing && !changed) setCookieToken(t);
+        if (changed) {
+            if (web != null) web.loadUrl(ORIGIN + "/");
+        } else if (missing && web != null) {
+            reloadKeepingRoute();
+        }
+    }
+
+    /** WP3 F010: true when a loopback URL targets the dashboard's /logout route. */
+    static boolean isLogoutUrl(String url) {
+        if (url == null) return false;
+        String p = url;
+        int q = p.indexOf('?');
+        if (q >= 0) p = p.substring(0, q);
+        int h = p.indexOf('#');
+        if (h >= 0) p = p.substring(0, h);
+        return p.equals(ORIGIN + "/logout");
+    }
+
+    /**
+     * WP3 F010: the in-app page asked for /logout. Signing the WebView out would only show the
+     * token sign-in page (the owner stays signed in on this device by design); re-apply the
+     * device token from the app-private file and reload the dashboard, keeping its route.
+     */
+    private void inAppLogoutBlocked() {
+        String t = readToken();
+        if (!t.isEmpty()) {
+            setCookieToken(t);
+            lastToken = t;
+        }
+        reloadKeepingRoute();
     }
 
     /**
@@ -1950,6 +2006,27 @@ public class DashboardActivity extends Activity {
             moveTaskToBack(true);
             return;
         }
+        // WP3 F001: route Back through the page first. window.z0Back() closes an open dialog or
+        // overlay, steps the setup wizard back, closes a menu or returns to the previous
+        // tab/sub-page; it answers true when it consumed the press. Only when the page is at its
+        // top level does Back fall back to WebView history and then the system behaviour.
+        WebView w = web;
+        if (w != null) {
+            try {
+                w.evaluateJavascript("(function(){try{return !!(window.z0Back&&window.z0Back());}catch(e){return false;}})()", value -> {
+                    if ("true".equals(value)) return;
+                    backFallback();
+                });
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        backFallback();
+    }
+
+    /** WP3 F001: Back when the page did not consume it (WebView history, else leave). */
+    private void backFallback() {
+        if (destroyed) return;
         if (web != null && web.canGoBack()) web.goBack();
         else super.onBackPressed();
     }

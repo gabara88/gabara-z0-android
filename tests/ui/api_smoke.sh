@@ -228,6 +228,9 @@ curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_none.json"
 contains "$(cat "$BASE/c2_none.json")" '"keeper_alive":null' "C2 keeper: no heartbeat and no keeper.pid reports keeper_alive null (unknown)"
 contains "$(cat "$BASE/c2_none.json")" '"keeper_heartbeat_age_secs":null' "C2 keeper: keeper_heartbeat_age_secs is null without a heartbeat"
 NOWM2=$(date +%s)
+# WP3 F004 (D2): the guard pause fields in manager.state are reported only while the owner's
+# enabled request exists (run/miner.want); create it for this C2 paused-state block.
+: > "$BASE/run/miner.want"
 printf '{"updated":%s,"cpu_percent":138.4,"voter_pid":1,"voter_uptime_s":900,"voter_uptime_at":%s,"restarts_z0d":0,"miner_state":{"want":true,"paused":true,"reason":"not_charging","detail":"not charging (charging-only mining)","paused_since":%s,"rate_limited":false}}' "$NOWM2" "$NOWM2" "$NOWM2" > "$BASE/run/manager.state"
 if [ "$HOST_PROC" = "1" ]; then
   # WP2 C2 review (G9): deterministic on unix. The dashboard produces a device /proc/stat delta
@@ -255,9 +258,10 @@ else
 fi
 contains "$CM" '"voter":{"running":false,"pid":null,"uptime_secs":null' "C2 uptime: a voter uptime sample is ignored when its pid does not match the live voter process"
 contains "$CM" '"restarts_z0d":0' "C2 status carries restarts_z0d from manager.state"
-contains "$CM" '"paused_reason":"not_charging"' "C2 miner: paused_reason is reported from manager.state.miner_state"
-contains "$CM" '"paused_detail":"not charging (charging-only mining)"' "C2 miner: paused_detail is reported from manager.state.miner_state"
+contains "$CM" '"paused_reason":"not_charging"' "C2 miner: paused_reason is reported from manager.state.miner_state while run/miner.want exists"
+contains "$CM" '"paused_detail":"not charging (charging-only mining)"' "C2 miner: paused_detail is reported from manager.state.miner_state while run/miner.want exists"
 contains "$CM" '"rate_limited":false' "C2 miner: rate_limited is reported from manager.state.miner_state"
+rm -f "$BASE/run/miner.want"
 printf '{"updated":%s,"migration_pending":true,"migration_blocked":true,"migration_reason":"unknown modification of required network file(s) data/genesis.json","migration_note":"note"}' "$NOWM2" > "$BASE/run/manager.state"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/c2_mig.json"
 contains "$(cat "$BASE/c2_mig.json")" '"migration_pending":true,"migration_blocked":true,"migration_reason":"unknown modification of required network file(s) data/genesis.json","migration_note":"note"' "C2 migration: pending/blocked/reason/note are echoed from manager.state"
@@ -489,6 +493,104 @@ contains "$ST3" '"eligible_height":null' "C3: eligible_height null while the tip
 contains "$ST3" '"core_replay_active":false' "C3: core_replay_active false without a z0d (the log replay detector needs a z0d pid)"
 contains "$ST3" '"last_prune_error":null' "C3: no prune lines -> last_prune_error null"
 if printf '%s' "$ST3" | grep -qE '"storage_saver":\{"state":"(active|waiting|pending|disabled|error)"'; then ok "C3: storage_saver.state is one of the five displayed states"; else bad "C3 storage_saver state" "$(printf '%s' "$ST3" | grep -o '"storage_saver":{"state":"[^"]*"')"; fi
+
+# 11d. WP3 (F004/F005/F033/F035/F036/F087/F088/F089): miner config validation (documented z0
+# mainnet address format, https-only pool site, 45 °C limit ceiling), the saved-vs-active miner
+# fields, the one-shot want flag from run/miner.want, hashrate freshness and the classic page.
+VALID_ADDR="$(tr -d '\r\n' < "$ROOT/tests/ui/fixtures/address-valid.txt")"
+VALID_ADDR2="$(tr -d '\r\n' < "$ROOT/tests/ui/fixtures/address-valid2.txt")"
+BADCHK_ADDR="$(tr -d '\r\n' < "$ROOT/tests/ui/fixtures/address-badcheck.txt")"
+post_miner() { curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d "$1" "$URL/api/miner/config"; }
+rm -f "$BASE/run/miner.json"
+R="$(post_miner '{"address":"hello","pool_site":"https://pool.z0.network"}')"
+contains "$R" '"error"' "F033: POST /api/miner/config rejects the invalid address 'hello'"
+contains "$R" 'not a z0 mainnet address' "F033: the invalid-address error is clear (not a z0 mainnet address)"
+R="$(post_miner '{"address":"z0t1qqqqqq","pool_site":"https://pool.z0.network"}')"
+contains "$R" 'test-network' "F033: a test-network z0t1 address is refused with the test-network message"
+R="$(post_miner "{\"address\":\"${VALID_ADDR:0:200}\",\"pool_site\":\"https://pool.z0.network\"}")"
+contains "$R" 'not a complete z0 mainnet address' "F033: a truncated z01 address is refused"
+R="$(post_miner "{\"address\":\"$BADCHK_ADDR\",\"pool_site\":\"https://pool.z0.network\"}")"
+contains "$R" 'checksum' "F033: a z01 address with a wrong checksum is refused"
+if [ -f "$BASE/run/miner.json" ]; then bad "F033: rejected saves store nothing" "run/miner.json exists"; else ok "F033: rejected saves store nothing"; fi
+R="$(post_miner "{\"address\":\"$VALID_ADDR\",\"pool_site\":\"http://pool.example\"}")"
+contains "$R" 'must start with https://' "F087: an http:// pool site is refused (https-only)"
+contains "$R" '"error"' "F087: the http:// refusal is an error response"
+if [ -f "$BASE/run/miner.json" ]; then bad "F087: a refused http save stores nothing" "run/miner.json exists"; else ok "F087: a refused http save stores nothing"; fi
+R="$(post_miner "{\"address\":\"$VALID_ADDR\",\"pool_site\":\"https://\",\"rig\":\"tab-a11\",\"cpu_workers\":8,\"temp_limit_c\":60,\"charging_only\":true}")"
+contains "$R" 'must start with https://' "F087: a bare https:// pool site is refused"
+R="$(post_miner "{\"address\":\"$VALID_ADDR\",\"pool_site\":\"https://pool.example\",\"rig\":\"tab-a11\",\"cpu_workers\":8,\"temp_limit_c\":60,\"charging_only\":true}")"
+contains "$R" '"ok":true' "F033/F087: a valid z01 address (2873 chars, valid checksum) with https:// is accepted"
+contains "$R" '"temp_limit_c":45' "F035: temp_limit_c 60 is clamped to the 45 °C hard ceiling"
+contains "$(cat "$BASE/run/miner.json")" "\"address\":\"$VALID_ADDR\"" "the valid config is stored in run/miner.json"
+# WP3 review fix (F033): mixed case is refused; an all-upper address (the Receive QR form) is
+# accepted and stored in canonical lower case — z0-miner's "z01" prefix check is case-sensitive.
+UPPER_ADDR="$(printf '%s' "$VALID_ADDR" | tr 'a-z' 'A-Z')"
+R="$(post_miner "{\"address\":\"Z01${VALID_ADDR:3}\",\"pool_site\":\"https://pool.z0.network\"}")"
+contains "$R" 'mixes upper and lower case' "F033 fix: a mixed-case reward address is refused"
+R="$(post_miner "{\"address\":\"$UPPER_ADDR\",\"pool_site\":\"https://pool.example\",\"rig\":\"tab-a11\",\"cpu_workers\":8,\"temp_limit_c\":60,\"charging_only\":true}")"
+contains "$R" '"ok":true' "F033 fix: an all-upper reward address (Receive QR form) is accepted"
+if grep -Fq "\"address\":\"$VALID_ADDR\"" "$BASE/run/miner.json" && ! grep -Fq "$UPPER_ADDR" "$BASE/run/miner.json"; then ok "F033 fix: the all-upper address is stored in canonical lower case (passes z0-miner's z01 check)"; else bad "F033 fix upper stored lower" "$(head -c 120 "$BASE/run/miner.json" 2>/dev/null)"; fi
+# F088: the Performance profile's miner thread cap is reported as the effective workers.
+printf '{"profile":"low","poll_secs":null,"reduce_anim":false,"miner_max_workers":null}' > "$BASE/run/perf.json"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_wp3a.json"
+SW3="$(cat "$BASE/status_wp3a.json")"
+contains "$SW3" '"temp_limit_effective":45' "F035: status reports the effective 45 °C limit"
+contains "$SW3" '"effective_workers":1' "F088: status reports the effective CPU workers capped by profile low (8 configured -> 1)"
+contains "$SW3" '"perf_cap":1' "F088: status reports the profile cap"
+contains "$SW3" '"perf_profile":"low"' "F088: status names the capping profile"
+contains "$SW3" '"configured":true' "F089: miner.configured is true once run/miner.json carries a reward address"
+contains "$SW3" '"active":null' "F005: miner.active is null while no miner process runs"
+contains "$SW3" '"pending_restart":false' "F005: no restart is pending without a running miner"
+contains "$SW3" '"miner_config_pending_restart":false' "F005: top-level miner_config_pending_restart false without a running miner"
+rm -f "$BASE/run/perf.json"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_wp3b.json"
+SW3B="$(cat "$BASE/status_wp3b.json")"
+contains "$SW3B" '"effective_workers":8' "F088: without a profile cap the effective workers equal the configured 8"
+contains "$SW3B" '"perf_cap":null' "F088: no profile cap -> perf_cap null"
+# F004 (D2 one-shot want): run/miner.want is the live source of miner.want; without it a stale
+# manager.state pause is not reported as enabled/paused.
+NOWW=$(date +%s)
+printf '{"updated":%s}' "$NOWW" > "$BASE/run/manager.state"
+: > "$BASE/run/miner.want"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_wp3c.json"
+contains "$(cat "$BASE/status_wp3c.json")" '"want":true' "F004: status miner.want is true while run/miner.want exists"
+rm -f "$BASE/run/miner.want"
+printf '{"updated":%s,"miner_state":{"want":true,"paused":true,"reason":"not_charging","detail":"not charging (charging-only mining)","paused_since":%s,"rate_limited":false}}' "$NOWW" "$NOWW" > "$BASE/run/manager.state"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_wp3d.json"
+SW3D="$(cat "$BASE/status_wp3d.json")"
+contains "$SW3D" '"want":false' "F004: without run/miner.want status miner.want is false even when manager.state still says want"
+contains "$SW3D" '"paused":false' "F004: without run/miner.want the stale guard pause is cleared (paused false)"
+contains "$SW3D" '"paused_reason":null' "F004: without run/miner.want paused_reason is null"
+rm -f "$BASE/run/manager.state"
+# WP3 review fix (F035): negative telemetry in manager.state (thermal/battery_temp -1 before the
+# first sample) is reported as null ("—" in the UI), never -1 °C.
+printf '{"updated":%s,"thermal":-1,"battery_temp":-1.0,"free_mb":-1}' "$NOWW" > "$BASE/run/manager.state"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_wp3f.json"
+SW3F="$(cat "$BASE/status_wp3f.json")"
+contains "$SW3F" '"thermal_status":null' "F035 fix: manager.state thermal -1 is reported as thermal_status null (not -1)"
+contains "$SW3F" '"battery_temp_c":null' "F035 fix: manager.state battery_temp -1.0 is reported as battery_temp_c null (not -1 °C)"
+rm -f "$BASE/run/manager.state"
+# F036: with the miner not running, an old hashrate in logs/miner.log is never reported (shares
+# stay readable as the last run's counters).
+printf '[2020-01-01T00:00:00Z INFO  z0_miner::miner::cli] 240.50 KH/s (avg 238.75 KH/s, up 600s) | shares sent 12 ok 12 bad 0 | quantus blocks 0 | z0 blocks 0\n' > "$BASE/logs/miner.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_wp3e.json"
+SW3E="$(cat "$BASE/status_wp3e.json")"
+contains "$SW3E" '"hashrate_mh":null' "F036: a stopped miner never reports the old hashrate (hashrate_mh null)"
+contains "$SW3E" '"shares_sent":12' "F036: the last run's share counters are kept for the 'last run' labels"
+contains "$SW3E" '"hashrate_fresh":false' "F036: hashrate_fresh is false for a stopped miner"
+rm -f "$BASE/logs/miner.log"
+# F089: the classic page names run/miner.json (not the legacy run/miner.args) and formats the
+# hashrate with the adaptive H/s-KH/s-MH/s helper.
+curl -s -H "Cookie: $COOKIE" "$URL/classic" -o "$BASE/classic.html"
+CL="$(cat "$BASE/classic.html")"
+contains "$CL" 'yes (run/miner.json)' "F089: classic Configured row names run/miner.json"
+if printf '%s' "$CL" | grep -q 'run/miner.args'; then bad "F089: classic no longer labels the config source run/miner.args" "found run/miner.args"; else ok "F089: classic no longer labels the config source run/miner.args"; fi
+contains "$CL" 'function fmtHr(' "F089: classic formats hashrate adaptively (fmtHr)"
+contains "$CL" 'KH/s' "F089: classic hashrate helper switches to KH/s"
+contains "$CL" 'enabled — paused' "F089: classic miner card shows the enabled/paused state"
+contains "$CL" 'pending — press Restart on the Mining page to apply' "F089: classic miner card shows pending-restart saved changes"
+if [ -e "$BASE/run/miner.args" ]; then bad "F089: no legacy miner.args needed" "run/miner.args exists"; else ok "F089: the configured flag does not depend on a legacy run/miner.args file"; fi
+rm -f "$BASE/run/miner.json"
 
 # 12. logout invalidates the session (the device token cookie keeps working — WebView bridge)
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/logout"); check 303 "$code" "logout redirects"

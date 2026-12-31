@@ -3,7 +3,7 @@
 # native/z0 with all Android patches applied).
 #
 # Extracts the tracked native/z0 tree from the repository (git archive HEAD -> a clean copy; no
-# target/ or untracked files), applies the nine patches in the CI order below with git apply
+# target/ or untracked files), applies the ten patches in the CI order below with git apply
 # (on a copy: native/z0 itself is never modified), runs the z0-wallet test suites and then the
 # z0-node z0d bin tests (which compile and exercise the patched z0d.rs, e.g. the R4 log-privacy
 # code):
@@ -40,7 +40,7 @@ for a in "$@"; do
   esac
 done
 
-PATCHES=(android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy)
+PATCHES=(android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy upstream-wallet-claim-binding-pairing)
 
 [ -f "$ROOT/native/z0/Cargo.toml" ] || { echo "run_native_tests.sh: native/z0 not found at $ROOT/native/z0" >&2; exit 1; }
 for p in "${PATCHES[@]}"; do

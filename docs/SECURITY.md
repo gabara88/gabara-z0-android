@@ -183,6 +183,7 @@ the source and test with an empty wallet before relying on it for significant fu
 | `run/machine-id` | random per-install host id (64 hex) for the vote-journal binding (`Z0_MACHINE_ID`); not backed up | 0600 |
 | `run/restore.pending.json`, `run/previous-device/` | restored-installation lock marker and the preserved previous-device journals/keystore (never deleted) | app-private |
 | `run/keeper.heartbeat`, `run/keeper.pid`, `run/manager.state` | WP2 C2 (D3): keeper heartbeat ("<epoch_secs> <pid>", rewritten every 2 s tick, removed on stop), diagnostics pid, and the service status/telemetry snapshot (`sync_state`, `miner_state`, uptimes, migration flags; no secrets) | app-private, never backed up; no new Android permission, listener or exported component was added for the watchdog heartbeat reader |
+| `run/miner.json`, `run/miner.want`, `run/miner.active.json` | WP3: saved miner configuration (includes the public reward address), the one-shot enabled request, and the arguments the running miner was spawned with (no secrets; the pool certificate pin/token live only in `z0-miner`'s memory) | app-private, 0600 |
 | `data/z0d.json` | optional node/storage profile | app-private |
 
 Never commit any of these to a repository, paste them into an issue or include them in a

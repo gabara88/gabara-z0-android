@@ -32,10 +32,11 @@ prover rules are untouched. The feature stays off by default (stock unbounded in
 The patch is generated against the tree after `android-lock-fallbacks`,
 `upstream-wallet-rpc-owner-binder`, `upstream-wallet-dry-run-safety`,
 `upstream-wallet-rpc-flush-save` and `android-v3-storage` (CI order), and is followed by
-`android-v3-storage-tests`, `android-journal-safety` and `android-log-privacy`.
+`android-v3-storage-tests`, `android-journal-safety`, `android-log-privacy` and then
+`upstream-wallet-claim-binding-pairing`.
 `scripts/build_android.sh` applies it in its `STACK_PATCHES` list after
 `android-v3-storage.patch` and before `android-v3-storage-tests.patch`; the change list is
-unchanged (nine patches).
+unchanged (ten-patch stack).
 
 ## F078 — compaction off the submit path
 

@@ -24,7 +24,8 @@ The patch is generated against the tree after the seven existing patches
 (`android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`,
 `upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`, `android-v3-storage`,
 `android-statements-cache`, `android-v3-storage-tests`), is applied after them, and is followed
-by the ninth patch `android-log-privacy` (z0d pairing-code log hygiene):
+by the ninth patch `android-log-privacy` (z0d pairing-code log hygiene) and then the tenth
+`upstream-wallet-claim-binding-pairing` (WP3 F022):
 
 - `scripts/build_android.sh` applies it right after the `STACK_PATCHES` / `STACK_APPLIED`
   block (outside the shortcut, which is keyed on android-v3-storage-tests.patch), so it also
@@ -214,7 +215,7 @@ Tests (all synthetic keys/bonds/hosts):
 ## Running the native tests
 
 On a Linux host (or any environment with Rust 1.96.0 and the `native/z0` corpus), on a copy of
-the tree with all nine patches applied in the CI order:
+the tree with all ten patches applied in the CI order:
 
 ```
 cargo test --locked -p z0-wallet --lib vote_duty:: -- --test-threads=1
@@ -229,7 +230,7 @@ Existing tests `earlier_staking_files_open_without_a_new_journal`,
 `a_new_journal_skips_its_barrier_epochs_with_a_third_party_node` barrier test too). On the
 Windows host `cargo test --locked -p z0-wallet --lib vote_duty::` runs 10 tests (6 existing +
 4 new) and `--test vote_duty` 8 tests (6 existing + 2 new); `tests/host/run_native_tests.sh`
-runs the whole nine-patch stack. `cargo check -p z0-wallet --all-targets --target
+runs the whole ten-patch stack. `cargo check -p z0-wallet --all-targets --target
 aarch64-linux-android` and `cargo test --no-run -p z0-wallet --test vote_duty --test
 stake_journal --target aarch64-linux-android` compile with the full stack for Android.
 

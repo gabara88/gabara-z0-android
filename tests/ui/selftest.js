@@ -1773,17 +1773,17 @@
     click(nav("Mining"));
     await sleep(350);
     let c2Mp = q("#view [data-miner-paused]");
-    step("mining: paused (charging-only, not charging) shows 'Mining paused.' with the guard detail", !!c2Mp && /Mining paused\./.test(txt(c2Mp)) && /not charging \(charging-only mining\)/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no banner");
+    step("mining: enabled + paused (not charging) shows 'Mining is enabled — paused (not charging)' with the guard detail, auto-resume and Stop explanation", !!c2Mp && /Mining is enabled — paused \(not charging\)\./.test(txt(c2Mp)) && /not charging \(charging-only mining\)/.test(txt(c2Mp)) && /resumes automatically when the condition clears/.test(txt(c2Mp)) && /Stop miner<\/b> to cancel/.test(c2Mp.innerHTML), c2Mp ? txt(c2Mp) : "no banner");
     c2Mp = qa("#view .stats .stat").find((c) => /Miner Process/.test(txt(c)));
-    step("mining: Miner Process card shows Paused with the 'paused · not charging' detail", !!c2Mp && /Paused/.test(txt(c2Mp)) && /paused · not charging/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no card");
+    step("mining: Miner Process card shows Paused with the 'enabled — paused (not charging)' detail", !!c2Mp && /Paused/.test(txt(c2Mp)) && /enabled — paused \(not charging\)/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no card");
     await setState("mining", "&minerpaused=rate_limited");
     await sleep(300);
     c2Mp = q("#view [data-miner-paused]");
-    step("mining: rate-limited miner shows 'Mining paused.' with the next automatic start note", !!c2Mp && /Mining paused\./.test(txt(c2Mp)) && /rate-limited|next automatic start/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no banner");
+    step("mining: rate-limited miner shows 'Mining is enabled — paused (restart rate limit)' with the rate-limit note", !!c2Mp && /Mining is enabled — paused \(restart rate limit\)\./.test(txt(c2Mp)) && /automatic restarts are rate-limited/.test(txt(c2Mp)) && /press Start to retry now/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no banner");
     await setState("mining", "&minerpaused=thermal");
     await sleep(300);
     c2Mp = qa("#view .stats .stat").find((c) => /Thermal Protection/.test(txt(c)));
-    step("mining: Thermal Protection card shows Paused (app) with the app's thermal detail", !!c2Mp && /Paused \(app\)/.test(txt(c2Mp)) && /thermal status 3/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no card");
+    step("mining: Thermal Protection card shows Paused (thermal) with the app's thermal detail and the effective limit", !!c2Mp && /Paused \(thermal\)/.test(txt(c2Mp)) && /thermal status 3/.test(txt(c2Mp)) && /effective limit 40 °C/.test(txt(c2Mp)), c2Mp ? txt(c2Mp) : "no card");
     await setState("full", "");
     z.stopPolling();
     // C2 (F032): migration pending / blocked banners on Node & Storage and Overview.
@@ -2105,7 +2105,7 @@
     step("settings/storage: ON/OFF switch, profile row, estimator info and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 20160/.test(txt("#view")) && /prune_without_finality true/.test(txt("#view")) && /statements_cache_mb 256/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
     sub("Mining");
     await sleep(250);
-    step("settings/mining: disabled by default + limits summary", /Mining Settings/.test(txt("#view")) && /disabled by default/.test(txt("#view")));
+    step("settings/mining: off by default + honest enabled/limits summary", /Mining Settings/.test(txt("#view")) && /off by default/.test(txt("#view")) && /mining stays enabled until you press Stop miner/.test(txt("#view")) && /hard ceiling 45 °C/.test(txt("#view")) && !/never starts automatically/.test(txt("#view")));
     sub("Appearance");
     await sleep(250);
     click(btn(q("#view"), "Light"));
@@ -2738,6 +2738,452 @@
     await setState("full");
     click(nav("Overview"));
     await sleep(500);
+
+    // ---------------------------------------------------------------- WP3: functionality, navigation, accessibility, mining UX, bonds
+    // (F001 Back bridge, F004/F005/F033/F035/F036/F086-F088 mining, F010/F011/F012/F013/F015/F051/F053/F054, F021/F074 bonds)
+    S.navStack = [];
+    z.openTab("overview");
+    await sleep(150);
+    step("WP3 F001 back: at the top level (Overview) window.z0Back() returns false so Android may fall back to WebView history / leave", typeof window.z0Back === "function" && window.z0Back() === false);
+    S.navStack = [];
+    click(nav("Wallet"));
+    await sleep(180);
+    const wp3TabBefore = S.tab;
+    const wp3Wk = window.z0Back();
+    step("WP3 F001 back: Overview -> Wallet returns to Overview on Back (consumed by the page)", wp3TabBefore === "wallet" && wp3Wk === true && S.tab === "overview", "before=" + wp3TabBefore + " tab=" + S.tab + " ret=" + wp3Wk);
+    S.navStack = [];
+    z.openTab("settings", "wallet");
+    await sleep(90);
+    z.openSub("access");
+    await sleep(90);
+    const wp3Bk1 = window.z0Back();
+    const wp3Sub1 = S.sub.settings;
+    const wp3Bk2 = window.z0Back();
+    const wp3Tab2 = S.tab;
+    const wp3Bk3 = window.z0Back();
+    step("WP3 F001 back: a sub-page returns to its tab's default sub, then the tab to Overview, then Back is not consumed", wp3Bk1 === true && wp3Sub1 === "wallet" && wp3Bk2 === true && wp3Tab2 === "overview" && wp3Bk3 === false, JSON.stringify({ wp3Bk1, wp3Sub1, wp3Bk2, wp3Tab2, wp3Bk3 }));
+    let wp3DlgResult = null;
+    const wp3Dlg = confirmDlg({ title: "Back probe", body: "Close me with Back" }).then((v) => { wp3DlgResult = v; });
+    await sleep(140);
+    const wp3HadDlg = !!q("#overlay .modal");
+    const wp3BkDlg = window.z0Back();
+    await sleep(90);
+    await wp3Dlg;
+    step("WP3 F001 back: an open dialog is closed by Back (same as Cancel: overlay cleared, confirm resolves false)", wp3HadDlg && wp3BkDlg === true && !q("#overlay .modal") && !q("#overlay .overlay") && wp3DlgResult === false, JSON.stringify({ wp3HadDlg, wp3BkDlg, r: wp3DlgResult }));
+    S.wizard.open = true;
+    S.wizard.step = 2;
+    renderWizard();
+    await sleep(140);
+    const wp3Wb1 = window.z0Back();
+    const wp3Wst1 = S.wizard.step;
+    const wp3Wb2 = window.z0Back();
+    const wp3Wst2 = S.wizard.step;
+    const wp3Wb3 = window.z0Back();
+    const wp3Wopen = S.wizard.open && !!q("#overlay .wiz-modal");
+    step("WP3 F001 back: the wizard steps back on Back (step 3 -> 2 -> 1) and Back at step 1 keeps the wizard open (never exits the app)", wp3Wb1 === true && wp3Wst1 === 1 && wp3Wb2 === true && wp3Wst2 === 0 && wp3Wb3 === true && wp3Wopen, JSON.stringify({ wp3Wb1, wp3Wst1, wp3Wb2, wp3Wst2, wp3Wb3, wp3Wopen }));
+    closeWizard();
+    S.wizard.open = false;
+    await sleep(100);
+
+    // (2) F013 wizard step 1 wording; F012 step 4 controls update the wizard; F015 semantic radio cards.
+    await setState("full");
+    z.stopPolling();
+    z.startWizard(true);
+    await sleep(260);
+    const wp3W1 = txt("#overlay .wiz-modal");
+    step("WP3 F013: wizard step 1 fresh-install wording = one-day 2,880-block profile by default, seven-day 20,160 opt-in in Storage retention profiles", /one-day profile \(2,880 blocks, about one day/.test(wp3W1) && /seven-day profile \(20,160 blocks\)/.test(wp3W1) && /Storage retention profiles/.test(wp3W1) && !/older proofs beyond 20,160 blocks may be pruned/.test(wp3W1), wp3W1.slice(0, 180));
+    await setState("nowallet");
+    z.stopPolling();
+    S.wizard.step = 2;
+    renderWizard();
+    await sleep(220);
+    const wp3WOpts = qa("#overlay .wiz-modal .opt");
+    step("WP3 F015: wizard wallet-choice cards are semantic radio buttons with aria-checked (one checked)", wp3WOpts.length === 3 && wp3WOpts.every((b) => b.tagName === "BUTTON" && b.getAttribute("role") === "radio" && (b.getAttribute("aria-checked") === "true" || b.getAttribute("aria-checked") === "false")) && wp3WOpts.filter((b) => b.getAttribute("aria-checked") === "true").length === 1, wp3WOpts.map((b) => b.tagName + ":" + b.getAttribute("aria-checked")).join(","));
+    const wp3WCreate = wp3WOpts.find((b) => /Create a new wallet/.test(txt(b)));
+    const wp3SkipOpt = wp3WOpts.find((b) => /Skip for now/.test(txt(b)));
+    if (wp3SkipOpt) wp3SkipOpt.click();
+    await sleep(120);
+    const wp3SkipChecked = qa("#overlay .wiz-modal .opt").find((b) => /Skip for now/.test(txt(b)));
+    if (wp3WCreate) qa("#overlay .wiz-modal .opt").find((b) => /Create a new wallet/.test(txt(b))).click();
+    await sleep(120);
+    step("WP3 F015: activating a wallet-choice radio button (click = keyboard activation of a real button) moves aria-checked and shows the choice's form", !!wp3SkipChecked && wp3SkipChecked.getAttribute("aria-checked") === "true" && qa("#overlay .wiz-modal .opt").find((b) => /Create a new wallet/.test(txt(b))).getAttribute("aria-checked") === "true" && !!q("#wizCreateBtn"), "");
+    S.wizard.step = 3;
+    renderWizard();
+    await sleep(220);
+    const wp3TokBefore = txt("#overlay .wiz-modal .token-box .a");
+    click(q("#tokShow"));
+    await sleep(400);
+    const wp3TokAfter = txt("#overlay .wiz-modal .token-box .a");
+    step("WP3 F012: wizard step 4 'Show token' reveals the 64-hex token inside the wizard overlay itself", /^•/.test(wp3TokBefore.replace(/\s/g, "")) && /^[0-9a-f]{64}$/.test(wp3TokAfter) && /Hide token/.test(txt(q("#overlay .wiz-modal #tokShow"))), wp3TokAfter.slice(0, 10) + "... (" + wp3TokAfter.length + ")");
+    const wp3LockSw0 = q("#overlay .wiz-modal .switch");
+    const wp3Lock0 = wp3LockSw0 ? wp3LockSw0.getAttribute("aria-checked") : null;
+    if (wp3LockSw0) wp3LockSw0.click();
+    await sleep(400);
+    const wp3LockSw1 = q("#overlay .wiz-modal .switch");
+    const wp3Lock1 = wp3LockSw1 ? wp3LockSw1.getAttribute("aria-checked") : null;
+    if (wp3LockSw1) wp3LockSw1.click();
+    await sleep(400);
+    const wp3LockSw2 = q("#overlay .wiz-modal .switch");
+    const wp3Lock2 = wp3LockSw2 ? wp3LockSw2.getAttribute("aria-checked") : null;
+    const wp3LockActs = await actions();
+    step("WP3 F012: the device-lock switch updates the wizard overlay and toggles both ways (true -> false -> true; POST app-lock off then on)", wp3Lock0 === "true" && wp3Lock1 === "false" && wp3Lock2 === "true" && wp3LockActs.includes("applock:off") && wp3LockActs.includes("applock:on") && !!wp3LockSw2 && wp3LockSw2.classList.contains("on"), JSON.stringify({ wp3Lock0, wp3Lock1, wp3Lock2 }));
+    closeWizard();
+    S.wizard.open = false;
+    await sleep(120);
+    await setState("full");
+    z.stopPolling();
+
+    // (3) F010 in-app session links; F015 settings cards/targets/aria; F054 Advanced release text.
+    const wp3PrevNative = window.Z0Native;
+    window.Z0Native = { setSensitiveScreen: function () {}, openNodeScreen: function () {} };
+    z.openTab("settings", "access");
+    await sleep(300);
+    const wp3AcvIn = txt("#view");
+    step("WP3 F010: in the app Settings -> Access & security hides Log out and the classic dashboard link and explains the kept device session", !q('#view a[href="/logout"]') && !q('#view a[href="/classic"]') && !!q("#view [data-inapp-session]") && /You stay signed in on this device/.test(wp3AcvIn) && !/Log out/.test(wp3AcvIn), wp3AcvIn.length + " chars");
+    window.Z0Native = wp3PrevNative;
+    z.openTab("settings", "access");
+    await sleep(300);
+    step("WP3 F010: in a desktop browser the classic dashboard and Log out links stay available", !!q('#view a[href="/logout"]') && !!q('#view a[href="/classic"]') && !q("#view [data-inapp-session]"), "");
+    z.openTab("settings", "wallet");
+    await sleep(260);
+    const wp3ModeOpts = qa("#view .opt");
+    step("WP3 F015: Settings -> Wallet security mode cards are semantic radio buttons with aria-checked matching the current mode", wp3ModeOpts.length === 3 && wp3ModeOpts.every((b) => b.tagName === "BUTTON" && b.getAttribute("role") === "radio" && (b.getAttribute("aria-checked") === "true") === b.classList.contains("on")) && wp3ModeOpts.filter((b) => b.getAttribute("aria-checked") === "true").length === 1, wp3ModeOpts.map((b) => b.tagName + ":" + b.getAttribute("aria-checked")).join(","));
+    z.openTab("settings", "performance");
+    await sleep(260);
+    const wp3PerfOpts = qa("#view .opt");
+    step("WP3 F015: Performance profile cards are semantic radio buttons with aria-checked matching the active choice", wp3PerfOpts.length >= 5 && wp3PerfOpts.every((b) => b.tagName === "BUTTON" && b.getAttribute("role") === "radio" && (b.getAttribute("aria-checked") === "true") === b.classList.contains("on")), wp3PerfOpts.length + " cards");
+    z.openTab("settings", "advanced");
+    await sleep(260);
+    const wp3Adv = txt("#view");
+    step("WP3 F054: Settings -> Advanced names the official release APK with the current app version (no stale 'v2.2.0 APK')", /the official release APK \(app 3\.0\.3 \(33\)\) is non-debuggable/.test(wp3Adv) && !/v2\.2\.0 APK/.test(wp3Adv), "");
+    const wp3H = (el) => (el ? Math.round(el.getBoundingClientRect().height) : 0);
+    const wp3SubBtn = q("#view .subtab");
+    const wp3LinkBtn = q("#view .link-btn");
+    const wp3TopIcon = q("#topbar .icon-btn");
+    // The topbar's own status chip is display:none at the 1440 px harness width (it shows in
+    // the narrow layout), so measure a `.status-chip` button probe here; the real wallet
+    // page-head status-chip button is measured on the Wallet tab below.
+    const wp3ChipProbe = document.createElement("button");
+    wp3ChipProbe.className = "status-chip";
+    wp3ChipProbe.innerHTML = "<span>chip</span>";
+    document.body.appendChild(wp3ChipProbe);
+    const wp3ChipProbeH = wp3H(wp3ChipProbe);
+    document.body.removeChild(wp3ChipProbe);
+    const wp3ChkProbe = document.createElement("label");
+    wp3ChkProbe.className = "check";
+    wp3ChkProbe.innerHTML = '<input type="checkbox">x';
+    document.body.appendChild(wp3ChkProbe);
+    const wp3ChkProbeH = wp3H(wp3ChkProbe);
+    document.body.removeChild(wp3ChkProbe);
+    const wp3BnCur = q('#bottomNav .bn-item[aria-current="page"]');
+    step("WP3 F015: sub-tabs, link buttons, the topbar icon button, a status-chip button and a .check label are >= 40 px tall and the active bottom-nav item carries aria-current=page", wp3H(wp3SubBtn) >= 40 && wp3H(wp3TopIcon) >= 40 && wp3ChipProbeH >= 40 && wp3ChkProbeH >= 40 && !!wp3BnCur && /Settings/.test(txt(wp3BnCur)) && (!wp3LinkBtn || wp3H(wp3LinkBtn) >= 40), JSON.stringify({ sub: wp3H(wp3SubBtn), link: wp3H(wp3LinkBtn), top: wp3H(wp3TopIcon), chip: wp3ChipProbeH, check: wp3ChkProbeH, cur: wp3BnCur ? txt(wp3BnCur) : "" }));
+    z.openTab("settings", "alerts");
+    await sleep(240);
+    const wp3Sw = q("#view .switch");
+    let wp3SwHit = false;
+    if (wp3Sw) {
+      const r = wp3Sw.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top - 4);
+      wp3SwHit = hit === wp3Sw || (!!hit && wp3Sw.contains(hit));
+    }
+    step("WP3 F015: switches have an enlarged invisible hit area (a point 4 px above the 24 px track still hits the switch)", !!wp3Sw && wp3SwHit, "");
+
+    // (4) F011 More menu unclipped; F015 wallet icon buttons; F051 contrast; F053 circle icon.
+    z.openTab("wallet");
+    await until(() => q("#view .addr-chip .icon-mini"), 4000);
+    await sleep(200);
+    const wp3MoreBtn = q("#view .qa-more > button");
+    if (wp3MoreBtn) wp3MoreBtn.click();
+    await sleep(180);
+    const wp3Menu = q("#moreMenu");
+    const wp3MenuBtns = wp3Menu ? Array.from(wp3Menu.querySelectorAll("button")) : [];
+    const wp3Hero = q("#view .hero");
+    const wp3HeroOv = wp3Hero ? getComputedStyle(wp3Hero).overflow : "";
+    let wp3MenuOk = !!wp3Menu && !wp3Menu.classList.contains("hidden") && wp3MenuBtns.length === 7;
+    const wp3MenuInfo = [];
+    if (wp3MenuOk) {
+      let clippedBy = "";
+      for (let a = wp3Menu.parentElement; a && a !== document.body; a = a.parentElement) {
+        const cs = getComputedStyle(a);
+        if (cs.overflow === "hidden" || cs.overflowY === "hidden" || cs.overflow === "clip") { clippedBy = String(a.className || a.tagName); break; }
+      }
+      if (clippedBy) { wp3MenuOk = false; wp3MenuInfo.push("clipped by " + clippedBy); }
+      for (const b of wp3MenuBtns) {
+        const r = b.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        const inside = r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+        const hitOk = !!hit && (hit === b || b.contains(hit));
+        if (!inside || !hitOk) { wp3MenuOk = false; wp3MenuInfo.push(txt(b).slice(0, 16) + ":in=" + inside + ",hit=" + hitOk + ",top=" + Math.round(r.top)); }
+      }
+      wp3MenuInfo.push("heroOverflow=" + wp3HeroOv + ",vw=" + window.innerWidth + ",menuTop=" + Math.round(wp3Menu.getBoundingClientRect().top) + ",heroTop=" + Math.round(wp3Hero ? wp3Hero.getBoundingClientRect().top : -1));
+    }
+    step("WP3 F011: the Wallet More menu opens unclipped (hero overflow visible) and all 7 items are inside the viewport and hit-testable", wp3MenuOk && wp3HeroOv === "visible", wp3MenuInfo.join(" | "));
+    const wp3MenuBk = window.z0Back();
+    step("WP3 F001 back: an open More menu closes on Back before any navigation", wp3MenuBk === true && !!wp3Menu && wp3Menu.classList.contains("hidden"), "");
+    const wp3Mini = q("#view .addr-chip .icon-mini");
+    const wp3MiniR = wp3Mini ? wp3Mini.getBoundingClientRect() : null;
+    const wp3MiniAll = qa("#view .icon-mini");
+    step("WP3 F015: copy icon buttons are >= 40 px and every icon-only button carries an aria-label", !!wp3MiniR && wp3MiniR.width >= 40 && wp3MiniR.height >= 40 && wp3MiniAll.length > 0 && wp3MiniAll.every((b) => (b.getAttribute("aria-label") || "").length > 0), wp3MiniR ? Math.round(wp3MiniR.width) + "x" + Math.round(wp3MiniR.height) : "no icon-mini");
+    const wp3Sm = qa("#view .btn-sm").map((b) => Math.round(b.getBoundingClientRect().height));
+    const wp3WalChipBtn = q("#view .page-head button.status-chip");
+    step("WP3 F015: wallet small buttons (QR etc.) and the wallet status-chip dropdown button are >= 40 px tall", wp3Sm.length > 0 && wp3Sm.every((h) => h >= 40) && !!wp3WalChipBtn && wp3H(wp3WalChipBtn) >= 40, JSON.stringify({ sm: wp3Sm, chip: wp3H(wp3WalChipBtn) }));
+    // F051: WCAG AA contrast for the --dim / .ok token pairs in both themes.
+    const wp3Hex = (h) => { h = String(h || "").trim(); if (h[0] !== "#") return null; if (h.length === 4) h = "#" + h[1] + h[1] + h[2] + h[2] + h[3] + h[3]; return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]; };
+    const wp3Lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
+    const wp3Cr = (a, b) => { const la = wp3Lum(wp3Hex(a)), lb = wp3Lum(wp3Hex(b)); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); };
+    const wp3Tok = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const wp3PrevTheme = S.prefs.theme;
+    S.prefs.theme = "dark"; applyTheme();
+    const wp3DarkPairs = [["dim/bg", wp3Cr(wp3Tok("--dim"), wp3Tok("--bg"))], ["dim/surface", wp3Cr(wp3Tok("--dim"), wp3Tok("--surface"))], ["dim/surface-2", wp3Cr(wp3Tok("--dim"), wp3Tok("--surface-2"))], ["dim/surface-3", wp3Cr(wp3Tok("--dim"), wp3Tok("--surface-3"))]];
+    S.prefs.theme = "light"; applyTheme();
+    const wp3LightPairs = [["light dim/surface", wp3Cr(wp3Tok("--dim"), wp3Tok("--surface"))], ["light dim/bg", wp3Cr(wp3Tok("--dim"), wp3Tok("--bg"))], ["light dim/surface-2", wp3Cr(wp3Tok("--dim"), wp3Tok("--surface-2"))], ["light deep-emerald/surface", wp3Cr(wp3Tok("--emerald-deep"), wp3Tok("--surface"))]];
+    const wp3OkProbe = document.createElement("span"); wp3OkProbe.className = "ok"; wp3OkProbe.textContent = "ok"; document.body.appendChild(wp3OkProbe);
+    const wp3OkColor = getComputedStyle(wp3OkProbe).color;
+    document.body.removeChild(wp3OkProbe);
+    const wp3OkM = wp3OkColor.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
+    const wp3OkHex = wp3OkM ? "#" + [1, 2, 3].map((i) => Number(wp3OkM[i]).toString(16).padStart(2, "0")).join("") : "";
+    const wp3OkCr = wp3OkHex ? wp3Cr(wp3OkHex, wp3Tok("--surface")) : 0;
+    // WP3 review fix (F051): every status colour used on TEXT must meet AA in BOTH themes —
+    // probe the real classes over their real backgrounds (.op-stage.done/.bad and the saver
+    // metrics sit on --surface-2; status chips, .chip.on and .ok/.bad/.warn/.blue on --surface;
+    // tinted backgrounds are composited over the surface beneath them).
+    const wp3Rgb = (s) => {
+      const m = String(s || "").match(/rgba?\(([^)]+)\)/);
+      if (!m) return null;
+      const p = m[1].split(",").map((x) => Number(x.trim()));
+      return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+    };
+    const wp3BlendRgb = (fg, bg) => ({ r: fg.r * fg.a + bg.r * (1 - fg.a), g: fg.g * fg.a + bg.g * (1 - fg.a), b: fg.b * fg.a + bg.b * (1 - fg.a), a: 1 });
+    const wp3CrRgb = (a, b) => { const la = wp3Lum([a.r, a.g, a.b]), lb = wp3Lum([b.r, b.g, b.b]); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); };
+    const wp3VarRgb = (name) => { const d = document.createElement("div"); d.style.background = "var(" + name + ")"; document.body.appendChild(d); const c = wp3Rgb(getComputedStyle(d).backgroundColor); document.body.removeChild(d); return c; };
+    const wp3ProbeHost = document.createElement("div");
+    document.body.appendChild(wp3ProbeHost);
+    const wp3StatusCr = (theme, cls, inner, baseVar) => {
+      S.prefs.theme = theme; applyTheme();
+      const el = document.createElement("div");
+      el.className = cls;
+      wp3ProbeHost.appendChild(el);
+      let target = el;
+      if (inner) { const c = document.createElement("span"); c.className = inner; el.appendChild(c); target = c; }
+      const col = wp3Rgb(getComputedStyle(target).color);
+      const under = wp3VarRgb(baseVar || "--surface");
+      const b = wp3Rgb(getComputedStyle(el).backgroundColor);
+      const base = b && b.a >= 0.999 ? b : (b && b.a > 0 ? wp3BlendRgb(b, under) : under);
+      const r = wp3CrRgb(col, base);
+      wp3ProbeHost.removeChild(el);
+      return r;
+    };
+    const wp3StatusProbes = [
+      ["op-stage.done", "op-stage done", "", "--surface-2"],
+      ["op-stage.bad", "op-stage bad", "", "--surface-2"],
+      ["saver-metric.ok .sv", "saver-metric ok", "sv", "--surface-2"],
+      ["saver-metric.warn .sv", "saver-metric warn", "sv", "--surface-2"],
+      ["saver-metric.bad .sv", "saver-metric bad", "sv", "--surface-2"],
+      ["saver-metric.info .sv", "saver-metric info", "sv", "--surface-2"],
+      ["status-chip.warn", "status-chip warn", "", "--surface"],
+      ["status-chip.bad", "status-chip bad", "", "--surface"],
+      ["status-chip.blue", "status-chip blue", "", "--surface"],
+      ["chip.on", "chip on", "", "--surface"],
+      [".ok", "ok", "", "--surface"],
+      [".bad", "bad", "", "--surface"],
+      [".warn", "warn", "", "--surface"],
+      [".blue", "blue", "", "--surface"],
+    ];
+    const wp3StatusRes = [];
+    for (const th of ["dark", "light"]) for (const p of wp3StatusProbes) wp3StatusRes.push([th + " " + p[0], wp3StatusCr(th, p[1], p[2], p[3])]);
+    document.body.removeChild(wp3ProbeHost);
+    S.prefs.theme = "light"; applyTheme();
+    const wp3PairsAll = wp3DarkPairs.concat(wp3LightPairs);
+    step("WP3 F051: WCAG AA contrast (>= 4.5:1) for --dim on every surface in dark and light themes; light-theme .ok resolves to the deep emerald (#065f46); every status text colour (op stages, saver metrics, status chips, .chip.on, .ok/.bad/.warn/.blue) meets AA in both themes", wp3PairsAll.every((p) => p[1] >= 4.5) && wp3OkCr >= 4.5 && wp3OkColor.replace(/\s/g, "") === "rgb(6,95,70)" && wp3StatusRes.every((p) => p[1] >= 4.5), wp3PairsAll.map((p) => p[0] + "=" + p[1].toFixed(2)).join(" ") + " lightOk=" + wp3OkColor + "=" + wp3OkCr.toFixed(2) + " status=" + wp3StatusRes.map((p) => p[0] + "=" + p[1].toFixed(2)).join(" "));
+    S.prefs.theme = wp3PrevTheme; applyTheme();
+    const wp3ChipsHtml = (typeof opStageChips === "function") ? opStageChips("proving") : "";
+    const wp3ChipUses = (wp3ChipsHtml.match(/href="#([^"]+)"/g) || []).map((x) => x.slice(7, -1));
+    step("WP3 F053: pending wallet-operation stage chips render the i-circle glyph and every chip icon resolves in the sprite", wp3ChipUses.length >= 2 && wp3ChipUses.indexOf("i-circle") >= 0 && wp3ChipUses.every((id) => !!document.getElementById(id)), wp3ChipUses.join(",") + " symbols=" + qa("svg symbol").length);
+
+    // (5) WP3 mining: one-shot want (F004), pending-restart config (F005), validation (F033/F087),
+    // thermal card (F035), hashrate freshness/chart (F036), wording (F086), effective workers (F088).
+    await setState("mining", "&minerpaused=charging");
+    z.stopPolling();
+    z.openTab("mining");
+    await sleep(320);
+    let wp3Mv = txt("#view");
+    const wp3StopPaused = qa("#view button").find((b) => /Stop miner/.test(b.textContent));
+    const wp3StartPaused = qa("#view button").find((b) => /Start miner/.test(b.textContent));
+    step("WP3 F004: enabled + paused (want=true, running=false) — Stop miner is enabled to cancel the enable request; Start stays available for a manual retry", !!wp3StopPaused && wp3StopPaused.disabled === false && !!wp3StartPaused && !/Mining is stopped\./.test(wp3Mv) && /Mining is enabled — paused \(not charging\)/.test(wp3Mv), JSON.stringify({ stop: wp3StopPaused ? wp3StopPaused.disabled : null, start: wp3StartPaused ? wp3StartPaused.disabled : null }));
+    const wp3Tp = qa("#view .stats .stat").find((c) => /Thermal Protection/.test(txt(c)));
+    step("WP3 F035: Thermal Protection says Paused (not charging) with the service's detail and effective limit (never 'OK' while paused)", !!wp3Tp && /Paused \(not charging\)/.test(txt(wp3Tp)) && /not charging \(charging-only mining\)/.test(txt(wp3Tp)) && /effective limit 40 °C/.test(txt(wp3Tp)) && !/Thermal Protection\s*OK/.test(txt(wp3Tp)), wp3Tp ? txt(wp3Tp) : "no card");
+    await reset();
+    if (wp3StopPaused) wp3StopPaused.click();
+    await until(() => q("#cfYes"), 2500);
+    const wp3StopDlg = mtext();
+    await confirmYes();
+    await until(() => hasAction("control:miner-stop"), 3000);
+    step("WP3 F004: Stop miner on a paused miner confirms ('will not restart by itself') and sends control:miner-stop", /will not restart by itself/.test(wp3StopDlg) && (await hasAction("control:miner-stop")), wp3StopDlg.slice(0, 120));
+    await setState("mining", "&minerwaiting=1");
+    z.stopPolling();
+    await sleep(300);
+    const wp3Wait = q("#view [data-miner-paused]");
+    const wp3StopWait = qa("#view button").find((b) => /Stop miner/.test(b.textContent));
+    step("WP3 F004: enabled but waiting to start (want=true, paused=false, no telemetry yet) shows 'Mining is enabled — waiting to start.' and keeps Stop miner enabled", !!wp3Wait && /Mining is enabled — waiting to start\./.test(txt(wp3Wait)) && /waiting for the first battery\/thermal sample/.test(txt(wp3Wait)) && !!wp3StopWait && wp3StopWait.disabled === false, wp3Wait ? txt(wp3Wait) : "no banner");
+    await setState("mining");
+    z.stopPolling();
+    await sleep(300);
+    wp3Mv = txt("#view");
+    const wp3RunStop = qa("#view button").find((b) => /Stop miner/.test(b.textContent));
+    const wp3RunStart = qa("#view button").find((b) => /Start miner/.test(b.textContent));
+    step("WP3 F004/F086: running miner — Stop enabled, Start disabled, and the truthful wording about shared CPU and the ~30 s guard sampling (no 'always take priority')", !!wp3RunStop && wp3RunStop.disabled === false && !!wp3RunStart && wp3RunStart.disabled === true && /Mining shares the tablet's CPU with the node, voter and dashboard/.test(wp3Mv) && /sampled every 30 s/.test(wp3Mv) && /up to about 30 s to react/.test(wp3Mv) && !/always take priority/.test(wp3Mv), "stop=" + (wp3RunStop ? wp3RunStop.disabled : "?") + " start=" + (wp3RunStart ? wp3RunStart.disabled : "?"));
+    step("WP3 F035: config form states the 30–45 °C range and 45 °C hard ceiling; the limit row shows the effective limit; F036 live hashrate labelled live log (last 60 s)", /30–45; hard ceiling 45 °C/.test(wp3Mv) && /40 °C effective \(hard ceiling 45 °C\)/.test(wp3Mv) && /0\.42 MH\/s/.test(wp3Mv) && /reported by z0-miner \(live log, last 60 s\)/.test(wp3Mv), "");
+    await reset();
+    setVal("mc.site", "http://pool.example");
+    click(btn(q("#view"), "Save configuration"));
+    for (let i = 0; i < 60 && !/must start with https:\/\//.test(txt("#toasts")); i++) await sleep(50);
+    const wp3HttpToast = txt("#toasts");
+    step("WP3 F087: saving an http:// pool site is refused with the https-only message and nothing is stored", /must start with https:\/\/ — http:\/\/ is not accepted/.test(wp3HttpToast) && (await hasAction("miner_config:rejected")) && !(await actions()).includes("miner_config"), wp3HttpToast.slice(0, 140));
+    await reset();
+    setVal("mc.site", "https://pool.z0.network");
+    setVal("mc.addr", "hello");
+    click(btn(q("#view"), "Save configuration"));
+    for (let i = 0; i < 60 && !/not a complete z0 mainnet address/.test(txt("#toasts")); i++) await sleep(50);
+    const wp3AddrToast = txt("#toasts");
+    step("WP3 F033: saving an invalid reward address ('hello') is refused with a clear message and nothing is stored", /not a complete z0 mainnet address/.test(wp3AddrToast) && (await hasAction("miner_config:rejected")) && !(await actions()).includes("miner_config"), wp3AddrToast.slice(0, 140));
+    // WP3 review fix (F033): the wallet's Receive QR carries the address in UPPER case (QR
+    // alphanumeric mode); z0-miner's "z01" prefix check is case-sensitive, so the save is
+    // accepted and the config is stored in canonical lower case (mirrored by the fixture).
+    await reset();
+    await setState("mining");
+    z.stopPolling();
+    await sleep(260);
+    const wp3AddrLower = String((S.status.miner.config || S.status.miner.active || {}).address || "");
+    setVal("mc.site", "https://pool.z0.network");
+    setVal("mc.addr", wp3AddrLower.toUpperCase());
+    click(btn(q("#view"), "Save configuration"));
+    for (let i = 0; i < 60 && !(await actions()).some((x) => x === "miner_config" || x === "miner_config:rejected"); i++) await sleep(50);
+    const wp3UpperActs = await actions();
+    const wp3CfgStored = await api("/api/miner/config");
+    step("WP3 F033 fix: an all-upper reward address (Receive QR form) is accepted and stored in canonical lower case (z0-miner's z01 prefix check is case-sensitive)", /^z01/.test(wp3AddrLower) && wp3AddrLower === wp3AddrLower.toLowerCase() && wp3UpperActs.includes("miner_config") && !wp3UpperActs.includes("miner_config:rejected") && wp3CfgStored.address === wp3AddrLower && /Miner configuration saved/.test(txt("#toasts")), JSON.stringify({ sent: wp3AddrLower.toUpperCase().slice(0, 8), stored: String(wp3CfgStored.address || "").slice(0, 8), len: String(wp3CfgStored.address || "").length, acts: wp3UpperActs }));
+    await reset();
+    setVal("mc.addr", String((S.status.miner.active || S.status.miner.config || {}).address || ""));
+    setVal("mc.workers", "2");
+    click(btn(q("#view"), "Save configuration"));
+    await until(() => hasAction("miner_config"), 3000);
+    await sleep(500);
+    const wp3PendBanner = q("#view [data-miner-pending]");
+    const wp3PendToast = txt("#toasts");
+    step("WP3 F005: saving CPU workers while running does not restart silently — the toast says press Restart, a pending banner appears and no control:miner-restart is sent", /press Restart on the Mining page to apply/.test(wp3PendToast) && !!wp3PendBanner && /Saved miner settings are pending — press Restart to apply them/.test(txt(wp3PendBanner)) && (await hasAction("miner_config")) && !(await hasAction("control:miner-restart")), wp3PendToast.slice(0, 140));
+    const wp3RestartBtn = qa("#view button").find((b) => /^Restart/.test(txt(b)));
+    step("WP3 F005: the pending state marks the saved value on the CPU workers row, keeps the active address shown and offers 'Restart to apply'", /saved: 2 \(pending restart\)/.test(txt("#view")) && !!wp3RestartBtn && /Restart to apply/.test(txt(wp3RestartBtn)) && !!q("#view .card .chip.warn"), wp3RestartBtn ? txt(wp3RestartBtn) : "no restart button");
+    await setState("mining", "&minerpending=1");
+    z.stopPolling();
+    await sleep(320);
+    wp3Mv = txt("#view");
+    const wp3Pend2 = q("#view [data-miner-pending]");
+    step("WP3 F005/F088: pending fixture — saved config (tab-b22, 8 threads) is marked pending while the active args (tab-a11) stay shown; Restart to apply", !!wp3Pend2 && /saved: tab-b22 \(pending restart\)/.test(wp3Mv) && /tab-a11/.test(wp3Mv) && /Restart to apply/.test(wp3Mv), wp3Pend2 ? txt(wp3Pend2).slice(0, 120) : "no banner");
+    step("WP3 F088: effective CPU workers show the Performance profile cap (1 thread, capped by profile low, from 8 configured) and the pending saved value", /1 thread\(s\) · capped to 1 by performance profile low \(configured 8\)/.test(wp3Mv) && /saved: 8 \(pending restart\)/.test(wp3Mv), "");
+    z.openTab("settings", "mining");
+    await sleep(240);
+    const wp3Smv = txt("#view");
+    step("WP3 F005/F088 settings/mining: pending banner, effective workers with the profile cap, enabled+running state, off-by-default explanation", /Mining Settings/.test(wp3Smv) && /Saved settings are pending/.test(wp3Smv) && /1 effective — capped by performance profile low from 8 configured/.test(wp3Smv) && /mining is enabled \(run\/miner.want\) · running/.test(wp3Smv) && !!q("#view [data-miner-pending]") && !/never starts automatically/.test(wp3Smv), "");
+    await setState("full", "&minerlastrun=1");
+    z.stopPolling();
+    z.openTab("mining");
+    await sleep(300);
+    wp3Mv = txt("#view");
+    const wp3Cards = qa("#view .stats .stat");
+    const wp3CHr = wp3Cards.find((c) => /Hashrate/.test(txt(c)));
+    const wp3CSh = wp3Cards.find((c) => /Shares/.test(txt(c)));
+    const wp3CBlk = wp3Cards.find((c) => /z0 Blocks Found/.test(txt(c)));
+    const wp3CTp = wp3Cards.find((c) => /Thermal Protection/.test(txt(c)));
+    const wp3StopOff = qa("#view button").find((b) => /Stop miner/.test(b.textContent));
+    step("WP3 F036: stopped miner (last run) — Hashrate is “—” (last run only), Shares/z0 Blocks carry the 'last run' label, Thermal Protection says Not mining (not paused), Stop miner is disabled", !!wp3CHr && /—/.test(txt(wp3CHr)) && /last run only/.test(txt(wp3CHr)) && !!wp3CSh && /124 accepted/.test(txt(wp3CSh)) && /last run/.test(txt(wp3CSh)) && !!wp3CBlk && /last run/.test(txt(wp3CBlk)) && !!wp3CTp && /Not mining/.test(txt(wp3CTp)) && /miner stopped/.test(txt(wp3CTp)) && !!wp3StopOff && wp3StopOff.disabled === true && /Mining is stopped\./.test(wp3Mv) && /hard ceiling 45 °C/.test(wp3Mv), (wp3CHr ? txt(wp3CHr) : "") + " | " + (wp3CSh ? txt(wp3CSh) : ""));
+    await setState("full", "&minerlastrun=1&notel=1");
+    z.stopPolling();
+    await sleep(280);
+    const wp3CTp2 = qa("#view .stats .stat").find((c) => /Thermal Protection/.test(txt(c)));
+    step("WP3 F035: missing thermal/battery telemetry shows '—' instead of 0 °C", !!wp3CTp2 && /thermal — · battery —/.test(txt(wp3CTp2)) && !/battery 0(\.0)? °C/.test(txt(wp3CTp2)), wp3CTp2 ? txt(wp3CTp2) : "no card");
+    await setState("mining", "&minerlow=1&minerhist=mixed");
+    z.stopPolling();
+    await z.ensureHistory(true);
+    await sleep(220);
+    z.openTab("mining");
+    await sleep(320);
+    const wp3CHrLow = qa("#view .stats .stat").find((c) => /Hashrate/.test(txt(c)));
+    const wp3Sp = S.charts.mineHash && S.charts.mineHash.spec;
+    const wp3Ser = wp3Sp && wp3Sp.series && wp3Sp.series[0] ? wp3Sp.series[0].points : [];
+    const wp3Pts = (S.history && S.history.points) || [];
+    const wp3RunningPts = wp3Pts.filter((p) => p && p.miner === true && p.hashrate != null);
+    const wp3StalePts = wp3Pts.filter((p) => p && p.miner === false && p.hashrate != null);
+    const wp3LastRunT = wp3RunningPts.length ? Math.max.apply(null, wp3RunningPts.map((p) => p.t)) : Infinity;
+    step("WP3 F036: a 0.004 MH/s CPU rate reads 4.00 KH/s on the card and the chart axis uses the adaptive formatter (0.42 MH/s stays MH/s)", !!wp3CHrLow && /4\.00 KH\/s/.test(txt(wp3CHrLow)) && !!wp3Sp && String(wp3Sp.leftFmt(0.004)) === "4.00 KH/s" && String(wp3Sp.leftFmt(0.42)) === "0.42 MH/s", wp3CHrLow ? txt(wp3CHrLow) : "no card");
+    step("WP3 F036: the Hashrate History chart plots only samples recorded while mining (miner===true), ends at the stop and ignores stale stopped samples", wp3Pts.length > 20 && wp3StalePts.length === 8 && wp3RunningPts.length > 5 && wp3Ser.length === wp3RunningPts.length && wp3Ser.every((p) => p[0] <= wp3LastRunT) && canvasDrawn("canvas[data-chart='mineHash']"), JSON.stringify({ all: wp3Pts.length, running: wp3RunningPts.length, stale: wp3StalePts.length, series: wp3Ser.length }));
+
+    // (6) WP3 bonds: status classification (F021) and the empty bond list (F074).
+    const wp3ClsCases = [
+      ["active", "active"], ["pending activation", "pending"], ["submitted", "submitted"],
+      ["unlocking", "unbonding"], ["exiting (exit from epoch 18, height 50000)", "unbonding"],
+      ["exitable (exit from epoch 18, height 50000)", "exitable"], ["exited (exit from epoch 18, height 50000)", "exited"],
+      ["unstake requested", "unstake_requested"], ["ejected (unstake to get the coins back)", "ejected"], ["slashed", "slashed"], ["something else", "unknown"],
+    ].map(([s, want]) => [s, want, classifyBondStatus(s)]);
+    step("WP3 F021: bond states are classified from the CLI's leading label (exitable/exited are not Unbonding, unstake requested is not Active, ejected is not Slashed)", wp3ClsCases.every((c) => c[1] === c[2]), JSON.stringify(wp3ClsCases.filter((c) => c[1] !== c[2])));
+    const wp3Btxt = [
+      "note: fixture",
+      "height 47546 epoch 16; window 46140..48959 (open); eligible weight 161600.00000000 Z0",
+      "#0   100.00000000 Z0 open  from epoch 16  active                                       claims 1 (1.42000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#1   100.00000000 Z0 open  from epoch 16  exitable (exit from epoch 16, height 47000)    claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#2   100.00000000 Z0 open  from epoch 16  exited (exit from epoch 16, height 47000)      claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#3   100.00000000 Z0 open  from epoch 16  unstake requested                              claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#4   100.00000000 Z0 open  from epoch 16  exiting (exit from epoch 16, height 48000)      claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#5   100.00000000 Z0 open  from epoch 16  ejected (unstake to get the coins back)        claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#6   100.00000000 Z0 open  from epoch 16  slashed                                        claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#7   100.00000000 Z0 open  from epoch 17  pending activation                             claims 0 (0.00000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+      "#8   100.00000000 Z0 term   4  epochs 16..19  exit from 20  active            claims 1 (1.42000000 Z0)  missed 0  ~0.69200000 Z0/epoch",
+    ].join("\n");
+    const wp3Pb = parseBonds(wp3Btxt);
+    step("WP3 F021: parseBonds totals separate active / pending / unbonding (exit wait) / exitable / exited / unbond-requested / ejected / slashed (2 active, 1 each of the others, 900 Z0)", !!wp3Pb && wp3Pb.valid && wp3Pb.count === 9 && wp3Pb.total === 900e8 && wp3Pb.active === 200e8 && wp3Pb.pending === 100e8 && wp3Pb.unbonding === 100e8 && wp3Pb.exitable === 100e8 && wp3Pb.exited === 100e8 && wp3Pb.unstakeRequested === 100e8 && wp3Pb.ejected === 100e8 && wp3Pb.slashed === 100e8, wp3Pb ? JSON.stringify({ total: wp3Pb.total / 1e8, a: wp3Pb.active / 1e8, p: wp3Pb.pending / 1e8, u: wp3Pb.unbonding / 1e8, x: wp3Pb.exitable / 1e8, e: wp3Pb.exited / 1e8, r: wp3Pb.unstakeRequested / 1e8, j: wp3Pb.ejected / 1e8, s: wp3Pb.slashed / 1e8 }) : "null");
+    await setState("full");
+    z.stopPolling();
+    const wp3RealBonds = S.bonds;
+    S.bonds = wp3Pb;
+    S.bondsAt = Date.now() / 1000;
+    z.openTab("staking", "bonds");
+    await sleep(320);
+    const wp3Bc = qa("#view .bond");
+    const wp3BySt = (st) => qa('#view .bond[data-bond-status="' + st + '"]');
+    const wp3ChipOf = (el) => (el && el.querySelector(".chip") ? txt(el.querySelector(".chip")) : "");
+    step("WP3 F021: bonds page chips — Exitable says ready to withdraw, Exited says Exited, unmined unbond request has its own state, ejected is Ejected (not Slashed), slashed is Slashed", wp3Bc.length === 9 && wp3BySt("exitable").length === 1 && /Exitable — ready to withdraw/.test(wp3ChipOf(wp3BySt("exitable")[0])) && /ready — withdraw below/.test(txt(wp3BySt("exitable")[0])) && wp3BySt("exited").length === 1 && wp3ChipOf(wp3BySt("exited")[0]) === "Exited" && /exited — withdraw below/.test(txt(wp3BySt("exited")[0])) && wp3BySt("unstake_requested").length === 1 && /Unbond request submitted/.test(wp3ChipOf(wp3BySt("unstake_requested")[0])) && wp3BySt("ejected").length === 1 && wp3ChipOf(wp3BySt("ejected")[0]) === "Ejected" && wp3BySt("slashed").length === 1 && wp3ChipOf(wp3BySt("slashed")[0]) === "Slashed" && wp3BySt("unbonding").length === 1 && wp3ChipOf(wp3BySt("unbonding")[0]) === "Unbonding", wp3Bc.map((c) => c.getAttribute("data-bond-status") + "=" + wp3ChipOf(c)).join(", "));
+    step("WP3 F021: Unbond is offered for active and ejected bonds, never for an unmined unbond request, exitable, exited or slashed bonds", !!btn(wp3BySt("ejected")[0], "Unbond") && !!btn(wp3BySt("active")[0], "Unbond") && !btn(wp3BySt("unstake_requested")[0], "Unbond") && !btn(wp3BySt("exitable")[0], "Unbond") && !btn(wp3BySt("exited")[0], "Unbond") && !btn(wp3BySt("slashed")[0], "Unbond"), "");
+    z.openTab("staking", "overview");
+    await sleep(280);
+    const wp3OvB = txt("#view");
+    step("WP3 F021: overview 'Unbonding' counts only the exit-wait bond (100 Z0) and the composition legend has separate Exitable and Exited slices", /Unbonding/.test(wp3OvB) && /1 bond in the exit wait/.test(wp3OvB) && /Exitable — ready to withdraw/.test(wp3OvB) && /Exited/.test(wp3OvB) && /Ejected/.test(wp3OvB) && /Unbond request submitted/.test(wp3OvB), "");
+    // F074: a wallet with zero bonds stores a valid empty list and shows "No bonds yet"; reopening the tab does not re-run the CLI.
+    await setState("full", "&bonds=empty");
+    z.stopPolling();
+    S.bonds = null;
+    S.bondsAt = 0;
+    S.bondsErr = null;
+    await z.ensureBonds(true);
+    await sleep(180);
+    const wp3BEmpty = S.bonds;
+    step("WP3 F074: a wallet with zero bonds stores the valid empty list (count 0, valid, empty flag) instead of leaving S.bonds unset", !!wp3BEmpty && wp3BEmpty.count === 0 && wp3BEmpty.valid === true && wp3BEmpty.empty === true, wp3BEmpty ? JSON.stringify({ c: wp3BEmpty.count, v: wp3BEmpty.valid, e: wp3BEmpty.empty }) : "null");
+    z.openTab("staking", "bonds");
+    await sleep(280);
+    const wp3EmptyTxt = txt("#view");
+    step("WP3 F074: My Bonds shows the 'No bonds yet' empty state for a valid empty list (not 'No bond data yet')", /No bonds yet/.test(wp3EmptyTxt) && !/No bond data yet/.test(wp3EmptyTxt), wp3EmptyTxt.slice(0, 80));
+    z.openTab("overview");
+    await sleep(140);
+    await reset();
+    z.openTab("staking", "bonds");
+    await sleep(360);
+    step("WP3 F074: re-opening My Bonds with the stored empty list does not re-run the bonds CLI", !(await hasAction("cmd:bonds")) && !!S.bonds && S.bonds.count === 0 && /No bonds yet/.test(txt("#view")), JSON.stringify(await actions()));
+    // restore the fixture bond list and the overview state for the final report steps.
+    await setState("full");
+    S.bonds = wp3RealBonds && wp3RealBonds.count === 5 ? wp3RealBonds : null;
+    S.bondsAt = 0;
+    if (!S.bonds) await z.ensureBonds(true);
+    z.startPolling();
+    click(nav("Overview"));
+    await sleep(400);
 
     // final: report
     R.ok = R.errors.length === 0;

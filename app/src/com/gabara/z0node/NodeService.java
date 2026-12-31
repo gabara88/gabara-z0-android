@@ -266,8 +266,6 @@ public class NodeService extends Service {
     // Optional pool miner (disabled by default): run/miner.want enables it, run/miner.json
     // configures it. WP2 C2 (F034/F090): the guard/state machine (MinerGuard) decides pause,
     // stop and start; the single-SIGTERM stop record lives here.
-    private JSONObject minerCfgCache = null;
-    private long minerCfgRead = 0;
     private final MinerGuard minerGuard = new MinerGuard();
     // WP2 C2 review (G3): the running service's miner guard, used by the static restore
     // quiesce (quiesceForRestore) through killMinerExpected() so a restore kill of z0-miner is
@@ -626,10 +624,17 @@ public class NodeService extends Service {
         // unsupervised (single SIGTERM + log; the 15-min alarm and START_STICKY remain the
         // recovery path after an abrupt process death).
         try {
+            // WP3 F004 (D2): a destroyed service is a stop — the owner's miner enable request
+            // (run/miner.want) is cleared so the miner never comes back by itself after a
+            // reboot, an app update or reopening the app following Stop all services.
+            boolean hadWant = new File(run, "miner.want").delete();
+            new File(run, MinerActive.FILE_NAME).delete();
             List<Integer> mp = pidsOf("z0-miner");
             if (!mp.isEmpty()) {
                 for (int p : mp) killMinerExpected(p);
-                log("miner stopped: service destroyed (SIGTERM sent to pid " + mp + ")");
+                log("miner stopped: service destroyed (SIGTERM sent to pid " + mp + ")" + (hadWant ? " — miner request cleared" : ""));
+            } else if (hadWant) {
+                log("miner disabled: run/miner.want removed (service destroyed)");
             }
         } catch (Throwable t) {
             log("miner stop on destroy: " + t);
@@ -2194,6 +2199,8 @@ public class NodeService extends Service {
     private void stopMinerExpected(int pid, long now) {
         if (pid == 0) return;
         minerGuard.noteExpectedStop(pid);
+        // WP3 F005: no process runs these arguments once the miner is told to stop.
+        new File(run, MinerActive.FILE_NAME).delete();
         stopMinerOnce(pid, now);
     }
 
@@ -2755,6 +2762,17 @@ public class NodeService extends Service {
         return 0;
     }
 
+    /** WP3 F088: the Performance profile name (run/perf.json, "auto" when unset/unreadable). */
+    private String perfProfile() {
+        try {
+            JSONObject p = new JSONObject(readText(new File(run, "perf.json")));
+            String prof = p.optString("profile", "auto");
+            return prof == null || prof.isEmpty() ? "auto" : prof;
+        } catch (Throwable ignored) {
+            return "auto";
+        }
+    }
+
     /**
      * Parse the last "z0d: loading blocks N%" / "z0d: height ..." lines of z0d.log.
      *
@@ -2941,9 +2959,12 @@ public class NodeService extends Service {
             o.put("net", netAvailable);
             // WP2 C2 (F058/F080/F104): the monotonic watchdog restart count since service start
             o.put("restarts_z0d", watchdog.restartsZ0d());
-            o.put("thermal", thermal);
-            o.put("battery_temp", batTemp);
-            o.put("free_mb", freeMb);
+            // WP3 review fix (F035): before the first telemetry sample the fields hold -1
+            // (thermal, battery_temp, free_mb). Emit JSON null for "no reading yet" so the
+            // dashboard shows "—" instead of -1 °C / -1 MB after every service start.
+            o.put("thermal", thermal >= 0 ? thermal : JSONObject.NULL);
+            o.put("battery_temp", batTemp >= 0 ? batTemp : JSONObject.NULL);
+            o.put("free_mb", freeMb >= 0 ? freeMb : JSONObject.NULL);
             o.put("storage", storageEstimate(freeMb));
             o.put("app_version", appVersion);
             if (!coreVersion.isEmpty()) o.put("core_version", coreVersion);
@@ -3316,26 +3337,24 @@ public class NodeService extends Service {
         return -1;
     }
 
-    /** run/miner.json (re-read at most every 10 s), or null when absent/has no address. */
+    /**
+     * run/miner.json, or null when absent/has no address. WP3 review fix (F005): always read
+     * fresh from disk. The file is a few hundred bytes and read at most once per 2 s tick; the
+     * former 10 s cache meant a Start / Restart issued just after saving spawned z0-miner with
+     * the old cached config (old reward address / pool / rig / workers, written to
+     * run/miner.active.json as the "active" argv) and left the guard's live fields
+     * (temp_limit_c, charging_only) stale. With no cache, handleCtl 'miner-start' /
+     * 'miner-restart' and the tickMiner -> startMiner path in the same tick see the saved
+     * config as of the command.
+     */
     private JSONObject minerConfig() {
-        long nowMs = System.currentTimeMillis();
-        if (minerCfgCache != null && nowMs - minerCfgRead < 10_000) return minerCfgCache;
-        minerCfgRead = nowMs;
         try {
             File f = new File(run, "miner.json");
-            if (!f.exists()) {
-                minerCfgCache = null;
-                return null;
-            }
+            if (!f.exists()) return null;
             JSONObject o = new JSONObject(readText(f));
-            if (o.optString("address", "").trim().isEmpty()) {
-                minerCfgCache = null;
-                return null;
-            }
-            minerCfgCache = o;
+            if (o.optString("address", "").trim().isEmpty()) return null;
             return o;
         } catch (Throwable t) {
-            minerCfgCache = null;
             return null;
         }
     }
@@ -3380,14 +3399,24 @@ public class NodeService extends Service {
     /** WP2 C2: start z0-miner with the configured arguments (a failed spawn counts against the guard). */
     private void startMiner(JSONObject cfg, long now) {
         try {
+            // WP3 review fix (F005): never spawn with a config object captured on an earlier
+            // tick — re-read run/miner.json as of the spawn (minerConfig() has no cache), so the
+            // argv and run/miner.active.json always match the saved config at Start/Restart.
+            JSONObject fresh = minerConfig();
+            if (fresh == null) return;
+            cfg = fresh;
             String addr = cfg.optString("address", "").trim();
             String site = cfg.optString("pool_site", "https://pool.z0.network").trim();
             String rig = cfg.optString("rig", "rig1").trim();
             if (site.isEmpty()) site = "https://pool.z0.network";
             if (rig.isEmpty()) rig = "rig1";
-            int workers = Math.max(1, Math.min(64, cfg.optInt("cpu_workers", 1)));
+            int configuredWorkers = MinerActive.configuredWorkers(cfg.optInt("cpu_workers", 1));
             int perfCap = perfMinerCap();
-            if (perfCap > 0 && workers > perfCap) workers = perfCap;
+            int workers = MinerActive.effectiveWorkers(configuredWorkers, perfCap);
+            // WP3 review fix (F088): record the profile cap only when it actually reduced the
+            // configured workers (same rule as the stopped-state view in main.rs), so the
+            // dashboard never says "capped" when the configured workers already fit the cap.
+            int appliedCap = MinerActive.appliedCap(configuredWorkers, perfCap);
             List<String> a = new ArrayList<>();
             a.add("--address"); a.add(addr);
             a.add("--network"); a.add("main");
@@ -3398,8 +3427,18 @@ public class NodeService extends Service {
             rotateIfBig(new File(logs, "miner.log"), 1L * 1024 * 1024);
             if (stopped) return; // WP2 C2 fix round 2: never spawn z0-miner after a stop landed mid-tick
             try {
-                spawn("z0-miner", a.toArray(new String[0]), new File(logs, "miner.log"));
-                log("started z0-miner (cpu workers " + workers + ", rig " + rig + ", pool " + site + ")");
+                Process mp = spawn("z0-miner", a.toArray(new String[0]), new File(logs, "miner.log"));
+                // WP3 F005/F088: remember the argv this process was really spawned with, so the
+                // dashboard can mark later edits to the reward address / pool site / rig / CPU
+                // workers as "pending — press Restart to apply" and show the effective workers.
+                long mpid = 0L;
+                try {
+                    mpid = mp != null ? mp.pid() : 0L;
+                } catch (Throwable ignored) {
+                }
+                String active = MinerActive.json(addr, site, rig, configuredWorkers, workers, appliedCap, appliedCap > 0 ? perfProfile() : null, mpid, System.currentTimeMillis() / 1000);
+                if (!writeTextAtomic(new File(run, MinerActive.FILE_NAME), active)) log("warning: could not write run/" + MinerActive.FILE_NAME);
+                log("started z0-miner (cpu workers " + workers + (appliedCap > 0 ? " capped from " + configuredWorkers + " by performance profile" : "") + ", rig " + rig + ", pool " + site + ")");
             } catch (Throwable t) {
                 log("start z0-miner failed: " + t);
                 minerGuard.onStartFailed(now);
@@ -3442,6 +3481,12 @@ public class NodeService extends Service {
     }
 
     private void killAll() {
+        // WP3 F004 (D2, one-shot mining): Stop all services (ctl stop-all) and ACTION_STOP are a
+        // full stop — the owner's miner enable request (run/miner.want) is cleared here, so the
+        // miner never restarts by itself after Stop-all + reopening the app, an app update or a
+        // reboot. The active-args file goes with it (F005).
+        if (new File(run, "miner.want").delete()) log("miner disabled: run/miner.want removed (stop all services)");
+        new File(run, MinerActive.FILE_NAME).delete();
         // wallet processes first: stopping them wipes the in-memory passphrase / session, then
         // the node, voter, dashboard and miner
         for (String name : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover", "z0d", "z0-voter", "z0-dashboard", "z0-updater"}) {

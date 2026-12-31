@@ -642,6 +642,94 @@ history; dates are the year-month of the local build.
       pre-release classification and date-like tags); v2.2.0 compat 44; update-health 20;
       Android aapt2/javac rc=0. Docs: README, CONTRIBUTING, USER_GUIDE, TROUBLESHOOTING,
       ARCHITECTURE, INSTALLATION, SECURITY, BUILD_GUIDE and tests/ui/README.md.
+  - WP3 — application functionality (audit F001, F004, F005, F010–F013, F015, F021, F022,
+    F033, F035, F036, F051–F054, F074, F086–F089; branch `fix/wp1-safety`, not released):
+    - Mining (F004, D2 one-shot): `run/miner.want` is the owner's enabled request; **Stop
+      miner** is enabled whenever `want` or the process exists and deletes it; `ctl stop-all`,
+      the ACTION_STOP worker and `onDestroy` clear `run/miner.want` too, so a stopped miner
+      never restarts by itself (charger, reboot, app update, Stop all services, reopen). While
+      `want` exists and a guard is active the page shows **Mining is enabled — paused
+      (<reason>)** (waiting-to-start before the first telemetry sample); `/api/status`
+      `miner.want` comes from the live file and stale guard pause fields from `manager.state`
+      are cleared without `want`.
+    - Mining config (F005, F033, F035, F087, F088): `NodeService.startMiner` writes the argv it
+      spawned with to `run/miner.active.json` (address, pool site, rig, configured workers,
+      effective workers, profile cap, pid, at); `/api/status` adds `miner.active`,
+      `miner.pending_restart` and top-level `miner_config_pending_restart`; editing the
+      address / pool / rig / threads while running marks them **pending — press Restart to
+      apply** (the save toast says so; no silent restart) while the active values stay shown,
+      and the temperature limit / charging-only stay live. `NodeService.minerConfig()` has no
+      10 s cache: `startMiner` re-reads `run/miner.json` as of the spawn (a Start/Restart right
+      after saving never uses the old address, and the live guard fields are current).
+      `POST /api/miner/config` validates
+      the reward address against the documented z0 mainnet format (Bech32m `z01…`, 2873
+      characters, checksum; test-network / truncated / mistyped / mixed-case addresses are
+      refused and nothing is saved; an all-upper address from the Receive QR is accepted and
+      stored in canonical lower case, which z0-miner's case-sensitive `z01` prefix check
+      requires), accepts only `https://` pool sites (`http://` is refused: clear-text
+      pool config and address registration) and clamps `temp_limit_c` to 30–45 °C (the
+      service's hard ceiling). Effective CPU workers (Performance profile cap) are reported
+      (`effective_workers`, `perf_cap`, `perf_profile`) and shown ("capped to 1 by performance
+      profile low (configured 8)") — the cap is recorded and reported only when it actually
+      reduced the configured workers (never "capped" for low + 1 or balanced + 2);
+      `miner.configured` no longer depends on the legacy
+      `run/miner.args`.
+    - Mining display (F035, F036, F086, F089): the Thermal Protection card is rendered from the
+      service's own guard state (Not mining / Paused (<reason>) / OK / waiting) with the
+      effective limit and "—" for missing telemetry (never 0 °C; `manager.state` writes null
+      for a reading that does not exist yet instead of -1, and the dashboard ignores negative
+      readings); hashrate is reported only
+      while the miner runs and its last status line is fresh (≤ 60 s, line timestamp else file
+      mtime), `history_point` records no hashrate for stopped samples, the Hashrate History
+      chart plots only running samples and uses the adaptive H/s·KH/s·MH/s axis, and stopped
+      counters are labelled **last run**. The CPU-priority and 2-s guard claims are replaced
+      by the truth (mining shares the CPU; guard evaluated every 2 s but telemetry sampled
+      every 30 s). The classic page names `run/miner.json`, formats hashrate adaptively, shows
+      the enabled/paused state, shares and pending-restart note and hides its Log out link in
+      the app.
+    - Staking/bonds (F021, F022, F074): bond states are classified from the CLI's leading label
+      (exitable → "Exitable — ready to withdraw", exited → "Exited", unstake requested →
+      "Unbond request submitted" with no Unbond button, ejected → "Ejected" with Unbond still
+      available, slashed → "Slashed", exiting/unlocking → "Unbonding"); totals, the overview
+      donut and the bonds page use separate Exitable/Exited/Ejected/Slashed buckets; fixed-term
+      bonds parse again (the term regex expected a second "term"). A valid empty bond list is
+      stored (`parseBonds().empty`) so **No bonds yet** is reachable and the CLI is not re-run.
+      New tenth native patch `patches/upstream-wallet-claim-binding-pairing.patch` loads the
+      paired voter's keys at staking-daemon start, refreshes them at the top of `step_until`
+      and lazily in `claim_binding` (first attestation uses the paired voter's weekly key;
+      unit test `the_first_step_binds_the_claim_to_the_paired_voters_weekly_key`, whose
+      `pairing-stale` case drives a real `step_until` after a key rotation and fails if the
+      `step_until` refresh hunk is removed).
+    - Navigation/UI (F001, F010–F013, F015, F051, F053, F054): `window.z0Back()` is the Android
+      Back bridge called by `DashboardActivity.onBackPressed` (menu → dialog → wizard step back,
+      never exits with the wizard open → previous tab/sub-page → Overview; false at the top
+      level); in the app the Log out and classic-dashboard links are hidden, in-app `/logout`
+      is intercepted as a reload and the device cookie is re-applied on resume when missing.
+      The Wallet More menu is no longer clipped by the hero (overflow visible; menu opens
+      downward, hit-testable); wizard step 4 Show token / lock switch update the wizard itself
+      and the switch toggles both ways; wizard step 1 states the fresh-install one-day
+      2,880-block Storage Saver default and the seven-day 20,160 opt-in; wallet-mode /
+      performance / wizard wallet choices are semantic radio buttons, icon buttons have
+      aria-labels, touch targets are ≥ 40 px (switches have an enlarged hit area; status-chip
+      buttons and checkbox labels included), the active
+      bottom-nav item carries aria-current; WCAG AA contrast tokens (`--dim`, light `.ok` and
+      the deep emerald/red/amber/blue variants for every status colour used on text in the
+      light theme); System → Device also states the one-day 2,880-block fresh-install default;
+      the missing `i-circle` icon is added; stale version strings (replay banner, "v2.2.0
+      APK") and the USER_GUIDE / FEATURE_INVENTORY onboarding, navigation and inventory rows
+      are corrected. F052 was already fixed in WP2 C2 and is pinned by contract checks.
+    - Tests: dashboard Rust 117 → **125** on Windows (130 unix expected; not run on the Windows
+      host), updater 12; Java `WP3HelpersTest` (MinerActive) 30 new checks (others unchanged:
+      367 / 63 / 106 / 102 / 97 / 204); Android hardening contract 958 → **1130**; API smoke
+      328 → **370**; UI self-test 478 → **527** (+48 WP3 steps and 1 WP3 review-fix step;
+      fixture parameters
+      `&minerpending=1`, `&minerwaiting=1`, `&minerlastrun=1`, `&minerlow=1`,
+      `&minerhist=mixed`, `&bonds=empty`, `&notel=1`; report
+      wp2/WP3-fix-selftest-report.json); update simulation 88; v2.2.0 compat 44; update-health 20;
+      native 10-patch stack OK with `run_native_tests.sh` (z0-wallet lib 195 on Windows, 207
+      with the unix-only tests; os_lock 12, stake_journal 8, vote_duty 8, z0d bin 7);
+      Android aapt2/javac rc=0. Docs: README, CONTRIBUTING, USER_GUIDE, TROUBLESHOOTING,
+      ARCHITECTURE, FEATURE_INVENTORY, BUILD_GUIDE, MIGRATION_V3, SECURITY, tests/ui/README.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

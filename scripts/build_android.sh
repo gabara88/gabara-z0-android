@@ -33,6 +33,11 @@
 #                  + patches/upstream-wallet-rpc-flush-save.patch (an explicit `refresh` RPC
 #                  saves the wallet file unconditionally; background sync keeps the 300 s save
 #                  throttle; + tests/rpc_refresh_save.rs)
+#                  + patches/upstream-wallet-claim-binding-pairing.patch (WP3 F022: the
+#                  staking daemon loads the paired voter's keys at start, refreshes them at the
+#                  top of step_until and lazily in claim_binding, so the first attestation
+#                  already binds the claim to the paired voter's weekly key; no consensus
+#                  change; applied last, after android-log-privacy)
 #   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only;
 #                  upstream z0-Miner v1.0.0, unchanged: it is a pool client, the pool sets the
 #                  parent reward split)
@@ -158,9 +163,16 @@ fi
 apply_patch "$ROOT/native/z0" "$ROOT/patches/android-journal-safety.patch"
 # Log privacy (R4): z0d's --voter start line keeps the pairing code (its 80-hex pairing secret)
 # out of its stderr, which the app appends to logs/z0d.log, when NodeService sets
-# Z0_NO_PAIRING_CODE_LOG=1; only the voter fingerprint is printed. Applied last, after
-# journal-safety; apply_patch is idempotent (reverse-check).
+# Z0_NO_PAIRING_CODE_LOG=1; only the voter fingerprint is printed. Applied after
+# journal-safety (ninth of ten; the claim-binding pairing patch follows); apply_patch is
+# idempotent (reverse-check).
 apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"
+# WP3 F022 (claim binding): the staking daemon loads the paired voter's keys at start and
+# refreshes them at the top of every step (and inside claim_binding when none is loaded yet), so
+# the first step after a (re)start already chooses the claim-binding key with the paired voter's
+# weekly key instead of treating "not loaded yet" as "no voter key". Applied last, after
+# android-log-privacy; apply_patch is idempotent (reverse-check). No consensus change.
+apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-claim-binding-pairing.patch"
 
 echo "== z0d (z0 node v3.0.1, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2

@@ -2,14 +2,17 @@
 
 > **v3.0.3 (Z0 core v3.0.1):** the app embeds official Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in 3.0.0–3.0.2). After installing over 2.2.0 the node stops once, the app migrates its bundled files safely and the core reopens the stored chain from the last usable checkpoint (or the whole store when no checkpoint is usable): **First replay after the core update N%** once after an update that bundles a new core (such as 3.0.2 → 3.0.3), and **Replaying saved blocks N%** after an unclean stop. Proofs already verified are not re-checked, RPC resumes when the replay finishes and restarts are paused while progress is logged. Storage profiles: Storage Saver ON = seven days (20,160 blocks + 256 MiB cache), OFF = 2.2.0 stock retention (40,320 blocks, checkpoint only, unbounded cache), and the optional **one-day** profile (2,880 blocks, upstream default; fresh installs arm it after the first caught-up sync) — see Node & Storage → Storage. App and embedded core versions are shown separately. Full details: [MIGRATION_V3.md](MIGRATION_V3.md), [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md), [RELEASE_NOTES-v3.0.0.md](RELEASE_NOTES-v3.0.0.md).
 
-Applies to **`v2.2.0`** (versionCode 29) — the first official release (experimental; see the README disclaimer): automatic Gabara Storage Saver for fresh installs, permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
+Applies to the **v3.0.3 / v3.1.0** line (v3.0.3 = versionCode 33; the v3.1.0 remediation is recorded in CHANGELOG `[Unreleased]`): automatic Gabara Storage Saver for fresh installs (one-day 2,880-block profile by default after the first full synchronisation; the seven-day 20,160-block profile is the opt-in in Node & Storage → Storage → Storage retention profiles), permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
 
 ## Dashboard v7 (v2.2.0-rc1)
 
 Loopback-only (`127.0.0.1:8080`; from a PC `adb forward tcp:18080 tcp:8080`). The page loads no
-external fonts, scripts or images. On a phone/tablet the left sidebar becomes a slide-over menu
-and a fixed bottom bar shows all sections; on desktop the sidebar can be collapsed to an icon
-rail (Settings → Appearance also switches dark/light theme).
+external fonts, scripts or images. On desktop the left sidebar can be collapsed to an icon rail
+(Settings → Appearance also switches dark/light theme); on narrower tablet and phone layouts
+the sidebar is hidden and a fixed bottom navigation bar shows all eight sections (each tab's
+sub-pages stay reachable from the sub-tab row at the top of the page). The Android **Back**
+button or back gesture closes an open dialog or menu, steps the setup wizard back, returns from
+a sub-page to its tab and from any tab to Overview, and only leaves the app at Overview.
 
 **Primary sections (8):**
 
@@ -104,7 +107,8 @@ one-day profile with the unbounded cache).
   completed or skipped setup is remembered on the device.
 
 **Signing in:** `POST /login` with the dashboard token creates a session (cookie `z0dash`,
-idle 12 h / absolute 24 h). **Log out** in the sidebar/topbar ends it. Repeated wrong tokens are
+idle 12 h / absolute 24 h). **Log out** ends a browser session (desktop browsers only: inside the Android app you stay signed in on the device — the Log out and classic-dashboard links are hidden there, an in-app `/logout` is treated as a reload, and reopening the app re-applies the device session cookie).
+ Repeated wrong tokens are
 throttled.
 
 **Fresh authentication:** before a transfer, consolidation of small notes, stake/unstake/withdraw,
@@ -188,7 +192,7 @@ rc7):
   **Copy token**, **Regenerate token** (old token and every browser session stop working
   immediately; this device stays signed in; wallet keys/bonds/voter are untouched), **Forgot
   access token? Recover with device lock**, the **device-lock protection** switch ("Lock the
-  dashboard when the device locks or the app is left", on by default), the security facts + Log out (moved here from
+  dashboard when the device locks or the app is left", on by default), the security facts + Log out / Open classic dashboard (desktop browsers only; hidden in the Android app, which keeps you signed in on this device) (moved here from
   Advanced), and **Stop all services**. In the app, "Forgot access token?" on the sign-in page
   also recovers access with your device PIN/password/biometric (offline).
 - **Device lock.** When the screen turns off, the device locks, or the user leaves the app
@@ -364,15 +368,27 @@ signing/financial action opens a confirmation dialog first.
 
 ### Onboarding wizard
 
-Opens automatically on first run (and from **Settings → Run setup wizard**) when
+Opens automatically on first run (and from **Settings → Advanced → Run setup wizard**) when
 `run/onboarding.json` has no `done: true`. **Existing installations are not asked again:** on
 the first service start after an upgrade (not a fresh install) the app writes
 `run/onboarding.json` `{"done":true,"profile":"existing","seeded":true}` when the file is absent,
-so the wizard stays closed; a fresh installation still gets it. Steps: choose a profile (node only / node + voting /
-node + wallet & staking / node + mining / complete) → device & storage checks → enabled modules
-and, if the profile includes a wallet, the wallet mode (default **voting-only**; choose full or
-external only if you mean to use a wallet on this device) → finish. Finishing writes
-`run/onboarding.json`; it does not create a wallet by itself.
+so the wizard stays closed; a fresh installation still gets it. The wizard has 5 steps:
+1. **Welcome & device compatibility** (CPU architecture, RAM, free storage). On a fresh
+   installation the Storage Saver note states the real default: Storage Saver is enabled and
+   arms the **one-day profile (2,880 blocks, about one day)** after the first full
+   synchronisation; the **seven-day profile (20,160 blocks)** is the opt-in in
+   Node & Storage → Storage → Storage retention profiles.
+2. **Permissions & background settings** (notifications, battery optimisation exemption,
+   device screen lock, what the app handles automatically, manufacturer guide).
+3. **Wallet**: Create a new wallet / Import an existing wallet / Skip for now — voting-only.
+   The three choices are real buttons with a radio state (keyboard/TalkBack accessible).
+4. **Dashboard security**: access token (Show token / Copy token / Regenerate token update the
+   wizard itself) and the "Lock the dashboard when the device locks or the app is left" switch,
+   which toggles both ways.
+5. **Services**: node & voter (on), dashboard (always on), wallet/staking/automatic attestations
+   (set up later — the wizard never starts the staking daemon), optional pool miner (off by
+   default; needs a reward address).
+Finishing writes `run/onboarding.json`; it does not create a wallet by itself.
 
 ### Wallet modes and flows
 
@@ -428,6 +444,12 @@ click within 8 seconds, keeping the output dialog open.
 - **Staking info** card: from the node's `getstakinginfo`/`getfinality` (activation epochs, bond
   count, eligible weight, attestation window, registration schedule).
 - **Bonds** card: `z0-wallet bonds` output (per-bond amount, claims, missed), parsed totals.
+  Bond states are classified from the CLI's leading label, each with its own chip and totals:
+  Active, Pending activation, Submitted, **Unbonding** (exit wait: exiting / unlocking),
+  **Exitable — ready to withdraw**, **Exited**, **Unbond request submitted** (not Active, no
+  Unbond button), **Ejected** (shown as Ejected, not Slashed; Unbond/withdraw stays available)
+  and Slashed. A wallet with zero bonds stores the valid empty list and shows **No bonds yet**
+  (the bond lookup is not re-run on every tab load).
 - **Stake**: the Stake Z0 dialog opens with an **Available balance** strip (since rc7) showing
   the spendable amount — the amount staked plus the fee comes out of it. Choose amount (Z0) or
   denomination (100 / 1k / 10k / 100k Z0), optional max bonds; **Preview (dry run)** then
@@ -463,6 +485,11 @@ click within 8 seconds, keeping the output dialog open.
   the daemon keeps attesting with the restricted staking key; a full lock that ends the daemon
   happens only on a wallet-mode change.
 
+- **Staking daemon:** when a voter is paired, the daemon loads the paired voter's keys at start
+  and refreshes them before every step, so the first attestation after a restart already uses
+  the paired voter's weekly key for the claim binding (a weekly key with more counted votes
+  wins over the wallet's own per-period keys).
+
 ### Voting
 
 - **Voter & finality** card: voter process/uptime, key and journal presence, votes reported, last
@@ -488,28 +515,58 @@ click within 8 seconds, keeping the output dialog open.
 
 ### Mining (optional, off by default)
 
-- **Start mining / Stop / Restart** are real controls in v2.1: Start writes `run/miner.want`,
-  Stop deletes it and kills `z0-miner`, and the service starts `z0-miner --address <addr>
+- **Start miner / Stop miner / Restart** are real controls. Start writes `run/miner.want` (the
+  owner's enabled request; one-shot) and the service starts `z0-miner --address <addr>
   --network main --engine cpu --cpu-workers N --rig <rig> --pool-site <url>` only when allowed.
-- **Configuration** (Mining tab): reward address, pool site (default `https://pool.z0.network`),
-  rig name, CPU workers 1–64, battery temperature limit (30–70 °C, hard ceiling 45 °C in the
-  service), charging-only (default on).
-- **Guards** (checked every 2 s by `NodeService` with the `MinerGuard` state machine): the miner
-  is paused when Android thermal status ≥ 3, when battery temperature ≥ limit, or (if
-  charging-only) when not on USB/AC power. The Mining page shows **Mining paused.** with the
-  pause reason/detail (for example "not charging (charging-only mining)", "thermal status 3" or
-  "battery 41.5 C >= limit 40 C"); the 10 s resume cooldown is counted from the moment the
-  condition clears (once per pause), and then the miner resumes automatically. Before the
-  first battery/thermal sample the app only
-  waits (an adopted miner is left running, nothing is started). A miner that was told to stop
-  (guard pause, Stop/Restart, restore or update quiesce, duplicate cleanup) is waited for while
-  it is still alive (shown as "stopping") instead of being started twice, and that exit is
-  never counted as a crash. A miner that exits
-  unexpectedly (or fails to start) is restarted automatically at most **5 times in 10 minutes**
-  (each restart attempt counts once, even when the start fails after a crash);
-  the sixth crash pauses with a rate-limit note ("next automatic start in W s; press Start to
-  retry now") and **Start**/**Restart** clears the budget and starts immediately. A healthy
+  **Stop miner** is enabled whenever the miner is enabled or running — also while a guard has
+  it paused — and deletes `run/miner.want`, so a stopped miner stays stopped across charger
+  changes, reboots, app updates, Stop all services and reopening the app. (Stop all services,
+  the service-stop broadcast and a destroyed service also clear the request.) While the
+  request exists and a guard is active the Mining page shows **Mining is enabled — paused
+  (<reason>)** and the miner resumes automatically when the condition clears; before the first
+  telemetry sample it shows **Mining is enabled — waiting to start**.
+- **Configuration** (Mining tab): reward address — validated against the documented z0 mainnet
+  format (`z01…`, 2873 characters, Bech32m checksum) before saving; an invalid, truncated,
+  mixed-case or test-network address is refused with a clear message and nothing is stored, and
+  an all-upper address (the form in the Receive QR code) is accepted and saved in lower case
+  (z0-miner requires the lower-case `z01` prefix); pool site —
+  **https only** (plain `http://` is refused: the pool configuration request and the reward
+  address registration would otherwise be sent in clear text); rig name; CPU workers 1–64 (the
+  Performance profile can cap them; the page shows the effective count, e.g. "1 thread(s) ·
+  capped to 1 by performance profile low (configured 8)"); battery temperature limit 30–45 °C
+  (saving clamps it to the 45 °C hard ceiling, so the saved value is the effective one; a value
+  saved by an older version above 45 °C is still shown as 45 °C effective);
+  charging-only (default on).
+- **Saved vs running settings:** the running miner keeps the arguments it was started with
+  (recorded in `run/miner.active.json`). Changing the reward address, pool site, rig or CPU
+  workers while it runs marks the saved values **pending — press Restart to apply** (the save
+  toast says so too) while the running arguments stay shown; the temperature limit and
+  charging-only apply immediately. The miner is never restarted silently.
+- **Guards** (`MinerGuard` in `NodeService`; the condition is evaluated every 2 s, but battery
+  and thermal telemetry is sampled every 30 s, so a guard can take up to about 30 s to react):
+  the miner is paused when Android thermal status ≥ 3, when battery temperature ≥ the
+  effective limit, or (if charging-only) when not on USB/AC power. The **Thermal Protection**
+  card is rendered from the service's own guard state: it says **Not mining** with the
+  effective limit when the miner is stopped, **Paused (not charging / thermal / battery /
+  rate limit / no reward address)** only while an enabled miner is paused, **OK** only while
+  it runs, and shows "—" for missing telemetry. The 10 s resume cooldown is counted from the
+  moment the condition clears (once per pause), and then the miner resumes automatically.
+  Before the first battery/thermal sample the app only waits (an adopted miner is left running,
+  nothing is started). A miner that was told to stop (guard pause, Stop/Restart, restore or
+  update quiesce, duplicate cleanup) is waited for while it is still alive (shown as
+  "stopping") instead of being started twice, and that exit is never counted as a crash. A
+  miner that exits unexpectedly (or fails to start) is restarted automatically at most **5
+  times in 10 minutes**; the sixth crash pauses with a rate-limit note ("press Start to retry
+  now") and **Start**/**Restart** clears the budget and starts immediately. A healthy
   10-minute run clears the crash budget. Pause/resume reasons are logged once in `service.log`.
+- **Hashrate:** reported only while the miner runs and its last `z0-miner` status line is fresh
+  (≤ 60 s). The Hashrate card and the Hashrate History chart use the same adaptive units
+  (H/s · KH/s · MH/s), and the chart plots only samples recorded while the miner ran. After a
+  stop the card shows "—" and the Shares / z0 Blocks counters are labelled **last run**.
+- **CPU priority and timing — what the app really does:** mining shares the tablet's CPU with
+  the node, voter and dashboard; `z0-miner` runs at normal scheduling priority and nothing
+  pauses it while the node replays saved blocks. Keep CPU threads low (1–2) so staking and
+  voting stay responsive.
 - **Counters**: hashrate/shares/blocks from `logs/miner.log`.
 - **Solo mining is not supported on Android** (needs `z0-poold`); pool mining depends on the
   pool. Enabling the miner is a manual choice; mining uses CPU and battery.

@@ -1,0 +1,233 @@
+diff --git a/crates/z0-wallet/src/stake_daemon.rs b/crates/z0-wallet/src/stake_daemon.rs
+index 3ec3f0b..bba72a1 100644
+--- a/crates/z0-wallet/src/stake_daemon.rs
++++ b/crates/z0-wallet/src/stake_daemon.rs
+@@ -473,7 +473,10 @@ impl StakingDaemon {
+             None
+         };
+         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
+-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new(), checked: cfg.checked_height.map(|h| (h, Instant::now())) };
++        // WP3 F022: load the paired voter's keys when the daemon starts, so the very first
++        // step already knows the voter's weekly key when it chooses the claim-binding key.
++        let pairing = crate::voter::Pairing::load(wallet_path, &key)?;
++        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new(), checked: cfg.checked_height.map(|h| (h, Instant::now())) };
+         d.save_log()?;
+         Ok((d, report))
+     }
+@@ -672,6 +675,10 @@ impl StakingDaemon {
+     /// As [`Self::step`]; setting `cancel` stops a running prover (the attestation is retried
+     /// on the next step).
+     pub fn step_until(&mut self, rpc: &mut dyn NodeRpc, cancel: &AtomicBool) -> Result<StepReport, WalletError> {
++        // WP3 F022: refresh the paired voter's keys before anything in this step is attested or
++        // claimed (the pairing may have been created or refreshed since the daemon started, and
++        // the claim-binding choice must always see the voter's weekly key).
++        self.pairing = crate::voter::Pairing::load(&self.wallet_path, &self.key)?;
+         let info = staking_info(rpc)?;
+         if info.epoch_blocks > 0 {
+             self.epoch_blocks = info.epoch_blocks;
+@@ -1312,6 +1319,12 @@ impl StakingDaemon {
+     /// installation's weekly key, then its per-period keys), with that key's signature over
+     /// the claim's binding message. `None` when none of them voted: the claim would be zero.
+     fn claim_binding(&mut self, rpc: &mut dyn NodeRpc, info: &StakingInfo, hb: &HotBond, epoch: u64, vote_nullifier: &Digest64) -> Result<Option<ClaimBinding>, WalletError> {
++        // WP3 F022: a pairing that was not loaded yet is loaded here instead of being treated
++        // as "no paired voter key"; only when both the pairing and this wallet's own keys were
++        // consulted and none voted is the claim marked unpaid.
++        if self.pairing.is_none() {
++            self.pairing = crate::voter::Pairing::load(&self.wallet_path, &self.key)?;
++        }
+         let prev = epoch.checked_sub(1).ok_or_else(|| WalletError::Format("no claim in epoch 0".into()))?;
+         let week = prev / WEEK_EPOCHS;
+         let periods = info.vote_periods.max(1);
+@@ -1789,6 +1802,8 @@ mod tests {
+         rules: Option<crate::headers::LightRules>,
+         /// The epoch the node claims, whatever its height.
+         claims_epoch: Option<u64>,
++        /// WP3 F022 tests: counted votes per voting-key id (hex); asked before `participation`.
++        voted_by_key: BTreeMap<String, u64>,
+     }
+ 
+     impl NodeRpc for Fake {
+@@ -1815,8 +1830,17 @@ mod tests {
+                     "duty_weighted_from": self.participation.as_ref().map(|_| 0), "vote_periods": 2,
+                 }),
+                 "getfinality" => json!({"enabled": self.participation.is_some(), "params": {"bond_forfeit": false}, "weekly": if self.weekly { json!({}) } else { Value::Null }}),
++                // WP3 F022 review: no vote target in the fixture -> the vote duty signs nothing,
++                // and every bond is in the registry -> a real step_until reaches the attestation
++                // (and its claim binding) for the keystore bonds in the tests.
++                "getvotetarget" => Value::Null,
++                "getbond" => json!({}),
+                 "getparticipation" => {
+                     self.asked += 1;
++                    // WP3 F022 tests: a per-key count when the test set one, else the shared answer.
++                    if let Some(v) = params["key_id"].as_str().and_then(|k| self.voted_by_key.get(k)) {
++                        return Ok(json!({"voted": v}));
++                    }
+                     self.participation.clone().unwrap_or_default()
+                 }
+                 "getvote" if self.voted.contains(params["vote_nullifier"].as_str().unwrap()) => json!({"registration": "weekly"}),
+@@ -2013,6 +2037,165 @@ mod tests {
+         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+     }
+ 
++    /// WP3 F022: a tiny local voter that answers `POST /sign` with a binding signature for
++    /// `kid` (the paired voter's weekly key), so the claim-binding code can complete offline.
++    fn mock_voter_sign(kid: String) -> String {
++        use std::io::{Read as _, Write as _};
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        listener.set_nonblocking(true).unwrap();
++        let addr = listener.local_addr().unwrap();
++        std::thread::spawn(move || {
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++            let mut served = 0;
++            while std::time::Instant::now() < deadline && served < 8 {
++                match listener.accept() {
++                    Ok((mut s, _)) => {
++                        s.set_read_timeout(Some(std::time::Duration::from_millis(300))).ok();
++                        let mut buf: Vec<u8> = Vec::new();
++                        let mut tmp = [0u8; 4096];
++                        loop {
++                            match s.read(&mut tmp) {
++                                Ok(0) => break,
++                                Ok(n) => {
++                                    buf.extend_from_slice(&tmp[..n]);
++                                    let t = String::from_utf8_lossy(&buf).to_string();
++                                    if let Some(i) = t.find("\r\n\r\n") {
++                                        let cl = t.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
++                                        if buf.len() >= i + 4 + cl {
++                                            break;
++                                        }
++                                    }
++                                }
++                                Err(_) => break,
++                            }
++                        }
++                        let body = format!("{{\"key_id\":\"{}\",\"signature\":\"{}\"}}", kid, "ab".repeat(64));
++                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
++                        let _ = s.write_all(resp.as_bytes());
++                        served += 1;
++                    }
++                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
++                    Err(_) => break,
++                }
++            }
++        });
++        format!("127.0.0.1:{}", addr.port())
++    }
++
++    /// WP3 F022: the daemon's FIRST attestation must already use the paired voter's weekly key
++    /// when it chooses the claim-binding key: the pairing is loaded at daemon start (and
++    /// refreshed at the top of step_until / lazily in claim_binding), so a freshly started
++    /// daemon never treats "pairing not loaded yet" as "no voter key" (which logged the bond
++    /// unpaid and skipped it for resubmit_after_blocks), and a weekly key with more counted
++    /// votes than the wallet's own per-period keys wins over the weaker key. Before the fix the
++    /// first case bound nothing (unpaid) and the other cases bound a per-period key.
++    ///
++    /// WP3 F022 review: the `pairing-stale` case drives a real `step_until` and covers a key
++    /// rotation between daemon start and a later step (the pairing loaded at start lacks the
++    /// claim week's key; the pairing file is rewritten with the key before the step). It fails
++    /// if the refresh at the top of `step_until` is removed or moved after the attestation loop.
++    #[test]
++    fn the_first_step_binds_the_claim_to_the_paired_voters_weekly_key() {
++        // (tag, pairing saved before the daemon starts?, per-period voted, weekly voted)
++        for (tag, pairing_first, per_period_voted, want_voted) in [("pairing-first", true, 0u64, 2u64), ("pairing-stronger", true, 1u64, 2u64), ("pairing-late", false, 1u64, 2u64)] {
++            let path = wallet_path(tag);
++            let key = [9; 32];
++            let (hb, anchor) = real_bond();
++            crate::stake::save_keystore_for_tests(&path, &key, &CHAIN, vec![hb.clone()]);
++            let voter_pk = vec![0x55u8; 32];
++            let voter_kid = hex::encode(key_id(&voter_pk));
++            let voter_addr = mock_voter_sign(voter_kid.clone());
++            let save_pairing = || {
++                let code = crate::voter::PairingCode::parse(&format!("z0v1:{}:{}:{}", voter_addr, "66".repeat(16), "77".repeat(40))).unwrap();
++                let mut pairing = crate::voter::Pairing::new(&code);
++                pairing.set_key(19 / WEEK_EPOCHS, hb.index, &voter_pk);
++                pairing.save(&path, &key).unwrap();
++            };
++            if pairing_first {
++                save_pairing();
++            }
++            let mut node = Fake { height: 19 * L + 70, participation: Some(json!({"voted": 0})), anchor: Some(anchor), ..Fake::default() };
++            let mut d = daemon(&path, &mut node);
++            assert_eq!(d.pairing.is_some(), pairing_first, "{tag}: pairing loaded at daemon start");
++            if !pairing_first {
++                save_pairing();
++            }
++            node.voted_by_key.insert(voter_kid.clone(), want_voted);
++            let (prev, periods) = (19u64, 2u64);
++            let vb = voter_bond(&hb).unwrap();
++            {
++                let duty = d.votes.as_ref().expect("finality enabled by the participation fixture");
++                for q in prev * periods..(prev + 1) * periods {
++                    let pk = duty.term_public_key(&vb, KeyTerm::Period(q));
++                    node.voted_by_key.insert(hex::encode(key_id(&pk)), per_period_voted);
++                }
++            }
++            // The first attestation of the freshly started daemon (epoch 20 is past the journal
++            // barrier of epoch 19; it stops at the proof step: no prover).
++            node.height = 20 * L + 70;
++            node.fails = Some("getnotepath");
++            let info = staking_info(&mut node).unwrap();
++            let mut rep = StepReport::default();
++            let _ = d.attest_bond(&mut node, &info, &hb, &checkpoint_duty_id(), &mut rep, &AtomicBool::new(false));
++            let b = d.log().bindings.iter().find(|b| b.bond == hb.index && b.epoch == 20).unwrap_or_else(|| panic!("{tag}: no claim binding saved on the first attestation"));
++            assert_eq!(b.key_id, voter_kid, "{tag}: the first attestation must bind the claim to the paired voter's weekly key");
++            assert_eq!(b.voted, want_voted, "{tag}: counted votes of the voter's weekly key");
++            assert!(d.log().events.iter().all(|e| e.status != "unpaid"), "{tag}: no bond may be logged unpaid while the voter key has counted votes");
++            assert!(d.unpaid.is_empty(), "{tag}: no resubmit wait recorded");
++            assert!(d.pairing.is_some(), "{tag}: pairing still loaded after the step");
++            let _ = std::fs::remove_dir_all(path.parent().unwrap());
++        }
++        // WP3 F022 review: a real `step_until` picks up a pairing refreshed AFTER the daemon
++        // started. The pairing loaded at start has no key for the claim week; the voter then
++        // publishes its weekly key (the pairing file is rewritten) before the step runs, and the
++        // step's claim binding must follow the refreshed pairing. If the refresh at the top of
++        // step_until is removed (or moved after the attestation loop) the binding falls back to
++        // this wallet's own per-period key (voted 1) instead of the voter's weekly key (voted 2).
++        {
++            let tag = "pairing-stale";
++            let path = wallet_path(tag);
++            let key = [9; 32];
++            let (hb, anchor) = real_bond();
++            crate::stake::save_keystore_for_tests(&path, &key, &CHAIN, vec![hb.clone()]);
++            let voter_pk = vec![0x55u8; 32];
++            let voter_kid = hex::encode(key_id(&voter_pk));
++            let voter_addr = mock_voter_sign(voter_kid.clone());
++            let save_pairing = |with_key: bool| {
++                let code = crate::voter::PairingCode::parse(&format!("z0v1:{}:{}:{}", voter_addr, "66".repeat(16), "77".repeat(40))).unwrap();
++                let mut pairing = crate::voter::Pairing::new(&code);
++                if with_key {
++                    pairing.set_key(19 / WEEK_EPOCHS, hb.index, &voter_pk);
++                }
++                pairing.save(&path, &key).unwrap();
++            };
++            save_pairing(false); // the pairing known at daemon start lacks the claim week's key
++            let mut node = Fake { height: 19 * L + 70, participation: Some(json!({"voted": 0})), anchor: Some(anchor), ..Fake::default() };
++            let mut d = daemon(&path, &mut node);
++            assert!(d.pairing.is_some(), "{tag}: pairing loaded at daemon start");
++            assert!(d.pairing.as_ref().and_then(|p| p.key(19 / WEEK_EPOCHS, hb.index)).is_none(), "{tag}: the pairing loaded at start has no key for the claim week");
++            save_pairing(true); // the voter publishes its weekly key after the daemon started
++            node.voted_by_key.insert(voter_kid.clone(), 2);
++            let (prev, periods) = (19u64, 2u64);
++            let vb = voter_bond(&hb).unwrap();
++            {
++                let duty = d.votes.as_ref().expect("finality enabled by the participation fixture");
++                for q in prev * periods..(prev + 1) * periods {
++                    let pk = duty.term_public_key(&vb, KeyTerm::Period(q));
++                    node.voted_by_key.insert(hex::encode(key_id(&pk)), 1);
++                }
++            }
++            node.height = 20 * L + 70;
++            node.fails = Some("getnotepath");
++            let _ = d.step_until(&mut node, &AtomicBool::new(false));
++            let b = d.log().bindings.iter().find(|b| b.bond == hb.index && b.epoch == 20).unwrap_or_else(|| panic!("{tag}: no claim binding saved by the step"));
++            assert_eq!(b.key_id, voter_kid, "{tag}: step_until must refresh the pairing and bind the claim to the paired voter's weekly key");
++            assert_eq!(b.voted, 2, "{tag}: counted votes of the refreshed voter weekly key");
++            assert!(d.log().events.iter().all(|e| e.status != "unpaid"), "{tag}: no bond may be logged unpaid while the refreshed voter key has counted votes");
++            assert!(d.pairing.as_ref().and_then(|p| p.key(19 / WEEK_EPOCHS, hb.index)).is_some(), "{tag}: the refreshed pairing is kept after the step");
++            let _ = std::fs::remove_dir_all(path.parent().unwrap());
++        }
++    }
++
+     /// A bond of `D` that attests from epoch 9 to 51, and the anchor its path in [`Fake`] leads to.
+     fn real_bond() -> (HotBond, Digest64) {
+         let auth = |seed: u8| AuthorizationKey::from_backup_seed(Zeroizing::new([seed; 32])).unwrap();

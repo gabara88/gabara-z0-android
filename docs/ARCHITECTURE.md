@@ -39,7 +39,7 @@ updater. Everything runs as the app's own Linux user (uid of
 | `z0d` | `native/z0` (Z0 v3.0.1, commit `db20455`) + `patches/android-lock-fallbacks.patch` + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` + `patches/android-v3-storage-tests.patch` + `patches/android-log-privacy.patch` | official node (z0 v3.0.1, patched): Android hole-punch pruning with probe gate and released-byte counting, legacy config keys, epoch-roots archive-only refusal, bounded statements cache with background compaction (non-fatal startup); P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
 | `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file) bound to this installation's `run/machine-id` via `Z0_MACHINE_ID`, `voter.json` with the never-aged `ever_issued` marker, watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
-| `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` + `patches/android-journal-safety.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite; the staking journal (`z0-wallet.json.stakesign`) is created with its restore barrier in one fsynced write and a barrier-less journal gets a barrier on reopen |
+| `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` + `patches/android-journal-safety.patch` + `patches/upstream-wallet-claim-binding-pairing.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite; the staking journal (`z0-wallet.json.stakesign`) is created with its restore barrier in one fsynced write and a barrier-less journal gets a barrier on reopen |
 | `z0-miner` | `native/z0-Miner` (CPU build) | optional pool miner (`z0-pool/1`), started by `NodeService` only when `run/miner.want` + `run/miner.json` exist and thermal/battery/charging guards allow; off by default |
 | `pa2-prover`, `sa2-prover` | `native/z0/circuits/*/pqzk` | payment/stake proving binaries used by `z0-wallet`/`z0-wallet-rpc` (`Z0_PA2_PROVER`/`Z0_SA2_PROVER`, prover slot `run/prover.slot`) |
 | `z0-updater` | `dashboard/updater/` | checks GitHub release Atom feeds for z0 / z0-Miner / z0-Wallet every 6 h → `run/updates.json`; `--app` reads the Gabara app releases from `run/app-update-source.txt` (a missing file means the default repository `gabara88/gabara-z0-android`; an empty file means cleared) → `run/app-updates.json`, run every 12 h by `NodeService`; `--app` selects the highest semantic version among non-draft releases (`vX.Y.Z` / `X.Y.Z` / `android-vX.Y.Z` tags; at least a `major.minor` core, date-like tags rejected), treats a release as a pre-release when GitHub marks it pre-release or its tag has a pre-release suffix, offers stable releases for stable installs (only pre-releases newer → `prerelease_only`, never offered), lists unreadable tags in `ignored_tags` (valid tags are still compared and reported), and reports `update_available: null` with `version_error` (never "up to date") when the installed version is unreadable or no non-draft release tag parses |
@@ -72,7 +72,8 @@ run/     dashboard-token dashboard-sessions.json (remembered browser sessions, h
          storage.history storage.stat storage.alloc.history storage.warn volumes.txt
          [ctl, stopped, user-stopped, low_storage.flag, voter.addr, z0d.json in data/]
          [wallet.mode, wallet.lock_minutes, wallet-rpc-token, wallet.sealed, prover.slot,
-          miner.json, miner.want, miner.args, onboarding.json, temporary voter-pairing files]
+          miner.json (saved config), miner.want (one-shot enabled request), miner.active.json
+          (argv of the running miner, WP3 F005), onboarding.json, temporary voter-pairing files]
          [wallet: wallet.want, wallet.sync.json, wallet.opstats, walletjob, job.done, job-<id>.out|.err]
          [v2.2: wallet.bonds.json (cached bonds output), wallet.last-backup, addressbook.json]
          [rc11: install.json (fresh vs existing install), saver.auto.json (Storage Saver decision
@@ -521,7 +522,8 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   across installations (and a stale other-chain `.old` stays refused until moved aside by hand).
   Both `data/voter/votes` and the staking daemon's `<wallet>.votes` use
   `open_or_create`. No consensus, ledger, network, RPC or prover rule changes.
-- `patches/android-log-privacy.patch` (applied last, after `android-journal-safety`; companion
+- `patches/android-log-privacy.patch` (ninth of ten patches, after `android-journal-safety`;
+  `upstream-wallet-claim-binding-pairing` is applied after it; companion
   [`patches/android-log-privacy.md`](../patches/android-log-privacy.md)) touches only
   `crates/z0-node/src/bin/z0d.rs`: `hide_code_value(Option<&str>)` is the pure value rule (unset
   or blank → show; any non-empty value → hide), `pairing_note_with(code, created, dir, hide_code)`
@@ -555,6 +557,27 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   `dry_run` requests for any other command before anything runs (no job, daemon start or
   temporary file), and requires fresh authentication for the CLI `consolidate` like the RPC
   method.
+- `patches/upstream-wallet-claim-binding-pairing.patch` (WP3 F022, applied last — after
+  `android-log-privacy`; no consensus change) makes the staking daemon load the paired voter's
+  keys at start (`StakingDaemon::start_with_rng`), refresh them at the top of every
+  `step_until` before attesting/claiming, and load a pairing that was not loaded yet inside
+  `claim_binding` instead of treating it as "no voter key"; the first attestation after a
+  (re)start therefore chooses the claim-binding key with the paired voter's weekly key, and it
+  adds the unit test `the_first_step_binds_the_claim_to_the_paired_voters_weekly_key` (the
+  `pairing-stale` case drives a real `step_until` after the pairing file was rewritten with the
+  voter's key following daemon start, so removing the `step_until` refresh fails the test).
+- **WP3 dashboard/service notes:** `/api/status` `miner` now carries `want` (read from the live
+  `run/miner.want` file, one-shot: Stop miner / stop-all / service destroy delete it), `active`
+  (the spawn args from `run/miner.active.json`, null when no miner runs), `pending_restart` /
+  top-level `miner_config_pending_restart` (saved `run/miner.json` differs from the active
+  argv), `effective_workers` / `perf_cap` / `perf_profile`, `temp_limit_effective` (45 °C hard
+  ceiling), `hashrate_fresh` and a freshness-bounded `hashrate_mh` (≤ 60 s status-line age
+  while the miner runs). `write_miner_config` validates the documented z0 mainnet address
+  format (Bech32m `z01…`, 2873 characters) and an `https://`-only pool site. In the page,
+  `window.z0Back()` is the Android Back bridge called by `DashboardActivity.onBackPressed`
+  (menu → dialog → wizard step back → previous tab → Overview; false only at the top level);
+  in the Android app the Log out / classic-dashboard links are hidden and in-app `/logout` is
+  intercepted as a reload, with the device cookie re-applied on resume when it is missing.
 - `scripts/build_android.sh` applies the patches (idempotently) and cross-compiles every binary;
   `scripts/build_apk.sh` links the manifest, compiles the Java sources, converts with `d8`,
   aligns and signs the APK (`docs/BUILD_GUIDE.md`).
