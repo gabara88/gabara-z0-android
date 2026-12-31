@@ -97,15 +97,20 @@ changed automatically.
 
 ## The first replay after the upgrade
 
-z0 3.0.0 opens its block store by replaying it once (`z0d: loading blocks N%` in
-`logs/z0d.log`). It uses `checkpoint.z0` when it is usable; a 2.2.0 checkpoint is not, so the
-first start after this upgrade prints `z0d: checkpoint not used (…); replaying the block store`
-and replays the stored blocks. Digest-form records (proofs already pruned) are replayed without
-their proofs; whole records are fully validated. **This can take a long time on a tablet** — it
-is the first-replay phase described below, not a hang.
+z0 3.0.0 opens its block store by replaying it (`z0d: loading blocks N%` in `logs/z0d.log`)
+after a core update or after an unclean stop. It reopens the saved blocks from the last usable
+checkpoint (or the whole store when no checkpoint is usable); proofs already verified are not
+re-checked. A 2.2.0 checkpoint is bound to the build that wrote it, so the first start after
+this upgrade prints `z0d: checkpoint not used (…); replaying the block store`. **This can take a
+long time on a tablet** — it is the replay phase described below, not a hang.
 
 - RPC is not listening until the replay finishes; the node screen and dashboard show
-  **"Replaying saved blocks N%"** (the percentage is read from the z0d log).
+  **"First replay after the core update N%"** once after an update that bundles a new core
+  (`run/replay-pending.json`, written when the update replaces the core and removed when the
+  replay completes) and **"Replaying saved blocks N%"** for a replay after an unclean stop
+  (the percentage is read from the z0d log; the dashboard banner reads **"First replay after
+  the core update — N%…"** for the first-after-update replay). A first replay that finishes
+  before the first 10 s RPC sample is not shown; `logs/service.log` records it.
 - The watchdog **does not restart** a node that is replaying with progress: the RPC-unreachable
   and chain-stall restarts are suppressed while the replay logs progress.
 - A graceful stop writes a fresh checkpoint; later starts open from it. Do not force-stop the
@@ -171,9 +176,13 @@ from logical size, and model projections are labelled as projections.
    Installation is refused while a wallet operation is in progress.
 4. **Confirm install:** Android's installer asks you to confirm; the app restarts and Android
    keeps all app data in place.
-5. **Wait for the migration and the first replay:** the native screen shows *Replaying saved
-   blocks N%*; the dashboard shows the same banner and "Calculating after synchronisation".
-   This is z0d validating the stored chain once. Do not force-stop it.
+5. **Wait for the migration and the first replay:** the native card shows *Replaying saved
+   blocks N%* (headline *First replay after the core update N%* for the first replay after an
+   update that bundles a new core) with the after-update subtext; the dashboard banner reads
+   *First replay after the core update — N%…* for that replay and "Calculating after
+   synchronisation" while it runs. z0d reopens the stored chain from the last usable checkpoint
+   (or the whole store when no checkpoint is usable); proofs already verified are not re-checked.
+   Do not force-stop it.
 6. **Check sync:** when the replay finishes the node answers RPC, shows height/peers and
    continues syncing. Check **Node & Storage → Storage** (profile preserved or migrated as
    described above) and **About / Settings** (app 3.0.0 (30), embedded core 3.0.0 (g0647314),

@@ -1290,7 +1290,7 @@
     click(nav("Node & Storage"));
     await sleep(700);
     let nv2 = txt("#view");
-    step("node: synchronization panel + network height + peers", /Synchronization/.test(nv2) && /Current height \(local tip\)/.test(nv2) && /Network height/.test(nv2) && /Connected peers/.test(nv2) && /Synchronized/.test(nv2));
+    step("node: synchronization panel + network height + peers", /Synchronization/.test(nv2) && /Current height \(local tip\)/.test(nv2) && /Network height/.test(nv2) && /Connected peers/.test(nv2) && /Synchronized/.test(nv2) && /Freshest tip lane age/.test(nv2) && /Tip older than expected/.test(nv2) && /Height progress/.test(nv2) && !/Stalled: yes/.test(nv2));
     step("node: service controls", ["Start node", "Restart", "Stop node"].every((t) => !!anyBtn(q("#view .rowf"), t)));
     await reset();
     click(btn(q("#view"), "Restart", true));
@@ -1440,10 +1440,217 @@
     z.stopPolling();
     sub("Overview");
     await sleep(250);
-    step("replay: first-replay progress banner shows the reported percentage (37%)", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(txt(q("#view [data-core-replay]"))) && /z0d log/.test(txt(q("#view [data-core-replay]"))));
+    const rb0 = txt(q("#view [data-core-replay]"));
+    step("replay: replay banner shows the reported percentage (37%) and the running core version", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(rb0) && /z0d log/.test(rb0) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rb0) && /last checkpoint/.test(rb0) && /Proofs already verified are not checked again/.test(rb0) && !/3\.0\.0 core/.test(rb0) && !/validates every stored block/.test(rb0) && !/after the upgrade/.test(rb0) && !/First replay after the core update/.test(rb0), rb0.slice(0, 280));
     sub("Storage");
     await sleep(200);
-    step("replay: during the first replay storage estimates show Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))));
+    step("replay: during the replay storage estimates show Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))), txt(q("#view [data-saver-growth]")));
+    // WP2 C1 (D1): one synchronisation state drives the Overview Node Sync tile, the Node panel
+    // chip/rows, the storage phase, the wallet banner and the voting-only hero. A late tip
+    // while catching up is "Catching up", never "Stalled"; a frozen height (900 s) or a stalled
+    // tip within 600 s is "Stalled — no progress"; missing stall data is "Sync state unknown";
+    // the low-storage hold is "Paused — low storage" (before offline).
+    // WP2 C1 review (G3): the labels are an explicit literal map (never syncLabel() itself), so a
+    // wrong or missing label cannot hide behind the helper under test.
+    const syncStates = { catchup: "catching_up", tipconflict: "stalled", progress: "stalled", nopeers: "no_peers", unknown: "unknown", paused: "paused", replaying: "replaying", offline: "offline" };
+    const SYNC_LITERALS = { catching_up: "Catching up", stalled: "Stalled — no progress", no_peers: "Waiting for peers", unknown: "Sync state unknown", paused: "Paused — low storage", replaying: "Replaying saved blocks", offline: "Stopped", synced: "Synchronized" };
+    step("sync state (D1): paused label is literally 'Paused — low storage'", SYNC_LITERALS.paused === "Paused — low storage" && typeof SYNC_LABELS === "object" && SYNC_LABELS.paused === "Paused — low storage" && syncLabel("paused") === "Paused — low storage" && syncTone("paused") === "amber");
+    // WP2 C1 review (G3): the D1 truth table — the same 31 rows in the same order as the Rust
+    // sync_tests and Java SyncPolicyTest — fed directly to the global JS mirror syncEvaluate().
+    const d1Truth = [
+      [false, false, 0, false, false, null, null, null, false, "offline"],
+      [false, true, 100, false, false, 2, 5, false, false, "offline"],
+      [true, false, 0, true, false, null, null, null, false, "replaying"],
+      [true, false, 0, false, false, null, null, null, false, "starting"],
+      [true, true, 0, false, false, 2, 5, false, false, "starting"],
+      [true, false, 0, false, true, null, null, null, false, "paused"],
+      [true, true, 100, false, true, 2, 5, false, false, "paused"],
+      [true, true, 100, false, false, 0, 5, false, false, "no_peers"],
+      [true, true, 100, false, false, 0, null, null, false, "no_peers"],
+      [true, true, 100, false, false, 2, 5, false, true, "stalled"],
+      [true, true, 100, false, false, 2, 300, true, false, "stalled"],
+      [true, true, 100, false, false, 2, 600, true, false, "stalled"],
+      [true, true, 100, false, false, 2, 601, true, false, "catching_up"],
+      [true, true, 100, false, false, 2, 3600, true, false, "catching_up"],
+      [true, true, 100, false, false, 2, 900, true, false, "catching_up"],
+      [true, true, 100, false, false, 2, null, null, false, "unknown"],
+      [true, true, 100, false, false, null, 5, false, false, "unknown"],
+      [true, true, 100, false, false, 2, 5, null, false, "unknown"],
+      [true, true, 100, false, false, 2, -1, false, false, "unknown"],
+      [true, true, 100, false, false, 2, -1, true, false, "unknown"],
+      [true, true, 100, false, false, 2, 5, false, false, "synced"],
+      [true, true, 100, false, false, 1, 600, false, false, "synced"],
+      [true, true, 100, false, false, 1, 601, false, false, "catching_up"],
+      [true, true, 100, false, false, 2, 120, false, false, "synced"],
+      [true, true, 100, false, false, 2, 180, false, false, "synced"],
+      [true, true, 100, false, false, 1, 0, false, false, "synced"],
+      [true, true, 100, false, false, 2, 5, true, false, "stalled"],
+      [true, true, 100, false, true, 2, 5, false, true, "paused"],
+      [true, true, 100, false, false, 0, 5, false, true, "no_peers"],
+      [true, true, 100, true, false, 2, 5, false, true, "replaying"],
+      [false, false, 0, false, true, null, null, null, false, "paused"],
+    ];
+    const d1Bad = [];
+    d1Truth.forEach((r, i) => {
+      const got = syncEvaluate({ running: r[0], rpc_ok: r[1], height: r[2], replay_active: r[3], low_storage_stop: r[4], peers_out: r[5], tip_age: r[6], tip_stalled: r[7], progress_stalled: r[8] });
+      if (got !== r[9]) d1Bad.push("row " + i + " got " + got + " want " + r[9]);
+    });
+    step("sync state (D1): the 31-row truth table matches syncEvaluate() on the JS mirror", typeof syncEvaluate === "function" && d1Truth.length === 31 && d1Bad.length === 0, d1Bad.join("; "));
+    const d1NonFinite = [NaN, Infinity, -Infinity].map((a) => syncEvaluate({ running: true, rpc_ok: true, height: 100, replay_active: false, low_storage_stop: false, peers_out: 2, tip_age: a, tip_stalled: false, progress_stalled: false }));
+    const d1StalledNaN = syncEvaluate({ running: true, rpc_ok: true, height: 100, replay_active: false, low_storage_stop: false, peers_out: 2, tip_age: NaN, tip_stalled: true, progress_stalled: false });
+    step("sync state (D1): non-finite tip ages are unknown on the JS mirror (same as Rust sync_state)", d1NonFinite.every((s) => s === "unknown") && d1StalledNaN === "unknown", d1NonFinite.join(",") + " | stalledNaN=" + d1StalledNaN);
+    // WP2 C1 review (G9): every &sync= fixture payload is internally consistent: evaluated through
+    // syncInputsOf(status) + syncEvaluate() it yields the variant's state (paused carries
+    // storage_est.low_storage_stop true; offline clears the node fields; replaying sets the flag).
+    const variantStates = { catchup: "catching_up", tipconflict: "stalled", progress: "stalled", nopeers: "no_peers", unknown: "unknown", paused: "paused", replaying: "replaying", offline: "offline" };
+    const variantBad = [];
+    for (const sv of Object.keys(variantStates)) {
+      await setState("full", "&sync=" + sv);
+      const st = await (await fetch("/api/status")).json();
+      const got = syncEvaluate(syncInputsOf(st));
+      if (got !== variantStates[sv]) variantBad.push(sv + ": got " + got + " want " + variantStates[sv]);
+      if (sv === "paused" && !(st && st.system && st.system.storage_est && st.system.storage_est.low_storage_stop === true)) variantBad.push("paused: storage_est.low_storage_stop is not true");
+      if (sv === "replaying" && !(st && st.core_replay_active === true)) variantBad.push("replaying: core_replay_active is not true");
+      if (sv === "offline" && st && st.node) {
+        const nd = st.node;
+        if (nd.running !== false || nd.rpc_ok !== false || nd.peers !== null || nd.tip_age_secs !== null || nd.tip_lane_age_secs !== null || nd.stalled !== null || nd.stall_reasons !== null || nd.tip_lanes_late !== null || nd.progress_stalled !== false || nd.height_unchanged_secs !== null || nd.height !== null || nd.pid !== null || nd.uptime_secs !== null) variantBad.push("offline: node fields not cleared");
+      }
+    }
+    step("sync state (D1): every &sync= fixture payload evaluates to its state through syncEvaluate(syncInputsOf())", variantBad.length === 0, variantBad.join("; "));
+    // WP2 C1 review (G3): nodeSyncState() falls back to syncEvaluate(syncInputsOf()) when the
+    // payload has no or an empty node.sync_state (covers the fallback for old/partial payloads).
+    const fallbackBad = [];
+    for (const [sv, wantFb] of [["catchup", "catching_up"], ["unknown", "unknown"], ["paused", "paused"], ["offline", "offline"]]) {
+      await setState("full", "&sync=" + sv);
+      const st = await (await fetch("/api/status")).json();
+      if (st && st.node) delete st.node.sync_state;
+      const a = nodeSyncState(st);
+      if (st && st.node) st.node.sync_state = "";
+      const b = nodeSyncState(st);
+      if (a !== wantFb || b !== wantFb) fallbackBad.push(sv + ": deleted=" + a + " empty=" + b + " want " + wantFb);
+    }
+    step("sync state (D1): nodeSyncState falls back to syncEvaluate(syncInputsOf()) without node.sync_state", fallbackBad.length === 0, fallbackBad.join("; "));
+    for (const sv of Object.keys(syncStates)) {
+      await setState("full", "&sync=" + sv);
+      z.stopPolling();
+      click(nav("Overview"));
+      await sleep(230);
+      const tile = qa("#view .stats .stat")[0];
+      const want = SYNC_LITERALS[syncStates[sv]];
+      const tileV = tile ? txt(tile.querySelector(".st-v")) : "";
+      const tileCls = tile ? String(tile.className || "") : "";
+      step("sync state (D1): " + sv + " — Overview Node Sync tile shows " + want + ", never Synchronized", !!tile && /Node Sync/.test(txt(tile)) && tileV === want && want !== "Synchronized" && !/Synchronized/.test(txt(tile)) && !tileCls.split(/\s+/).includes("ok") && /amber|red/.test(tileCls), tileV + " | " + tileCls);
+      click(nav("Node & Storage"));
+      await sleep(200);
+      sub("Node");
+      await sleep(220);
+      const syncCard = qa("#view .card").find((c) => { const h = c.querySelector("h2"); return h && h.textContent.trim() === "Synchronization"; });
+      const chipTxt = syncCard ? txt(syncCard.querySelector(".card-h .chip")) : "";
+      step("sync state (D1): " + sv + " — Node panel chip agrees with the Overview tile", !!syncCard && chipTxt === want && !/Synchronized/.test(txt(syncCard)), chipTxt + " | " + want);
+    }
+    // WP2 C1 review (G8): Height progress is state-neutral: a recent last change with the
+    // 15-minute no-progress threshold named; never the word "moving".
+    await setState("full", "&sync=catchup");
+    await sleep(230);
+    const hpRow = qa("#view .krow").find((r) => { const k = r.querySelector(".kk"); return k && k.textContent === "Height progress"; });
+    const hpVal = hpRow ? txt(hpRow.querySelector(".kv")) : "";
+    step("sync state (D1): Height progress says 'last change X ago (no-progress stall at 15m)', never 'moving'", !!hpRow && hpVal === "last change 4s ago (no-progress stall at 15m)" && !/moving/i.test(hpVal) && !!hpRow.querySelector(".kv span.ok"), hpVal);
+    await setState("full", "&sync=progress");
+    await sleep(230);
+    const hpRow2 = qa("#view .krow").find((r) => { const k = r.querySelector(".kk"); return k && k.textContent === "Height progress"; });
+    const hpVal2 = hpRow2 ? txt(hpRow2.querySelector(".kv")) : "";
+    step("sync state (D1): Height progress during a progress stall says 'no new block height for X'", !!hpRow2 && hpVal2 === "no new block height for 20m 00s" && !!hpRow2.querySelector(".kv span.bad") && !/moving/i.test(hpVal2), hpVal2);
+    await setState("full", "&sync=catchup");
+    await sleep(230);
+    const cuTxt = txt("#view");
+    step("sync state (D1): catch-up with old tip shows Catching up, not Stalled", /Catching up/.test(cuTxt) && /Tip older than expected[\s\S]{0,80}yes/.test(cuTxt) && /Freshest tip lane age[\s\S]{0,40}1h 00m/.test(cuTxt) && /Stall report detail[\s\S]{0,80}last block 3600 s ago/.test(cuTxt) && !/Stalled — no progress/.test(cuTxt) && !/Stalled[\s\S]{0,20}yes/.test(cuTxt), cuTxt.slice(0, 260));
+    await setState("full", "&sync=progress");
+    await sleep(230);
+    const prTxt = txt("#view");
+    step("sync state (D1): progress stall shows Stalled — no progress with the frozen height", /Stalled — no progress/.test(prTxt) && /no new block height for 20m 00s/i.test(prTxt), prTxt.slice(0, 260));
+    await setState("full", "&sync=tipconflict");
+    await sleep(230);
+    const tcTxt = txt("#view");
+    step("sync state (D1): tip conflict shows Stalled — no progress and the finality conflict reason", /Stalled — no progress/.test(tcTxt) && /finality conflict/.test(tcTxt), tcTxt.slice(0, 260));
+    await setState("full", "&sync=nopeers");
+    await sleep(230);
+    const npTxt = txt("#view");
+    step("sync state (D1): zero outbound peers shows Waiting for peers", /Waiting for peers/.test(npTxt) && /1 \(in 1 \/ out 0\)/.test(npTxt) && !/Synchronized/.test(npTxt), npTxt.slice(0, 260));
+    await setState("full", "&sync=unknown");
+    await sleep(230);
+    const unTxt = txt("#view");
+    step("sync state (D1): missing stall data is unknown, never 0s or Synchronized", /Sync state unknown/.test(unTxt) && /Last block age[\s\S]{0,60}—/.test(unTxt) && /unknown \(stall report unavailable\)/.test(unTxt) && !/Last block age[\s\S]{0,30}0s/.test(unTxt) && !/Synchronized/.test(unTxt), unTxt.slice(0, 260));
+    for (const sv of ["catchup", "unknown"]) {
+      await setState("full", "&sync=" + sv);
+      z.stopPolling();
+      sub("Storage");
+      await sleep(230);
+      const sgT = txt("#view [data-saver-growth]");
+      const slT = txt("#view [data-saver-lifespan]");
+      step("sync state (D1): Storage card stays Calculating after synchronisation while " + sv, /Calculating after synchronisation/.test(sgT) && /Calculating after synchronisation/.test(slT) && !/[0-9.]+ GB\/day/.test(sgT), sgT + " | " + slT);
+    }
+    await setState("full", "&sync=catchup");
+    z.stopPolling();
+    click(nav("Overview"));
+    await sleep(230);
+    const wbs = q("#walletSyncStatus[data-sync='catching-up']");
+    step("sync state (D1): wallet summary reports the chain state (Wallet scan OK + Catching up, not Wallet synced)", !!wbs && /Wallet scan OK/.test(txt(wbs)) && /Catching up/.test(txt(wbs)) && !/Wallet synced/.test(txt("#view")), wbs ? txt(wbs).slice(0, 240) : "");
+    await setState("full", "&sync=base");
+    await sleep(200);
+    const wok = q("#walletSyncStatus[data-sync='ok']");
+    step("sync state (D1): base fixture restores Wallet synced", !!wok && /Wallet synced/.test(txt(wok)) && /Last successful wallet scan/.test(txt(wok)), wok ? txt(wok).slice(0, 200) : "");
+    // WP2 C1 review (G7): the wallet catch-up row's trailing text is state-specific — only
+    // catching_up/starting say new blocks are still arriving.
+    const walletTails = {
+      catchup: ["Catching up", "new blocks are still arriving."],
+      nopeers: ["Waiting for peers", "waiting for peers — the wallet scan may lag behind the chain tip."],
+      offline: ["Stopped", "the node is offline — the wallet scan may lag behind the chain tip."],
+      paused: ["Paused — low storage", "low-storage stop active — the wallet scan may lag behind the chain tip."],
+      progress: ["Stalled — no progress", "no new block height for 15 minutes — the wallet scan may lag behind the chain tip."],
+      unknown: ["Sync state unknown", "chain state unknown — the wallet scan may lag behind the chain tip."],
+      replaying: ["Replaying saved blocks", "the node is replaying its stored chain — new blocks resume when it finishes."],
+    };
+    for (const sv of Object.keys(walletTails)) {
+      await setState("full", "&sync=" + sv);
+      z.stopPolling();
+      click(nav("Overview"));
+      await sleep(230);
+      const wb = q("#walletSyncStatus[data-sync='catching-up']");
+      const wbt = wb ? txt(wb) : "";
+      const lab = walletTails[sv][0];
+      const tail = walletTails[sv][1];
+      step("sync state (D1): wallet banner for " + sv + " tails with '" + tail + "'", !!wb && wbt.includes("Wallet scan OK") && wbt.includes("Chain: " + lab + " — " + tail) && !wbt.includes("Wallet synced"), wbt.slice(0, 280));
+    }
+    await setState("full", "&sync=base");
+    await sleep(230);
+    await setState("voting-only", "&sync=catchup");
+    z.stopPolling();
+    click(nav("Overview"));
+    await sleep(230);
+    const voTxt = txt("#view");
+    step("sync state (D1): voting-only hero shows Local chain height and the real state", /Local chain height/.test(voTxt) && /Catching up/.test(voTxt) && !/synchronized/i.test(voTxt) && !/Node verified height/.test(voTxt), voTxt.slice(0, 240));
+    // WP2 C1 (F107): a plain restart replay vs the first replay after the core update
+    // (run/replay-pending.json -> core_replay_kind "first_after_update").
+    await setState("full", "&replay=37&replaykind=restart&sync=replaying");
+    z.stopPolling();
+    click(nav("Overview"));
+    await sleep(250);
+    let rpBanner = q("#view [data-core-replay]");
+    let rpTxt = txt(rpBanner);
+    step("replay: a plain replay says Replaying saved blocks, not first replay after update", !!rpBanner && !rpBanner.hasAttribute("data-replay-kind") && /Replaying saved blocks — 37%/.test(rpTxt) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rpTxt) && /last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && !/First replay after the core update/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 260));
+    const ovReplayTile = txt(qa("#view .stats .stat")[0]);
+    step("replay: Overview Node Sync tile shows Replaying saved blocks during the replay", /Replaying saved blocks/.test(ovReplayTile) && !/Synchronized/.test(ovReplayTile), ovReplayTile.slice(0, 160));
+    await setState("full", "&replay=37&replaykind=first&sync=replaying");
+    await sleep(250);
+    rpBanner = q("#view [data-core-replay]");
+    rpTxt = txt(rpBanner);
+    step("replay: first replay after the core update uses the marker and version", !!q("#view [data-core-replay][data-replay-kind='first_after_update']") && /First replay after the core update — 37%/.test(rpTxt) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rpTxt) && /reopening the stored chain from the last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && /proofs already verified/i.test(rpTxt) && !/once/.test(rpTxt) && !/upgrade/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 280));
+    await setState("full", "&sync=base");
+    z.stopPolling();
+    click(nav("Node & Storage"));
+    await sleep(200);
+    sub("Storage");
+    await sleep(150);
     await setState("full", "&saver=base");
     z.stopPolling();
     sub("Storage");
@@ -1470,6 +1677,25 @@
     step("system: CPU history chart drawn", canvasDrawn("canvas[data-chart='syCpu']"));
     step("system: memory/temp/battery/storage charts rendered", ["syMem", "syTemp", "syBat", "syStor"].every((id) => !!q("canvas[data-chart='" + id + "']") || !!q("#view .chart-empty")));
     step("system: reliability counters from history", /Reliability \(last 24 h\)/.test(syv) && /RPC unreachable samples/.test(syv) && /z0d restarts/.test(syv));
+    // WP2 C1 review (G10): the Reliability "No-progress stall samples" row counts only samples
+    // with progress_stalled true (the fixture's &histprogress=1 adds one stalled:true/
+    // progress_stalled:false point and one progress_stalled:true point -> the row must show 1).
+    await setState("full", "&histprogress=1");
+    z.stopPolling();
+    click(nav("System"));
+    await sleep(250);
+    await ensureHistory(true);
+    await sleep(300);
+    const relRow = qa("#view .krow").find((r) => { const k = r.querySelector(".kk"); return k && k.textContent === "No-progress stall samples"; });
+    const relVal = relRow ? txt(relRow.querySelector(".kv")) : "";
+    const histPts = (S.history && S.history.points) || [];
+    const stalledOnly = histPts.filter((p) => p.stalled === true && p.progress_stalled === false).length;
+    const progStalled = histPts.filter((p) => p.progress_stalled === true).length;
+    step("system: Reliability No-progress stall samples counts only progress_stalled points", !!relRow && relVal === "1" && stalledOnly === 1 && progStalled === 1 && !!relRow.querySelector(".kv.warn"), relVal + " | stalledOnly=" + stalledOnly + " progress=" + progStalled + " pts=" + histPts.length);
+    await setState("full", "");
+    await ensureHistory(true);
+    await sleep(200);
+    z.startPolling();
     step("system: unavailable Android metrics are identified", /Unavailable on Android/.test(syv) && /Not available on the Android app sandbox/.test(syv));
     sub("Services");
     await sleep(400);
@@ -2054,7 +2280,7 @@
     const variants = [
       ["locked", () => /Wallet locked|Unlock wallet/.test(txt("#view")) && /Wallet locked/.test(txt("#topbar")), () => /Wallet locked|cached snapshot/.test(txt("#view"))],
       ["restricted", () => /Staking active/.test(txt("#topbar")) && /spending is locked|Automatic attestations are running/.test(txt("#view")), () => /Automatic attestations are running/.test(txt("#view")) && /Unlock to send/.test(txt("#view"))],
-      ["voting-only", () => /Voting-only mode/.test(txt("#view")) && /no spending keys exist on this device/.test(txt("#view")), () => /Node verified height/.test(txt("#view")) && /voting-only/.test(txt("#view"))],
+      ["voting-only", () => /Voting-only mode/.test(txt("#view")) && /no spending keys exist on this device/.test(txt("#view")), () => /Local chain height/.test(txt("#view")) && !/Node verified height/.test(txt("#view")) && /voting-only/.test(txt("#view"))],
       ["external", () => /Watch-only|watch-only/.test(txt("#view")) && /Import a view key/.test(txt("#view")), () => /No wallet on this device yet/.test(txt("#view")) || /Watch-only/.test(txt("#view"))],
       ["nowallet", () => /Create a new wallet/.test(txt("#view")) && /Import an existing wallet/.test(txt("#view")), () => /No wallet on this device yet/.test(txt("#view"))],
     ];

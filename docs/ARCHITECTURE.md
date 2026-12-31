@@ -124,13 +124,43 @@ keys are preserved. `run/storage.sim-mb` is an acceptance-test-only hook (see
 
 ## Telemetry and the 24-hour record
 
-`run/manager.state` is rewritten every 30 s by `NodeService`: pids, `rpc_ok`, height, `net`,
+`run/manager.state` is rewritten every 30 s by `NodeService` (atomically, `writeTextAtomic`, to
+a `.v3tmp` file renamed over it): pids, `rpc_ok`, height, `net`,
 restart count, thermal status, battery temperature, free MB, the storage estimate (`data_mb`,
 measured `mb_per_day`, `days_left`, `days_to_stop`, timestamps; StoragePolicy v2 physical
 estimator: `allocated_mb`, `available_mb`, `physical_mb_per_day`, `days_to_stop_physical`,
 `forecast_state`, `physical_samples`, `physical_window_min`, `stop_threshold_mb`), `app_version`,
 node CPU %, battery level/status/power source, system uptime and per-process uptimes; rc11 adds
 `peers`, `peers_out`, `tip_age_secs`, `stalled` and `device` (System → Device).
+**WP2 C1 additions:** `sync_state` (the D1 state), `progress_stalled`, `height_unchanged_secs`,
+`tip_age_secs` (top-level `getstallreport` tip age), `stalled` (lanes late / finality conflict),
+`peers_out`, `rpc_sample_at` (epoch seconds of the last good `getinfo`), `low_storage_stop`,
+`replay_kind` (`first_after_update` or `restart` while replaying, else null) and `stopped`.
+The structured RPC samples come from `NodeRpcJson` (strict pure-Java JSON reader, WP2 D2) which
+reads only the top-level `version`/`height`/`peers.*` of `getinfo` and `tip_age`/`stalled`/
+`reasons`/`lanes` of `getstallreport` (z0d sorts keys, so nested `anchors[].tip_age` /
+`finality.params.version` come first); every sample is written as an explicit `null` when that
+RPC failed, cleared on `z0d` exit, and never carried over. `ACTION_STOP` and `ctl stop-all`
+write a terminal stopped state (`z0d_pid` 0, `rpc_ok:false`, `stopped:true`, `sync_state:"offline"`)
+and delete `run/keeper.pid` and `run/keeper.heartbeat` (also deleted in `onDestroy`); `tick()`
+checks `stopped` inside `SUPERVISE_LOCK`, so nothing is spawned after a stop. `ACTION_STOP` sets
+the stop flag, writes `run/user-stopped` and cancels the watchdog alarm synchronously, then runs
+`killAll` / `writeFinalStoppedState` / `deleteKeeperFiles` under `SUPERVISE_LOCK` on a
+`z0-stop-all` worker thread (never the main thread) and always ends with
+`stopForeground(true)` / `stopSelf()` in a `finally` block; `writeMigrationState` and the
+unsupported-architecture state write are skipped once stopped, and every `manager.state` writer
+is serialized under `SUPERVISE_LOCK` (`writeTextAtomic` also uses a per-call unique `.v3tmp`
+name). With this cluster only the native `MainActivity` reads `run/keeper.heartbeat`
+(`<epoch_secs> <pid>`, 10 s freshness) for its Background card; the heartbeat writer and the
+dashboard `keeper_alive` / `keeper_heartbeat_age_secs` reader arrive with the keeper cluster
+(WP2 C2). Until then the dashboard keeps its `run/keeper.pid` + `/proc` probe for
+`keeper_alive`, and the native card says "Foreground service not detected yet."
+`run/replay-pending.json` is written by the v3 migration when it actually replaces the
+bundled core (`bin/z0d` or `run/core-version`) on an existing installation and is removed when
+that replay completes (the store opens / RPC answers); a replay that starts with the marker
+present is `replay_kind:"first_after_update"`, any other replay is `restart`. A first replay
+that finishes before the first 10 s RPC sample is not shown as an active replay; the service
+logs "first replay finished before the first RPC sample — run/replay-pending.json consumed".
 
 The dashboard's status builder combines its own reads with `manager.state` (because the Android
 16 app sandbox cannot read `/proc/stat`, `/proc/uptime`, `/proc/loadavg` or run `dumpsys`), and
@@ -152,6 +182,42 @@ daemon_uptime_secs, busy_job, lock_minutes, idle_secs, watch_only, cached balanc
 `"staking"` (node `getstakinginfo` summary), `"miner_config"`, `"onboarding"` and detailed miner
 counters (`shares_sent/ok/bad`, `z0_blocks`) to the same status object; the legacy `wallet`
 object was renamed `"wallet_legacy"` for the `/classic` page.
+
+**One synchronisation state (WP2 C1, D1).** `sync_state()` in `main.rs` (mirrored by
+`SyncPolicy.evaluate` in the Android app and `syncEvaluate` in `ui.js`) decides `paused` /
+`offline` / `replaying` / `starting` / `no_peers` / `stalled` / `unknown` / `catching_up` /
+`synced` from: low-storage stop, running z0d, `rpc_ok`, height, replay, outbound peers (missing =
+unknown, never implicit 0), the top-level stall `tip_age` and `stalled` flag (missing or
+non-finite = unknown) and the progress-stall clock. First match wins; rule 1 is `low_storage_stop
+-> paused` BEFORE `!running -> offline` (the low-storage hold stops z0d, so offline is only
+returned when `low_storage_stop` is false), then replaying, starting, no_peers, stalled, unknown,
+synced, catching_up. `synced` needs a running node answering RPC at height > 0, not replaying or
+paused, >= 1 outbound peer, stall data present with `stalled:false` and `tip_age <= 600` s
+(`SAVER_SYNC_TIP_MAX_AGE_SECS`, replacing the old 120 s web rule; the `/classic` page uses the
+same 600 s rule and shows the state) and no progress stall. A stalled tip older than 600 s while
+catching up is `catching_up`; missing stall data is `unknown` (never "0 s"). The 31-row truth
+table is shared by the Rust and Java tests (`sync_tests` / `SyncPolicyTest`) and is now also
+exercised on the JS mirror by the UI selftest (`tests/ui/selftest.js` feeds the same rows
+directly to `syncEvaluate` and checks the labels against a literal map). The 900 s progress
+clock is kept by `Base.progress` (`HeightProgress`: last height + `Instant` per z0d pid, kept
+across RPC hiccups, reset on pid change/disappear); a fresh `manager.state` (<= 90 s,
+`MANAGER_STATE_FRESH_SECS`) describing the same running height may supply
+`height_unchanged_secs`, and the longer clock wins. The status builder emits
+`node.sync_state`, `node.caught_up` (`== synced`), `node.progress_stalled`, `node.tip_age_secs`,
+`node.tip_lanes_late`, `node.stall_reasons`, `node.height_unchanged_secs` (alongside the kept
+`node.tip_lane_age_secs` and `node.stalled`) and top-level `core_replay_kind`
+(`first_after_update` / `restart` / null; the replay flags are trusted only from a fresh
+`manager.state`). `storage.sync_phase` (`synced` iff the state is synced, else `syncing` when
+running and RPC answers, else `offline`), `saver_caught_up()` and the wallet summary
+(`wallet.sync.node_sync_state`, `node_catching_up == (state != "synced")`) all derive from the
+same state. `MainActivity` renders `manager.state.sync_state` (`SyncPolicy.evaluate` fallback
+for an older state) and ignores a state older than 45 s, the stopped state or the
+`run/stopped`/`run/user-stopped` markers (showing Stopped/offline with zero PIDs). While the
+low-storage hold is active (`paused`, z0d stopped) the native node card reads "Paused — low
+storage" with the low-storage explanation instead of "z0d is not running"; while a
+first-after-update replay is running (`replay_kind == "first_after_update"`) the native sync
+card headline reads "First replay after the core update N%" (or "…" when no percentage is
+known); `SyncPolicy.label` stays the default label. The state is diagnostic only.
 
 `storage.mb_per_day` (manager.state, logical), `system.storage_est.physical_mb_per_day`
 (manager.state, physical) and `storage.growth_mb_per_day` (dashboard, logical `blocks.z0`) are
@@ -188,14 +254,16 @@ fetches `/api/history` at most every 60 s; both are paused while the page is hid
 
 **Storage Saver backend (rc11, `main.rs`).** `Base.saver_lock` serialises one evaluation
 (`saver_tick`) per `/api/status` call; observations come from `run/install.json` (fresh vs
-existing installation, written once by `NodeService`), the node RPC (`getstallreport` tip age
-and stalled flag, height, peers), `wallet.busy_job`, the voter process and the mtime of
-`data/voter/votes`, and the configured/running prune policies already parsed for the storage
-status. Decision state persists in `run/saver.auto.json` (atomic). The evaluation verifies a
+existing installation, written once by `NodeService`), the node RPC (`getstallreport` top-level
+tip age and stalled flag, height, peers.outbound as an Option), `wallet.busy_job`, the voter
+process and the mtime of `data/voter/votes`, the D1 sync state and its `progress_stalled` flag,
+and the configured/running prune policies already parsed for the storage status. Decision state
+persists in `run/saver.auto.json` (atomic). Caught up means the D1 state is `synced`
+(`saver_caught_up`); the evaluation verifies a
 sustained caught-up sync (600 s, advancing height, gaps ≤ 180 s) before merging the saver
 profile into `data/z0d.json` and requesting at most two graceful restarts via `run/ctl`
-(deferred on wallet/voting activity and while `run/manager.state` reports `replay_active`,
-300 s confirmation window, 120 s minimum interval).
+(deferred on wallet/voting activity and while the node is replaying, 300 s confirmation
+window, 120 s minimum interval).
 **Storage-key ownership (v3.1.0 safety patch).** `SaverAuto` also persists `fingerprint`
 (canonical fingerprint of the storage keys Storage Saver wrote: `archive`, `prune_depth`,
 `prune_without_finality`, `statements_cache_mb`; v2 file) and a one-shot `claim`.

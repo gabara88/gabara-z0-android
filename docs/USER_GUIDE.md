@@ -1,6 +1,6 @@
 # User Guide
 
-> **v3.0.3 (Z0 core v3.0.1):** the app embeds official Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in 3.0.0–3.0.2). After installing over 2.2.0 the node stops once, the app migrates its bundled files safely and the core replays the stored chain once (**Replaying saved blocks N%**, RPC resumes when it finishes; restarts are paused while progress is logged); the same one-time replay happens after a core update such as 3.0.2 → 3.0.3 (the restart checkpoint is bound to the build). Storage profiles: Storage Saver ON = seven days (20,160 blocks + 256 MiB cache), OFF = 2.2.0 stock retention (40,320 blocks, checkpoint only, unbounded cache), and the optional **one-day** profile (2,880 blocks, upstream default; fresh installs arm it after the first caught-up sync) — see Node & Storage → Storage. App and embedded core versions are shown separately. Full details: [MIGRATION_V3.md](MIGRATION_V3.md), [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md), [RELEASE_NOTES-v3.0.0.md](RELEASE_NOTES-v3.0.0.md).
+> **v3.0.3 (Z0 core v3.0.1):** the app embeds official Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in 3.0.0–3.0.2). After installing over 2.2.0 the node stops once, the app migrates its bundled files safely and the core reopens the stored chain from the last usable checkpoint (or the whole store when no checkpoint is usable): **First replay after the core update N%** once after an update that bundles a new core (such as 3.0.2 → 3.0.3), and **Replaying saved blocks N%** after an unclean stop. Proofs already verified are not re-checked, RPC resumes when the replay finishes and restarts are paused while progress is logged. Storage profiles: Storage Saver ON = seven days (20,160 blocks + 256 MiB cache), OFF = 2.2.0 stock retention (40,320 blocks, checkpoint only, unbounded cache), and the optional **one-day** profile (2,880 blocks, upstream default; fresh installs arm it after the first caught-up sync) — see Node & Storage → Storage. App and embedded core versions are shown separately. Full details: [MIGRATION_V3.md](MIGRATION_V3.md), [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md), [RELEASE_NOTES-v3.0.0.md](RELEASE_NOTES-v3.0.0.md).
 
 Applies to **`v2.2.0`** (versionCode 29) — the first official release (experimental; see the README disclaimer): automatic Gabara Storage Saver for fresh installs, permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the animated wallet status eye introduced in earlier releases; older features remain described in the sections below.
 
@@ -54,9 +54,11 @@ still has them. See [PRUNING.md](PRUNING.md).
 
 - **Official release:** versionName `2.2.0`, versionCode 29, production release signing key. Gabara App Updates now show the available version, release notes and download size, require confirmation, refuse downgrades and incompatible builds, and stay blocked while a wallet operation is running.
 - **Automatic Storage Saver on fresh installations.** A fresh install starts with the switch
-  ON and the status 🔵 **Waiting for initial sync**. Once the node is genuinely caught up
-  (running, RPC answering, outbound peers, fresh tip, not stalled) and stays so with new blocks
-  arriving, the app saves the profile
+  ON and the status 🔵 **Waiting for initial sync**. Once the node is genuinely caught up — the
+  app's synchronisation state **Synchronized**: running, RPC answering, height above 0, at least
+  one outbound peer, tip not stalled, tip age at most 600 s, not paused or replaying — and then
+  passes Storage Saver's own sustained caught-up verification (the height advancing with new
+  blocks arriving), the app saves the profile
   `{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}` to
   `data/z0d.json` and performs **one controlled graceful restart** when safe. The restart is
   deferred while a wallet job is busy or a voting duty is active, and is never repeated in a
@@ -249,17 +251,55 @@ the dashboard keeps running in the background):
 
 | Card / action | Meaning |
 |---|---|
-| Header | G mark, "Gabara Z0", status chip (Online / Starting / Stopped) |
-| **Node status** | running / starting / stopped, RPC, peer count (outbound), watchdog restarts, stale-state note |
-| **Synchronisation** | Synchronised / Synchronising… / Stalled / Node offline / Starting…, height, peers and tip age (same caught-up rule as Storage Saver) |
+| Header | G mark, "Gabara Z0", status chip (Online / Starting / Stopped); Stopped after Stop all, or when `manager.state` is older than 45 s |
+| **Node status** | running / starting / stopped / Paused — low storage (the low-storage hold stopped z0d; free space to at least 8 GB or tap Start node service), RPC, peer count (outbound), watchdog restarts, stale-state note |
+| **Synchronisation** | Synchronised / Synchronising… / Stalled — no progress / Waiting for peers / Paused — low storage / Sync state unknown / Replaying saved blocks N% / Starting… / Node offline, with height, peers (outbound) and tip age; a `manager.state` older than 45 s, a stop marker or the stopped state shows Stopped/offline with zero PIDs |
 | **Storage** | Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" while syncing), Storage Saver status (Active / Waiting for initial sync / Activation pending / Disabled / Error) |
 | **Battery temperature** | battery %, charge state, USB/AC, temperature with colour thresholds (amber ≥ 38 °C, red ≥ 42 °C) and Android thermal status |
-| **Background operation** | battery-optimisation exemption state (must be ON for reliable 24/7 operation) with **Allow running in the background** when not exempt; foreground-service check |
+| **Background operation** | battery-optimisation exemption state (must be ON for reliable 24/7 operation) with **Allow running in the background** when not exempt; foreground-service check from the keeper heartbeat file (`run/keeper.heartbeat`: running / not running / not detected yet — never a `/proc` process probe) |
 | **Open control panel** | brings the in-app dashboard to the front |
 | **Reload control panel** | brings the dashboard to the front and reloads its page (same as a browser refresh) |
 | **Start node service** | starts the foreground service (also started automatically on open/boot; clears a Stop All Services) |
-| **Stop all services** | confirmation dialog, then stops the service and kills node, voter, wallet/staking, dashboard and miner; stays stopped after a reboot until started again |
-| **Advanced** (collapsed) | app version, device / Android / ABIs (with an UNSUPPORTED CPU notice on non-ARM64 devices), PIDs, RPC / height / peers / tip age, thermal status, restarts, state age, loopback URL `http://127.0.0.1:8080/`, the note that the dashboard token is hidden here (use Settings → Access & security → Show token), `adb forward tcp:18080 tcp:8080`, and log paths |
+| **Stop all services** | confirmation dialog, then stops the service and kills node, voter, wallet/staking, dashboard and miner; writes the terminal stopped state and removes the keeper files; stays stopped after a reboot until started again |
+| **Advanced** (collapsed) | app version, device / Android / ABIs (with an UNSUPPORTED CPU notice on non-ARM64 devices), PIDs, sync state, RPC / height / peers / tip age, RPC sample age, thermal status, restarts, state (live or stale/stopped, ignored), loopback URL `http://127.0.0.1:8080/`, the note that the dashboard token is hidden here (use Settings → Access & security → Show token), `adb forward tcp:18080 tcp:8080`, and log paths |
+
+### Synchronisation states
+
+The dashboard (Overview **Node Sync** card, voting-only hero **Local chain height**, Node & Storage →
+Node panel and its **Synchronization** chip, Storage card and wallet banner) and the native
+synchronisation card all use the same one state rule. "Synchronized" is never derived from
+`rpc_ok` alone: it needs a running node answering RPC at a height above 0, not replaying, not
+paused for low storage, at least one outbound peer, a stall report saying the tip is not stalled
+with a top-level tip age of at most **600 s**, and a height that has not been frozen for **900 s**
+(15 minutes). The first matching state wins:
+
+| State | Web label | Native label | Meaning |
+|---|---|---|---|
+| `paused` | Paused — low storage | Paused — low storage | low-storage stop active — the node is held stopped until free space recovers (it resumes automatically above 8 GB); this state wins over offline |
+| `offline` | Stopped | Node offline | no z0d process (and no low-storage hold), or no fresh state from the service |
+| `replaying` | Replaying saved blocks N% | Replaying saved blocks N% | the node reopens the stored chain (first replay after a core update, or after an unclean stop) |
+| `starting` | Starting… | Starting… | z0d is starting / RPC or the store is not open yet |
+| `no_peers` | Waiting for peers | Waiting for peers | zero outbound peers |
+| `stalled` | Stalled — no progress | Stalled — no progress | height unchanged for 15 minutes, or the stall report's tip is stalled with a tip age of at most 600 s (e.g. a finality conflict) |
+| `unknown` | Sync state unknown | Sync state unknown | the stall report (tip age / lanes) is unavailable: never shown as "0 s" or "Synchronized" |
+| `catching_up` | Catching up | Synchronising… | the node is behind or catching up — including a tip older than 600 s that the stall report flags as stalled (lane timestamps late) |
+| `synced` | Synchronized | Synchronised | all conditions above hold |
+
+The Node panel shows **Last block age** (the stall report's top-level tip age, "—" when
+unknown), **Freshest tip lane age**, **Tip older than expected** (the stall report's own
+`stalled` flag: lanes late or a finality conflict — normal while catching up unless the height
+is also frozen), **Height progress** and the stall report's reasons as display-only detail.
+Replay wording: the node reopens the stored chain from the last checkpoint (or the whole store
+when no checkpoint is usable); proofs already verified are not checked again.
+**First replay after the core update** is shown only once after an update that bundles a new
+core (tracked by `run/replay-pending.json`); a replay after an unclean stop shows **Replaying
+saved blocks**. "First replay after the core update" is shown while a first-after-update replay
+is running at one of the 10 s RPC samples (both the dashboard banner and the native card
+headline "First replay after the core update N%"); a first replay that finishes before the
+first 10 s sample is not shown, and `logs/service.log` records it ("first replay finished
+before the first RPC sample — run/replay-pending.json consumed"). The synchronisation table's
+first-match order is `paused`, `offline`, `replaying`, `starting`, `no_peers`, `stalled`,
+`unknown`, `catching_up`, `synced`.
 
 ## Dashboard v6 (v2.1.0-rc1 — superseded by v7; kept for reference)
 
@@ -520,7 +560,12 @@ adb exec-out run-as com.gabara.z0node cat files/z0/logs/soak.jsonl > soak.jsonl
 Each line of `soak.jsonl` is the full `/api/status` JSON. Useful fields for a soak summary
 (`jq` makes this easy):
 
-- node: `.node.running .node.rpc_ok .node.height .node.peers.count .node.uptime_secs .node.pid`
+- node: `.node.running .node.rpc_ok .node.height .node.peers.count .node.uptime_secs .node.pid
+  .node.sync_state .node.caught_up .node.progress_stalled .node.tip_age_secs
+  .node.height_unchanged_secs .node.stall_reasons .node.tip_lanes_late`
+- sync / replay: `.storage.sync_phase .wallet.sync.node_sync_state .wallet.sync.node_catching_up
+  .core_replay_active .core_replay_kind .core_replay_percent` (`core_replay_kind` is
+  `first_after_update` only for the first replay after a core update)
 - voter: `.voter.running .voter.pid .voter.uptime_secs .voter.votes_reported`
 - system: `.system.cpu_percent .system.mem_available_kb .system.battery_level
   .system.battery_temp_c .system.thermal_status .system.storage_avail_kb .system.uptime_secs`

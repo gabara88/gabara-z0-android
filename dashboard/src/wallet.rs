@@ -3084,7 +3084,7 @@ impl WalletMon {
 
     /// Wallet block for `/api/status` (mode, lock state, cached balance, sync state, prover
     /// readiness; light).
-    pub fn summary_json(&self, node_height: Option<u64>, node_pa2: Option<(u16, String, String)>, node_sa2: Option<(u16, String, String)>, node_catching_up: bool) -> String {
+    pub fn summary_json(&self, node_height: Option<u64>, node_pa2: Option<(u16, String, String)>, node_sa2: Option<(u16, String, String)>, node_sync_state: &str) -> String {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
         // Refresh the sync state straight from the hot wallet when it is serving: get_height is
@@ -3204,7 +3204,7 @@ impl WalletMon {
             ("idle_secs".into(), if unlocked { J::Num(nowu.saturating_sub(st.last_activity) as f64) } else { J::Null }),
             ("watch_only".into(), watch_only.unwrap_or(J::Null)),
             ("balance".into(), balance.unwrap_or(J::Null)),
-            ("sync".into(), sync_summary(&st, unlocked, rpc_running, node_height, nowu, node_catching_up)),
+            ("sync".into(), sync_summary(&st, unlocked, rpc_running, node_height, nowu, node_sync_state)),
             ("last_error".into(), if st.last_error.is_empty() { J::Null } else { J::Str(st.last_error.clone()) }),
             ("prover_pa2".into(), J::Bool(pa2_ready)),
             ("prover_sa2".into(), J::Bool(sa2_ready)),
@@ -3250,7 +3250,11 @@ impl WalletMon {
 /// A sync error is *active* only while the wallet is unlocked and its hot wallet is serving; a
 /// past error kept after locking is reported as history (`error_active: false`, `error_age_secs`,
 /// `sync_error` retained) without marking the cached snapshot stale.
-fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<u64>, nowu: u64, node_catching_up: bool) -> J {
+/// `node_sync_state` is the dashboard's D1 synchronisation state; `node_catching_up` is its
+/// negation (true for every state except "synced": offline/replaying/starting/paused/no_peers/
+/// stalled/unknown/catching_up), so wallet block lag is only judged while the node is synced.
+fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<u64>, nowu: u64, node_sync_state: &str) -> J {
+    let node_catching_up = node_sync_state != "synced";
     let has_err = st.sync_error.as_ref().is_some_and(|e| !e.is_empty());
     let error_active = has_err && unlocked && rpc_running;
     // The freshest wallet height: a `get_height` scan height can be ahead of the last balance.
@@ -3302,6 +3306,7 @@ fn sync_summary(st: &St, unlocked: bool, rpc_running: bool, node_height: Option<
         ("balance_at".into(), if st.balance_at > 0 { J::Num(st.balance_at as f64) } else { J::Null }),
         ("node_height".into(), node_height.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("node_catching_up".into(), J::Bool(node_catching_up)),
+        ("node_sync_state".into(), J::Str(node_sync_state.to_string())),
         ("lag_blocks".into(), lag_blocks.map(|v| J::Num(v as f64)).unwrap_or(J::Null)),
         ("balance_stale".into(), J::Bool(stale)),
         ("stale_reason".into(), reason.map(J::Str).unwrap_or(J::Null)),
@@ -3426,10 +3431,10 @@ mod tests {
         fs::create_dir_all(dir.join("run")).unwrap();
         let w = Arc::new(WalletMon::new(&dir));
         w.set_mode("full").unwrap();
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("restore_pending").and_then(|v| v.b()), Some(false));
         fs::write(dir.join("run/restore.pending.json"), "{\"v\":1,\"activation_required\":true}\n").unwrap();
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("restore_pending").and_then(|v| v.b()), Some(true));
         let gen = w.st.lock().unwrap().generation;
         let err = w.start_daemon(&w.daemon_args(), b"password123", gen, false).unwrap_err();
@@ -3471,7 +3476,7 @@ mod tests {
         assert!(!w.st.lock().unwrap().daemon_starting, "start_daemon clears daemon_starting on the restore-pending refusal");
         // Without the pending marker the report returns to false (activation removes it).
         fs::remove_file(dir.join("run/restore.pending.json")).unwrap();
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("restore_pending").and_then(|v| v.b()), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3500,7 +3505,7 @@ mod tests {
             let mut st = w.st.lock().unwrap();
             w.note_height(&mut st, &err);
         }
-        let j = crate::parse_json(&w.summary_json(Some(49662), None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(Some(49662), None, None, "synced")).unwrap();
         let sy = j.get("sync").unwrap();
         assert!(sy.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")));
         // The wallet is locked (no unlocked session here): the recorded error stays visible as
@@ -3522,7 +3527,7 @@ mod tests {
             let mut st = w.st.lock().unwrap();
             w.note_height(&mut st, &ok);
         }
-        let j = crate::parse_json(&w.summary_json(Some(49670), None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(Some(49670), None, None, "synced")).unwrap();
         let sy = j.get("sync").unwrap();
         assert!(sy.get("sync_error").and_then(|v| v.s()).is_none());
         assert_eq!(sy.get("error_active").and_then(|v| v.b()), Some(false));
@@ -3535,7 +3540,7 @@ mod tests {
         assert!(dir.join("run/wallet.sync.json").exists());
         drop(w);
         let w2 = Arc::new(WalletMon::new(&dir));
-        let j = crate::parse_json(&w2.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w2.summary_json(None, None, None, "synced")).unwrap();
         let sy = j.get("sync").unwrap();
         assert_eq!(sy.get("last_ok_unix").and_then(|v| v.f()), Some(t as f64));
         assert_eq!(sy.get("height").and_then(|v| v.f()), Some(49669.0));
@@ -3550,35 +3555,35 @@ mod tests {
         st.synced_unix = Some(nowu - 5);
         st.balance_height = Some(49669);
         st.balance_at = nowu - 5;
-        let sy = sync_summary(&st, true, true, Some(49690), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49690), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("balance is 21 blocks behind the node"));
         assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(21.0));
         assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(false));
-        let sy = sync_summary(&st, true, true, Some(49670), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
 
         st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
-        let sy = sync_summary(&st, true, true, Some(49670), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
 
         st.synced_unix = Some(0);
         st.rpc_started = nowu - SYNC_GRACE_SECS - 5;
-        let sy = sync_summary(&st, true, true, Some(49670), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49670), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("no successful sync since the wallet session started"));
 
         // Locked: the snapshot is labelled cached and never stale. A sync error recorded while
         // the wallet was unlocked stays visible as history (sync_error kept, error_active false,
         // error_age_secs exposed) instead of flagging the cached snapshot stale.
-        let sy = sync_summary(&st, false, false, Some(49999), nowu, false);
+        let sy = sync_summary(&st, false, false, Some(49999), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert_eq!(sy.get("balance_cached").and_then(|v| v.b()), Some(true));
         st.sync_error = Some("bad data: d2 owner binding".into());
         st.last_sync_error_at = Some(nowu - 3600);
-        let sy = sync_summary(&st, false, false, Some(49999), nowu, false);
+        let sy = sync_summary(&st, false, false, Some(49999), nowu, "synced");
         assert!(sy.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")), "the error stays visible while locked");
         assert_eq!(sy.get("error_active").and_then(|v| v.b()), Some(false));
         assert!(sy.get("error_age_secs").and_then(|v| v.f()).is_some_and(|a| a >= 3600.0));
@@ -3637,7 +3642,7 @@ mod tests {
         }
         let w = Arc::new(WalletMon::new(&dir));
         let man = "ab".repeat(64);
-        let j = crate::parse_json(&w.summary_json(None, Some((4, "pa2-d2g-pqzk".into(), man.clone())), Some((2, "sa2-pqzk".into(), man)), false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, Some((4, "pa2-d2g-pqzk".into(), man.clone())), Some((2, "sa2-pqzk".into(), man)), "synced")).unwrap();
         assert_eq!(j.get("prover_pa2_ready").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("prover_sa2_ready").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("prover_pa2_keys_dir").and_then(|v| v.s()), Some("pa2-main-d2g8"));
@@ -3649,7 +3654,7 @@ mod tests {
         // Without the binaries/keys: not ready and the detail says what is missing.
         let _ = fs::remove_file(dir.join("bin/sa2-prover"));
         let w2 = Arc::new(WalletMon::new(&dir));
-        let j = crate::parse_json(&w2.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w2.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("prover_sa2_ready").and_then(|v| v.b()), Some(false));
         assert_eq!(j.get("prover_sa2_bin").and_then(|v| v.b()), Some(false));
         assert!(j.get("prover_sa2_detail").and_then(|v| v.s()).is_some_and(|s| s.contains("binary missing")));
@@ -3702,11 +3707,11 @@ mod tests {
         // A dry run and a failed job must not enter the device's timing history.
         let id = w.new_job("send", false, true);
         w.finish_job(id, ("dry run: not proving, nothing submitted".into(), String::new(), Some(0)));
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("op_stats").and_then(|o| o.get("send_samples")).and_then(|v| v.f()), Some(0.0));
         let id = w.new_job("stake", false, false);
         w.finish_job(id, ("error".into(), "failed".into(), Some(1)));
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("op_stats").and_then(|o| o.get("stake_samples")).and_then(|v| v.f()), Some(0.0));
         // Real successful jobs are recorded; stake timing is per submitted bond.
         let id = w.new_job("stake", false, false);
@@ -3715,7 +3720,7 @@ mod tests {
         w.finish_job(id, ("400.00000000 Z0 in 4 bond(s): 4 x 100.00000000 Z0\n4 bond(s) submitted".into(), String::new(), Some(0)));
         let id = w.new_job("send", false, false);
         w.finish_job(id, ("submitted payment abc".into(), String::new(), Some(0)));
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         let st = j.get("op_stats").unwrap();
         assert_eq!(st.get("send_samples").and_then(|v| v.f()), Some(1.0));
         assert_eq!(st.get("stake_samples").and_then(|v| v.f()), Some(2.0));
@@ -3724,7 +3729,7 @@ mod tests {
         record_opstat(&dir, "stake", 100, 471, 1);
         record_opstat(&dir, "stake", 101, 1800, 4);
         record_opstat(&dir, "send", 102, 300, 1);
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         let st = j.get("op_stats").unwrap();
         assert_eq!(st.get("send_samples").and_then(|v| v.f()), Some(1.0));
         assert_eq!(st.get("send_secs").and_then(|v| v.f()), Some(300.0));
@@ -3747,7 +3752,7 @@ mod tests {
             st.busy_name = "stake".into();
             st.daemon_paused = true;
         }
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("daemon_paused").and_then(|v| v.b()), Some(true));
         assert_eq!(j.get("busy_job").and_then(|v| v.f()), Some(id as f64));
         assert_eq!(j.get("busy_name").and_then(|v| v.s()), Some("stake"));
@@ -3770,7 +3775,7 @@ mod tests {
             let mut st = w.st.lock().unwrap();
             w.stop_daemon(&mut st);
         }
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("daemon_paused").and_then(|v| v.b()), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3936,7 +3941,7 @@ mod tests {
             st.generation
         };
         fs::write(dir.join("run/wallet.lock_minutes"), "1\n").unwrap();
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("unlocked").and_then(|v| v.b()), Some(false));
         {
             let st = w.st.lock().unwrap();
@@ -3996,14 +4001,14 @@ mod tests {
         st.last_sync_error_at = Some(nowu - 7200);
         st.sync_height = Some(49900);
         st.synced_unix = Some(0);
-        let active = sync_summary(&st, true, true, Some(49900), nowu, false);
+        let active = sync_summary(&st, true, true, Some(49900), nowu, "synced");
         assert!(active.get("sync_error").and_then(|v| v.s()).is_some_and(|e| e.contains("d2 owner binding")));
         assert_eq!(active.get("error_active").and_then(|v| v.b()), Some(true));
         assert!(active.get("error_age_secs").and_then(|v| v.f()).is_some_and(|a| a >= 3600.0));
         assert_eq!(active.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(active.get("stale_reason").and_then(|v| v.s()), Some("wallet sync failed"));
         assert_eq!(active.get("balance_cached").and_then(|v| v.b()), Some(false));
-        let hist = sync_summary(&st, false, false, Some(49900), nowu, false);
+        let hist = sync_summary(&st, false, false, Some(49900), nowu, "synced");
         assert!(hist.get("sync_error").and_then(|v| v.s()).is_some(), "the error is not suppressed while locked");
         assert_eq!(hist.get("error_active").and_then(|v| v.b()), Some(false));
         assert!(hist.get("error_age_secs").and_then(|v| v.f()).is_some_and(|a| a >= 3600.0));
@@ -4014,7 +4019,7 @@ mod tests {
         let t = nowu - 2;
         let ok = crate::parse_json(&format!(r#"{{"height":49900,"finalized_height":0,"synced_unix":{t},"sync_error":null}}"#)).unwrap();
         w.note_height(&mut st, &ok);
-        let healthy = sync_summary(&st, true, true, Some(49900), nowu, false);
+        let healthy = sync_summary(&st, true, true, Some(49900), nowu, "synced");
         assert!(healthy.get("sync_error").and_then(|v| v.s()).is_none());
         assert_eq!(healthy.get("error_active").and_then(|v| v.b()), Some(false));
         assert_eq!(healthy.get("balance_stale").and_then(|v| v.b()), Some(false));
@@ -4039,7 +4044,7 @@ mod tests {
         let h = 50_000u64;
         st.balance_height = Some(h);
         st.sync_height = Some(h + 12);
-        let sy = sync_summary(&st, true, true, Some(h + 12), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(h + 12), nowu, "synced");
         assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(0.0), "lag uses the freshest wallet height");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
@@ -4048,14 +4053,14 @@ mod tests {
         // While the node is catching up a large lag does not mark the wallet stale.
         st.balance_height = Some(h);
         st.sync_height = Some(h);
-        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, true);
+        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, "catching_up");
         assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(40.0));
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none());
         assert_eq!(sy.get("node_catching_up").and_then(|v| v.b()), Some(true));
         // Time-based staleness is not suppressed by node catch-up.
         st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
-        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, true);
+        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, "catching_up");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
 
@@ -4063,7 +4068,7 @@ mod tests {
         st.synced_unix = Some(nowu - 5);
         st.balance_height = Some(49_669);
         st.sync_height = Some(49_669);
-        let sy = sync_summary(&st, true, true, Some(49_690), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49_690), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("balance is 21 blocks behind the node"));
         assert_eq!(sy.get("lag_blocks").and_then(|v| v.f()), Some(21.0));
@@ -4071,16 +4076,60 @@ mod tests {
 
         // Stopped sync: an old synced_unix is stale even with no block lag.
         st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
-        let sy = sync_summary(&st, true, true, Some(49_669), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49_669), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert!(sy.get("stale_reason").and_then(|v| v.s()).is_some_and(|r| r.contains("last successful sync was")));
 
         // No sync since the session started, after the grace period: stale.
         st.synced_unix = Some(0);
         st.rpc_started = nowu - SYNC_GRACE_SECS - 5;
-        let sy = sync_summary(&st, true, true, Some(49_669), nowu, false);
+        let sy = sync_summary(&st, true, true, Some(49_669), nowu, "synced");
         assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
         assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("no successful sync since the wallet session started"));
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WP2 C1 (D1): the wallet summary's node_catching_up is the negation of the one sync state
+    /// ("synced" only), the state is exposed as node_sync_state, and block lag is judged only
+    /// while the node is synced (suppressed for every other state, e.g. no_peers/unknown/paused).
+    #[test]
+    fn node_sync_state_drives_node_catching_up() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-syncstate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let nowu = now();
+        let mut st = w.st.lock().unwrap();
+        st.sync_error = None;
+        st.synced_unix = Some(nowu - 5);
+        st.rpc_started = nowu - 300;
+        st.balance_at = nowu - 5;
+        let h = 50_000u64;
+        for state in ["offline", "replaying", "starting", "paused", "no_peers", "stalled", "unknown", "catching_up"] {
+            st.balance_height = Some(h);
+            st.sync_height = Some(h);
+            let sy = sync_summary(&st, true, true, Some(h + 40), nowu, state);
+            assert_eq!(sy.get("node_sync_state").and_then(|v| v.s()), Some(state), "{state}");
+            assert_eq!(sy.get("node_catching_up").and_then(|v| v.b()), Some(true), "{state} is not synced");
+            assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(false), "{state}: 40-block lag is suppressed while the node is not synced");
+            assert!(sy.get("stale_reason").and_then(|v| v.s()).is_none(), "{state}");
+        }
+        // synced: the same 40-block lag marks the balance stale; the state is reported.
+        st.balance_height = Some(h);
+        st.sync_height = Some(h);
+        let sy = sync_summary(&st, true, true, Some(h + 40), nowu, "synced");
+        assert_eq!(sy.get("node_sync_state").and_then(|v| v.s()), Some("synced"));
+        assert_eq!(sy.get("node_catching_up").and_then(|v| v.b()), Some(false));
+        assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true));
+        assert_eq!(sy.get("stale_reason").and_then(|v| v.s()), Some("balance is 40 blocks behind the node"));
+        // Time-based staleness still applies in every state.
+        st.synced_unix = Some(nowu - STALE_SYNC_SECS - 5);
+        for state in ["no_peers", "paused", "unknown", "synced"] {
+            let sy = sync_summary(&st, true, true, Some(h + 40), nowu, state);
+            assert_eq!(sy.get("balance_stale").and_then(|v| v.b()), Some(true), "{state}: time-based staleness is not suppressed");
+            assert_eq!(sy.get("node_sync_state").and_then(|v| v.s()), Some(state));
+        }
         drop(st);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4188,7 +4237,7 @@ mod tests {
         let w = Arc::new(WalletMon::new(&dir));
         w.set_mode("full").unwrap();
         write_sh_stub(&dir, "#!/bin/sh\nsleep 2\n");
-        let status = |w: &Arc<WalletMon>| crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let status = |w: &Arc<WalletMon>| crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         let has_busy = |j: &J, id: u64, name: &str| {
             j.get("busy_job").and_then(|v| v.f()) == Some(id as f64) && j.get("busy_name").and_then(|v| v.s()) == Some(name)
         };
@@ -4316,7 +4365,7 @@ mod tests {
         }
         let wait_starting = || {
             for _ in 0..60 {
-                let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+                let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
                 if j.get("daemon_starting").and_then(|v| v.b()) == Some(true) {
                     return true;
                 }
@@ -4349,7 +4398,7 @@ mod tests {
             assert!(!w.daemon_alive(&mut st), "no daemon is published after the cancel");
             assert!(st.daemon.is_none() && st.daemon_pid.is_none());
         }
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("daemon_starting").and_then(|v| v.b()), Some(false));
         assert_eq!(j.get("daemon_running").and_then(|v| v.b()), Some(false));
 
@@ -5164,7 +5213,7 @@ mod tests {
         fs::write(dir.join("run/wallet.authguard.json"), format!("{{\"window_start\":{t0},\"fails\":7,\"locked_until\":0}}")).unwrap();
         let w = Arc::new(WalletMon::new(&dir));
         w.set_mode("full").unwrap();
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("unlocked").and_then(|v| v.b()), Some(false), "a restarted dashboard starts locked");
         assert_eq!(j.get("fresh_secs_left").and_then(|v| v.f()), Some(0.0), "no fresh window survives a restart");
         assert_eq!(j.get("daemon_starting").and_then(|v| v.b()), Some(false));
@@ -5214,7 +5263,7 @@ mod tests {
         }
         fs::write(dir.join("run/wallet.lock_minutes"), "1\n").unwrap();
         // The status tick sees the idle session and auto-locks only the spending side.
-        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
         assert_eq!(j.get("unlocked").and_then(|v| v.b()), Some(false), "auto-lock locked the spending session");
         assert_eq!(j.get("fresh_secs_left").and_then(|v| v.f()), Some(0.0));
         assert_eq!(j.get("daemon_running").and_then(|v| v.b()), Some(true), "restricted staking continues while spending is locked");

@@ -458,6 +458,8 @@ struct Base {
     /// Serialises the Storage Saver auto-activation tick (run/saver.auto.json, data/z0d.json
     /// edits and the single controlled graceful restart request in run/ctl).
     saver_lock: Mutex<()>,
+    /// D1 height-progress clock (900 s): last height of the running z0d and when it last changed.
+    progress: Mutex<HeightProgress>,
 }
 
 const SESSION_IDLE_SECS: u64 = 12 * 3600;
@@ -1494,8 +1496,15 @@ fn parse_miner_log(mlog: &str) -> (Option<f64>, Option<u64>, Option<u64>, Option
 // ---------------------------------------------------------------------------------------------
 const SAVER_DEPTH: u64 = 20_160;
 const SAVER_CACHE_MB: u64 = 256;
-/// Tip block age (seconds) below which the node counts as caught up with the network.
+/// Tip block age (seconds) up to which the local tip still counts as current (D1 sync rule;
+/// replaces the old web UI 120 s rule).
 const SAVER_SYNC_TIP_MAX_AGE_SECS: f64 = 600.0;
+/// D1: height unchanged for this long while running and answering -> "stalled" (the watchdog's
+/// progress clock, 15 min).
+const SYNC_PROGRESS_STALL_SECS: u64 = 900;
+/// `run/manager.state` is trusted for the replay flags / progress evidence only when this fresh
+/// (3 x the 30 s state write period).
+const MANAGER_STATE_FRESH_SECS: u64 = 90;
 /// Auto activation requires the caught-up conditions to hold for this long, with height advancing.
 const SAVER_SYNC_VERIFY_SECS: u64 = 600;
 /// An observation gap longer than this restarts the auto verification window.
@@ -1840,7 +1849,7 @@ struct SaverObs {
     node_running: bool,
     rpc_ok: bool,
     height: u64,
-    peers_out: u64,
+    peers_out: Option<u64>,
     tip_age: Option<f64>,
     stalled: Option<bool>,
     wallet_busy: bool,
@@ -1853,34 +1862,148 @@ struct SaverObs {
     /// True while NodeService reports the first replay of saved blocks after an update
     /// (`run/manager.state` replay_active): restart requests wait until the replay ends.
     replay_active: bool,
+    /// Height unchanged for >= 900 s while running and answering (D1 progress stall).
+    progress_stalled: bool,
 }
 
-/// Caught up with the network: node running and answering, at least one outbound peer, the tip
-/// block recent (not an old block being replayed during initial sync), not stalled, not paused.
+/// Inputs of the one synchronisation state rule (WP2 D1). Mirrored identically by
+/// `SyncPolicy.evaluate` in the Android app and `syncEvaluate` in dashboard/src/ui.js.
+#[derive(Clone, Copy, Debug)]
+struct SyncInputs {
+    running: bool,
+    rpc_ok: bool,
+    height: u64,
+    replay_active: bool,
+    low_storage_stop: bool,
+    peers_out: Option<u64>,
+    tip_age: Option<f64>,
+    tip_stalled: Option<bool>,
+    progress_stalled: bool,
+}
+
+/// The single synchronisation state rule (WP2 D1), first match wins:
+/// paused, offline, replaying, starting, no_peers, stalled, unknown, synced, catching_up.
+/// The low-storage hold stops z0d, so "paused" is checked BEFORE "offline": a node held stopped
+/// by the low-storage guard is "paused", and "offline" is only returned when low_storage_stop
+/// is false. "synced" requires a running node answering RPC, height > 0, not replaying/paused,
+/// at least one outbound peer, fresh stall data (tip_stalled == false, tip_age <= 600 s) and no
+/// progress stall. Missing stall data (or a non-finite tip age) is "unknown", never "synced"; a
+/// stalled tip older than 600 s while catching up is "catching_up", not "stalled".
+fn sync_state(i: &SyncInputs) -> &'static str {
+    if i.low_storage_stop {
+        return "paused";
+    }
+    if !i.running {
+        return "offline";
+    }
+    if i.replay_active {
+        return "replaying";
+    }
+    if !i.rpc_ok || i.height == 0 {
+        return "starting";
+    }
+    if matches!(i.peers_out, Some(p) if p < 1) {
+        return "no_peers";
+    }
+    let tip_old = matches!((i.tip_stalled, i.tip_age), (Some(true), Some(a)) if a.is_finite() && a >= 0.0 && a <= SAVER_SYNC_TIP_MAX_AGE_SECS);
+    if i.progress_stalled || tip_old {
+        return "stalled";
+    }
+    let age_ok = matches!(i.tip_age, Some(a) if a.is_finite() && a >= 0.0);
+    if i.peers_out.is_none() || !age_ok || i.tip_stalled.is_none() {
+        return "unknown";
+    }
+    if i.tip_stalled == Some(false) && i.tip_age.unwrap_or(f64::INFINITY) <= SAVER_SYNC_TIP_MAX_AGE_SECS && i.peers_out.unwrap_or(0) >= 1 {
+        return "synced";
+    }
+    "catching_up"
+}
+
+impl SaverObs {
+    fn sync_inputs(&self) -> SyncInputs {
+        SyncInputs {
+            running: self.node_running,
+            rpc_ok: self.rpc_ok,
+            height: self.height,
+            replay_active: self.replay_active,
+            low_storage_stop: self.low_storage_stop,
+            peers_out: self.peers_out,
+            tip_age: self.tip_age,
+            tip_stalled: self.stalled,
+            progress_stalled: self.progress_stalled,
+        }
+    }
+}
+
+/// Caught up with the network: the D1 sync state is "synced" (D1: caught_up == synced).
 fn saver_caught_up(o: &SaverObs) -> bool {
-    if !(o.node_running && o.rpc_ok && o.height > 0 && o.peers_out >= 1) {
-        return false;
-    }
-    if o.stalled == Some(true) || o.low_storage_stop {
-        return false;
-    }
-    matches!(o.tip_age, Some(a) if a.is_finite() && a >= 0.0 && a <= SAVER_SYNC_TIP_MAX_AGE_SECS)
+    sync_state(&o.sync_inputs()) == "synced"
 }
 
-/// Whether the local node is caught up with the network, from the raw status fields (the same
-/// inputs and rule as [`saver_caught_up`]): node answering at a height above 0 with at least one
-/// outbound peer, not stalled, not stopped for low storage and with a recent tip. The wallet's
-/// `node_catching_up` flag is its negation (true while the node is offline or catching up): then
-/// wallet block lag says nothing and its block-lag stale rule is suppressed (time-based sync
-/// staleness and an active sync error still apply).
-fn node_caught_up(node_running: bool, rpc_ok: bool, tip_h: u64, peers_out: u64, stalled: Option<bool>, tip_age: Option<f64>, low_storage_stop: bool) -> bool {
-    if !(node_running && rpc_ok && tip_h > 0 && peers_out >= 1) {
-        return false;
+/// Server-side height-progress clock (900 s): the height last observed and when it last changed,
+/// per z0d pid. The clock survives RPC hiccups and resets only when z0d's pid changes/disappears.
+#[derive(Default)]
+struct HeightProgress {
+    pid: Option<u32>,
+    height: u64,
+    since: Option<Instant>,
+}
+
+impl HeightProgress {
+    /// Observe the running z0d pid and the height it reports (None = no RPC answer yet). Returns
+    /// the number of seconds the height has been unchanged, or None when no z0d / no height.
+    fn observe(&mut self, pid: Option<u32>, height: Option<u64>, now: Instant) -> Option<u64> {
+        let Some(pid) = pid else {
+            self.pid = None;
+            self.height = 0;
+            self.since = None;
+            return None;
+        };
+        if self.pid != Some(pid) {
+            self.pid = Some(pid);
+            self.height = 0;
+            self.since = None;
+        }
+        let h = height?;
+        if h == 0 {
+            return None;
+        }
+        if self.height != h || self.since.is_none() {
+            self.height = h;
+            self.since = Some(now);
+            return Some(0);
+        }
+        Some(now.saturating_duration_since(self.since.unwrap_or(now)).as_secs())
     }
-    if stalled == Some(true) || low_storage_stop {
-        return false;
+}
+
+/// Progress evidence from a fresh `run/manager.state` that describes the same running z0d height:
+/// Some((progress_stalled, height_unchanged_secs)). Anything stale, stopped or about another
+/// height gives None (the server tracker alone decides then).
+fn manager_progress_evidence(m: &J, fresh: bool, running: bool, rpc_ok: bool, height: u64) -> Option<(bool, u64)> {
+    if !fresh || !running || !rpc_ok || height == 0 || m.get("stopped").and_then(|v| v.b()) == Some(true) {
+        return None;
     }
-    matches!(tip_age, Some(a) if a.is_finite() && a >= 0.0 && a <= SAVER_SYNC_TIP_MAX_AGE_SECS)
+    if m.get("rpc_ok").and_then(|v| v.b()) != Some(true) {
+        return None;
+    }
+    let mh = m.get("height").and_then(|v| v.f())?;
+    if mh < 0.0 || mh as u64 != height {
+        return None;
+    }
+    let secs = m.get("height_unchanged_secs").and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0)? as u64;
+    Some((secs >= SYNC_PROGRESS_STALL_SECS, secs))
+}
+
+/// Combine the server tracker clock and the manager.state evidence: stalled when either says so,
+/// and the longer of the two clocks.
+fn combine_progress(tracker: Option<u64>, ev: Option<(bool, u64)>) -> (bool, Option<u64>) {
+    let stalled = tracker.map_or(false, |s| s >= SYNC_PROGRESS_STALL_SECS) || ev.map_or(false, |(p, _)| p);
+    let secs = match (tracker, ev.map(|(_, s)| s)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    (stalled, secs)
 }
 
 /// One Storage Saver evaluation. Returns the updated state and whether data/z0d.json changed.
@@ -2517,8 +2640,21 @@ fn status(b: &Arc<Base>) -> String {
         .and_then(|v| v.s().map(|s| s.to_string()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| mstr("core_running_version"));
-    let replay_active = mbool("replay_active");
-    let replay_percent = mnum("replay_percent");
+    // D1: the replay flags and the manager.state progress evidence are trusted only while the
+    // state is fresh (written every 30 s; 90 s tolerance). A stale manager.state is ignored.
+    let mstate_updated = mnum("updated").unwrap_or(0.0);
+    let now_stat = now_unix() as f64;
+    let mstate_fresh = mstate_updated > 0.0 && now_stat >= mstate_updated && now_stat - mstate_updated <= MANAGER_STATE_FRESH_SECS as f64;
+    let replay_active = mstate_fresh && mbool("replay_active");
+    let replay_kind = if replay_active {
+        match mstr("replay_kind").as_str() {
+            "first_after_update" | "restart" => mstr("replay_kind"),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let replay_percent = if replay_active { mnum("replay_percent") } else { None };
     let replayed_blocks = mnum("replayed_blocks");
     let migration = json_or_null(fs::read_to_string(root.join("run/migration-v3.json")).ok());
     let z0d_uptime = z0d_pids.first().and_then(|p| proc_uptime_secs(*p)).or_else(|| mnum("z0d_uptime_s"));
@@ -2940,23 +3076,45 @@ fn status(b: &Arc<Base>) -> String {
         ("lifespan_source".into(), os_s(lifespan.map(|(_, s)| s).unwrap_or(""))),
     ]);
 
-    // ---- rc11: Storage Saver auto-activation evaluation and status object ----
-    // Same inputs and rule as the Storage Saver caught-up check (saver_caught_up): tip age from
-    // the stall report when present, else the tip-lane age; stopped-for-low-storage from the
-    // flag file or the storage estimate.
-    let peers_out = peers.get("outbound").and_then(|v| v.f()).unwrap_or(0.0).max(0.0) as u64;
-    let node_tip_age = stall.as_ref().and_then(|s| s.get("tip_age")).and_then(|v| v.f()).or(lane_age);
+    // ---- WP2 D1: the one synchronisation state, Storage Saver caught-up and wallet summary ----
+    // Inputs: live getinfo (peers.outbound) and getstallreport (top-level tip_age/stalled), the
+    // fresh manager.state replay flag, the low-storage flag and the height-progress clock (the
+    // server tracker plus fresh manager.state evidence). Missing stall data stays None -> the
+    // D1 rule returns "unknown", never "synced".
+    let peers_out: Option<u64> = peers.get("outbound").and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
+    let node_tip_age: Option<f64> = stall.as_ref().and_then(|s| s.get("tip_age")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0);
     let node_low_storage = root.join("run/low_storage.flag").exists() || est.and_then(|e| e.get("low_storage_stop")).and_then(|v| v.b()).unwrap_or(false);
-    let node_syncing = !node_caught_up(
-        !z0d_pids.is_empty(),
-        info.is_some(),
-        tip_h,
+    let tracker_secs = b
+        .progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(z0d_pids.first().copied(), if info.is_some() && tip_h > 0 { Some(tip_h) } else { None }, Instant::now());
+    let evidence = manager_progress_evidence(&mstate, mstate_fresh, !z0d_pids.is_empty(), info.is_some(), tip_h);
+    let (progress_stalled, height_unchanged_secs) = combine_progress(tracker_secs, evidence);
+    let tip_stalled = moving.as_ref().and_then(|v| v.b());
+    let sync_in = SyncInputs {
+        running: !z0d_pids.is_empty(),
+        rpc_ok: info.is_some(),
+        height: tip_h,
+        replay_active,
+        low_storage_stop: node_low_storage,
         peers_out,
-        moving.as_ref().and_then(|v| v.b()),
-        node_tip_age,
-        node_low_storage,
-    );
-    let wallet_summary_str = b.wallet.summary_json(height.f().map(|v| v as u64), node_pa2_active.clone(), node_sa2_active.clone(), node_syncing);
+        tip_age: node_tip_age,
+        tip_stalled,
+        progress_stalled,
+    };
+    let sync_st = sync_state(&sync_in);
+    let caught_up = sync_st == "synced";
+    let tip_lanes_late = match stall.as_ref().and_then(|s| s.get("lanes")) {
+        Some(J::Arr(a)) => J::Arr(
+            a.iter()
+                .filter(|l| l.get("late").and_then(|v| v.b()) == Some(true))
+                .filter_map(|l| l.get("family").and_then(|v| v.s()).map(|f| J::Str(f.to_string())))
+                .collect(),
+        ),
+        _ => J::Null,
+    };
+    let wallet_summary_str = b.wallet.summary_json(height.f().map(|v| v as u64), node_pa2_active.clone(), node_sa2_active.clone(), sync_st);
     let mut wallet_json = parse_json(&wallet_summary_str).unwrap_or(J::Null);
     // F091/G8: the wallet summary carries log-derived strings (busy_progress = job output tail,
     // last_error = wallet-rpc/daemon log excerpt) — redact them at the API boundary.
@@ -2977,7 +3135,7 @@ fn status(b: &Arc<Base>) -> String {
         height: tip_h,
         peers_out,
         tip_age: node_tip_age,
-        stalled: moving.as_ref().and_then(|v| v.b()),
+        stalled: tip_stalled,
         wallet_busy,
         voter_voting_recent: !voter_pids.is_empty() && votes_mtime > 0 && saver_now.saturating_sub(votes_mtime) <= SAVER_VOTE_QUIET_SECS,
         node_user_stopped: root.join("run/stopped").exists() || root.join("run/user-stopped").exists(),
@@ -2986,6 +3144,7 @@ fn status(b: &Arc<Base>) -> String {
         running: running.clone(),
         configured: configured.clone(),
         replay_active,
+        progress_stalled,
     };
     let (saver_a, saver_cfg_changed) = {
         let _g = b.saver_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3058,6 +3217,7 @@ fn status(b: &Arc<Base>) -> String {
         ("core_version".into(), os(&core_version)),
         ("core_running_version".into(), os(&core_running_version)),
         ("core_replay_active".into(), J::Bool(replay_active)),
+        ("core_replay_kind".into(), os(&replay_kind)),
         ("core_replay_percent".into(), o(replay_percent)),
         ("core_replayed_blocks".into(), o(replayed_blocks)),
         ("migration".into(), migration),
@@ -3081,8 +3241,15 @@ fn status(b: &Arc<Base>) -> String {
             ("epoch".into(), staking.and_then(|s| s.get("epoch")).cloned().unwrap_or(J::Null)),
             ("next_epoch".into(), staking.and_then(|s| s.get("epoch")).and_then(|e| e.f()).map(|e| J::Num(e + 1.0)).unwrap_or(J::Null)),
             ("eligible_weight_atoms".into(), staking.and_then(|s| s.get("eligible_weight")).cloned().unwrap_or(J::Null)),
+            ("tip_age_secs".into(), o(node_tip_age)),
             ("tip_lane_age_secs".into(), o(lane_age)),
             ("stalled".into(), moving.clone().unwrap_or(J::Null)),
+            ("stall_reasons".into(), stall.as_ref().and_then(|s| s.get("reasons")).cloned().unwrap_or(J::Null)),
+            ("tip_lanes_late".into(), tip_lanes_late),
+            ("sync_state".into(), J::Str(sync_st.into())),
+            ("caught_up".into(), J::Bool(caught_up)),
+            ("progress_stalled".into(), J::Bool(progress_stalled)),
+            ("height_unchanged_secs".into(), o(height_unchanged_secs.map(|v| v as f64))),
         ])),
         ("finality".into(), J::Obj(vec![
             ("enabled".into(), fin.and_then(|f| f.get("enabled")).cloned().unwrap_or(J::Null)),
@@ -4037,13 +4204,18 @@ async function tick(){
   $('clock').textContent=new Date().toLocaleTimeString();
   $('ver').textContent='app '+(s.app_version||'?')+((s.core_version||s.upstream_z0_version)?' · core '+(s.core_version||s.upstream_z0_version):'');
   let h='';
+  // WP2 D1: the server's sync_state is shown as-is; the last block age uses the top-level stall
+  // report tip_age (600 s threshold, the same SAVER_SYNC_TIP_MAX_AGE_SECS rule as the v7 UI),
+  // falling back to the lane age only for an old payload.
+  const ta=n.tip_age_secs!=null?n.tip_age_secs:n.tip_lane_age_secs;
   h+=card('Node', row('Status', n.running?(n.rpc_ok?'<span class="ok">running · RPC ok</span>':'<span class="warn">running · RPC starting/unreachable</span>'):'<span class="bad">stopped</span>')
     +row('App build', esc(s.app_version||'—')+' · embedded core '+esc(s.core_version||'—')+' · upstream z0 '+esc(s.upstream_z0_version||'—'))
     +row('Node uptime', n.uptime_secs!=null?fmtDur(n.uptime_secs):'—')
     +row('Height', n.height!=null?Number(n.height).toLocaleString():'—')
     +row('Finalized', n.finalized_height!=null?Number(n.finalized_height).toLocaleString():'—')
     +row('Connected peers', n.peers&&n.peers.count!=null?`${n.peers.count} (in ${n.peers.inbound} / out ${n.peers.outbound})`:'—')
-    +row('Last block age', n.tip_lane_age_secs!=null?fmtDur(n.tip_lane_age_secs):'—', n.tip_lane_age_secs!=null&&n.tip_lane_age_secs<120?'ok':'warn')
+    +row('Last block age', ta!=null?fmtDur(ta):'—', ta!=null?(ta<=600?'ok':'warn'):'')
+    +row('Sync state', n.sync_state?esc(String(n.sync_state)):'—', n.sync_state==='synced'?'ok':(n.sync_state==='offline'?'bad':'warn'))
     +row('Mempool', n.mempool!=null?n.mempool+' tx':'—')
     +row('Version / net', (n.version||'—')+' · '+(n.network||'—'))
     +row('Epoch', (n.epoch!=null?n.epoch+' → next '+(n.epoch+1):'—'))
@@ -4196,6 +4368,7 @@ fn main() {
         storage: StorageMon::default(),
         wallet: Arc::new(wallet::WalletMon::new(&root)),
         saver_lock: Mutex::new(()),
+        progress: Mutex::new(HeightProgress::default()),
     });
     let _ = &base.token;
     eprintln!("z0-dashboard: listening on {listen} (base {}, token file {})", root.display(), root.join("run/dashboard-token").display());
@@ -4915,8 +5088,9 @@ mod saver_tests {
             node_running: true,
             rpc_ok: true,
             height: 100,
-            peers_out: 2,
+            peers_out: Some(2),
             tip_age: Some(30.0),
+            progress_stalled: false,
             stalled: Some(false),
             wallet_busy: false,
             voter_voting_recent: false,
@@ -5156,7 +5330,7 @@ mod saver_tests {
         for case in 0..5 {
             let mut x = o.clone();
             match case {
-                0 => x.peers_out = 0,
+                0 => x.peers_out = Some(0),
                 1 => x.tip_age = Some(2_000.0),
                 2 => x.stalled = Some(true),
                 3 => x.rpc_ok = false,
@@ -6121,7 +6295,7 @@ mod saver_tests {
             node_running: true,
             rpc_ok: true,
             height: 100,
-            peers_out: 2,
+            peers_out: Some(2),
             tip_age: Some(30.0),
             stalled: Some(false),
             wallet_busy: false,
@@ -6132,6 +6306,7 @@ mod saver_tests {
             running: RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) },
             configured: PruneConfig { depth: Some(SAVER_DEPTH), archive: false, explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) },
             replay_active: false,
+            progress_stalled: false,
         };
         let sv = saver_view(&saver_a, &saver_o, &err, true);
         assert_eq!(sv.get("state").and_then(|v| v.s()), Some("error"), "{}", sv.to_json());
@@ -6154,5 +6329,225 @@ mod saver_tests {
         assert_eq!(prune_log_summary("z0d: boot\nz0d: peer connected\n"), (String::new(), String::new(), 0));
         // The raw log file content itself is never passed here: status() redacts before summary.
         assert!(raw.contains(bearer) && !redacted.contains(bearer));
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    /// The D1 truth table (31 rows). The same rows (same order) are shared by the Rust and Java
+    /// tests (SyncPolicyTest) and are now also exercised on the JS mirror (`syncEvaluate`) by the
+    /// UI selftest. (running, rpc_ok, height, replay, low_storage, peers_out, tip_age,
+    /// tip_stalled, progress_stalled) -> state. Rule order: low_storage_stop -> "paused" BEFORE
+    /// !running -> "offline", so "offline" is only returned when low_storage_stop is false.
+    fn truth_table() -> Vec<(bool, bool, u64, bool, bool, Option<u64>, Option<f64>, Option<bool>, bool, &'static str)> {
+        use self::B::*;
+        vec![
+            (F, F, 0, F, F, None, None, None, F, "offline"),
+            (F, T, 100, F, F, Some(2), Some(5.0), Some(F), F, "offline"),
+            (T, F, 0, T, F, None, None, None, F, "replaying"),
+            (T, F, 0, F, F, None, None, None, F, "starting"),
+            (T, T, 0, F, F, Some(2), Some(5.0), Some(F), F, "starting"),
+            (T, F, 0, F, T, None, None, None, F, "paused"),
+            (T, T, 100, F, T, Some(2), Some(5.0), Some(F), F, "paused"),
+            (T, T, 100, F, F, Some(0), Some(5.0), Some(F), F, "no_peers"),
+            (T, T, 100, F, F, Some(0), None, None, F, "no_peers"),
+            (T, T, 100, F, F, Some(2), Some(5.0), Some(F), T, "stalled"),
+            (T, T, 100, F, F, Some(2), Some(300.0), Some(T), F, "stalled"),
+            (T, T, 100, F, F, Some(2), Some(600.0), Some(T), F, "stalled"),
+            (T, T, 100, F, F, Some(2), Some(601.0), Some(T), F, "catching_up"),
+            (T, T, 100, F, F, Some(2), Some(3600.0), Some(T), F, "catching_up"),
+            (T, T, 100, F, F, Some(2), Some(900.0), Some(T), F, "catching_up"),
+            (T, T, 100, F, F, Some(2), None, None, F, "unknown"),
+            (T, T, 100, F, F, None, Some(5.0), Some(F), F, "unknown"),
+            (T, T, 100, F, F, Some(2), Some(5.0), None, F, "unknown"),
+            (T, T, 100, F, F, Some(2), Some(-1.0), Some(F), F, "unknown"),
+            (T, T, 100, F, F, Some(2), Some(-1.0), Some(T), F, "unknown"),
+            (T, T, 100, F, F, Some(2), Some(5.0), Some(F), F, "synced"),
+            (T, T, 100, F, F, Some(1), Some(600.0), Some(F), F, "synced"),
+            (T, T, 100, F, F, Some(1), Some(601.0), Some(F), F, "catching_up"),
+            (T, T, 100, F, F, Some(2), Some(120.0), Some(F), F, "synced"),
+            (T, T, 100, F, F, Some(2), Some(180.0), Some(F), F, "synced"),
+            (T, T, 100, F, F, Some(1), Some(0.0), Some(F), F, "synced"),
+            (T, T, 100, F, F, Some(2), Some(5.0), Some(T), F, "stalled"),
+            (T, T, 100, F, T, Some(2), Some(5.0), Some(F), T, "paused"),
+            (T, T, 100, F, F, Some(0), Some(5.0), Some(F), T, "no_peers"),
+            (T, T, 100, T, F, Some(2), Some(5.0), Some(F), T, "replaying"),
+            (F, F, 0, F, T, None, None, None, F, "paused"),
+        ]
+    }
+
+    mod B {
+        pub const T: bool = true;
+        pub const F: bool = false;
+    }
+
+    fn inputs_from(r: &(bool, bool, u64, bool, bool, Option<u64>, Option<f64>, Option<bool>, bool, &'static str)) -> SyncInputs {
+        SyncInputs {
+            running: r.0,
+            rpc_ok: r.1,
+            height: r.2,
+            replay_active: r.3,
+            low_storage_stop: r.4,
+            peers_out: r.5,
+            tip_age: r.6,
+            tip_stalled: r.7,
+            progress_stalled: r.8,
+        }
+    }
+
+    #[test]
+    fn sync_state_truth_table_matches_sync_policy() {
+        let table = truth_table();
+        assert_eq!(table.len(), 31, "the D1 truth table has 31 rows (shared with SyncPolicyTest and the JS selftest)");
+        for (idx, row) in table.iter().enumerate() {
+            let got = sync_state(&inputs_from(row));
+            assert_eq!(got, row.9, "row {idx}: {:?} => {got}, want {}", inputs_from(row), row.9);
+        }
+        // The low-storage hold wins over offline: stopped z0d with the flag is "paused", offline
+        // is only returned without the flag.
+        let mut off = inputs_from(&table[0]);
+        assert_eq!(sync_state(&off), "offline");
+        off.low_storage_stop = true;
+        assert_eq!(sync_state(&off), "paused");
+        // A non-finite tip age behaves like missing stall data: unknown, never synced/catching_up
+        // or stalled (the JS mirror checks Number.isFinite for the same reason).
+        let base = inputs_from(&table[20]);
+        assert_eq!(table[20].9, "synced");
+        assert_eq!(sync_state(&SyncInputs { tip_age: Some(f64::NAN), ..base }), "unknown");
+        assert_eq!(sync_state(&SyncInputs { tip_age: Some(f64::INFINITY), ..base }), "unknown");
+        assert_eq!(sync_state(&SyncInputs { tip_age: Some(f64::NEG_INFINITY), ..base }), "unknown");
+        assert_eq!(sync_state(&SyncInputs { tip_stalled: Some(true), tip_age: Some(f64::NAN), ..base }), "unknown");
+        // The thresholds are the D1 constants.
+        assert_eq!(SAVER_SYNC_TIP_MAX_AGE_SECS, 600.0);
+        assert_eq!(SYNC_PROGRESS_STALL_SECS, 900);
+        assert_eq!(MANAGER_STATE_FRESH_SECS, 90);
+    }
+
+    fn saver_obs_from(r: &(bool, bool, u64, bool, bool, Option<u64>, Option<f64>, Option<bool>, bool, &'static str)) -> SaverObs {
+        SaverObs {
+            now: 1000,
+            install_fresh: Some(false),
+            node_running: r.0,
+            rpc_ok: r.1,
+            height: r.2,
+            peers_out: r.5,
+            tip_age: r.6,
+            stalled: r.7,
+            wallet_busy: false,
+            voter_voting_recent: false,
+            node_user_stopped: false,
+            low_storage_stop: r.4,
+            running_known: false,
+            running: RunningPruneConfig::default(),
+            configured: PruneConfig::default(),
+            replay_active: r.3,
+            progress_stalled: r.8,
+        }
+    }
+
+    #[test]
+    fn saver_caught_up_follows_the_d1_state() {
+        for (idx, row) in truth_table().iter().enumerate() {
+            let o = saver_obs_from(row);
+            assert_eq!(saver_caught_up(&o), row.9 == "synced", "row {idx}: caught_up must equal (state == synced) for {}", row.9);
+        }
+        // Explicit cases called out by the D1 rule.
+        let base = |f: &dyn Fn(&mut SaverObs)| {
+            let mut o = saver_obs_from(&truth_table()[20]);
+            f(&mut o);
+            o
+        };
+        assert!(saver_caught_up(&base(&|_| {})));
+        assert!(!saver_caught_up(&base(&|o| o.peers_out = None)), "missing peers.outbound must never be caught up");
+        assert!(!saver_caught_up(&base(&|o| {
+            o.stalled = Some(true);
+            o.tip_age = Some(3600.0);
+        })), "stalled tip older than 600 s is catching up, not synced");
+        assert!(!saver_caught_up(&base(&|o| o.progress_stalled = true)), "progress stall is not caught up");
+        assert!(!saver_caught_up(&base(&|o| o.replay_active = true)), "a replay is not caught up");
+        assert!(saver_caught_up(&base(&|o| {
+            o.tip_age = Some(180.0);
+            o.peers_out = Some(1);
+        })), "tip 180 s old with 1 outbound peer is synced");
+        assert!(!saver_caught_up(&base(&|o| o.low_storage_stop = true)), "paused (low storage) is not caught up");
+        assert!(!saver_caught_up(&base(&|o| o.stalled = None)), "missing stall data is unknown, not synced");
+    }
+
+    #[test]
+    fn progress_tracker_900s_resets_on_height_or_pid_change() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut p = HeightProgress::default();
+        assert_eq!(p.observe(Some(10), Some(100), s(0)), Some(0));
+        assert_eq!(p.observe(Some(10), Some(100), s(899)), Some(899));
+        assert!(p.observe(Some(10), Some(100), s(899)).unwrap() < SYNC_PROGRESS_STALL_SECS);
+        assert_eq!(p.observe(Some(10), Some(100), s(900)), Some(900));
+        assert!(p.observe(Some(10), Some(100), s(900)).unwrap() >= SYNC_PROGRESS_STALL_SECS);
+        // A new height restarts the clock.
+        assert_eq!(p.observe(Some(10), Some(101), s(901)), Some(0));
+        assert_eq!(p.observe(Some(10), Some(101), s(950)), Some(49));
+        // The clock is kept across RPC hiccups (same pid, no answer, then the same height).
+        assert_eq!(p.observe(Some(10), None, s(970)), None);
+        assert_eq!(p.observe(Some(10), Some(101), s(1000)), Some(99));
+        // A pid change (restart) resets the clock.
+        assert_eq!(p.observe(Some(11), Some(101), s(1001)), Some(0));
+        // z0d gone: no clock and the state is cleared; a re-appearing pid starts fresh.
+        assert_eq!(p.observe(None, Some(101), s(1002)), None);
+        assert!(p.pid.is_none() && p.since.is_none() && p.height == 0);
+        assert_eq!(p.observe(Some(11), Some(101), s(2000)), Some(0));
+        // Height 0 / unknown with a running pid: no clock, never stalls.
+        assert_eq!(p.observe(Some(12), Some(0), s(3000)), None);
+        assert_eq!(p.observe(Some(12), Some(0), s(5000)), None);
+        assert_eq!(p.observe(Some(12), Some(5), s(5001)), Some(0));
+        assert_eq!(p.observe(Some(12), Some(5), s(5901)), Some(900));
+    }
+
+    #[test]
+    fn manager_progress_evidence_requires_fresh_matching_state() {
+        // Same freshness rule as status(): updated within MANAGER_STATE_FRESH_SECS of now.
+        let fresh_of = |m: &J, now: f64| {
+            let u = m.get("updated").and_then(|v| v.f()).unwrap_or(0.0);
+            u > 0.0 && now >= u && now - u <= MANAGER_STATE_FRESH_SECS as f64
+        };
+        let ev = |json: &str, now: f64, running: bool, rpc_ok: bool, tip: u64| {
+            let m = parse_json(json).unwrap();
+            manager_progress_evidence(&m, fresh_of(&m, now), running, rpc_ok, tip)
+        };
+        let ok950 = r#"{"updated":1000,"stopped":false,"rpc_ok":true,"height":100,"height_unchanged_secs":950}"#;
+        assert_eq!(ev(ok950, 1010.0, true, true, 100), Some((true, 950)));
+        let ok899 = r#"{"updated":1000,"stopped":false,"rpc_ok":true,"height":100,"height_unchanged_secs":899}"#;
+        assert_eq!(ev(ok899, 1010.0, true, true, 100), Some((false, 899)));
+        assert_eq!(ev(ok950, 1120.0, true, true, 100), None, "state older than 90 s is ignored");
+        assert_eq!(ev(ok950, 1000.0 - 5.0, true, true, 100), None, "future updated is ignored");
+        assert_eq!(ev(ok950, 1010.0, true, false, 100), None, "no live getinfo answer");
+        assert_eq!(ev(ok950, 1010.0, false, true, 100), None, "no running z0d");
+        assert_eq!(ev(ok950, 1010.0, true, true, 99), None, "state describes another height");
+        assert_eq!(ev(ok950, 1010.0, true, true, 0), None, "height 0 is not evidence");
+        let stopped = r#"{"updated":1000,"stopped":true,"rpc_ok":true,"height":100,"height_unchanged_secs":950}"#;
+        assert_eq!(ev(stopped, 1010.0, true, true, 100), None, "a terminal stopped state is not evidence");
+        let rpc_false = r#"{"updated":1000,"stopped":false,"rpc_ok":false,"height":100,"height_unchanged_secs":950}"#;
+        assert_eq!(ev(rpc_false, 1010.0, true, true, 100), None, "manager.state has no RPC answer");
+        let missing = r#"{"updated":1000,"rpc_ok":true,"height":100}"#;
+        assert_eq!(ev(missing, 1010.0, true, true, 100), None, "missing height_unchanged_secs");
+        let null_hu = r#"{"updated":1000,"stopped":false,"rpc_ok":true,"height":100,"height_unchanged_secs":null}"#;
+        assert_eq!(ev(null_hu, 1010.0, true, true, 100), None, "null height_unchanged_secs");
+        let neg = r#"{"updated":1000,"stopped":false,"rpc_ok":true,"height":100,"height_unchanged_secs":-1}"#;
+        assert_eq!(ev(neg, 1010.0, true, true, 100), None, "negative height_unchanged_secs");
+        let no_updated = r#"{"stopped":false,"rpc_ok":true,"height":100,"height_unchanged_secs":950}"#;
+        assert_eq!(ev(no_updated, 1010.0, true, true, 100), None, "no updated timestamp => not fresh");
+    }
+
+    #[test]
+    fn combine_progress_prefers_the_longer_clock() {
+        assert_eq!(combine_progress(None, Some((true, 1200))), (true, Some(1200)));
+        assert_eq!(combine_progress(Some(10), Some((true, 1200))), (true, Some(1200)));
+        assert_eq!(combine_progress(Some(900), None), (true, Some(900)));
+        assert_eq!(combine_progress(Some(60), None), (false, Some(60)));
+        assert_eq!(combine_progress(None, None), (false, None));
+        assert_eq!(combine_progress(Some(60), Some((false, 30))), (false, Some(60)));
+        assert_eq!(combine_progress(Some(950), Some((false, 899))), (true, Some(950)), "either clock at/after 900 s stalls, longer clock reported");
+        assert_eq!(combine_progress(Some(899), Some((true, 950))), (true, Some(950)));
     }
 }

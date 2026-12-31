@@ -142,6 +142,14 @@ public class NodeService extends Service {
     private long migrationRetryAt = 0;
     private volatile boolean replayActive = false;
     private volatile int replayPercent = -1;
+    // WP2 C1 (F107): run/replay-pending.json is written by the migration that replaces z0d /
+    // run/core-version with a NEW core (never on a fresh install) and deleted when that first
+    // replay completes. replayKind is "first_after_update" when the replay started with the
+    // marker present, else "restart" (an unclean stop; the marker is kept across a crash so the
+    // next replay is still the first after the update); "" when no replay runs.
+    private static final String REPLAY_PENDING_FILE = "replay-pending.json";
+    private boolean replaySawActive = false;
+    private volatile String replayKind = "";
     private int lastReplayPercent = -1;
     private long lastReplayProgressAt = 0;
     private long lastReplayWarnAt = 0;
@@ -168,12 +176,16 @@ public class NodeService extends Service {
     // different ticks, so the writer must read these fields rather than that tick's locals.
     private boolean stateRpcOk = false;
     private int stateHeight = -1;
-    // rc11: chain-tip freshness for the native node screen's synchronisation card (from getinfo
-    // peers and getstallreport tip_age/stalled). -1 = not reported yet.
+    // rc11 / WP2 C1: chain-tip freshness for the native node screen's synchronisation card.
+    // Structured samples from getinfo (peers.count / peers.outbound, top-level version/height)
+    // and getstallreport (top-level tip_age / stalled). -1 = no sample: the values are cleared on
+    // any failed getinfo/getstallreport and when z0d exits, never carried over (F017/F045).
     private int statePeers = -1;
     private int statePeersOut = -1;
     private int stateTipAge = -1;
     private int stateStalled = -1;
+    // Epoch seconds of the last successful getinfo sample (0 = none).
+    private volatile long rpcSampleAt = 0;
     private int stateThermal = -1;
     private float stateBatTemp = -1f;
     private long stateFreeMb = -1;
@@ -364,9 +376,32 @@ public class NodeService extends Service {
             // app again (ACTION_START) clears the marker and starts everything normally.
             writeText(new File(run, "user-stopped"), "1\n");
             cancelWatchdogAlarm();
-            killAll();
-            stopForeground(true);
-            stopSelf();
+            // WP2 C1 (F046): take SUPERVISE_LOCK around killAll + the terminal state so an
+            // in-flight tick cannot spawn z0d again after killAll; leave a terminal manager.state
+            // (pids 0, stopped true, offline) so the native screen and the dashboard show
+            // Stopped at once, and remove the keeper files. The lock can be held by an in-flight
+            // tick (RPC timeouts), so the work runs on a worker thread, never on the main thread
+            // (ANR risk); the stop flag and the user-stopped marker are set synchronously above.
+            // stopForeground/stopSelf always run (finally), and repeated ACTION_STOPs are
+            // idempotent.
+            Thread stopper = new Thread(() -> {
+                try {
+                    synchronized (SUPERVISE_LOCK) {
+                        killAll();
+                        writeFinalStoppedState();
+                        deleteKeeperFiles();
+                    }
+                } catch (Throwable t) {
+                    log("stop-all error: " + t);
+                } finally {
+                    try {
+                        stopForeground(true);
+                    } catch (Throwable ignored) {
+                    }
+                    stopSelf();
+                }
+            }, "z0-stop-all");
+            stopper.start();
             return START_NOT_STICKY;
         }
         new File(run, "user-stopped").delete();
@@ -383,6 +418,7 @@ public class NodeService extends Service {
     @Override
     public void onDestroy() {
         stopped = true;
+        deleteKeeperFiles();
         try {
             if (netCb != null) ((ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netCb);
         } catch (Throwable ignored) {
@@ -639,8 +675,19 @@ public class NodeService extends Service {
             return failMigration(marker, "staging failed: " + t);
         }
         // --- every staged file passed its checksum: apply with atomic renames in the same directory
+        // WP2 C1 (F107): replacing the bundled core (bin/z0d or run/core-version) on an existing
+        // installation records run/replay-pending.json, so the next replay is reported as the
+        // first replay after the core update; it is deleted when that replay completes.
+        String prevCore = readText(new File(run, "core-version")).trim();
+        boolean coreApplied = false;
         for (File[] r : renames) {
             if (!replaceFile(r[0], r[1])) return failMigration(marker, "cannot replace " + r[1].getName());
+            String n = r[1].getName();
+            boolean inBin = bin.equals(r[1].getParentFile());
+            if (!coreApplied && !freshInstall && ((inBin && "z0d".equals(n)) || "core-version".equals(n))) {
+                coreApplied = true;
+                writeReplayPending(bundledCore, prevCore);
+            }
         }
         if (!plan.retire.isEmpty()) {
             File sup = new File(data, "network-superseded-v2");
@@ -742,6 +789,18 @@ public class NodeService extends Service {
         }
         if (!bundledCore.equals(readText(new File(run, "core-version")).trim())) return "run/core-version does not match the bundled core (" + bundledCore + ")";
         return null;
+    }
+
+    /** Record that the core was just replaced: the next completed replay is the first after the update. */
+    private void writeReplayPending(String bundledCore, String prevCore) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("core", bundledCore == null ? "" : bundledCore);
+            o.put("from", prevCore == null ? "" : prevCore);
+            o.put("at", System.currentTimeMillis() / 1000);
+            writeTextAtomic(new File(run, REPLAY_PENDING_FILE), o.toString());
+        } catch (Throwable ignored) {
+        }
     }
 
     private void finalizeMigration(File marker, int code, String bundledCore, AssetSync.ConfigAction action, AssetSync.Plan plan) {
@@ -912,7 +971,11 @@ public class NodeService extends Service {
     }
 
     private boolean writeTextAtomic(File f, String s) {
-        File tmp = new File(f.getParentFile(), f.getName() + ".v3tmp");
+        // WP2 C1 (review): the temp name is unique per call (thread id + nanoTime) so two writers
+        // can never share a temp file; it still ends in ".v3tmp" so cleanupStaleTmps/deleteTmps
+        // remove a leftover after a crash. The manager.state writers are additionally serialized
+        // under SUPERVISE_LOCK.
+        File tmp = new File(f.getParentFile(), f.getName() + "." + Thread.currentThread().getId() + "." + Long.toHexString(System.nanoTime()) + ".v3tmp");
         try (FileOutputStream os = new FileOutputStream(tmp)) {
             os.write(s.getBytes(StandardCharsets.UTF_8));
             os.flush();
@@ -921,7 +984,11 @@ public class NodeService extends Service {
             tmp.delete();
             return false;
         }
-        return replaceFile(tmp, f);
+        if (!replaceFile(tmp, f)) {
+            tmp.delete();
+            return false;
+        }
+        return true;
     }
 
     /** Resolve a manifest path under `root`, refusing anything that would escape it. */
@@ -1324,15 +1391,20 @@ public class NodeService extends Service {
             String msg = "unsupported CPU architecture " + abis + ": Gabara z0 Node needs an ARM64 (arm64-v8a) device";
             log(msg);
             writeText(new File(run, "unsupported-arch"), msg);
-            try {
-                JSONObject o = new JSONObject();
-                o.put("updated", System.currentTimeMillis() / 1000);
-                o.put("unsupported_arch", true);
-                o.put("reason", msg);
-                o.put("app_version", appVersion);
-                o.put("device", deviceInfo());
-                writeText(new File(run, "manager.state"), o.toString());
-            } catch (Throwable ignored) {
+            // WP2 C1 (review): serialized with the other manager.state writers and skipped once
+            // the service is stopped, so it can never overwrite a terminal stopped state.
+            synchronized (SUPERVISE_LOCK) {
+                if (stopped) return;
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("updated", System.currentTimeMillis() / 1000);
+                    o.put("unsupported_arch", true);
+                    o.put("reason", msg);
+                    o.put("app_version", appVersion);
+                    o.put("device", deviceInfo());
+                    writeText(new File(run, "manager.state"), o.toString());
+                } catch (Throwable ignored) {
+                }
             }
             return;
         }
@@ -1342,7 +1414,11 @@ public class NodeService extends Service {
                 // v3.0.0: stage, verify and apply the bundled binaries/network bundle and the
                 // legacy config migration BEFORE anything is started; never start the node on a
                 // half-updated directory.
+                if (stopped) break;
                 migrated = ensureMigratedV3();
+                // WP2 C1 (review): ACTION_STOP may have raced the migration; never write the
+                // migration state (or anything else) once the service is stopped.
+                if (stopped) break;
                 if (!migrated) {
                     writeMigrationState();
                     try {
@@ -1368,26 +1444,44 @@ public class NodeService extends Service {
     }
 
     private void writeMigrationState() {
-        try {
-            JSONObject o = new JSONObject();
-            o.put("updated", System.currentTimeMillis() / 1000);
-            o.put("rpc_ok", false);
-            o.put("height", -1);
-            o.put("migration_pending", true);
-            o.put("migration_blocked", migrationBlocked);
-            if (!migrationBlockedReason.isEmpty()) o.put("migration_reason", migrationBlockedReason);
-            if (!migrationNoteLogged.isEmpty()) o.put("migration_note", migrationNoteLogged);
-            o.put("core_version", coreVersion);
-            o.put("app_version", appVersion);
-            o.put("device", deviceInfo());
-            writeText(new File(run, "manager.state"), o.toString());
-        } catch (Throwable ignored) {
+        // WP2 C1 (review): manager.state writers are serialized under SUPERVISE_LOCK, and a stop
+        // (ACTION_STOP / ctl stop-all / unsupported arch) must never be overwritten by a
+        // migration state.
+        synchronized (SUPERVISE_LOCK) {
+            if (stopped) return;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("updated", System.currentTimeMillis() / 1000);
+                o.put("rpc_ok", false);
+                o.put("height", -1);
+                o.put("migration_pending", true);
+                o.put("migration_blocked", migrationBlocked);
+                if (!migrationBlockedReason.isEmpty()) o.put("migration_reason", migrationBlockedReason);
+                if (!migrationNoteLogged.isEmpty()) o.put("migration_note", migrationNoteLogged);
+                o.put("core_version", coreVersion);
+                o.put("app_version", appVersion);
+                o.put("device", deviceInfo());
+                // WP2 C1: an explicit empty/offline state (no process runs while the migration stages
+                // files) so the dashboard and the native screen never read a stale running state.
+                o.put("z0d_pid", 0);
+                o.put("voter_pid", 0);
+                o.put("dashboard_pid", 0);
+                o.put("miner_pid", 0);
+                o.put("stopped", false);
+                o.put("sync_state", SyncPolicy.OFFLINE);
+                o.put("progress_stalled", false);
+                o.put("replay_active", false);
+                o.put("rpc_sample_at", 0);
+                o.put("low_storage_stop", new File(run, "low_storage.flag").exists());
+                writeTextAtomic(new File(run, "manager.state"), o.toString());
+            } catch (Throwable ignored) {
+            }
         }
     }
 
     private void tick(int n) {
         synchronized (SUPERVISE_LOCK) {
-        if (quiescing) return; // a restore is quiescing the services: spawn nothing
+        if (quiescing || stopped) return; // a restore is quiescing the services, or the service was stopped: spawn nothing
         // adopt whatever survived a service restart
         int z0d = pidsOf("z0d").isEmpty() ? 0 : pidsOf("z0d").get(0);
         long now = SystemClock.elapsedRealtime();
@@ -1429,6 +1523,10 @@ public class NodeService extends Service {
                 cancelWatchdogAlarm();
                 killAll();
                 stopped = true;
+                // WP2 C1 (F046): terminal stopped state (pids 0, rpc_ok false, stopped true,
+                // offline) and the keeper files removed.
+                writeFinalStoppedState();
+                deleteKeeperFiles();
                 new android.os.Handler(getMainLooper()).post(() -> {
                     try {
                         stopForeground(true);
@@ -1490,14 +1588,24 @@ public class NodeService extends Service {
         if (z0d == 0) {
             firstSeenZ0d = 0;
             lastHeight = -1;
+            lastHeightChange = 0;
             rpcFails = 0;
             stateRpcOk = false;
             stateHeight = -1;
+            // WP2 C1 (F045/F017): no z0d -> no RPC sample; clear peers/tip/stall so a stopped
+            // node never reports the last values it had. The replay marker file is kept.
+            statePeers = -1;
+            statePeersOut = -1;
+            stateTipAge = -1;
+            stateStalled = -1;
+            rpcSampleAt = 0;
             replayActive = false;
             replayPercent = -1;
             lastReplayPercent = -1;
             lastReplayProgressAt = 0;
             lastReplayWarnAt = 0;
+            replaySawActive = false;
+            replayKind = "";
             if (new File(run, "stopped").exists()) {
                 // stopped on purpose from the dashboard: leave the node down until "start"
             } else if (!data.isDirectory()) {
@@ -1608,45 +1716,49 @@ public class NodeService extends Service {
         int height = -1;
         if (n % 5 == 0 && z0d != 0) {
             // z0 3.0.0 replays the stored block store when it opens ("z0d: loading blocks N%"),
-            // once after the upgrade: RPC is not listening yet. A healthy replay must never be
-            // restarted for the missing RPC answer or a still tip.
+            // once after the update, or after an unclean stop: RPC is not listening yet. A
+            // healthy replay must never be restarted for the missing RPC answer or a still tip.
             boolean replayHealthy = updateReplay(readReplayState(), now);
+            // WP2 D2 (F017): parse the RPC replies structurally (NodeRpcJson). z0d sorts JSON
+            // keys alphabetically, so the top-level version / height / tip_age must be read from
+            // the parsed result object, never by substring search.
             String resp = rpc("getinfo");
-            if (resp != null) {
-                height = intField(resp, "\"height\":");
-                if (height >= 0) {
-                    rpcOk = true;
-                    rpcFails = 0;
-                    String ver = strField(resp, "\"version\":");
-                    if (ver != null && !ver.isEmpty() && !ver.equals(coreRunningVersion)) coreRunningVersion = ver;
-                    // rc11 sync telemetry for the native node screen: peers (getinfo) and the tip
-                    // freshness / stalled flag (getstallreport). Read-only RPC calls.
-                    int pi = resp.indexOf("\"peers\":");
-                    if (pi >= 0) {
-                        String ps = resp.substring(pi);
-                        int pc = intField(ps, "\"count\":");
-                        int po = intField(ps, "\"outbound\":");
-                        if (pc >= 0) statePeers = pc;
-                        if (po >= 0) statePeersOut = po;
-                    }
-                    String sr = rpc("getstallreport");
-                    if (sr != null) {
-                        int ta = intField(sr, "\"tip_age\":");
-                        if (ta >= 0) stateTipAge = ta;
-                        if (sr.contains("\"stalled\":true")) stateStalled = 1;
-                        else if (sr.contains("\"stalled\":false")) stateStalled = 0;
-                    }
-                    if (height != lastHeight) {
-                        lastHeight = height;
-                        lastHeightChange = now;
-                    } else if (!replayHealthy && netAvailable && now - firstSeenZ0d > 15L * 60 * 1000 && lastHeightChange > 0 && now - lastHeightChange > 15L * 60 * 1000) {
-                        log("STALL: height " + height + " unchanged for 15 min -> restarting z0d");
-                        lastHeightChange = now;
-                        kill(z0d);
-                    }
+            NodeRpcJson.Info info = resp == null ? null : NodeRpcJson.parseInfo(resp);
+            boolean okInfo = info != null && info.ok();
+            if (okInfo) {
+                height = (int) Math.min(info.height, Integer.MAX_VALUE);
+                rpcOk = true;
+                rpcFails = 0;
+                rpcSampleAt = System.currentTimeMillis() / 1000;
+                if (info.version != null && !info.version.isEmpty()) coreRunningVersion = info.version; // top-level getinfo version
+                statePeers = info.peersCount != null ? info.peersCount.intValue() : -1;
+                statePeersOut = info.peersOutbound != null ? info.peersOutbound.intValue() : -1;
+                // The node answers RPC, so its store is open: any pending first-replay marker
+                // is consumed (covers replays shorter than one 10 s sample).
+                consumeReplayPendingIfOpen();
+                String sr = rpc("getstallreport");
+                NodeRpcJson.Stall st = sr == null ? null : NodeRpcJson.parseStall(sr);
+                // Top-level result.tip_age / result.stalled only; cleared on failure, never kept.
+                stateTipAge = (st != null && st.tipAge != null && st.tipAge.longValue() >= 0) ? (int) Math.min(st.tipAge.longValue(), Integer.MAX_VALUE) : -1;
+                stateStalled = (st != null && st.stalled != null) ? (st.stalled.booleanValue() ? 1 : 0) : -1;
+                if (height != lastHeight) {
+                    lastHeight = height;
+                    lastHeightChange = now;
+                } else if (!replayHealthy && netAvailable && now - firstSeenZ0d > 15L * 60 * 1000 && lastHeightChange > 0 && now - lastHeightChange > 15L * 60 * 1000) {
+                    log("STALL: height " + height + " unchanged for 15 min -> restarting z0d");
+                    lastHeightChange = now;
+                    kill(z0d);
                 }
-            }
-            if (resp == null) {
+            } else {
+                // No valid getinfo answer (unreachable, malformed or a top-level RPC error):
+                // clear every sample so the sync state falls back to starting/unknown (F045).
+                rpcOk = false;
+                height = -1;
+                rpcSampleAt = 0;
+                statePeers = -1;
+                statePeersOut = -1;
+                stateTipAge = -1;
+                stateStalled = -1;
                 if (replayHealthy) {
                     // the node is replaying its store with logged progress: not a failure
                     rpcFails = 0;
@@ -1910,6 +2022,12 @@ public class NodeService extends Service {
             }
             replayActive = true;
             replayPercent = rp.percent;
+            // WP2 C1 (F107): the first replay with run/replay-pending.json present is the first
+            // replay after a core update; any other replay is an unclean-stop/restart replay.
+            if (!replaySawActive) {
+                replaySawActive = true;
+                replayKind = new File(run, REPLAY_PENDING_FILE).isFile() ? "first_after_update" : "restart";
+            }
             long logMtime = 0;
             try {
                 logMtime = new File(logs, "z0d.log").lastModified();
@@ -1932,6 +2050,13 @@ public class NodeService extends Service {
         lastReplayPercent = -1;
         lastReplayProgressAt = 0;
         lastReplayWarnAt = 0;
+        // The replay completed (the store opened or RPC is serving): consume the pending marker
+        // and clear the replay kind. A replay that never got this far keeps the marker.
+        if (replaySawActive && (rp.opened || rp.ready)) {
+            replaySawActive = false;
+            replayKind = "";
+            new File(run, REPLAY_PENDING_FILE).delete();
+        }
         if (rp.replayedBlocks >= 0 && rp.replayedBlocks != lastReplayedBlocks) {
             lastReplayedBlocks = rp.replayedBlocks;
             log("z0d opened its block store: height " + rp.height + ", replayed " + rp.replayedBlocks + " blocks");
@@ -1939,45 +2064,80 @@ public class NodeService extends Service {
         return false;
     }
 
-    /** The string value right after `key` in a JSON text, or null (small, no full parser). */
-    private static String strField(String s, String key) {
-        int i = s.indexOf(key);
-        if (i < 0) return null;
-        int j = i + key.length();
-        while (j < s.length() && Character.isWhitespace(s.charAt(j))) j++;
-        if (j >= s.length() || s.charAt(j) != '"') return null;
-        StringBuilder sb = new StringBuilder();
-        j++;
-        while (j < s.length() && sb.length() < 128) {
-            char c = s.charAt(j++);
-            if (c == '\\' && j < s.length()) {
-                sb.append(s.charAt(j++));
-                continue;
-            }
-            if (c == '"') return sb.toString();
-            sb.append(c);
+    /**
+     * WP2 C1 (F107): once the node answers getinfo its store is open, so a replay is finished.
+     * Consume a pending first-replay marker that was never seen as an active replay (a replay
+     * shorter than one 10 s RPC sample). A replay that is still running keeps the marker.
+     */
+    private void consumeReplayPendingIfOpen() {
+        if (replaySawActive || replayActive) return;
+        File p = new File(run, REPLAY_PENDING_FILE);
+        if (p.isFile()) {
+            p.delete();
+            if (!"first_after_update".equals(replayKind)) replayKind = "";
+            // WP2 C1 (review finding 30): record a replay that finished before the first 10 s RPC
+            // sample so the first-after-update replay is never silently lost.
+            log("first replay finished before the first RPC sample — run/replay-pending.json consumed");
         }
-        return null;
+    }
+
+    /** Seconds the z0d height has been unchanged (watchdog progress clock), or -1 when unknown. */
+    private int heightUnchangedSecs() {
+        if (lastHeight < 0 || lastHeightChange <= 0) return -1;
+        long s = (SystemClock.elapsedRealtime() - lastHeightChange) / 1000L;
+        return s < 0 ? -1 : (int) Math.min(s, Integer.MAX_VALUE);
     }
 
     private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb) {
+        writeState(rpcOk, height, thermal, batTemp, freeMb, false);
+    }
+
+    /**
+     * Write run/manager.state atomically (D4). With terminal=true this is the final stopped state
+     * (ACTION_STOP / ctl stop-all): pids 0, rpc_ok false, stopped true, sync_state "offline" and
+     * no samples. Otherwise the fields carry the WP2 D1 sync state computed by SyncPolicy from
+     * the same inputs the dashboard uses (structured RPC samples, replay, low storage, height
+     * progress clock).
+     */
+    private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal) {
+        // WP2 C1 (review): every manager.state writer is serialized under SUPERVISE_LOCK
+        // (tick() and writeFinalStoppedState() already hold it; synchronized is reentrant), so
+        // the terminal stopped state and an in-flight state write can never interleave.
+        synchronized (SUPERVISE_LOCK) {
         try {
             JSONObject o = new JSONObject();
             o.put("updated", System.currentTimeMillis() / 1000);
-            List<Integer> z = pidsOf("z0d");
-            List<Integer> v = pidsOf("z0-voter");
-            List<Integer> d = pidsOf("z0-dashboard");
-            List<Integer> mn = pidsOf("z0-miner");
+            List<Integer> z = terminal ? Collections.<Integer>emptyList() : pidsOf("z0d");
+            List<Integer> v = terminal ? Collections.<Integer>emptyList() : pidsOf("z0-voter");
+            List<Integer> d = terminal ? Collections.<Integer>emptyList() : pidsOf("z0-dashboard");
+            List<Integer> mn = terminal ? Collections.<Integer>emptyList() : pidsOf("z0-miner");
             o.put("z0d_pid", z.isEmpty() ? 0 : z.get(0));
             o.put("voter_pid", v.isEmpty() ? 0 : v.get(0));
             o.put("dashboard_pid", d.isEmpty() ? 0 : d.get(0));
             o.put("miner_pid", mn.isEmpty() ? 0 : mn.get(0));
+            boolean running = !z.isEmpty();
+            boolean lowStop = new File(run, "low_storage.flag").exists();
+            boolean rep = !terminal && replayActive;
+            Integer peersOut = (!terminal && statePeersOut >= 0) ? Integer.valueOf(statePeersOut) : null;
+            Integer tipAge = (!terminal && stateTipAge >= 0) ? Integer.valueOf(stateTipAge) : null;
+            Boolean tipStalled = (!terminal && stateStalled >= 0) ? Boolean.valueOf(stateStalled == 1) : null;
+            int hu = (terminal || !rpcOk || height <= 0) ? -1 : heightUnchangedSecs();
+            boolean progressStalled = SyncPolicy.progressStalled(hu < 0 ? 0 : hu, running, rpcOk, height);
+            String syncState = terminal ? SyncPolicy.OFFLINE
+                    : SyncPolicy.evaluate(running, rpcOk, height, rep, lowStop, peersOut, tipAge, tipStalled, progressStalled);
             o.put("rpc_ok", rpcOk);
             o.put("height", height);
-            if (statePeers >= 0) o.put("peers", statePeers);
-            if (statePeersOut >= 0) o.put("peers_out", statePeersOut);
-            if (stateTipAge >= 0) o.put("tip_age_secs", stateTipAge);
-            if (stateStalled >= 0) o.put("stalled", stateStalled == 1);
+            // Explicit null when the sample is missing (never a stale value) and always present.
+            o.put("peers", (!terminal && statePeers >= 0) ? statePeers : JSONObject.NULL);
+            o.put("peers_out", peersOut != null ? peersOut : JSONObject.NULL);
+            o.put("tip_age_secs", tipAge != null ? tipAge : JSONObject.NULL);
+            o.put("stalled", tipStalled != null ? tipStalled : JSONObject.NULL);
+            o.put("rpc_sample_at", (!terminal && rpcSampleAt > 0) ? rpcSampleAt : 0);
+            o.put("low_storage_stop", lowStop);
+            o.put("progress_stalled", progressStalled);
+            o.put("height_unchanged_secs", hu >= 0 ? hu : JSONObject.NULL);
+            o.put("sync_state", syncState);
+            o.put("stopped", terminal);
             o.put("net", netAvailable);
             o.put("restarts_z0d", z0dRestarts.size());
             o.put("thermal", thermal);
@@ -1987,8 +2147,9 @@ public class NodeService extends Service {
             o.put("app_version", appVersion);
             if (!coreVersion.isEmpty()) o.put("core_version", coreVersion);
             if (!coreRunningVersion.isEmpty()) o.put("core_running_version", coreRunningVersion);
-            o.put("replay_active", replayActive);
-            if (replayActive && replayPercent >= 0) o.put("replay_percent", replayPercent);
+            o.put("replay_active", rep);
+            o.put("replay_kind", rep && !replayKind.isEmpty() ? replayKind : JSONObject.NULL);
+            if (rep && replayPercent >= 0) o.put("replay_percent", replayPercent);
             if (lastReplayedBlocks >= 0) o.put("replayed_blocks", lastReplayedBlocks);
             long sim = simFreeMb();
             if (sim >= 0) o.put("storage_sim_mb", sim);
@@ -2003,9 +2164,23 @@ public class NodeService extends Service {
             if (stateDashUp >= 0) o.put("dash_uptime_s", stateDashUp);
             if (stateMinerUp >= 0) o.put("miner_uptime_s", stateMinerUp);
             o.put("device", deviceInfo());
-            writeText(new File(run, "manager.state"), o.toString());
+            writeTextAtomic(new File(run, "manager.state"), o.toString());
         } catch (Throwable ignored) {
         }
+        }
+    }
+
+    /** Terminal state for ACTION_STOP / ctl stop-all: pids 0, rpc_ok false, stopped true, offline. */
+    private void writeFinalStoppedState() {
+        synchronized (SUPERVISE_LOCK) {
+            writeState(false, -1, stateThermal, stateBatTemp, stateFreeMb, true);
+        }
+    }
+
+    /** WP2 D3: the keeper diagnostics/heartbeat files are removed when the service stops. */
+    private void deleteKeeperFiles() {
+        new File(run, "keeper.pid").delete();
+        new File(run, "keeper.heartbeat").delete();
     }
 
     /**
@@ -2240,26 +2415,12 @@ public class NodeService extends Service {
             }
             c.disconnect();
             if (code / 100 != 2) return null;
-            String s = new String(bo.toByteArray(), StandardCharsets.UTF_8);
-            if (s.contains("\"error\":\"") && !s.contains("\"error\":null")) return null;
-            return s;
+            // WP2 D2: no substring "error" test here — NodeRpcJson.result() rejects a non-null
+            // top-level "error" member structurally (a nested "error" string in a valid reply is
+            // not an RPC failure).
+            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
         } catch (Throwable t) {
             return null;
-        }
-    }
-
-    private static int intField(String s, String key) {
-        int i = s.indexOf(key);
-        if (i < 0) return -1;
-        int j = i + key.length();
-        while (j < s.length() && (s.charAt(j) == ' ' || s.charAt(j) == '"')) j++;
-        int k = j;
-        while (k < s.length() && Character.isDigit(s.charAt(k))) k++;
-        if (k == j) return -1;
-        try {
-            return Integer.parseInt(s.substring(j, k));
-        } catch (NumberFormatException e) {
-            return -1;
         }
     }
 

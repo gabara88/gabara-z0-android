@@ -4,11 +4,13 @@ package com.gabara.z0node;
  * Pure-Java reading of the z0d startup log for the first-replay progress (no Android imports,
  * host-testable).
  *
- * z0 3.0.0 replays the stored block store when the node opens (once after the upgrade, or when
- * no usable checkpoint exists), printing "z0d: loading blocks N%" as it goes; then
- * "z0d: height H (replayed R blocks)" once the store is open, and "z0d: RPC on http://..." when
- * the node serves RPC. The log is appended across restarts, so later startup lines replace
- * earlier ones.
+ * z0 3.0.0 replays the stored block store when the node opens: after a core update (the first
+ * replay after the update, recorded by run/replay-pending.json) or after an unclean stop (a
+ * restart replay). The replay reopens the saved blocks from the last usable checkpoint, or the
+ * whole store when no checkpoint is usable; proofs already verified are not checked again. z0d
+ * prints "z0d: loading blocks N%" as it goes, then "z0d: height H (replayed R blocks)" once the
+ * store is open, and "z0d: RPC on http://..." when the node serves RPC. The log is appended
+ * across restarts, so later startup lines replace earlier ones.
  */
 final class ReplayLog {
     private ReplayLog() {

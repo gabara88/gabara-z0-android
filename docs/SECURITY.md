@@ -260,15 +260,22 @@ raw log files on disk are not rewritten.
 ## Storage Saver safety (v2.2.0)
 
 Fresh installations arm automatic Storage Saver; it writes the three profile keys and requests
-one graceful restart only after a sustained caught-up sync, and defers while a wallet job is busy,
-a voting duty is recent or the node replays its saved blocks after an update. It never overrides
+one graceful restart only after a sustained caught-up sync — caught up means the app's one
+synchronisation state (WP2 D1) is **Synchronized** (running, RPC answering, height > 0, at least
+one outbound peer, stall data present with the tip not stalled and current within 600 s, no
+900 s height-progress stall) — and defers while a wallet job is busy, a voting duty is recent or
+the node replays its saved blocks. It never overrides
 an explicit OFF, never modifies a custom storage configuration, caps restart attempts at two, and
 reports an error instead of looping. Since the v3.1.0 safety patch Storage Saver records a
 `fingerprint` of the storage keys it wrote in `run/saver.auto.json` and never rewrites or restarts
 for a configuration that differs from it (archive, custom depth/cache, a hand edit); an explicit,
 confirmed ON / retention-profile choice in the app replaces an owner-managed configuration once
 (a one-shot `claim`), and a corrupt `data/z0d.json` is reported as an error without being written.
-Pruning drops old proof bodies irreversibly — see [PRUNING.md](PRUNING.md), [DATABASE_RECOVERY.md](DATABASE_RECOVERY.md)
+The synchronisation state is diagnostic only: it never gates signing, voting or funds. The
+structured RPC reader (`NodeRpcJson`, WP2 D2) only parses the node's loopback RPC replies: it
+executes nothing, reads no files and opens no connection, and its size (1 MiB), nesting depth
+(32) and value-count (200,000) limits bound a hostile or corrupt reply. Pruning drops old proof
+bodies irreversibly — see [PRUNING.md](PRUNING.md), [DATABASE_RECOVERY.md](DATABASE_RECOVERY.md)
 and [RECOVERY.md](RECOVERY.md) before enabling it on data you may need to verify later.
 
 ## Privacy and release hygiene

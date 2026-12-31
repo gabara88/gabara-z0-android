@@ -286,6 +286,83 @@ history; dates are the year-month of the local build.
       fixed in the same commit (persisted R1 prompt markers, R2 old-format/key-recovery/transient
       error handling, R3 `.old` backup round-trip/export-pending refusal/recovery.json fields,
       R4 log scrub + env tests, stronger contract assertions, doc corrections).
+  - WP2 cluster C1 — synchronisation truth and accurate network/wallet sync reporting (F009,
+    F016, F045, F056, F018, F044, F017, F046, F107):
+    - One D1 synchronisation state (`paused` / `offline` / `replaying` / `starting` /
+      `no_peers` / `stalled` / `unknown` / `catching_up` / `synced`): `sync_state()` in
+      `dashboard/src/main.rs`, pure-Java `SyncPolicy.evaluate` (NodeService + native screen) and
+      `syncEvaluate` in `dashboard/src/ui.js`, with one 31-row truth table shared by the Rust and
+      Java tests and now also exercised on the JS mirror by the UI selftest. Rule 1 is the
+      low-storage hold: `low_storage_stop -> paused` BEFORE `!running -> offline` (the hold stops
+      z0d, so offline is only returned without the flag). "Synchronized" now needs a running node
+      answering RPC at height > 0, not replaying or paused, at least one outbound peer, fresh
+      stall data (`stalled:false`, top-level tip age <= 600 s; the old 120 s web rule is gone on
+      both pages, and the legacy `/classic` page now uses the 600 s tip_age rule and shows the
+      D1 state) and no 900 s height-progress stall; a stalled tip older than 600 s while catching
+      up is "Catching up"; missing stall data (or a non-finite tip age) is "Sync state unknown"
+      (never "0s" or "Synchronized").
+    - `/api/status`: node gains `sync_state`, `caught_up`, `progress_stalled`, `tip_age_secs`
+      (top-level `getstallreport`), `stall_reasons`, `tip_lanes_late`, `height_unchanged_secs`
+      (server `HeightProgress` tracker plus fresh manager.state evidence; 90 s freshness gate);
+      top level gains `core_replay_kind` and only trusts `replay_active`/`replay_percent` from a
+      fresh manager.state; `storage.sync_phase`, `saver_caught_up()` and the wallet summary
+      (`wallet.sync.node_sync_state`, `node_catching_up == (state != "synced")`) derive from the
+      same state; `insights::history_point` adds `sync_state`, `progress_stalled`, `outbound`,
+      `tip_edge` without renaming old keys.
+    - Dashboard v7: one `syncLabel`/`syncTone`/`nodeSyncState` helper set drives the Overview
+      Node Sync tile, the voting-only hero ("Local chain height", status = the state), the Node
+      panel chip and rows (Last block age, Freshest tip lane age, Tip older than expected, Height
+      progress, Stall report detail), the Storage phase, the wallet banner ("Wallet scan OK —
+      Chain: Catching up …") and the Reliability card ("No-progress stall samples"). The wallet
+      banner tail is state-specific (only catching_up/starting say new blocks are still
+      arriving; no_peers, offline, paused, stalled, unknown and replaying each explain the
+      situation and that the wallet scan may lag behind the tip). Height progress is
+      state-neutral ("last change X ago (no-progress stall at 15m)", "no new block height for
+      X"), never "moving".
+    - `NodeService`: strict bounded pure-Java `NodeRpcJson` reader for `getinfo`/`getstallreport`
+      (top-level version/height/peers.count/outbound and tip_age/stalled, reasons/lanes; substring
+      `intField`/`strField` and the substring `"error":"` test removed); samples cleared on any
+      failed RPC or z0d exit; `rpc_sample_at`; manager.state gains `sync_state`,
+      `progress_stalled`, `height_unchanged_secs`, `tip_age_secs`, `stalled`, `peers_out`,
+      `low_storage_stop`, `replay_kind`, `stopped` (explicit nulls, atomic write); ACTION_STOP
+      and ctl stop-all write a terminal stopped state and delete `run/keeper.pid` /
+      `run/keeper.heartbeat` (onDestroy too); `tick()` checks `stopped` inside `SUPERVISE_LOCK`.
+      ACTION_STOP sets the stop flag, writes `run/user-stopped` and cancels the alarm
+      synchronously, then runs `killAll` / `writeFinalStoppedState` / `deleteKeeperFiles` under
+      `SUPERVISE_LOCK` on a `z0-stop-all` worker thread (never the main thread; `stopForeground`
+      / `stopSelf` in `finally`). `writeMigrationState` and the unsupported-architecture state
+      write are skipped once stopped; every `manager.state` writer is serialized under
+      `SUPERVISE_LOCK`; `writeTextAtomic` uses a per-call unique `.v3tmp` name.
+    - Replay reporting (F107): `run/replay-pending.json` is written when the migration replaces
+      the bundled core on an existing installation and consumed when the replay completes;
+      "First replay after the core update" only with `replay_kind == "first_after_update"`,
+      otherwise "Replaying saved blocks"; the banner uses `core_running_version || core_version`
+      and says the node reopens the stored chain from the last checkpoint (or the whole store
+      when no checkpoint is usable), proofs already verified not re-checked (no hard-coded
+      "3.0.0 core" or "validating stored blocks" wording). The native sync card uses the
+      "First replay after the core update N%" headline for a first-after-update replay; a first
+      replay that finishes before the first 10 s RPC sample is recorded in `service.log`
+      ("first replay finished before the first RPC sample — run/replay-pending.json consumed").
+      Docs (MIGRATION_V3, INSTALLATION, TROUBLESHOOTING, USER_GUIDE, PRUNING) no longer say the
+      replay validates the stored chain once or happens after a normal restart.
+    - `MainActivity`: renders the D1 state (`SyncPolicy.evaluate` fallback), ignores
+      manager.state older than 45 s, the stopped state or the stop markers (PIDs zeroed), shows
+      "Paused — low storage" with the low-storage explanation on the node card while the hold is
+      active (never "z0d is not running"), reads `run/keeper.heartbeat` for the Background card
+      instead of a `/proc` probe (only the native screen reads it in this cluster; the heartbeat
+      writer and the dashboard reader are WP2 C2, the dashboard keeps its keeper.pid probe until
+      then), and shows the replay kind and state liveness in Advanced.
+    - Tests: dashboard Rust 88 → **95** on Windows (100 on unix; new `sync_tests`, wallet
+      `node_sync_state_drives_node_catching_up` and insights sync-state tests);
+      `SyncPolicyTest` **102** + `NodeRpcJsonTest` **97** (Java helpers 352 + 57 + 71 + 102 + 97);
+      Android hardening contract 337 → **475**; API smoke 276 → **289**; UI self-test 389 →
+      **433** (fixture server `&sync=` / `&replaykind=` / `&histprogress=1`, D1 status fixture,
+      25 C1 steps + 19 adversarial-review steps: JS truth table, nodeSyncState fallback,
+      per-variant payload consistency, wallet banner tails, Height progress, Reliability
+      no-progress stall samples); updater 4. The adversarial-review fixes also made the
+      hardening contract's `method_body`/`body_has` and the `stop-all` line-order check ignore
+      Java comment text. Android runtime behaviour is compile-checked (aapt2/javac) and
+      source-contracted only; device acceptance is WP5.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

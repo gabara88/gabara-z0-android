@@ -34,10 +34,10 @@ consensus rules, block format and network protocol live upstream in
 
 ```bash
 # 1. host-side tests (no device needed)
-(cd dashboard && cargo test --release --locked)            # 88 unit tests (93 on unix)
+(cd dashboard && cargo test --release --locked)            # 95 unit tests (100 on unix)
 (cd dashboard/updater && cargo test --release --locked)    # 4 tests
-Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 checks
-bash tests/host/test_android_hardening.sh                   # 337 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 checks
+bash tests/host/test_android_hardening.sh                   # 475 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/test_update_health.sh                       # 20 checks
 

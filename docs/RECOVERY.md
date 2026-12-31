@@ -1,6 +1,6 @@
 # Recovery Guide
 
-> **v3.0.0 note:** updating from 2.2.0 never touches wallet files, the voter key or vote journal, `blocks.z0`, backups or tokens. Back up before updating. The first start replays the stored block store once; never roll back a vote journal. See [MIGRATION_V3.md](MIGRATION_V3.md).
+> **v3.0.0 note:** updating from 2.2.0 never touches wallet files, the voter key or vote journal, `blocks.z0`, backups or tokens. Back up before updating. The first start (and any start after an unclean stop) reopens the stored chain from the last usable checkpoint (or the whole store when none is usable); proofs already verified are not re-checked. The dashboard shows **First replay after the core update N%** once after a core update (`run/replay-pending.json`) and **Replaying saved blocks N%** otherwise. Never roll back a vote journal. See [MIGRATION_V3.md](MIGRATION_V3.md).
 
 This is the **separate database recovery procedure** for Gabara Z0 Node. It covers what an APK
 rollback can and cannot restore, how to back up the irreplaceable files, and how to recover the

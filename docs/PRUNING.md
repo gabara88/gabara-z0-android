@@ -150,8 +150,10 @@ not guarantees.
 ### Fresh installation (automatic one-day profile)
 
 1. After the wizard, Storage Saver shows **Waiting for initial sync**.
-2. Once the node is genuinely caught up (running, RPC answering, at least one outbound peer, a
-   fresh tip, not stalled) and stays so for a sustained period with the height advancing, the
+2. Once the node is genuinely caught up — the app's synchronisation state **Synchronized**
+   (running, RPC answering, at least one outbound peer, a tip older than 600 s or stalled is not
+   synced; height unchanged for 15 minutes is stalled) — and stays so for a sustained period
+   with the height advancing, the
    app merges the **one-day profile** (`prune_depth 2880`, `prune_without_finality true`,
    `statements_cache_mb 256`) into `data/z0d.json` and asks the node for **one graceful restart**.
 3. The restart is deferred while a wallet operation is busy, a voting duty is active, the node
@@ -188,9 +190,12 @@ not guarantees.
   OFF only converts configurations Storage Saver itself manages (its own profiles, and legacy
   stock while the recorded fingerprint matches), and it leaves a keyless stock default unwritten
   (one graceful restart drops a running node to the default if it still loads another policy).
-- During the first replay after the upgrade (z0d replays the stored chain once), pruning runs
-  only after the node is open; the app shows "Replaying saved blocks N%" and pauses restarts.
-  While `run/manager.state` reports `replay_active`, Storage Saver restart requests are deferred.
+- During a replay (z0d reopens the stored chain from the last usable checkpoint, or the whole
+  store when none is usable; proofs already verified are not re-checked), pruning runs
+  only after the node is open. The app shows **"First replay after the core update N%"** once
+  after an update that bundles a new core (`run/replay-pending.json`) and **"Replaying saved
+  blocks N%"** after an unclean stop, and pauses restarts. While the fresh
+  `run/manager.state` reports `replay_active`, Storage Saver restart requests are deferred.
 
 ## Dashboard presentation
 

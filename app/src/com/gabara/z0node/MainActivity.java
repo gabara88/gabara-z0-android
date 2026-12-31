@@ -565,6 +565,27 @@ public class MainActivity extends Activity {
         return v == null || v.isEmpty() ? dflt : v;
     }
 
+    /** Explicit JSON null / missing -> null; a numeric value -> Integer. */
+    private static Integer optIntOrNull(JSONObject o, String k) {
+        if (o == null || !o.has(k) || o.isNull(k)) return null;
+        Object v = o.opt(k);
+        return v instanceof Number ? Integer.valueOf(((Number) v).intValue()) : null;
+    }
+
+    /** Explicit JSON null / missing -> null; a boolean value -> Boolean. */
+    private static Boolean optBoolOrNull(JSONObject o, String k) {
+        if (o == null || !o.has(k) || o.isNull(k)) return null;
+        Object v = o.opt(k);
+        return v instanceof Boolean ? (Boolean) v : null;
+    }
+
+    private static int toneColor(String tone) {
+        if ("ok".equals(tone)) return EMER;
+        if ("bad".equals(tone)) return RED;
+        if ("info".equals(tone)) return BLUE;
+        return AMBER;
+    }
+
     private void refresh() {
         File base = new File(getFilesDir(), "z0");
         File run = new File(base, "run");
@@ -572,12 +593,20 @@ public class MainActivity extends Activity {
         boolean exempt = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
         String appVer = read(new File(run, "app-version")).trim();
         boolean tokenReady = new File(run, "dashboard-token").isFile();
-        boolean keeperAlive = false;
-        try {
-            String kp = read(new File(run, "keeper.pid")).trim();
-            if (!kp.isEmpty()) keeperAlive = new File("/proc/" + kp).exists();
-        } catch (Throwable ignored) {
+        // WP2 C1 (F046, D3): the foreground service is checked through the keeper heartbeat file
+        // run/keeper.heartbeat ("<epoch_secs> <pid>\n"); the old /proc/<keeper pid> check is not
+        // a valid liveness probe on Android. Until a heartbeat is written the card says so.
+        long keeperEpoch = 0;
+        String hb = read(new File(run, "keeper.heartbeat")).trim();
+        if (!hb.isEmpty()) {
+            String[] hp = hb.split("\\s+");
+            try {
+                keeperEpoch = Long.parseLong(hp[0]);
+            } catch (Throwable ignored) {
+            }
         }
+        long nowH = System.currentTimeMillis() / 1000;
+        boolean keeperFresh = keeperEpoch > 0 && nowH >= keeperEpoch && nowH - keeperEpoch <= 10;
         String savRaw = read(new File(run, "storage-saver.json"));
         JSONObject sav = null;
         try {
@@ -589,7 +618,9 @@ public class MainActivity extends Activity {
         bgValue.setText(exempt ? "Allowed" : "Restricted");
         bgValue.setTextColor(exempt ? EMER : AMBER);
         String bgLine = (exempt ? "Battery optimisation exemption is ON." : "Battery optimisation exemption is OFF — Android may put the node to sleep.");
-        bgLine += keeperAlive ? "\nForeground service is running (keeper pid alive)." : "\nForeground service keeper not detected yet.";
+        bgLine += "\n" + (keeperFresh ? "Foreground service is running."
+                : keeperEpoch > 0 ? "Foreground service is not running (last heartbeat " + fmtDur(Math.max(0, nowH - keeperEpoch)) + " ago)."
+                : "Foreground service not detected yet.");
         bgSub.setText(bgLine);
         allowBgBtn.setVisibility(exempt ? View.GONE : View.VISIBLE);
 
@@ -610,77 +641,97 @@ public class MainActivity extends Activity {
             for (TextView v : storageRows) v.setText("—");
             battValue.setText("—");
             battSub.setText("Waiting for the battery reading…");
-            setAdvanced(null, appVer, tokenReady, -1, -1, -1, -1, -1, -1, -1, -1, false);
+            setAdvanced(null, appVer, tokenReady, -1, -1, -1, -1, -1, -1, -1, -1, false, false, SyncPolicy.OFFLINE, false, -1, null);
             return;
         }
 
+        // WP2 C1 (F046): a manager.state older than 45 s, a run/stopped or run/user-stopped
+        // marker, or the terminal stopped state (ACTION_STOP / ctl stop-all) is not live: the
+        // screen shows Stopped/offline and zero PIDs instead of stale "running" values.
+        boolean stopMarker = new File(run, "stopped").exists() || new File(run, "user-stopped").exists();
         long updated = st.optLong("updated", 0);
         long nowS = System.currentTimeMillis() / 1000;
-        boolean stale = updated > 0 && nowS - updated > 90;
-        int z0dPid = st.optInt("z0d_pid", 0);
-        int voterPid = st.optInt("voter_pid", 0);
-        int dashPid = st.optInt("dashboard_pid", 0);
-        int minerPid = st.optInt("miner_pid", 0);
-        boolean rpcOk = st.optBoolean("rpc_ok", false);
-        int height = st.optInt("height", -1);
-        int peers = st.optInt("peers", -1);
-        int peersOut = st.optInt("peers_out", -1);
-        int tipAge = st.optInt("tip_age_secs", -1);
-        boolean stalled = st.optBoolean("stalled", false);
-        int restarts = st.optInt("restarts_z0d", 0);
-        JSONObject sg = st.optJSONObject("storage");
-
-        // ---- header + node card ----
+        boolean live = SyncPolicy.stateLive(updated, nowS, stopMarker || st.optBoolean("stopped", false));
+        boolean stateStale = !(updated > 0 && nowS >= updated && nowS - updated <= SyncPolicy.STATE_MAX_AGE_SECS);
+        int z0dPid = live ? st.optInt("z0d_pid", 0) : 0;
+        int voterPid = live ? st.optInt("voter_pid", 0) : 0;
+        int dashPid = live ? st.optInt("dashboard_pid", 0) : 0;
+        int minerPid = live ? st.optInt("miner_pid", 0) : 0;
+        boolean rpcOk = live && st.optBoolean("rpc_ok", false);
+        int height = live ? st.optInt("height", -1) : -1;
+        int peers = live ? st.optInt("peers", -1) : -1;
+        int restarts = live ? st.optInt("restarts_z0d", 0) : -1;
+        // An RPC sample older than 60 s (or from before the last RPC failure) is not trusted:
+        // peers_out / tip_age_secs / stalled are then unknown (null), never a stale number.
+        boolean hasSampleAt = st.has("rpc_sample_at");
+        long sampleAt = st.optLong("rpc_sample_at", -1);
+        boolean sampleOk = !hasSampleAt || (rpcOk && SyncPolicy.sampleFresh(sampleAt, nowS)); // legacy state without the field is trusted while live
+        Integer peersOut = (live && rpcOk && sampleOk) ? optIntOrNull(st, "peers_out") : null;
+        Integer tipAge = (live && rpcOk && sampleOk) ? optIntOrNull(st, "tip_age_secs") : null;
+        Boolean tipStalled = (live && rpcOk && sampleOk) ? optBoolOrNull(st, "stalled") : null;
+        boolean replaying = live && st.optBoolean("replay_active", false);
+        int replayPct = replaying ? st.optInt("replay_percent", -1) : -1;
+        String replayKind = live ? optStr(st, "replay_kind", "") : "";
+        JSONObject sg = live ? st.optJSONObject("storage") : null;
+        boolean lowStop = live && (st.optBoolean("low_storage_stop", false) || (sg != null && sg.optBoolean("low_storage_stop", false)));
+        int hu = live ? st.optInt("height_unchanged_secs", -1) : -1;
+        boolean progStalled = live && st.optBoolean("progress_stalled", false);
         boolean running = z0dPid > 0;
-        headerDot.setTextColor(running ? (rpcOk ? EMER : AMBER) : RED);
-        headerStatus.setText(running ? (rpcOk ? "Online" : "Starting") : "Stopped");
-        nodeValue.setText(running ? (rpcOk ? "Running" : "Node starting…") : "Node stopped");
-        nodeValue.setTextColor(running ? (rpcOk ? EMER : AMBER) : RED);
+        // The state written by NodeService (one D1 rule); SyncPolicy.evaluate is the fallback for
+        // an older manager.state without sync_state. Migration states are "starting".
+        String reported = live ? optStr(st, "sync_state", "") : "";
+        String syncState = !live ? SyncPolicy.OFFLINE
+                : st.optBoolean("migration_pending", false) ? SyncPolicy.STARTING
+                : SyncPolicy.known(reported) ? reported
+                : SyncPolicy.evaluate(running, rpcOk, height, replaying, lowStop, peersOut, tipAge, tipStalled, progStalled);
+
+        // ---- header + node card (process status, not a sync claim) ----
+        // WP2 C1 (review): the low-storage hold stops z0d, so the D1 state is "paused" while
+        // running is false; the header/node card then show a low-storage wording, never
+        // "z0d is not running. Tap Start node service below."
+        boolean pausedHold = !running && SyncPolicy.PAUSED.equals(syncState);
+        headerDot.setTextColor(running ? (rpcOk ? EMER : AMBER) : (pausedHold ? AMBER : RED));
+        headerStatus.setText(running ? (rpcOk ? "Online" : "Starting") : (pausedHold ? "Paused" : "Stopped"));
+        nodeValue.setText(running ? (rpcOk ? "Running" : "Node starting…") : (pausedHold ? "Paused — low storage" : "Node stopped"));
+        nodeValue.setTextColor(running ? (rpcOk ? EMER : AMBER) : (pausedHold ? AMBER : RED));
         String nodeLine1;
-        if (!running) nodeLine1 = "z0d is not running. Tap Start node service below.";
-        else if (rpcOk) nodeLine1 = "z0d RPC responding" + (peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") + (peersOut >= 0 ? " (" + peersOut + " outbound)" : "") : "");
+        if (!live) nodeLine1 = stopMarker ? "The node is stopped." : "No fresh state from the node service (state is stale) — the service may have been stopped by Android.";
+        else if (pausedHold) nodeLine1 = "Low-storage stop is active: the node paused to protect your data. Free space to at least 8 GB (it resumes automatically) or tap Start node service.";
+        else if (!running) nodeLine1 = "z0d is not running. Tap Start node service below.";
+        else if (rpcOk) nodeLine1 = "z0d RPC responding" + (peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") + (peersOut != null ? " (" + peersOut + " outbound)" : "") : "");
         else nodeLine1 = "z0d process is up — waiting for the loopback RPC.";
-        String nodeLine2 = "Watchdog restarts: " + restarts + (stale ? " · state is stale" : "");
+        String nodeLine2 = "Watchdog restarts: " + (live ? String.valueOf(restarts) : "—") + (stateStale && !stopMarker ? " · state is stale" : "");
         nodeSub.setText(nodeLine1 + "\n" + nodeLine2);
 
-        // ---- synchronisation card (same caught-up rule as Storage Saver) ----
-        boolean caught = running && rpcOk && height > 0 && peersOut >= 1 && !stalled && tipAge >= 0 && tipAge <= 600;
-        // z0 3.0.0 first replay: the core validates the stored chain once after the upgrade; the
-        // real percentage comes from the z0d log (run/manager.state replay_active/replay_percent).
-        boolean replaying = running && st.optBoolean("replay_active", false);
-        int replayPct = st.optInt("replay_percent", -1);
-        String syncText;
-        int syncColor;
-        if (replaying) {
-            syncText = "Replaying saved blocks" + (replayPct >= 0 ? " " + replayPct + "%" : "…");
-            syncColor = BLUE;
-        } else if (!running) {
-            syncText = "Node offline";
-            syncColor = RED;
-        } else if (!rpcOk || height <= 0) {
-            syncText = "Starting…";
-            syncColor = AMBER;
-        } else if (caught) {
-            syncText = "Synchronised";
-            syncColor = EMER;
-        } else if (stalled) {
-            syncText = "Stalled";
-            syncColor = AMBER;
-        } else {
-            syncText = "Synchronising…";
-            syncColor = BLUE;
+        // ---- synchronisation card: the one D1 state (WP2 C1) ----
+        // The first replay after a core update (replay_kind first_after_update from
+        // run/replay-pending.json) uses the documented headline; SyncPolicy.label stays the
+        // default label for every other state and replay. The subtext below carries the detail.
+        String syncHeadline = SyncPolicy.label(syncState, replayPct);
+        if (SyncPolicy.REPLAYING.equals(syncState) && "first_after_update".equals(replayKind)) {
+            syncHeadline = "First replay after the core update" + (replayPct >= 0 && replayPct < 100 ? " " + replayPct + "%" : "…");
         }
-        syncValue.setText(syncText);
-        syncValue.setTextColor(syncColor);
+        syncValue.setText(syncHeadline);
+        syncValue.setTextColor(toneColor(SyncPolicy.tone(syncState)));
         String heightTxt = height > 0 ? String.format("Height %,d", height) : "Height —";
-        String peersTxt = peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") : "";
-        String ageTxt = tipAge >= 0 ? (caught ? " · tip is " + fmtDur(tipAge) + " old" : " · last block " + fmtDur(tipAge) + " ago") : "";
+        String peersTxt = peers >= 0 ? " · " + peers + " peer" + (peers == 1 ? "" : "s") + (peersOut != null ? " (" + peersOut + " outbound)" : "") : "";
+        String ageTxt = (tipAge != null && tipAge >= 0) ? (SyncPolicy.SYNCED.equals(syncState) ? " · tip is " + fmtDur(tipAge) + " old" : " · tip " + fmtDur(tipAge) + " old") : " · tip age unknown";
         String syncSubTxt = heightTxt + peersTxt + ageTxt;
-        if (replaying) {
-            syncSubTxt = "First replay of the stored chain after the core update — z0d is validating stored blocks"
-                    + (replayPct >= 0 ? " (" + replayPct + "% in the z0d log)" : "") + ".\nRestarts are paused while the replay makes progress; RPC and syncing resume when it finishes.";
-        } else if (!running) syncSubTxt = "The node will sync with the network once it is running.";
-        else if (!caught && rpcOk && height > 0) syncSubTxt += "\nInitial sync or catch-up in progress — storage estimates are calculated after synchronisation.";
+        if (SyncPolicy.REPLAYING.equals(syncState)) {
+            String pct = replayPct >= 0 ? " (" + replayPct + "% in the z0d log)" : "";
+            syncSubTxt = ("first_after_update".equals(replayKind) ? "First replay of the stored chain after the core update" : "Replaying saved blocks")
+                    + " — z0d reopens the saved blocks from the last checkpoint (or the whole store when no usable checkpoint exists); proofs already verified are not checked again" + pct
+                    + ".\nRestarts are paused while the replay makes progress; RPC and syncing resume when it finishes.";
+        } else if (SyncPolicy.OFFLINE.equals(syncState)) {
+            syncSubTxt = stopMarker ? "The node is stopped."
+                    : stateStale ? "The node service has not reported for " + (updated > 0 ? fmtDur(Math.max(0, nowS - updated)) : "a while") + " — showing stopped."
+                    : "The node will sync with the network once it is running.";
+        } else if (SyncPolicy.STARTING.equals(syncState)) syncSubTxt += "\nWaiting for the node RPC and the stored chain to open.";
+        else if (SyncPolicy.PAUSED.equals(syncState)) syncSubTxt += "\nLow-storage stop is active — the node paused to protect your data.";
+        else if (SyncPolicy.NO_PEERS.equals(syncState)) syncSubTxt += "\nNo outbound peers — the node cannot download new blocks.";
+        else if (SyncPolicy.STALLED.equals(syncState)) syncSubTxt += (progStalled && hu >= 0 ? "\nNo new block height for " + fmtDur(hu) + " — the tip is frozen; the watchdog restarts z0d after 15 minutes without progress." : "\nThe local tip is older than expected or a finality conflict was reported.");
+        else if (SyncPolicy.UNKNOWN.equals(syncState)) syncSubTxt += "\nThe stall report (tip age / lanes) is unavailable right now — sync state unknown.";
+        else if (SyncPolicy.CATCHING_UP.equals(syncState)) syncSubTxt += "\nInitial sync or catch-up in progress — storage estimates are calculated after synchronisation.";
         syncSub.setText(syncSubTxt);
 
         // ---- storage card ----
@@ -694,11 +745,22 @@ public class MainActivity extends Activity {
         String saverDetail = sav != null ? optStr(sav, "detail", "") : "";
         long savUpdated = sav != null ? sav.optLong("updated", 0) : 0;
         if (savUpdated > 0 && nowS - savUpdated > 120) saverLabel = "";
-        boolean syncing = running && ((rpcOk && height > 0 && !caught) || replaying);
+        // Estimates are held at "Calculating after synchronisation" until the node is synced.
+        boolean syncing = !SyncPolicy.SYNCED.equals(syncState) && !SyncPolicy.OFFLINE.equals(syncState);
 
         storageValue.setText(freeMb >= 0 ? fmtMb(freeMb) + " free" : "—");
         storageValue.setTextColor(FG);
-        storageSub.setText(replaying ? "First replay of stored blocks in progress — estimates appear after it finishes." : syncing ? "Initial synchronisation in progress — estimates appear after sync." : "Physical (allocated) measurements from the last 6 hours.");
+        String storageSubTxt;
+        if (SyncPolicy.REPLAYING.equals(syncState)) {
+            storageSubTxt = "first_after_update".equals(replayKind)
+                    ? "First replay of the stored chain after the core update — estimates appear after it finishes."
+                    : "Replaying saved blocks — estimates appear after the replay finishes.";
+        } else if (syncing) {
+            storageSubTxt = "Initial synchronisation in progress — estimates appear after sync.";
+        } else {
+            storageSubTxt = "Physical (allocated) measurements from the last 6 hours.";
+        }
+        storageSub.setText(storageSubTxt);
         storageRows[0].setText(freeMb >= 0 ? fmtMb(freeMb) : "—");                                         // available storage
         storageRows[1].setText(allocMb >= 0 ? fmtMb(allocMb) : (logicalMb >= 0 ? fmtMb(logicalMb) : "—")); // physical blockchain size
         if (logicalMb >= 0 && allocMb >= 0) storageRows[2].setText(fmtMb(Math.max(0, logicalMb - allocMb))); // actual space reclaimed
@@ -759,10 +821,10 @@ public class MainActivity extends Activity {
         if (bl.length() == 0) bl.append("Waiting for the battery reading…");
         battSub.setText(bl.toString());
 
-        setAdvanced(st, appVer, tokenReady, z0dPid, voterPid, dashPid, minerPid, height, peers, restarts, thermal, stale);
+        setAdvanced(st, appVer, tokenReady, z0dPid, voterPid, dashPid, minerPid, height, peers, restarts, thermal, stateStale, live, syncState, progStalled, hu, replayKind);
     }
 
-    private void setAdvanced(JSONObject st, String appVer, boolean tokenReady, int z0dPid, int voterPid, int dashPid, int minerPid, int height, int peers, int restarts, int thermal, boolean stale) {
+    private void setAdvanced(JSONObject st, String appVer, boolean tokenReady, int z0dPid, int voterPid, int dashPid, int minerPid, int height, int peers, int restarts, int thermal, boolean stale, boolean live, String syncState, boolean progStalled, int hu, String replayKind) {
         boolean abiOk = false;
         try {
             for (String a : Build.SUPPORTED_ABIS) if ("arm64-v8a".equals(a)) abiOk = true;
@@ -780,17 +842,35 @@ public class MainActivity extends Activity {
             String cv = optStr(st, "core_version", "");
             String rv = optStr(st, "core_running_version", "");
             if (!cv.isEmpty()) sb.append("Embedded core (z0d): ").append(cv).append(rv.isEmpty() ? "" : " · running z0d reports " + rv).append('\n');
-            if (st.optBoolean("replay_active", false)) sb.append("First replay: in progress").append(st.optInt("replay_percent", -1) >= 0 ? " (" + st.optInt("replay_percent", -1) + "%)" : "").append('\n');
+            if (live && st.optBoolean("replay_active", false)) {
+                String rkTxt = "first_after_update".equals(replayKind) ? "first after core update" : "restart".equals(replayKind) ? "restart replay" : "in progress";
+                sb.append("Replay: ").append(rkTxt).append(st.optInt("replay_percent", -1) >= 0 ? " (" + st.optInt("replay_percent", -1) + "%)" : "").append('\n');
+            }
         }
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" · Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("ABIs: ").append(Build.SUPPORTED_ABIS == null ? "?" : java.util.Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
         if (st != null) {
+            long nowSA = System.currentTimeMillis() / 1000;
+            long updated = st.optLong("updated", 0);
+            // Values from a stale/stopped state are never shown as current (WP2 C1).
+            boolean rpcOkAdv = live && st.optBoolean("rpc_ok", false);
+            boolean hasSampleAt = st.has("rpc_sample_at");
+            long sampleAt = st.optLong("rpc_sample_at", -1);
+            boolean sampleOk = !hasSampleAt || (rpcOkAdv && SyncPolicy.sampleFresh(sampleAt, nowSA));
+            Integer tipShow = (live && rpcOkAdv && sampleOk) ? optIntOrNull(st, "tip_age_secs") : null;
             sb.append("PIDs — z0d: ").append(z0dPid).append(", voter: ").append(voterPid).append(", dashboard: ").append(dashPid).append(", miner: ").append(minerPid).append('\n');
-            sb.append("RPC: ").append(st.optBoolean("rpc_ok", false) ? "ok" : "no answer").append(" · height: ").append(height)
-                    .append(" · peers: ").append(peers).append(" · tip age: ").append(st.optInt("tip_age_secs", -1)).append(" s\n");
-            sb.append("Thermal status: ").append(thermal).append(" · z0d restarts (watchdog): ").append(restarts)
-                    .append(" · state updated: ").append(fmtDur(st.optLong("updated", 0) > 0 ? Math.max(0, System.currentTimeMillis() / 1000 - st.optLong("updated", 0)) : -1)).append(stale ? " ago (stale)" : " ago").append('\n');
+            sb.append("Sync state: ").append(syncState)
+                    .append(" · progress stalled: ").append(live ? (progStalled ? "yes" : "no") : "—")
+                    .append(" · height unchanged: ").append(live && hu >= 0 ? fmtDur(hu) : "—").append('\n');
+            sb.append("RPC: ").append(live ? (rpcOkAdv ? "ok" : "no answer") : "—")
+                    .append(" · height: ").append(live ? String.valueOf(height) : "—")
+                    .append(" · peers: ").append(live && peers >= 0 ? String.valueOf(peers) : "—")
+                    .append(" · tip age: ").append(tipShow != null ? tipShow + " s" : "—")
+                    .append(" · RPC sample: ").append(live && sampleAt > 0 ? fmtDur(Math.max(0, nowSA - sampleAt)) + " ago" : "—").append('\n');
+            sb.append("Thermal status: ").append(thermal).append(" · z0d restarts (watchdog): ").append(live ? String.valueOf(restarts) : "—")
+                    .append(" · state: ").append(live ? "live" : "stale/stopped (ignored)")
+                    .append(" · updated: ").append(updated > 0 ? fmtDur(Math.max(0, nowSA - updated)) + " ago" : "—").append(stale ? " (stale)" : "").append('\n');
         } else {
             sb.append("PIDs — waiting for run/manager.state\n");
         }

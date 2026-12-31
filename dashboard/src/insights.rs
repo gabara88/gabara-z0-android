@@ -74,6 +74,13 @@ pub fn history_point(status_json: &str) -> Option<String> {
         ("stalled", flag(sel(n, "stalled"))),
         ("tip_age", num(sel(n, "tip_lane_age_secs"))),
         ("peers", num(selp(n, "peers", "count"))),
+        // WP2 C1 (D1): the synchronisation state, the progress stall flag, outbound peers and
+        // the top-level stall tip age, so history/Reliability do not conflate a late tip (lane
+        // age) with a stall. Old lines without these keys stay readable (J::Null).
+        ("sync_state", text(sel(n, "sync_state"))),
+        ("progress_stalled", flag(sel(n, "progress_stalled"))),
+        ("outbound", num(selp(n, "peers", "outbound"))),
+        ("tip_edge", num(sel(n, "tip_age_secs"))),
         ("voter_running", flag(sel(v, "running"))),
         ("keeper_alive", flag(j.get("keeper_alive"))),
         ("cpu", num(sel(s, "cpu_percent"))),
@@ -593,8 +600,35 @@ mod tests {
         assert_eq!(j.get("days_to_stop").unwrap().f(), Some(5.5));
         assert_eq!(j.get("net_up"), Some(&J::Bool(true)));
         assert_eq!(j.get("hashrate"), Some(&J::Null));
+        // Old samples predate the WP2 D1 fields: they read back as null, never as a value.
+        assert_eq!(j.get("sync_state"), Some(&J::Null));
+        assert_eq!(j.get("progress_stalled"), Some(&J::Null));
+        assert_eq!(j.get("outbound"), Some(&J::Null));
+        assert_eq!(j.get("tip_edge"), Some(&J::Null));
         assert!(history_point("not json").is_none());
         assert!(history_point("{}").is_none());
+    }
+
+    #[test]
+    fn history_point_carries_sync_state_progress_and_outbound() {
+        let status = r#"{"now":1798460738,"node":{"running":true,"rpc_ok":true,"height":59000,"tip_age_secs":3600,"tip_lane_age_secs":3600,"stalled":true,"sync_state":"catching_up","progress_stalled":false,"peers":{"count":2,"inbound":2,"outbound":0}}}"#;
+        let p = history_point(status).unwrap();
+        let j = parse_json(&p).unwrap();
+        assert_eq!(j.get("sync_state").and_then(|v| v.s()), Some("catching_up"));
+        assert_eq!(j.get("progress_stalled"), Some(&J::Bool(false)));
+        assert_eq!(j.get("outbound").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(j.get("tip_edge").and_then(|v| v.f()), Some(3600.0));
+        // Existing fields keep their names and meaning (stalled = tip flag, tip_age = lane age).
+        assert_eq!(j.get("stalled"), Some(&J::Bool(true)));
+        assert_eq!(j.get("tip_age").and_then(|v| v.f()), Some(3600.0));
+        assert_eq!(j.get("peers").and_then(|v| v.f()), Some(2.0));
+        // A progress stall sample carries progress_stalled true and the state.
+        let stalled = r#"{"now":1798460798,"node":{"running":true,"rpc_ok":true,"height":59000,"tip_age_secs":30,"stalled":false,"sync_state":"stalled","progress_stalled":true,"peers":{"count":3,"outbound":2}}}"#;
+        let j2 = parse_json(&history_point(stalled).unwrap()).unwrap();
+        assert_eq!(j2.get("sync_state").and_then(|v| v.s()), Some("stalled"));
+        assert_eq!(j2.get("progress_stalled"), Some(&J::Bool(true)));
+        assert_eq!(j2.get("outbound").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(j2.get("stalled"), Some(&J::Bool(false)));
     }
 
     #[test]

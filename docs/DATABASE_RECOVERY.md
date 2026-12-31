@@ -1,6 +1,6 @@
 # Database recovery and safe copying (technical reference)
 
-> **v3.0.0 note:** the block-store format and digest records are unchanged from 2.2.0; the v3 core replays the stored blocks once after the upgrade (`z0d: loading blocks N%`, `checkpoint not used`), writes a fresh checkpoint at every graceful stop and keeps the prune journal `blocks.z0.prune` recovery described here. See [MIGRATION_V3.md](MIGRATION_V3.md).
+> **v3.0.0 note:** the block-store format and digest records are unchanged from 2.2.0; the v3 core reopens the stored chain from the last usable checkpoint (or the whole store when no checkpoint is usable; proofs already verified are not re-checked) after a core update or an unclean stop (`z0d: loading blocks N%`, `checkpoint not used`), writes a fresh checkpoint at every graceful stop and keeps the prune journal `blocks.z0.prune` recovery described here. See [MIGRATION_V3.md](MIGRATION_V3.md).
 
 The chain database lives in the app's private storage (`files/z0/data/`):
 `blocks.z0` (block records), `checkpoint.z0` (a start-of-replay checkpoint),

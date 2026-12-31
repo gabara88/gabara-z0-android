@@ -171,12 +171,13 @@ scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java
                      storage_measure.sh, move_data_to_sdcard.sh (experimental draft, not supported)
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
-tests/host/          pure-Java helper tests (352) + StoragePolicy (57) + AssetSync/ReplayLog (71);
-                     Android hardening source contract (337); update-health (20); published v2.2.0
+tests/host/          pure-Java helper tests (352) + StoragePolicy (57) + AssetSync/ReplayLog (71)
+                     + SyncPolicy (102) + NodeRpcJson (97);
+                     Android hardening source contract (475); update-health (20); published v2.2.0
                      updater compatibility (44); run_native_tests.sh (the 9-patch native stack on a
                      clean copy: z0-wallet lib + os_lock/stake_journal/stake_signer/stake_history/
                      vote_duty tests + z0-node z0d bin tests)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 389-step self-test,
+tests/ui/            UI harness: fixture server + fictitious fixtures, 433-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
                      tests/ui/README.md)
@@ -192,17 +193,17 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 88 tests on Windows (93 on unix)
+(cd dashboard && cargo test --release --locked)          # 95 tests on Windows (100 on unix)
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 checks
-bash tests/host/test_android_hardening.sh                          # 337 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 352 + 57 + 71 + 102 + 97 checks
+bash tests/host/test_android_hardening.sh                          # 475 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
 bash tests/host/run_native_tests.sh                                 # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (389 steps), API smoke test (276 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (433 steps), API smoke test (289 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

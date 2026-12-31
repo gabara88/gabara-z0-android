@@ -218,6 +218,15 @@ struct St {
     saver: Option<String>,
     // v3.0.0 first-replay progress fixture ("&replay=N"): core_replay_active true, percent N.
     replay: Option<u64>,
+    // WP2 C1 D1 sync-state fixture ("&sync=<state>"): catchup | tipconflict | progress | nopeers |
+    // unknown | paused | replaying | offline. None = the base (synced).
+    sync: Option<String>,
+    // WP2 C1 F107 replay marker fixture ("&replaykind=first|restart"): core_replay_kind.
+    replay_kind: Option<String>,
+    // WP2 C1 review (G10) Reliability fixture ("&histprogress=1"): the last two history points
+    // carry stalled=true/progress_stalled=false and progress_stalled=true respectively, so the
+    // "No-progress stall samples" counter must be 1.
+    hist_progress: bool,
     // WP1: an unfinished stake queue in the wallet (`&stakequeue=1`): `bonds` lists it, a new
     // stake without `resume` is refused, and a real resume job clears it.
     stake_queue: bool,
@@ -288,6 +297,9 @@ impl St {
             fake_daemon_paused: false,
             saver: None,
             replay: None,
+            sync: None,
+            replay_kind: None,
+            hist_progress: false,
             stake_queue: false,
             stake_ambig: false,
             restore_pending: false,
@@ -304,6 +316,9 @@ impl St {
         self.daemon_starting = false;
         self.saver = None;
         self.replay = None;
+        self.sync = None;
+        self.replay_kind = None;
+        self.hist_progress = false;
         self.stake_queue = false;
         self.stake_ambig = false;
         self.restore_pending = false;
@@ -482,7 +497,7 @@ fn status_json(st: &St) -> String {
     let error_active = st.sync_error && w.unlocked && w.rpc && st.sync_extra != "histlocked";
     let error_age = error_at.map(|t| nowu.saturating_sub(t));
     let sync = format!(
-        "{{\"height\":47611,\"finalized_height\":0,\"synced_unix\":{synced},\"last_ok_unix\":{last_ok},\"sync_error\":{},\"error_unix\":{},\"error_active\":{error_active},\"error_age_secs\":{},\"checked_at\":{nowu},\"balance_height\":{bal_h},\"balance_at\":{bal_at},\"node_height\":47611,\"node_catching_up\":false,\"lag_blocks\":{lag},\"balance_stale\":{},\"stale_reason\":{},\"balance_cached\":{}}}",
+        "{{\"height\":47611,\"finalized_height\":0,\"synced_unix\":{synced},\"last_ok_unix\":{last_ok},\"sync_error\":{},\"error_unix\":{},\"error_active\":{error_active},\"error_age_secs\":{},\"checked_at\":{nowu},\"balance_height\":{bal_h},\"balance_at\":{bal_at},\"node_height\":47611,\"node_catching_up\":false,\"node_sync_state\":\"synced\",\"lag_blocks\":{lag},\"balance_stale\":{},\"stale_reason\":{},\"balance_cached\":{}}}",
         opt_str(sync_err),
         opt_num(error_at),
         opt_num(error_age),
@@ -603,8 +618,109 @@ fn status_json(st: &St) -> String {
         s = s.replacen("\"core_replay_active\":false", "\"core_replay_active\":true", 1);
         s = s.replacen("\"core_replay_percent\":null", &format!("\"core_replay_percent\":{p}"), 1);
     }
+    // WP2 C1 (F107): the replay kind marker reported by NodeService (run/replay-pending.json).
+    if let Some(k) = st.replay_kind.as_deref() {
+        let v = match k {
+            "first" => "first_after_update",
+            "restart" => "restart",
+            _ => "",
+        };
+        if !v.is_empty() {
+            s = s.replacen("\"core_replay_kind\":null", &format!("\"core_replay_kind\":\"{v}\""), 1);
+        }
+    }
     if ss_state == "waiting" {
         s = s.replacen("\"sync_phase\":\"synced\"", "\"sync_phase\":\"syncing\"", 1);
+    }
+    // WP2 C1 (D1): sync-state variants. Every replacement uses a composite unique anchor from
+    // the base fixture; the reported node.sync_state / caught_up / progress / storage phase and
+    // the wallet sync state change together, as the real server computes them from one rule.
+    const A_TIP: &str = "\"tip_age_secs\":0,\"tip_lane_age_secs\":0,\"stalled\":false,\"stall_reasons\":[\"nothing wrong found\"]";
+    const A_LANES: &str = "\"tip_lanes_late\":[]";
+    const A_STATE: &str = "\"sync_state\":\"synced\",\"caught_up\":true";
+    const A_PROG: &str = "\"progress_stalled\":false,\"height_unchanged_secs\":12";
+    const A_PHASE: &str = "\"sync_phase\":\"synced\"";
+    const A_WALLET: &str = "\"node_catching_up\":false,\"node_sync_state\":\"synced\"";
+    let wallet_for = |state: &str| format!("\"node_catching_up\":{},\"node_sync_state\":\"{}\"", state != "synced", state);
+    if let Some(sv) = st.sync.as_deref() {
+        let rep = |s: &mut String, a: &str, b: &str| {
+            *s = s.replacen(a, b, 1);
+        };
+        match sv {
+            "catchup" => {
+                rep(&mut s, A_TIP, "\"tip_age_secs\":3600,\"tip_lane_age_secs\":3600,\"stalled\":true,\"stall_reasons\":[\"sha256d: last block 3600 s ago, expected about every 90 s\",\"quantus: last block 3500 s ago, expected about every 90 s\"]");
+                rep(&mut s, A_LANES, "\"tip_lanes_late\":[\"sha256d\",\"quantus\"]");
+                rep(&mut s, A_STATE, "\"sync_state\":\"catching_up\",\"caught_up\":false");
+                rep(&mut s, A_PROG, "\"progress_stalled\":false,\"height_unchanged_secs\":4");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("catching_up"));
+            }
+            "tipconflict" => {
+                rep(&mut s, A_TIP, "\"tip_age_secs\":45,\"tip_lane_age_secs\":45,\"stalled\":true,\"stall_reasons\":[\"finality conflict: the lanes disagree about the tip block\"]");
+                rep(&mut s, A_STATE, "\"sync_state\":\"stalled\",\"caught_up\":false");
+                rep(&mut s, A_PROG, "\"progress_stalled\":false,\"height_unchanged_secs\":20");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("stalled"));
+            }
+            "progress" => {
+                rep(&mut s, A_TIP, "\"tip_age_secs\":30,\"tip_lane_age_secs\":0,\"stalled\":false,\"stall_reasons\":[\"nothing wrong found\"]");
+                rep(&mut s, A_STATE, "\"sync_state\":\"stalled\",\"caught_up\":false");
+                rep(&mut s, A_PROG, "\"progress_stalled\":true,\"height_unchanged_secs\":1200");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("stalled"));
+            }
+            "nopeers" => {
+                rep(&mut s, "\"peers\":{\"count\":2,\"inbound\":0,\"outbound\":2}", "\"peers\":{\"count\":1,\"inbound\":1,\"outbound\":0}");
+                rep(&mut s, A_TIP, "\"tip_age_secs\":20,\"tip_lane_age_secs\":20,\"stalled\":false,\"stall_reasons\":[\"nothing wrong found\"]");
+                rep(&mut s, A_STATE, "\"sync_state\":\"no_peers\",\"caught_up\":false");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("no_peers"));
+            }
+            "unknown" => {
+                rep(&mut s, A_TIP, "\"tip_age_secs\":null,\"tip_lane_age_secs\":null,\"stalled\":null,\"stall_reasons\":null");
+                rep(&mut s, A_LANES, "\"tip_lanes_late\":null");
+                rep(&mut s, A_STATE, "\"sync_state\":\"unknown\",\"caught_up\":false");
+                rep(&mut s, A_PROG, "\"progress_stalled\":false,\"height_unchanged_secs\":30");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("unknown"));
+            }
+            "paused" => {
+                // WP2 C1 review (G9): a low-storage hold stops z0d, so system.storage_est must
+                // report low_storage_stop true; syncEvaluate(syncInputsOf(status)) then yields
+                // "paused" (rule 1, before offline).
+                rep(&mut s, "\"low_storage_stop\":false,\"warn_tier\":\"\"", "\"low_storage_stop\":true,\"warn_tier\":\"\"");
+                rep(&mut s, A_STATE, "\"sync_state\":\"paused\",\"caught_up\":false");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("paused"));
+            }
+            "replaying" => {
+                // WP2 C1 review (G9): standalone &sync=replaying is internally consistent — the
+                // replay flag is on (a &replay=N run has already set it), so the payload
+                // evaluates to "replaying" through syncInputsOf/syncEvaluate.
+                rep(&mut s, "\"core_replay_active\":false", "\"core_replay_active\":true");
+                rep(&mut s, "\"rpc_ok\":true", "\"rpc_ok\":false");
+                rep(&mut s, A_TIP, "\"tip_age_secs\":null,\"tip_lane_age_secs\":null,\"stalled\":null,\"stall_reasons\":null");
+                rep(&mut s, A_LANES, "\"tip_lanes_late\":null");
+                rep(&mut s, A_STATE, "\"sync_state\":\"replaying\",\"caught_up\":false");
+                rep(&mut s, A_PROG, "\"progress_stalled\":false,\"height_unchanged_secs\":null");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"syncing\"");
+                rep(&mut s, A_WALLET, &wallet_for("replaying"));
+            }
+            "offline" => {
+                // WP2 C1 review (G9): no z0d process — running false, rpc_ok false, peers null,
+                // no height / pid / uptime and no stall or progress samples, so the payload
+                // evaluates to "offline" through syncInputsOf/syncEvaluate.
+                rep(&mut s, "\"node\":{\"running\":true,\"pid\":18461,\"uptime_secs\":1485,\"rpc_ok\":true,", "\"node\":{\"running\":false,\"pid\":null,\"uptime_secs\":null,\"rpc_ok\":false,");
+                rep(&mut s, "\"network\":\"z0-main\",\"height\":47611,\"mempool\":16,\"peers\":{\"count\":2,\"inbound\":0,\"outbound\":2}", "\"network\":\"z0-main\",\"height\":null,\"mempool\":16,\"peers\":null");
+                rep(&mut s, A_TIP, "\"tip_age_secs\":null,\"tip_lane_age_secs\":null,\"stalled\":null,\"stall_reasons\":null");
+                rep(&mut s, A_LANES, "\"tip_lanes_late\":null");
+                rep(&mut s, A_PROG, "\"progress_stalled\":false,\"height_unchanged_secs\":null");
+                rep(&mut s, A_STATE, "\"sync_state\":\"offline\",\"caught_up\":false");
+                rep(&mut s, A_PHASE, "\"sync_phase\":\"offline\"");
+                rep(&mut s, A_WALLET, &wallet_for("offline"));
+            }
+            _ => {}
+        }
     }
     // live clock
     if let Some(i) = s.find("\"now\":") {
@@ -694,6 +810,16 @@ fn history_json(st: &St, hours: u64) -> String {
             }
         }
     }
+    // WP2 C1 review (G10): Reliability "No-progress stall samples" fixture. The second-to-last
+    // point has a merely late tip (stalled true, progress_stalled false) and the last point is a
+    // real height-progress stall (progress_stalled true): only the last one may be counted.
+    if st.hist_progress && out.len() >= 2 {
+        let n = out.len();
+        out[n - 2].1 = set_json_field(&out[n - 2].1, "stalled", "true");
+        out[n - 2].1 = set_json_field(&out[n - 2].1, "progress_stalled", "false");
+        out[n - 1].1 = set_json_field(&out[n - 1].1, "stalled", "false");
+        out[n - 1].1 = set_json_field(&out[n - 1].1, "progress_stalled", "true");
+    }
     let interval = if out.len() >= 2 {
         let mut ds: Vec<u64> = out.windows(2).map(|w| w[1].0.saturating_sub(w[0].0)).filter(|d| *d > 0).collect();
         ds.sort_unstable();
@@ -708,6 +834,25 @@ fn history_json(st: &St, hours: u64) -> String {
         "{{\"now\":{nowu},\"hours\":{hours},\"interval_secs\":{interval},\"max_points\":480,\"total_points\":{total},\"first_t\":{first},\"last_t\":{last},\"points\":[{}]}}",
         body.join(",")
     )
+}
+
+/// Set a top-level field of a flat JSON object string (replacing any existing value, else
+/// inserting before the closing brace). Used by the history fixture override only.
+fn set_json_field(obj: &str, key: &str, val: &str) -> String {
+    let pat = format!("\"{}\":", key);
+    if let Some(p) = obj.find(&pat) {
+        let vs = p + pat.len();
+        let ve = obj[vs..].find(|c: char| c == ',' || c == '}').map(|x| vs + x).unwrap_or(obj.len());
+        let mut s = String::with_capacity(obj.len() + 16);
+        s.push_str(&obj[..vs]);
+        s.push_str(val);
+        s.push_str(&obj[ve..]);
+        s
+    } else if let Some(e) = obj.rfind('}') {
+        format!("{},\"{}\":{}{}", &obj[..e], key, val, &obj[e..])
+    } else {
+        obj.to_string()
+    }
 }
 
 fn level_of(line: &str) -> u8 {
@@ -1686,6 +1831,15 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(r) = q.get("replay") {
                 g.replay = r.parse::<u64>().ok().filter(|v| *v > 0 && *v < 100);
+            }
+            if let Some(sv) = q.get("sync") {
+                g.sync = if sv.is_empty() || sv == "base" { None } else { Some(sv.clone()) };
+            }
+            if let Some(rk) = q.get("replaykind") {
+                g.replay_kind = if rk.is_empty() || rk == "base" { None } else { Some(rk.clone()) };
+            }
+            if let Some(hp) = q.get("histprogress") {
+                g.hist_progress = hp == "1";
             }
             if let Some(v) = q.get("stakequeue") {
                 g.stake_queue = v == "1";

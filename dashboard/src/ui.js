@@ -24,6 +24,65 @@ function num(v, def) {
   const n = Number(v);
   return Number.isFinite(n) ? n : def === undefined ? null : def;
 }
+/* WP2 C1: num() turns null/undefined into 0 (Number(null) === 0), which showed a missing age as
+   "0s". numOrNull keeps "unknown" as null for numeric fields that may be absent. */
+function numOrNull(v) {
+  return typeof v === "number" && isFinite(v) ? v : null;
+}
+/* WP2 D1: the one synchronisation state vocabulary, a mirror of sync_state() in
+   dashboard/src/main.rs and SyncPolicy.evaluate() in the Android app (the same 9 states and
+   thresholds: 600 s tip age, 900 s height-progress stall). Rule order: low_storage_stop =>
+   "paused" BEFORE !running => "offline" (the low-storage hold stops z0d; offline only when
+   low_storage_stop is false). Used by the Overview Node Sync tile, the voting-only hero, the
+   Node panel, the Storage phase, the wallet banner and the replay banner. Old payloads without
+   node.sync_state are evaluated with the same rule. */
+const SYNC_LABELS = { offline: "Stopped", replaying: "Replaying saved blocks", starting: "Starting…", paused: "Paused — low storage", no_peers: "Waiting for peers", stalled: "Stalled — no progress", unknown: "Sync state unknown", catching_up: "Catching up", synced: "Synchronized" };
+function syncLabel(state, pct) {
+  if (state === "replaying") return "Replaying saved blocks" + (pct != null && pct >= 0 && pct < 100 ? " — " + Math.round(pct) + "%" : "");
+  return SYNC_LABELS[state] || SYNC_LABELS.unknown;
+}
+function syncTone(state) {
+  return state === "synced" ? "" : state === "offline" ? "red" : "amber";
+}
+function syncEvaluate(i) {
+  i = i || {};
+  if (i.low_storage_stop === true) return "paused";
+  if (i.running !== true) return "offline";
+  if (i.replay_active === true) return "replaying";
+  if (i.rpc_ok !== true || !(Number(i.height) > 0)) return "starting";
+  const peersOut = Number.isFinite(i.peers_out) ? i.peers_out : null;
+  if (peersOut != null && peersOut < 1) return "no_peers";
+  // Mirrors Rust sync_state(): a non-finite tip_age or a non-boolean tip_stalled behaves like
+  // missing stall data (unknown unless the stalled condition holds on a finite age).
+  const tipAge = Number.isFinite(i.tip_age) ? i.tip_age : null;
+  const tipStalled = typeof i.tip_stalled === "boolean" ? i.tip_stalled : null;
+  const tipOld = tipStalled === true && tipAge != null && tipAge >= 0 && tipAge <= 600;
+  if (i.progress_stalled === true || tipOld) return "stalled";
+  if (peersOut == null || tipAge == null || tipStalled == null || tipAge < 0) return "unknown";
+  if (tipStalled === false && tipAge <= 600 && peersOut >= 1) return "synced";
+  return "catching_up";
+}
+function syncInputsOf(s) {
+  const n = (s && s.node) || {};
+  const peersOut = n.peers && typeof n.peers === "object" ? numOrNull(n.peers.outbound) : null;
+  const tipAge = numOrNull(n.tip_age_secs) != null ? numOrNull(n.tip_age_secs) : numOrNull(n.tip_lane_age_secs); // lane age only for old payloads
+  return {
+    running: n.running === true,
+    rpc_ok: n.rpc_ok === true,
+    height: numOrNull(n.height) || 0,
+    replay_active: !!(s && s.core_replay_active === true),
+    low_storage_stop: !!(s && s.system && s.system.storage_est && s.system.storage_est.low_storage_stop),
+    peers_out: peersOut,
+    tip_age: tipAge,
+    tip_stalled: typeof n.stalled === "boolean" ? n.stalled : null,
+    progress_stalled: n.progress_stalled === true,
+  };
+}
+function nodeSyncState(s) {
+  const n = (s && s.node) || {};
+  const st = n.sync_state;
+  return (typeof st === "string" && SYNC_LABELS[st]) ? st : syncEvaluate(syncInputsOf(s));
+}
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -2324,7 +2383,32 @@ function walletSyncInfo(ws) {
     stale: s.balance_stale === true,
     staleReason: s.stale_reason ? String(s.stale_reason) : "",
     cached: s.balance_cached === true || (!!ws && ws.exists && !ws.unlocked),
+    nodeSyncState: s.node_sync_state ? String(s.node_sync_state) : null,
   };
+}
+/* WP2 C1 (D1): the trailing explanation of the wallet "Chain: <state>" row. Only the states in
+   which new blocks really are arriving say so; every other state says what is wrong and that the
+   wallet scan may lag behind the chain tip. */
+function walletChainTail(state) {
+  switch (state) {
+    case "catching_up":
+    case "starting":
+      return "new blocks are still arriving.";
+    case "no_peers":
+      return "waiting for peers — the wallet scan may lag behind the chain tip.";
+    case "offline":
+      return "the node is offline — the wallet scan may lag behind the chain tip.";
+    case "paused":
+      return "low-storage stop active — the wallet scan may lag behind the chain tip.";
+    case "stalled":
+      return "no new block height for 15 minutes — the wallet scan may lag behind the chain tip.";
+    case "unknown":
+      return "chain state unknown — the wallet scan may lag behind the chain tip.";
+    case "replaying":
+      return "the node is replaying its stored chain — new blocks resume when it finishes.";
+    default:
+      return "the wallet scan may lag behind the chain tip.";
+  }
 }
 /* Wallet sync status: the node RPC's sync_error, the last successful sync and whether the
    displayed balance is stale — shown on the Overview and Wallet tabs. An error reported while
@@ -2347,6 +2431,12 @@ function walletSyncBanner(ws) {
   }
   if (ws.unlocked && ws.rpc) {
     if (y.synced != null && y.synced > 0) {
+      // WP2 C1 (D1): the wallet scan succeeded but the node is not synced: say so, with the
+      // chain state and a state-specific trailing explanation, instead of claiming the wallet
+      // is synced. Only catching_up/starting may say new blocks are still arriving.
+      if (y.nodeSyncState && y.nodeSyncState !== "synced") {
+        return `<div class="rowf mt8" id="walletSyncStatus" data-sync="catching-up" data-chain-state="${esc(y.nodeSyncState)}"><span class="chip warn">${icon("check")}Wallet scan OK</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " · wallet height " + fmtN(lastHeight) : ""}${y.nodeHeight != null ? " / node " + fmtN(y.nodeHeight) : ""} · Chain: ${esc(syncLabel(y.nodeSyncState))} — ${walletChainTail(y.nodeSyncState)}</span></div>`;
+      }
       return `<div class="rowf mt8" id="walletSyncStatus" data-sync="ok"><span class="chip ok">${icon("check")}Wallet synced</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " · wallet height " + fmtN(lastHeight) : ""}${y.nodeHeight != null ? " / node " + fmtN(y.nodeHeight) : ""}${y.balanceHeight != null ? " · balance at height " + fmtN(y.balanceHeight) : ""}</span></div>`;
     }
     return `<div class="rowf mt8" id="walletSyncStatus" data-sync="checking"><span class="chip neutral">${icon("refresh")}Checking sync…</span><span class="note">Waiting for the first successful wallet scan this session. Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${lastHeight != null ? " · wallet height " + fmtN(lastHeight) : ""}${y.nodeHeight != null ? " / node " + fmtN(y.nodeHeight) : ""}</span></div>`;
@@ -3170,15 +3260,24 @@ function heroRingHtml() {
 /* ------------------------------------------------------------------------------------------------
    11. OVERVIEW
    ------------------------------------------------------------------------------------------------ */
-// z0 3.0.0 first-replay progress: the Android service reads "z0d: loading blocks N%" from the z0d log
-// and reports core_replay_active / core_replay_percent in /api/status while the upgraded core
-// validates the stored blocks once. Restarts are paused while the replay makes progress.
+// WP2 C1 (F107): replay progress. The Android service reads "z0d: loading blocks N%" from the
+// z0d log and reports core_replay_active / core_replay_percent / core_replay_kind in /api/status.
+// The replay reopens the stored chain from the last checkpoint (or the whole store when no
+// checkpoint is usable); proofs already verified are not checked again. The version comes from
+// core_running_version || core_version (never a hard-coded version), and "First replay after the
+// core update" is shown only when NodeService reports replay_kind == "first_after_update"
+// (run/replay-pending.json written by the update that replaced the core, consumed when the
+// replay completes).
 function replayBannerHtml(s) {
   s = s || S.status || {};
   if (s.core_replay_active !== true) return "";
-  const p = num(s.core_replay_percent);
+  const p = numOrNull(s.core_replay_percent);
   const pct = p != null && p >= 0 && p < 100 ? " — " + Math.round(p) + "%" : "";
-  return ` <div class="banner info mb12" data-core-replay>${icon("refresh")}<div class="bn-body"><b>Replaying saved blocks${pct}…</b> The z0 3.0.0 core is opening the stored chain once (first replay after the upgrade): it validates every stored block before RPC and syncing resume. Restarts are paused while the replay makes progress; the percentage is read from the z0d log.</div></div>`;
+  const ver = String(s.core_running_version || s.core_version || "").trim();
+  const core = ver ? "The z0 " + esc(ver) + " core" : "The node core";
+  const first = s.core_replay_kind === "first_after_update";
+  const lead = first ? "First replay after the core update" : "Replaying saved blocks";
+  return ` <div class="banner info mb12" data-core-replay${first ? ' data-replay-kind="first_after_update"' : ""}>${icon("refresh")}<div class="bn-body"><b>${lead}${pct}…</b> ${core} is reopening the stored chain from the last checkpoint (or the whole store when no checkpoint is usable). Proofs already verified are not checked again. Restarts are paused while the replay makes progress; the percentage is read from the z0d log.</div></div>`;
 }
 function viewOverview() {
   const s = S.status || {};
@@ -3192,6 +3291,8 @@ function viewOverview() {
   const fin = S.node.finality || f;
   const h = holdings();
   const rd = rewardsData();
+  const syncSt = nodeSyncState(s);
+  const sync = syncLabel(syncSt, numOrNull(s.core_replay_percent));
   let html = replayBannerHtml(s);
   // storage warnings (rc11: measured physical growth only; "Calculating after synchronisation" during sync)
   const est = y.storage_est || {};
@@ -3207,7 +3308,7 @@ function viewOverview() {
   const mode = ws.mode;
   let hero = "";
   if (mode === "voting-only") {
-    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("check-circle")} Node verified height</div><div class="hero-total">${fmtN(n.height)}</div><div class="hero-verified">${esc(n.network || "z0-main")} · ${n.rpc_ok ? "synchronized" : n.running ? "starting" : "node stopped"} · voting-only mode (no wallet on this device)</div></div></div>
+    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("check-circle")} Local chain height</div><div class="hero-total">${fmtN(n.height)}</div><div class="hero-verified">${esc(n.network || "z0-main")} · ${esc(sync)} · voting-only mode (no wallet on this device)</div></div></div>
       <div class="hero-break">
         ${hb("","server","Node", n.running && n.rpc_ok ? "Online" : n.running ? "Starting" : "Stopped", (n.peers && n.peers.count != null ? n.peers.count + " peer(s)" : ""), n.running && n.rpc_ok ? "em" : "amber")}
         ${hb("","layers","Epoch", n.epoch != null ? String(n.epoch) : "—", n.epoch != null ? "next " + (n.epoch + 1) : "", "blue")}
@@ -3267,7 +3368,6 @@ function viewOverview() {
 
   // STATUS CARDS
   const peers = n.peers && n.peers.count != null ? n.peers.count : null;
-  const sync = n.running ? (n.rpc_ok ? "Synchronized" : "Starting…") : "Stopped";
   const epochCls = ws.bonds ? ws.bonds.count : null;
   const daemonTxt = daemonStatusLabel(ws);
   const offences = Array.isArray(f.offences) ? f.offences.length : 0;
@@ -3279,7 +3379,7 @@ function viewOverview() {
   const storeLead = dl != null ? "~" + Number(dl).toFixed(1) + " days to safe stop" : syncPhaseOv === "syncing" ? "Calculating after synchronisation" : "storage forecast warming up";
   const storeSub = storeLead + " · " + saverShortLabel(ovSaver);
   html += `<div class="stats mt16">
-    ${statCard({ icon: "server", k: "Node Sync", v: esc(sync), s: "Height " + fmtN(n.height) + (peers != null ? " · " + peers + " peer" + (peers === 1 ? "" : "s") : ""), tone: n.running && n.rpc_ok ? "" : n.running ? "amber" : "red" })}
+    ${statCard({ icon: "server", k: "Node Sync", v: esc(sync), s: "Height " + fmtN(n.height) + (peers != null ? " · " + peers + " peer" + (peers === 1 ? "" : "s") : ""), tone: syncTone(syncSt) })}
     ${statCard({ icon: "layers", k: "Staking Daemon", v: daemonTxt, s: ws.daemonPaused ? "paused for the running wallet operation — resumes automatically" : ws.staking ? (S.bonds ? S.bonds.count + " bonds · epoch " + (n.epoch != null ? n.epoch : "—") : "epoch " + (n.epoch != null ? n.epoch : "—")) + (ws.stakingLocked ? " · spending locked" : "") : "automatic attestations off", tone: ws.daemonPaused ? "amber" : ws.staking ? "blue" : "neutral" })}
     ${statCard({ icon: "users", k: "Voting Readiness", v: esc(voteTxt), s: esc(voteSub), tone: v.running ? (finalityActive ? "" : "violet") : "amber" })}
     ${statCard({ icon: "drive", k: "Storage", v: esc(storeTxt), s: fmtKb(y.storage_avail_kb) + " free · " + esc(storeSub), tone: est.low_storage_stop || (dl != null && dl < 3) ? "red" : dl != null && dl < 5 ? "amber" : "" })}
@@ -5545,12 +5645,17 @@ function nodePanel() {
   const y = s.system || {};
   const est = y.storage_est || {};
   const peers = n.peers || {};
-  const age = num(n.tip_lane_age_secs);
-  const fresh = n.running && n.rpc_ok && !n.stalled && (age == null || age < 120);
+  // WP2 C1 (D1): the node panel uses the one sync state (600 s tip-age rule, outbound peers,
+  // 900 s height-progress stall); a stalled tip older than 600 s is "catching up", not stalled.
+  const syncSt = nodeSyncState(s);
+  const tipAge = numOrNull(n.tip_age_secs);
+  const laneAge = numOrNull(n.tip_lane_age_secs);
+  const tipStalled = typeof n.stalled === "boolean" ? n.stalled : null;
+  const hu = numOrNull(n.height_unchanged_secs);
   const epochs = S.node.stake ? S.node.stake.epoch_blocks : null;
-  const restarts = num(y.restarts_z0d);
+  const restarts = numOrNull(y.restarts_z0d);
   const netUp = y.network_up;
-  const healthTone = !n.running ? "red" : !n.rpc_ok ? "amber" : fresh ? "" : "amber";
+  const healthTone = !n.running ? "red" : !n.rpc_ok ? "amber" : syncSt === "synced" ? "" : "amber";
   let html = `<div class="stats">
     ${statCard({ icon: "server", k: "Node", v: n.running ? (n.rpc_ok ? "Running" : "Starting…") : "Stopped", s: n.running ? "pid " + (n.pid || "?") + " · " + fmtDur(n.uptime_secs) : "not running", tone: healthTone })}
     ${statCard({ icon: "layers", k: "Chain Height", v: fmtN(n.height), s: "finalized " + fmtN(n.finalized_height) + " · epoch " + (n.epoch != null ? n.epoch : "—"), tone: "blue" })}
@@ -5558,15 +5663,18 @@ function nodePanel() {
     ${statCard({ icon: "clock", k: "Node Uptime", v: fmtDur(n.uptime_secs), s: restarts != null ? restarts + " restart(s) by the watchdog" : "watchdog restarts n/a", tone: "violet" })}
   </div>`;
   html += `<div class="split mt16">
-    <div class="card"><div class="card-h"><div class="card-ic blue">${icon("server")}</div><h2>Synchronization</h2><span class="sp"></span><span class="chip ${fresh ? "ok" : n.running ? "warn" : "bad"}">${fresh ? icon("check") + "Synchronized" : n.running ? "Catching up / stalled" : "Stopped"}</span></div>
+    <div class="card"><div class="card-h"><div class="card-ic blue">${icon("server")}</div><h2>Synchronization</h2><span class="sp"></span><span class="chip ${syncSt === "synced" ? "ok" : syncSt === "offline" ? "bad" : "warn"}">${syncSt === "synced" ? icon("check") + syncLabel(syncSt) : esc(syncLabel(syncSt, numOrNull(s.core_replay_percent)))}</span></div>
       <div class="rows tight">
         ${krow("Current height (local tip)", fmtN(n.height))}
-        ${krow("Network height", fresh ? `${fmtN(n.height)} <span class="mut">· synced local tip</span>` : n.running ? `<span class="warn">unconfirmed (last block ${fmtDur(age)} old)</span>` : "—")}
+        ${krow("Network height", syncSt === "synced" ? `${fmtN(n.height)} <span class="mut">· local tip ${fmtDur(tipAge)} old</span>` : (syncSt === "offline" || syncSt === "starting") ? "—" : `<span class="warn">unconfirmed (local tip ${tipAge != null ? fmtDur(tipAge) + " old" : "age unknown"})</span>`)}
         ${krow("Finalized height", fmtN(n.finalized_height), "mut")}
         ${krow("Connected peers", peers.count != null ? `${peers.count} (in ${peers.inbound || 0} / out ${peers.outbound || 0})` : "—")}
-        ${krow("Last block age", age != null ? fmtDur(age) : "—", age != null && age < 120 ? "ok" : "warn")}
+        ${krow("Last block age", tipAge != null ? fmtDur(tipAge) : "—", tipAge != null && tipAge <= 600 ? "ok" : "")}
+        ${krow("Freshest tip lane age", laneAge != null ? fmtDur(laneAge) : "—")}
+        ${krow("Tip older than expected", tipStalled === true ? `<span class="warn">yes — lanes late or finality conflict</span>` : tipStalled === false ? `<span class="ok">no</span>` : `<span class="mut">unknown (stall report unavailable)</span>`)}
+        ${krow("Height progress", hu == null ? `<span class="mut">not reported</span>` : n.progress_stalled === true ? `<span class="bad">no new block height for ${fmtDur(hu)}</span>` : `<span class="${hu >= 600 ? "warn" : "ok"}">last change ${fmtDur(hu)} ago (no-progress stall at 15m)</span>`)}
+        ${krow("Stall report detail", (Array.isArray(n.stall_reasons) && n.stall_reasons.length && syncSt !== "synced") ? esc(n.stall_reasons.slice(0, 4).join(" · ")) : "—")}
         ${krow("Mempool", n.mempool != null ? fmtN(n.mempool) + " tx" : "—")}
-        ${krow("Stalled", n.stalled === true ? `<span class="bad">yes</span>` : `<span class="ok">no</span>`)}
         ${krow("Epoch", n.epoch != null ? `${n.epoch} → next ${n.epoch + 1}${epochs ? " (" + fmtN(epochs) + " blocks)" : ""}` : "—")}
         ${krow("Eligible stake weight", n.eligible_weight_atoms != null ? fmtZ0(n.eligible_weight_atoms, 2) : "—")}
         ${krow("Node version / network", `${esc(String(n.version || "—"))} · ${esc(String(n.network || "—"))}`)}
@@ -5575,7 +5683,7 @@ function nodePanel() {
         ${krow("Watchdog restarts (z0d)", restarts != null ? String(restarts) : `<span class="mut">not reported</span>`)}
         ${krow("Keeper watchdog", s.keeper_alive ? `<span class="ok">running</span>` : `<span class="bad">NOT running</span>`)}
       </div>
-      <div class="note mt8">The local node does not expose peer-reported chain heights over RPC; a fresh tip with connected peers means the node is at the network tip. Finalized height stays 0 while network finality is inactive.</div>
+      <div class="note mt8">The local node does not expose peer-reported chain heights over RPC; the sync state uses the node's own tip age (getstallreport), outbound peers and the height-progress clock (height unchanged for 15 minutes = stalled). Finalized height stays 0 while network finality is inactive.</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic">${icon("power")}</div><h2>Node Controls</h2></div>
       <div class="note">The node (z0d) and voter run as a foreground service with a watchdog. These controls restart only z0d and its voter; the wallet, staking daemon and miner are separate processes.</div>
@@ -5685,19 +5793,15 @@ function saverMeta(state) {
   return SAVER_STATES[state] || SAVER_STATES.disabled;
 }
 // Chain synchronisation phase reported by the dashboard (storage.sync_phase in /api/status):
-// "synced" (caught up with the network), "syncing" (initial sync / catch-up / stalled) or
+// "synced" (the D1 state is synced), "syncing" (initial sync / catch-up / stalled / replay) or
 // "offline" (node stopped or RPC unavailable). Storage estimates are only calculated once synced.
 function storageSyncPhase(st, y) {
-  // A first replay of the stored blocks (z0 3.0.0, after the upgrade) is a synchronisation
-  // phase even though no RPC answers yet: estimates stay "Calculating after synchronisation".
-  if (S.status && S.status.core_replay_active === true) return "syncing";
+  // WP2 C1 (D1): a replay of the stored blocks is a synchronisation phase even though no RPC
+  // answers yet: estimates stay "Calculating after synchronisation".
+  if (nodeSyncState(S.status || {}) === "replaying" || (S.status && S.status.core_replay_active === true)) return "syncing";
   const ph = st && st.sync_phase;
   if (ph === "synced" || ph === "syncing" || ph === "offline") return ph;
-  const n = (S.status && S.status.node) || {};
-  const age = num(n.tip_lane_age_secs);
-  const peersOut = n.peers && n.peers.outbound != null ? num(n.peers.outbound) : null;
-  if (n.running && n.rpc_ok) return n.stalled !== true && (age == null || age < 120) && (peersOut == null || peersOut >= 1) ? "synced" : "syncing";
-  return "offline";
+  return nodeSyncState(S.status || {}) === "offline" ? "offline" : ((S.status && S.status.node && S.status.node.running) ? "syncing" : "offline");
 }
 function saverGrowthPhysical(st, est, syncPhase) {
   const state = String(st.growth_measured_physical_state || (est && est.forecast_state) || "");
@@ -6339,16 +6443,19 @@ function systemResources() {
     <div class="card chart-card"><div class="card-h"><div class="card-ic violet">${icon("activity")}</div><h2>Reliability (last 24 h)</h2></div>${(() => {
       const pts = hist.filter((p) => p && p.t != null);
       if (pts.length < 2) return `<div class="chart-empty"><b>Collecting data</b><span>Reliability counters need at least two one-minute samples.</span></div>`;
-      let rpcDown = 0, voterDown = 0, keeperDown = 0, netDown = 0, restarts = 0, longest = 0, run = 0;
+      let rpcDown = 0, voterDown = 0, keeperDown = 0, netDown = 0, restarts = 0, longest = 0, run = 0, noProgress = 0;
       for (let i = 0; i < pts.length; i++) {
         const p = pts[i];
         if (p.rpc_ok === false) { rpcDown++; run++; if (run > longest) longest = run; } else run = 0;
         if (p.voter_running === false) voterDown++;
         if (p.keeper_alive === false) keeperDown++;
         if (p.net_up === false) netDown++;
+        // WP2 C1: a no-progress stall is the D1 progress clock (progress_stalled true), never a
+        // merely late tip (p.stalled).
+        if (p.progress_stalled === true) noProgress++;
         if (i > 0 && p.z0d_up != null && pts[i - 1].z0d_up != null && p.z0d_up < pts[i - 1].z0d_up) restarts++;
       }
-      return `<div class="rows tight">${krow("Samples (1/min)", fmtN(pts.length) + " · " + fmtDur(pts.length * 60))}${krow("RPC unreachable samples", fmtN(rpcDown), rpcDown ? "warn" : "ok")}${krow("Longest RPC outage", fmtDur(longest * 60), longest >= 3 ? "warn" : "")}${krow("Voter-down samples", fmtN(voterDown), voterDown ? "warn" : "ok")}${krow("Keeper-down samples", fmtN(keeperDown), keeperDown ? "bad" : "ok")}${krow("Network-down samples", fmtN(netDown), netDown ? "warn" : "ok")}${krow("z0d restarts (uptime resets)", fmtN(restarts), restarts ? "warn" : "ok")}${krow("Watchdog restart counter (app)", num(y.restarts_z0d) != null ? fmtN(y.restarts_z0d) : "—")}</div><div class="note mt8">Derived from the telemetry history; a z0d restart is detected when the z0d uptime counter goes backwards between samples.</div>`;
+      return `<div class="rows tight">${krow("Samples (1/min)", fmtN(pts.length) + " · " + fmtDur(pts.length * 60))}${krow("RPC unreachable samples", fmtN(rpcDown), rpcDown ? "warn" : "ok")}${krow("Longest RPC outage", fmtDur(longest * 60), longest >= 3 ? "warn" : "")}${krow("Voter-down samples", fmtN(voterDown), voterDown ? "warn" : "ok")}${krow("Keeper-down samples", fmtN(keeperDown), keeperDown ? "bad" : "ok")}${krow("Network-down samples", fmtN(netDown), netDown ? "warn" : "ok")}${krow("No-progress stall samples", fmtN(noProgress), noProgress ? "warn" : "ok")}${krow("z0d restarts (uptime resets)", fmtN(restarts), restarts ? "warn" : "ok")}${krow("Watchdog restart counter (app)", num(y.restarts_z0d) != null ? fmtN(y.restarts_z0d) : "—")}</div><div class="note mt8">Derived from the telemetry history; a z0d restart is detected when the z0d uptime counter goes backwards between samples. A no-progress stall sample is a height that stayed unchanged for 15 minutes or more, not a tip that is merely older than expected.</div>`;
     })()}</div>
   </div>`;
   // Current readings + unavailable metrics

@@ -61,27 +61,75 @@ has_code() { # <file> <fixed string> <description>: match in the non-comment lin
 code_line_has() { # <file> <fixed string A> <fixed string B> <description>: one non-comment line has both
   if [ -f "$1" ] && code_lines "$1" | grep -F -- "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "no code line in ${1#$ROOT/} has both [$2] and [$3]"; fi
 }
-method_body() { # <file> <signature substring>: the method from its signature line to its matching closing brace (CRLF-safe, brace-depth based)
-  awk -v sig="$2" '
-    { sub(/\r$/, "") }
-    !f && index($0, sig) { f = 1 }
+# WP2 C1 review (G11): Java comment stripper. Removes // line comments and /* */ block comments
+# (string and char literals are kept verbatim, CRLF-safe) so commented-out code can never
+# satisfy a contract check. One output line per input line (line numbers are preserved).
+STRIP_AWK='
+  function strip_comment(line,    i, n, c, out) {
+    out = ""
+    n = length(line)
+    for (i = 1; i <= n; i++) {
+      c = substr(line, i, 1)
+      if (in_block) {
+        if (c == "*" && substr(line, i + 1, 1) == "/") { in_block = 0; i++ }
+        continue
+      }
+      if (in_str) {
+        out = out c
+        if (esc) esc = 0
+        else if (c == "\\") esc = 1
+        else if (c == "\"") in_str = 0
+        continue
+      }
+      if (in_chr) {
+        out = out c
+        if (esc) esc = 0
+        else if (c == "\\") esc = 1
+        else if (c == "\047") in_chr = 0
+        continue
+      }
+      if (c == "\"") { in_str = 1; out = out c; continue }
+      if (c == "\047" && (substr(line, i + 1, 1) == "\\" || substr(line, i + 2, 1) == "\047")) { in_chr = 1; out = out c; continue }
+      if (c == "/" && substr(line, i + 1, 1) == "/") break
+      if (c == "/" && substr(line, i + 1, 1) == "*") { in_block = 1; i++; continue }
+      out = out c
+    }
+    return out
+  }
+'
+strip_comments() { # <file>: every line with Java // and /* */ comment text removed (same line count)
+  awk "$STRIP_AWK"'{ sub(/\r$/, ""); print strip_comment($0) }' "$1" 2>/dev/null
+}
+method_body() { # <file> <signature substring>: the method from its signature line to its matching closing brace (CRLF-safe, brace-depth based, comment-stripped)
+  awk -v sig="$2" "$STRIP_AWK"'
+    { sub(/\r$/, ""); code = strip_comment($0) }
+    !f && index(code, sig) { f = 1 }
     f {
-      print
-      o = gsub(/\{/, "&"); c = gsub(/\}/, "&")
+      print code
+      o = gsub(/\{/, "&", code); c = gsub(/\}/, "&", code)
       depth += o - c
       if (o > 0) opened = 1
       if (opened && depth <= 0) exit
     }
   ' "$1" 2>/dev/null
 }
-body_has() { # <file> <signature substring> <fixed string> <description>
-  if method_body "$1" "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "missing [$3] in the [$2] body of ${1#$ROOT/}"; fi
+body_has() { # <file> <signature substring> <fixed string> <description>: non-comment code only
+  if method_body "$1" "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "missing code [$3] in the [$2] body of ${1#$ROOT/} (comments ignored)"; fi
 }
-body_lacks() { # <file> <signature substring> <fixed string> <description>
-  if method_body "$1" "$2" | grep -Fq -- "$3"; then bad "$4" "unexpected [$3] in the [$2] body of ${1#$ROOT/}"; else ok "$4"; fi
+body_lacks() { # <file> <signature substring> <fixed string> <description>: non-comment code only
+  if method_body "$1" "$2" | grep -Fq -- "$3"; then bad "$4" "unexpected code [$3] in the [$2] body of ${1#$ROOT/}"; else ok "$4"; fi
 }
 line_of() { # stdin -> 1-based line number of the first fixed-string match (empty when absent)
   grep -n -F -- "$1" | head -1 | cut -d: -f1
+}
+body_first_line() { # <file> <signature substring> <fixed string>: 1-based line of the first match in the comment-stripped method body
+  method_body "$1" "$2" | line_of "$3"
+}
+body_before() { # <file> <signature substring> <fixed string A> <fixed string B> <description>: code A comes before code B in the stripped method body
+  local a b
+  a="$(body_first_line "$1" "$2" "$3")"
+  b="$(body_first_line "$1" "$2" "$4")"
+  if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then ok "$5"; else bad "$5" "A[$3]=[$a] B[$4]=[$b] in the [$2] body of ${1#$ROOT/}"; fi
 }
 
 echo "== manifest + network security config (F092)"
@@ -622,6 +670,184 @@ has "$RC" 'data/wallet/z0-wallet.votes.old' "RECOVERY.md names the carried walle
 has "$RC" 'fail closed' "RECOVERY.md states a damaged or other-chain votes.old fails closed"
 has "$RC" 'mv files/z0/data/voter/votes files/z0/data/voter/votes.old' "RECOVERY.md keeps the mv votes votes.old instruction"
 lacks "$RC" 'rm files/z0/data/voter/votes' "RECOVERY.md never tells the owner to delete a vote journal"
+
+echo "== C1 synchronisation truth and reporting (WP2)"
+SP="$ROOT/app/src/com/gabara/z0node/SyncPolicy.java"
+NRJ="$ROOT/app/src/com/gabara/z0node/NodeRpcJson.java"
+MN="$ROOT/dashboard/src/main.rs"
+SELF="$ROOT/tests/ui/selftest.js"
+MG="$ROOT/docs/MIGRATION_V3.md"
+INS="$ROOT/docs/INSTALLATION.md"
+PR="$ROOT/docs/PRUNING.md"
+if [ -f "$SP" ]; then ok "app/src/com/gabara/z0node/SyncPolicy.java exists"; else bad "app/src/com/gabara/z0node/SyncPolicy.java exists" "file missing"; fi
+if [ -f "$SP" ] && grep -Eq '^import android\.' "$SP"; then bad "SyncPolicy has no Android imports (host-testable)" "android import found"; else ok "SyncPolicy has no Android imports (host-testable)"; fi
+if [ -f "$NRJ" ]; then ok "app/src/com/gabara/z0node/NodeRpcJson.java exists"; else bad "app/src/com/gabara/z0node/NodeRpcJson.java exists" "file missing"; fi
+if [ -f "$NRJ" ] && grep -Eq '^import (android\.|org\.json)' "$NRJ"; then bad "NodeRpcJson has no Android/org.json imports (host-testable)" "android or org.json import found"; else ok "NodeRpcJson has no Android/org.json imports (host-testable)"; fi
+has "$SP" 'static String evaluate(boolean running, boolean rpcOk, long height, boolean replayActive, boolean lowStorageStop,' "SyncPolicy.evaluate has the D1 inputs"
+has "$SP" 'static final long TIP_MAX_AGE_SECS = 600L;' "SyncPolicy uses the 600 s tip-age rule"
+has "$SP" 'static final long PROGRESS_STALL_SECS = 900L;' "SyncPolicy uses the 900 s progress-stall rule"
+has "$SP" 'static final long STATE_MAX_AGE_SECS = 45L;' "SyncPolicy uses the 45 s state liveness window"
+has "$NRJ" 'static Object parse(String text)' "NodeRpcJson has a strict parse(String)"
+has "$NRJ" 'static Map<String, Object> result(String body)' "NodeRpcJson.result rejects top-level errors structurally"
+has "$NRJ" 'static Info parseInfo(String body)' "NodeRpcJson has parseInfo"
+has "$NRJ" 'static Stall parseStall(String body)' "NodeRpcJson has parseStall"
+has "$NS" 'NodeRpcJson.parseInfo(' "NodeService parses getinfo structurally (NodeRpcJson.parseInfo)"
+has "$NS" 'NodeRpcJson.parseStall(' "NodeService parses getstallreport structurally (NodeRpcJson.parseStall)"
+has "$NS" 'SyncPolicy.evaluate(' "NodeService computes sync_state with SyncPolicy.evaluate"
+has "$NS" 'SyncPolicy.progressStalled(' "NodeService computes the progress stall with SyncPolicy.progressStalled"
+has "$NS" 'rpc_sample_at' "NodeService reports rpc_sample_at"
+has "$NS" 'REPLAY_PENDING_FILE' "NodeService uses the run/replay-pending.json replay marker"
+has "$NS" 'writeReplayPending(' "NodeService writes the replay marker when a new core is applied"
+has "$NS" 'consumeReplayPendingIfOpen();' "NodeService consumes the replay marker once the store opens"
+lacks "$NS" 'private static int intField(' "NodeService no longer has the substring intField() parser (F017)"
+lacks "$NS" 'private static String strField(' "NodeService no longer has the substring strField() parser (F017)"
+lacks "$NS" 's.contains("\"error\":\"")' "NodeService rpc() no longer rejects on a substring error (structural NodeRpcJson.result)"
+# WP2 C1 review (G5): ACTION_STOP no longer holds the main thread behind SUPERVISE_LOCK. The
+# stop flag, user-stopped marker and alarm cancel are synchronous; the stop work runs on the
+# z0-stop-all worker: lock -> killAll -> writeFinalStoppedState -> deleteKeeperFiles, then
+# stopForeground/stopSelf in finally. All checks below see comment-stripped code only (G11).
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'writeText(new File(run, "user-stopped"), "1\n")' "ACTION_STOP writes run/user-stopped synchronously"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'cancelWatchdogAlarm();' "ACTION_STOP cancels the watchdog alarm synchronously"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'new Thread(' "ACTION_STOP runs the stop work on a worker thread, not the main thread"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' '"z0-stop-all"' "ACTION_STOP starts the z0-stop-all worker"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'stopper.start();' "ACTION_STOP starts the worker before returning"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'return START_NOT_STICKY;' "ACTION_STOP returns START_NOT_STICKY immediately"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'synchronized (SUPERVISE_LOCK)' "the ACTION_STOP worker acquires SUPERVISE_LOCK"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'killAll();' "the ACTION_STOP worker kills every process"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'writeFinalStoppedState();' "ACTION_STOP writes the terminal stopped manager.state"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'deleteKeeperFiles();' "ACTION_STOP deletes the keeper files"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'stopForeground(true);' "the ACTION_STOP worker stops the foreground notification"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'stopSelf();' "the ACTION_STOP worker stops the service"
+body_has "$NS" 'if (ACTION_STOP.equals(action))' 'finally {' "stopForeground/stopSelf run in a finally block so stopSelf always runs"
+as_body="$(method_body "$NS" 'if (ACTION_STOP.equals(action))')"
+as_thread="$(printf '%s\n' "$as_body" | line_of 'new Thread(')"
+as_kill="$(printf '%s\n' "$as_body" | line_of 'killAll();')"
+as_stop="$(printf '%s\n' "$as_body" | line_of 'writeFinalStoppedState();')"
+as_keep="$(printf '%s\n' "$as_body" | line_of 'deleteKeeperFiles();')"
+as_fg="$(printf '%s\n' "$as_body" | line_of 'stopForeground(true);')"
+as_self="$(printf '%s\n' "$as_body" | line_of 'stopSelf();')"
+if [ -n "$as_thread" ] && [ -n "$as_kill" ] && [ -n "$as_stop" ] && [ -n "$as_keep" ] && [ -n "$as_fg" ] && [ -n "$as_self" ] && [ "$as_thread" -lt "$as_kill" ] && [ "$as_kill" -lt "$as_stop" ] && [ "$as_stop" -lt "$as_keep" ] && [ "$as_keep" -lt "$as_fg" ] && [ "$as_fg" -lt "$as_self" ]; then ok "ACTION_STOP worker order: thread -> killAll -> writeFinalStoppedState -> deleteKeeperFiles -> stopForeground -> stopSelf"; else bad "ACTION_STOP worker order: thread -> killAll -> writeFinalStoppedState -> deleteKeeperFiles -> stopForeground -> stopSelf" "thread=[$as_thread] kill=[$as_kill] stop=[$as_stop] keep=[$as_keep] fg=[$as_fg] self=[$as_self]"; fi
+# ctl stop-all line order, on comment-stripped code only (G11: a commented-out call cannot pass).
+ns_code="$(strip_comments "$NS")"
+sa_line="$(printf '%s\n' "$ns_code" | line_of 'if (cmd.equals("stop-all"))')"
+sa_stop="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /writeFinalStoppedState\(\);/ { print NR; exit }')"
+sa_keep="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /deleteKeeperFiles\(\);/ { print NR; exit }')"
+sa_ret="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /^[[:space:]]*return;/ { print NR; exit }')"
+if [ -n "$sa_line" ] && [ -n "$sa_stop" ] && [ -n "$sa_keep" ] && [ -n "$sa_ret" ] && [ "$sa_stop" -lt "$sa_ret" ] && [ "$sa_keep" -lt "$sa_ret" ]; then ok "ctl stop-all writes the terminal stopped state and deletes the keeper files before returning"; else bad "ctl stop-all writes the terminal stopped state and deletes the keeper files before returning" "line=[$sa_line] stop=[$sa_stop] keep=[$sa_keep] return=[$sa_ret]"; fi
+body_has "$NS" 'public void onDestroy()' 'deleteKeeperFiles();' "onDestroy deletes the keeper files"
+body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'o.put("sync_state", syncState)' "writeState writes sync_state"
+body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'SyncPolicy.evaluate(' "writeState derives sync_state from SyncPolicy.evaluate"
+body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'writeTextAtomic(new File(run, "manager.state"), o.toString())' "writeState writes manager.state atomically (D4)"
+body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'JSONObject.NULL' "writeState writes explicit null for missing samples, never a stale value"
+body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'synchronized (SUPERVISE_LOCK)' "writeState serializes every manager.state write under SUPERVISE_LOCK"
+body_has "$NS" 'private boolean updateReplay(' 'REPLAY_PENDING_FILE' "updateReplay classifies first_after_update vs restart from the replay marker"
+body_has "$NS" 'private void tick(' 'if (quiescing || stopped) return;' "tick() checks stopped inside SUPERVISE_LOCK and spawns nothing after a stop"
+body_has "$NS" 'private void writeFinalStoppedState()' 'writeState(false, -1, stateThermal, stateBatTemp, stateFreeMb, true)' "writeFinalStoppedState writes the terminal stopped state"
+body_has "$NS" 'private void deleteKeeperFiles()' 'keeper.heartbeat' "deleteKeeperFiles removes run/keeper.heartbeat"
+body_has "$NS" 'private void deleteKeeperFiles()' 'keeper.pid' "deleteKeeperFiles removes run/keeper.pid"
+# WP2 C1 review (G5): migration/stop races and temp-file safety.
+body_has "$NS" 'private void writeMigrationState()' 'synchronized (SUPERVISE_LOCK)' "writeMigrationState writes under SUPERVISE_LOCK"
+body_has "$NS" 'private void writeMigrationState()' 'if (stopped) return;' "writeMigrationState skips once the service is stopped (never overwrites the terminal state)"
+rl_body="$(method_body "$NS" 'private void runLoop()')"
+rl_breaks="$(printf '%s\n' "$rl_body" | grep -Fc 'if (stopped) break;' || true)"
+if [ "$rl_breaks" = "2" ]; then ok "runLoop checks stopped before and after ensureMigratedV3"; else bad "runLoop checks stopped before and after ensureMigratedV3" "found $rl_breaks 'if (stopped) break;' in runLoop"; fi
+body_has "$NS" 'private void runLoop()' 'if (stopped) return;' "the unsupported-arch state write is skipped once stopped"
+body_has "$NS" 'private void runLoop()' 'synchronized (SUPERVISE_LOCK)' "the unsupported-arch state write is serialized under SUPERVISE_LOCK"
+body_has "$NS" 'private boolean writeTextAtomic(File f, String s)' 'System.nanoTime()' "writeTextAtomic uses a temp name unique per call"
+body_has "$NS" 'private boolean writeTextAtomic(File f, String s)' '".v3tmp"' "the unique writeTextAtomic temp still ends in .v3tmp so cleanupStaleTmps removes leftovers"
+body_has "$NS" 'private void consumeReplayPendingIfOpen()' 'first replay finished before the first RPC sample' "a first replay finishing before the first RPC sample is recorded in service.log"
+has "$MA" 'SyncPolicy.evaluate(' "MainActivity falls back to SyncPolicy.evaluate for old manager.state files"
+has "$MA" 'SyncPolicy.stateLive(' "MainActivity ignores manager.state older than 45 s or stopped (SyncPolicy.stateLive)"
+has "$MA" 'SyncPolicy.label(' "MainActivity renders the native D1 label (SyncPolicy.label)"
+has "$MA" 'SyncPolicy.sampleFresh(' "MainActivity ignores stale RPC samples (SyncPolicy.sampleFresh)"
+has "$MA" 'keeper.heartbeat' "MainActivity reads the keeper heartbeat file"
+has "$MA" 'run/keeper.heartbeat' "MainActivity documents the keeper heartbeat path run/keeper.heartbeat"
+lacks "$MA" 'validating stored blocks' "MainActivity no longer says the replay validates stored blocks (F107)"
+lacks "$MA" '"/proc/" + kp' "MainActivity no longer probes /proc/<keeper pid>"
+lacks "$MA" 'First replay of the stored chain after the core update — z0d is validating' "MainActivity replay wording is marker-gated, not unconditional"
+has "$UI" 'function syncLabel(' "ui.js has the one syncLabel helper (D1)"
+has "$UI" 'function nodeSyncState(' "ui.js has nodeSyncState (reported state or syncEvaluate fallback)"
+has "$UI" 'function syncEvaluate(' "ui.js has the syncEvaluate mirror of the D1 rule"
+has "$UI" 'function numOrNull(' "ui.js has numOrNull so a missing age is never 0s"
+has "$UI" 'data-sync="catching-up"' "ui.js wallet banner reports the chain catch-up state"
+has "$UI" 'No-progress stall samples' "ui.js Reliability card counts progress stalls (never a late tip)"
+lacks "$UI" 'Catching up / stalled' "ui.js no longer shows the ambiguous Catching up / stalled chip"
+lacks "$UI" 'Node verified height' "ui.js voting-only hero no longer claims Node verified height"
+lacks "$UI" 'n.rpc_ok ? "Synchronized"' "ui.js no longer derives Synchronized from rpc_ok alone"
+lacks "$UI" 'age < 120' "ui.js has no 120 s tip-age rule left"
+lacks "$UI" 'z0 3.0.0 core' "ui.js replay banner no longer hard-codes the 3.0.0 core version"
+lacks "$UI" 'after the upgrade' "ui.js replay banner no longer says once after the upgrade"
+has "$UG" 'Sync state unknown' "USER_GUIDE.md documents the Sync state unknown state"
+has "$UG" 'Stalled — no progress' "USER_GUIDE.md documents the Stalled — no progress state"
+has "$UG" 'First replay after the core update' "USER_GUIDE.md documents the marker-backed first replay after a core update"
+has "$TS" 'Tip older than expected' "TROUBLESHOOTING.md has a row for Tip older than expected"
+has "$TS" 'Sync state unknown' "TROUBLESHOOTING.md has a row for Sync state unknown"
+has "$AR" 'sync_state' "ARCHITECTURE.md documents the sync_state field and rule"
+has "$AR" 'replay-pending.json' "ARCHITECTURE.md documents the run/replay-pending.json replay marker"
+has "$SEC" 'never gates signing, voting or funds' "SECURITY.md states the sync state is diagnostic only"
+has "$ROOT/tests/host/run_java_tests.sh" 'SyncPolicyTest.java' "run_java_tests.sh compiles SyncPolicyTest"
+has "$ROOT/tests/host/run_java_tests.sh" 'NodeRpcJsonTest.java' "run_java_tests.sh compiles NodeRpcJsonTest"
+has "$ROOT/tests/host/run_java_tests.sh" 'com.gabara.z0node.SyncPolicyTest' "run_java_tests.sh runs SyncPolicyTest"
+has "$ROOT/tests/host/run_java_tests.sh" 'com.gabara.z0node.NodeRpcJsonTest' "run_java_tests.sh runs NodeRpcJsonTest"
+if [ -f "$ROOT/tests/host/com/gabara/z0node/SyncPolicyTest.java" ] && [ -f "$ROOT/tests/host/com/gabara/z0node/NodeRpcJsonTest.java" ]; then ok "the WP2 C1 Java host tests exist"; else bad "the WP2 C1 Java host tests exist" "SyncPolicyTest.java or NodeRpcJsonTest.java missing"; fi
+
+echo "== C1 review fixes (G1-G11)"
+# G1: the heartbeat doc must not claim the dashboard reads run/keeper.heartbeat yet (that is C2).
+has "$AR" 'WP2 C2' "ARCHITECTURE.md assigns the heartbeat writer and the dashboard reader to WP2 C2"
+lacks "$AR" 'read by the dashboard and the native screen' "ARCHITECTURE.md no longer claims the dashboard reads run/keeper.heartbeat"
+has "$AR" '10 s freshness' "ARCHITECTURE.md states the native heartbeat freshness (10 s)"
+lacks "$MN" 'keeper_heartbeat_age_secs' "main.rs has no keeper_heartbeat_age_secs reader yet (C2 owns it)"
+lacks "$UI" 'keeper_heartbeat_age_secs' "ui.js has no keeper_heartbeat_age_secs reader yet (C2 owns it)"
+# G2: /classic uses the 600 s tip_age rule and shows the D1 state; no 120 s rule anywhere there.
+lacks "$MN" 'tip_lane_age_secs<120' "the /classic page no longer has the 120 s tip-age rule"
+has "$MN" 'n.tip_age_secs!=null?n.tip_age_secs:n.tip_lane_age_secs' "/classic uses tip_age_secs with the lane age only as old-payload fallback"
+has "$MN" "ta!=null?(ta<=600?'ok':'warn'):''" "/classic colours Last block age with the 600 s threshold"
+has "$MN" "row('Sync state'" "/classic shows the D1 sync_state row"
+# G3: the JS mirror is exercised by the selftest truth table against literal labels.
+has "$SELF" 'syncEvaluate(' "the UI selftest calls syncEvaluate() directly"
+has "$SELF" 'Paused — low storage' "the UI selftest asserts the literal 'Paused — low storage' label"
+has "$SELF" '31-row truth table' "the UI selftest feeds the 31-row D1 truth table to the JS mirror"
+has "$SELF" 'nodeSyncState(' "the UI selftest covers the nodeSyncState() fallback"
+# G4: paused before offline in all three mirrors.
+body_before "$SP" 'static String evaluate(' 'if (lowStorageStop) return PAUSED;' 'if (!running) return OFFLINE;' "SyncPolicy.evaluate checks lowStorageStop (paused) before !running (offline)"
+body_before "$UI" 'function syncEvaluate(' 'if (i.low_storage_stop === true) return "paused";' 'if (i.running !== true) return "offline";' "ui.js syncEvaluate checks low_storage_stop (paused) before running (offline)"
+body_before "$MN" 'fn sync_state(i: &SyncInputs)' 'if i.low_storage_stop {' 'if !i.running {' "main.rs sync_state checks low_storage_stop (paused) before running (offline)"
+has "$UI" 'Number.isFinite(i.tip_age)' "ui.js syncEvaluate rejects non-finite tip ages (same as Rust)"
+has "$MA" 'First replay after the core update' "MainActivity shows the First replay after the core update headline"
+body_has "$MA" 'private void refresh()' 'First replay after the core update' "the native sync card headline is marker-gated in refresh()"
+body_has "$MA" 'private void refresh()' 'Paused — low storage' "the native node card shows 'Paused — low storage' when the low-storage hold is active"
+body_has "$MA" 'private void refresh()' 'Low-storage stop is active: the node paused to protect your data.' "the native node card explains the low-storage hold instead of 'z0d is not running'"
+# G5: hardening helper self-check: method_body only sees code, never comments.
+mb_probe="$(method_body "$NS" 'public void onDestroy()' | grep -Fc 'deleteKeeperFiles();' || true)"
+if [ "$mb_probe" = "1" ]; then ok "method_body() returns comment-stripped method code"; else bad "method_body() returns comment-stripped method code" "expected 1 code match, got $mb_probe"; fi
+# G6: replay wording and doc claims.
+has "$NS" 'first replay finished before the first RPC sample — run/replay-pending.json consumed' "NodeService records a first replay that finished before the first RPC sample"
+lacks "$MG" 'validating the stored chain once' "MIGRATION_V3.md no longer says the replay validates the stored chain once"
+lacks "$INS" 'replays the stored chain once' "INSTALLATION.md no longer says the replay validates the stored chain once"
+lacks "$TS" 'after a normal restart' "TROUBLESHOOTING.md no longer attributes a replay to a normal restart"
+lacks "$TS" 'after an unclean stop or restart' "TROUBLESHOOTING.md says unclean stop (a graceful restart opens from its checkpoint)"
+lacks "$UG" 'after an unclean stop or restart' "USER_GUIDE.md says unclean stop (not restart) for the Replaying saved blocks replay"
+lacks "$PR" 'after an unclean stop or restart' "PRUNING.md says unclean stop (not restart) for the Replaying saved blocks replay"
+lacks "$MG" 'after an unclean stop or a' "MIGRATION_V3.md says unclean stop (not restart) for the Replaying saved blocks replay"
+has "$MG" 'First replay after the core update — N%' "MIGRATION_V3.md describes the dashboard first-replay banner"
+has "$UG" 'held stopped until free space recovers' "USER_GUIDE.md explains paused (low-storage hold wins over offline)"
+has "$AR" '31-row' "ARCHITECTURE.md describes the 31-row truth table and its JS selftest coverage"
+# G7/G8: state-specific wallet banner tails and state-neutral Height progress.
+has "$UI" 'waiting for peers — the wallet scan may lag behind the chain tip.' "ui.js wallet banner no_peers tail"
+has "$UI" 'the node is offline — the wallet scan may lag behind the chain tip.' "ui.js wallet banner offline tail"
+has "$UI" 'low-storage stop active — the wallet scan may lag behind the chain tip.' "ui.js wallet banner paused tail"
+has "$UI" 'no new block height for 15 minutes — the wallet scan may lag behind the chain tip.' "ui.js wallet banner stalled tail"
+has "$UI" 'chain state unknown — the wallet scan may lag behind the chain tip.' "ui.js wallet banner unknown tail"
+has "$UI" 'the node is replaying its stored chain — new blocks resume when it finishes.' "ui.js wallet banner replaying tail"
+has "$UI" 'walletChainTail(y.nodeSyncState)' "ui.js wallet banner uses the state-specific tail helper"
+lacks "$UI" 'moving (last change' "ui.js Height progress no longer says moving"
+has "$UI" 'last change ${fmtDur(hu)} ago (no-progress stall at 15m)' "ui.js Height progress is state-neutral with the 15-minute threshold"
+has "$UI" 'hu >= 600 ? "warn" : "ok"' "ui.js Height progress warns from 10 minutes and is ok/neutral before"
+# G9/G10: fixtures stay consistent with the D1 rule; Reliability progress-stall fixture exists.
+has "$ROOT/tests/ui/fixture_server.rs" 'histprogress' "fixture_server supports the &histprogress=1 Reliability fixture"
+has "$ROOT/tests/ui/fixture_server.rs" '\"low_storage_stop\":true,\"warn_tier\":' "fixture_server paused variant sets storage_est.low_storage_stop true"
+has "$SELF" 'replaying: "replaying"' "the UI selftest checks the standalone &sync=replaying payload evaluates to replaying"
+has "$SELF" 'histprogress=1' "the UI selftest exercises the Reliability no-progress stall fixture"
 
 echo
 echo "Android hardening contract: $PASS passed, $FAIL failed"
