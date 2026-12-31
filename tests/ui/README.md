@@ -67,13 +67,14 @@ never prints them).
   sizes with no horizontal overflow and with synthetic data shapes modelled on real responses
   (34 transfers, 5 bonds, 188 history points, a fictitious 2873-character address, staking/finality/votekeys RPC payloads).
 - They prove the backend auth/session/token/app-update/app-lock behaviour against the real host
-  binary (189 API checks), and the pure-Java verification/backup logic and StoragePolicy forecast on the JDK (86 + 57 + 71 checks).
+  binary (202 API checks, including the Storage Saver stand-down and OFF-on-custom checks added by the v3.1.0 safety patch), and the pure-Java verification/backup logic and StoragePolicy forecast on the JDK (86 + 57 + 71 checks).
   rc11 adds 22 API checks (`storage_saver` status object, `sync_phase`, `POST /api/storage/saver`
   400/enable/disable), the rewritten 300-step self-test (five-state saver + switch flows, wizard
   DOM identity/progress cookies, mobile Settings nav) and `capture_rc11.ps1` (33 fixture
   screenshots + 48 layout checks incl. the wizard live-poll check and switch touch target); the
-  Storage Saver state machine itself is covered by 6 dashboard Rust unit tests with a temporary
-  root (no device or wallet). v2.2.0 adds the official release checks: version 2.2.0 (29) and a
+  Storage Saver state machine itself is covered by dashboard Rust unit tests with a temporary
+  root (no device or wallet): 48 at v3.0.3 plus 8 Storage Saver ownership/stand-down regression
+  tests and 3 custom-policy UI steps added by the v3.1.0 safety patch (317 self-test steps). v2.2.0 adds the official release checks: version 2.2.0 (29) and a
   simulated standard newer release v2.2.1 (version, release notes, download size, update package,
   no pre-release chip) in the self-test (301 steps), a wallet-busy install guard step,
   `update_sim_test.sh` (isolated host installation + real updater + simulated releases), and 15

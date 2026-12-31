@@ -168,10 +168,20 @@ not guarantees.
   Turning Storage Saver off is permanent — automatic mode never turns it back on.
 - Or edit `files/z0/data/z0d.json` by hand (`prune_depth`, `prune_without_finality`,
   `statements_cache_mb`, `archive`; any other key is rejected by `z0d`) and restart the node.
-- A custom storage configuration is never overwritten: automatic mode stands down when the
-  configured policy is not a Storage Saver profile.
+- A custom storage configuration is never overwritten. Storage Saver records `fingerprint`
+  (the storage keys it wrote: archive/rule/`prune_depth`/`statements_cache_mb`) in
+  `run/saver.auto.json` and compares it on every tick; if `data/z0d.json` differs (`archive:true`,
+  a custom depth/cache, or any hand edit) it stands down: no rewrite, no restart, and the status
+  shows **Disabled** with a custom/archive detail (`custom_policy: true`). Upgrading from a build
+  without a fingerprint adopts one of Storage Saver's own profiles without rewriting and stands
+  down for anything else (a 2.2.0 legacy-stock configuration under automatic mode is kept as-is).
+- An explicit, confirmed switch **ON** / retention profile in the app replaces an owner-managed
+  configuration once (a one-shot `claim` recorded in `run/saver.auto.json`) and records the new
+  fingerprint; archive mode is only switched off by that explicit confirmed choice. **OFF** /
+  **Stock** on a custom configuration leaves the file unchanged and reports **Disabled** (custom).
 - During the first replay after the upgrade (z0d replays the stored chain once), pruning runs
   only after the node is open; the app shows "Replaying saved blocks N%" and pauses restarts.
+  While `run/manager.state` reports `replay_active`, Storage Saver restart requests are deferred.
 
 ## Dashboard presentation
 

@@ -194,8 +194,20 @@ and stalled flag, height, peers), `wallet.busy_job`, the voter process and the m
 status. Decision state persists in `run/saver.auto.json` (atomic). The evaluation verifies a
 sustained caught-up sync (600 s, advancing height, gaps ≤ 180 s) before merging the saver
 profile into `data/z0d.json` and requesting at most two graceful restarts via `run/ctl`
-(deferred on wallet/voting activity, 300 s confirmation window, 120 s minimum interval).
-`/api/status` exposes `storage_saver` and `storage.sync_phase`; `POST /api/storage/saver`
+(deferred on wallet/voting activity and while `run/manager.state` reports `replay_active`,
+300 s confirmation window, 120 s minimum interval).
+**Storage-key ownership (v3.1.0 safety patch).** `SaverAuto` also persists `fingerprint`
+(canonical fingerprint of the storage keys Storage Saver wrote: `archive`, `prune_depth`,
+`prune_without_finality`, `statements_cache_mb`; v2 file) and a one-shot `claim`.
+`SaverConfigOwner` (`saver_config_owner`) classifies the configured `data/z0d.json` storage
+policy as `Saver` (keys equal to the recorded fingerprint), `StockDefault` (no storage keys on
+a state without fingerprint), or `Owner` (archive, custom depth/cache, or any edit that differs).
+`saver_tick` never writes `data/z0d.json`, never requests a restart and calls `saver_stand_down`
+for an `Owner` configuration unless it matches a claim recorded by an explicit confirmed
+ON/profile POST; the claim is consumed by that one write. Legacy states without a fingerprint
+adopt a Storage Saver profile without rewriting; a 2.2.0 legacy-stock configuration is only
+re-targeted after an explicit ON. `/api/status` exposes `storage_saver` (including
+`custom_policy` and `saver_managed`) and `storage.sync_phase`; `POST /api/storage/saver`
 records the user's ON/OFF decision (disable removes the profile keys and restarts once if the
 running node still prunes); `run/storage-saver.json` is the compact copy for the native startup
 screen. `NodeService` writes `run/install.json` once and no longer fabricates a 6,500 MB/day

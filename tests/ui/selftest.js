@@ -1060,6 +1060,23 @@
     step("saver: variable allocation growth shows Growth varies instead of a countdown", /Growth varies/.test(txt("#view [data-saver-growth]")) && /allocation trend too variable for a daily rate/.test(txt("#view")));
     // v3.0.0: optional storage retention profiles (explicit, consented choices posted to
     // /api/storage/profile) — seven days (20,160), one day (2,880, upstream default), stock.
+    // WP1 (F003/F075): owner-managed custom policy — Storage Saver stands down, never rewrites or restarts.
+    await setState("full", "&saver=custom");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    await reset();
+    step("saver: owner-managed custom policy shows Disabled/custom, switch OFF, never Active", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && q("#view [data-storage-saver]").getAttribute("data-saver-sub") === "custom" && q("#view [data-saver-dot]").textContent === "⚪" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /Storage Saver stood down/.test(txt(q("#view [data-saver-explain]"))) && /kept and is not overwritten/.test(txt(q("#view [data-saver-explain]"))) && /no restart is requested/.test(txt(q("#view [data-saver-explain]"))) && !/🟢/.test(txt(q("#view [data-saver-status]"))) && /Configured vs running/.test(txt(q("#view [data-storage-saver]"))) && /running node matches the custom policy/.test(txt(q("#view [data-storage-saver]"))), txt(q("#view [data-storage-saver]")).slice(0, 260));
+    click(q("#saverSwitch"));
+    await until(() => q("#cfYes"), 2500);
+    step("saver switch: enabling over a custom policy states that it replaces the custom storage configuration", /Enable Gabara Storage Saver\?/.test(mtext()) && /A custom storage configuration is in data\/z0d\.json\./.test(mtext()) && /replaces those storage keys with the Storage Saver profile/.test(mtext()) && !(await hasAction("storage_saver:on")));
+    click(btn(modal(), "Cancel"));
+    await sleep(250);
+    click(q("#view [data-profile='stock']"));
+    await until(() => q("#cfYes"), 2500);
+    step("storage profiles: Stock over a custom policy says the custom configuration is kept unchanged", /Use the stock retention profile\?/.test(mtext()) && /kept unchanged/.test(mtext()) && /without modifying data\/z0d\.json/.test(mtext()) && !(await hasAction("storage_profile:stock")));
+    click(btn(modal(), "Cancel"));
+    await sleep(200);
     await setState("full", "&saver=base");
     z.stopPolling();
     sub("Storage");

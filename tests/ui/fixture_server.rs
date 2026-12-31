@@ -339,16 +339,21 @@ fn saver_fixture_json(name: &str) -> String {
         "error" => ("error", "Error", "error", true, true, "auto", true, true, 2, "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log"),
         "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
         "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
+        // Owner-managed custom policy (F003/F075): Storage Saver stood down, no rewrite, no restart.
+        "custom" => ("disabled", "Disabled", "custom", false, true, "on", true, true, 0, "Storage Saver stood down: the storage policy in data/z0d.json is not a profile Storage Saver wrote (custom pruning keys, archive mode or a hand edit). The configured policy is kept and is not overwritten; no restart is requested. Edit data/z0d.json by hand, or explicitly choose a Storage Saver profile, to let Storage Saver manage storage again."),
         _ => ("disabled", "Disabled", "stock-legacy", false, false, "auto", false, true, 0, "Gabara Storage Saver is off. Stock retention (z0 2.2.0): full proofs are kept for the latest 40,320 blocks (two weeks) and are only pruned below the assume-valid checkpoint; statements cache unbounded."),
     };
     let err = if state == "error" { jstr(detail) } else { "null".into() };
     let profile = match name {
         "active" | "waiting" | "pending" | "error" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
+        "custom" => "{\"prune_depth\":10080,\"prune_without_finality\":true,\"statements_cache_mb\":0}",
         _ => "{\"prune_depth\":40320,\"prune_without_finality\":false,\"statements_cache_mb\":0}",
     };
+    let custom = name == "custom";
     format!(
-        "{{\"state\":\"{state}\",\"label\":\"{label}\",\"sub\":\"{sub}\",\"detail\":{},\"switch_on\":{sw},\"auto\":{auto},\"user\":\"{user}\",\"verified\":{ver},\"attempts\":{att},\"error\":{err},\"caught_up\":{caught},\"profile\":{profile}}}",
-        jstr(detail)
+        "{{\"state\":\"{state}\",\"label\":\"{label}\",\"sub\":\"{sub}\",\"detail\":{},\"switch_on\":{sw},\"auto\":{auto},\"user\":\"{user}\",\"verified\":{ver},\"attempts\":{att},\"error\":{err},\"caught_up\":{caught},\"profile\":{profile},\"custom_policy\":{custom},\"saver_managed\":{}}}",
+        jstr(detail),
+        !custom
     )
 }
 
@@ -461,6 +466,21 @@ fn status_json(st: &St) -> String {
             ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
             ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
             ("\"statements_cache_configured_mb\":null", "\"statements_cache_configured_mb\":256"),
+        ] {
+            s = s.replacen(a, b, 1);
+        }
+    } else if ss_state == "custom" {
+        // Owner-managed custom policy: 10,080 blocks, pruned before finality, no cache bound.
+        for (a, b) in [
+            ("\"prune_checkpoint_only\":true", "\"prune_checkpoint_only\":false"),
+            ("\"prune_without_finality\":false", "\"prune_without_finality\":true"),
+            ("\"prune_running_depth\":40320", "\"prune_running_depth\":10080"),
+            ("\"prune_running_checkpoint_only\":true", "\"prune_running_checkpoint_only\":false"),
+            ("\"prune_running_without_finality\":false", "\"prune_running_without_finality\":true"),
+            ("\"prune_configured_depth\":40320", "\"prune_configured_depth\":10080"),
+            ("\"prune_configured_checkpoint_only\":true", "\"prune_configured_checkpoint_only\":false"),
+            ("\"prune_configured_without_finality\":false", "\"prune_configured_without_finality\":true"),
+            ("\"prune_depth\":40320", "\"prune_depth\":10080"),
         ] {
             s = s.replacen(a, b, 1);
         }

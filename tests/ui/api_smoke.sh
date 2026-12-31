@@ -94,6 +94,7 @@ contains "$(cat "$BASE/data/z0d.json")" '"prune_without_finality":true' "switch 
 contains "$(cat "$BASE/data/z0d.json")" '"statements_cache_mb":256' "switch ON writes statements_cache_mb 256"
 contains "$(cat "$BASE/data/z0d.json")" '"p2p_port":9931' "switch ON preserves other z0d.json keys"
 contains "$(cat "$BASE/run/saver.auto.json")" '"user":"on"' "switch ON persists the user decision"
+contains "$(cat "$BASE/run/saver.auto.json")" '"fingerprint":"d20160:finality:cache256"' "switch ON records the storage fingerprint of the profile it wrote"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status2.json"
 contains "$(cat "$BASE/status2.json")" '"state":"pending"' "switch ON leaves the saved profile Activation pending until the node applies it"
 contains "$(cat "$BASE/status2.json")" '"switch_on":true' "status reports the switch ON"
@@ -101,6 +102,7 @@ code=$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: appl
 contains "$(cat "$BASE/data/z0d.json")" '"prune_depth":40320' "switch OFF writes the stock retention profile (prune_depth 40320, z0 2.2.0 stock)"; contains "$(cat "$BASE/data/z0d.json")" '"prune_without_finality":false' "switch OFF writes prune_without_finality false (proofs only below the checkpoint)"; if grep -q '"statements_cache_mb"' "$BASE/data/z0d.json"; then bad "switch OFF removes the statements cache bound" "$(cat "$BASE/data/z0d.json")"; else ok "switch OFF removes the statements cache bound from data/z0d.json"; fi
 contains "$(cat "$BASE/data/z0d.json")" '"p2p_port":9931' "switch OFF preserves other z0d.json keys"
 contains "$(cat "$BASE/run/saver.auto.json")" '"user":"off"' "switch OFF persists the user decision"
+contains "$(cat "$BASE/run/saver.auto.json")" '"fingerprint":"d40320:checkpoint:nocache"' "switch OFF records the storage fingerprint of the stock-retention profile it wrote"
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status3.json"
 contains "$(cat "$BASE/status3.json")" '"state":"disabled"' "after switch OFF the status is Disabled"
 # A fresh install marker with no user override arms Storage Saver by default: Waiting for initial sync
@@ -120,6 +122,26 @@ contains "$(cat "$BASE/data/z0d.json")" '"statements_cache_mb":256' "one-day pro
 curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status5.json"
 contains "$(cat "$BASE/status5.json")" '"profile_depth":2880' "status reports the chosen one-day profile depth 2880"
 contains "$(cat "$BASE/status5.json")" '"state":"pending"' "chosen profile shows Activation pending until the node applies it"
+# 6c. Storage Saver ownership (F003/F075): an owner-edited configuration is never overwritten or restarted for.
+A2=$(date +%s); rm -f "$BASE/run/ctl"
+printf '{"v":2,"auto":false,"user":"on","verified_at":%s,"initialized_at":%s,"profile_depth":20160,"fingerprint":"d20160:finality:cache256"}' "$A2" "$A2" > "$BASE/run/saver.auto.json"
+printf '{"archive":true,"p2p_port":9931}' > "$BASE/data/z0d.json"; cp "$BASE/data/z0d.json" "$BASE/z0d.arch.before"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status6.json"
+check "$(cat "$BASE/z0d.arch.before")" "$(cat "$BASE/data/z0d.json")" "owner archive config stays byte-identical after status (stand-down, no rewrite)"
+if [ -e "$BASE/run/ctl" ]; then bad "stand-down writes no restart request" "$(cat "$BASE/run/ctl")"; else ok "stand-down writes no restart request"; fi
+contains "$(cat "$BASE/status6.json")" '"state":"disabled"' "archive config reports Disabled (stood down) even with Storage Saver ON"
+contains "$(cat "$BASE/status6.json")" '"sub":"archive"' "archive stand-down reports sub archive"
+contains "$(cat "$BASE/status6.json")" '"custom_policy":true' "archive stand-down reports custom_policy true"
+contains "$(cat "$BASE/status6.json")" 'Storage Saver stood down' "archive stand-down detail explains the stand-down"
+# F075: Storage Saver OFF on a custom configuration reports Disabled/custom and keeps the file unchanged
+printf '{"v":2,"auto":false,"user":"off","initialized_at":%s,"fingerprint":"d40320:checkpoint:nocache"}' "$A2" > "$BASE/run/saver.auto.json"
+printf '{"prune_depth":40320,"prune_without_finality":true,"statements_cache_mb":512}' > "$BASE/data/z0d.json"; cp "$BASE/data/z0d.json" "$BASE/z0d.cust.before"; rm -f "$BASE/run/ctl"
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status7.json"
+check "$(cat "$BASE/z0d.cust.before")" "$(cat "$BASE/data/z0d.json")" "custom policy stays byte-identical when Storage Saver is OFF"
+if [ -e "$BASE/run/ctl" ]; then bad "OFF on custom writes no restart request" "$(cat "$BASE/run/ctl")"; else ok "OFF on custom writes no restart request"; fi
+contains "$(cat "$BASE/status7.json")" '"state":"disabled"' "OFF on a custom policy reports Disabled (never pending-restart)"
+contains "$(cat "$BASE/status7.json")" '"sub":"custom"' "OFF on a custom policy reports sub custom"
+contains "$(cat "$BASE/status7.json")" '"detail":"Gabara Storage Saver is off. The storage policy in data/z0d.json is a custom configuration' "OFF on a custom policy explains that the custom configuration is kept unchanged"
 
 # 7. new endpoints
 curl -s -H "Cookie: $COOKIE" "$URL/api/history?hours=24" -o "$BASE/hist.json"

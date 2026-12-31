@@ -5487,6 +5487,8 @@ function saverInfo(st, s) {
     eligText: elig == null ? "—" : elig <= 0 ? "0 — waiting for eligible blocks" : "≤ " + fmtN(elig) + " (tip " + fmtN(st.tip_height) + ")",
     nothingEligible,
     short: "",
+    customPolicy: ss ? ss.custom_policy === true : false,
+    saverManaged: ss ? ss.saver_managed === true : false,
   };
 }
 function storageSaverHtml(st, opts) {
@@ -5535,9 +5537,12 @@ function storageSaverHtml(st, opts) {
     metric("Logical growth (blocks.z0)", lg.text, lg.sub, "", 'data-saver-logical'),
     metric("Optimised growth (projection)", optText, optSub, optTone, 'data-saver-opt'),
   ].join("");
+  const standdown = info.customPolicy === true && info.state === "disabled";
   const pendingRows = info.state === "pending"
     ? `${krow("Saved profile", esc(saverPolicyText(info.cfg)) + " — not yet loaded by the node")}${krow("Running node", esc(saverPolicyText(info.run)))}`
-    : krow("Configured vs running", info.known ? (info.pending ? "different — restart required" : "running node matches the saved profile") : "running node policy not confirmed");
+    : standdown
+      ? krow("Configured vs running", info.known ? (info.pending ? "different — Storage Saver does not restart the node; restart it yourself to apply the hand-edited policy" : "running node matches the custom policy") : "running node policy not confirmed")
+      : krow("Configured vs running", info.known ? (info.pending ? "different — restart required" : "running node matches the saved profile") : "running node policy not confirmed");
   const details = `<details class="saver-details" ${detAttr("saver-recovery")}>
     <summary>How pruning affects recovery</summary>
     <div class="saver-note" style="margin-top:8px"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Independent verification of those proofs requires a backup containing them or an available peer that still has them.</div>
@@ -5615,7 +5620,14 @@ async function toggleStorageSaver() {
           icon: "filter",
           body:
             "<b>Older proofs may be permanently removed.</b> Storage Saver keeps full proofs for the latest <b>20,160 blocks</b> and allows pruning before network finality is active; it also limits the statements cache to <b>256 MiB</b>.<br><br>" +
-            "Disabling Storage Saver later stops future pruning but <b>cannot restore proofs that were already removed</b>. The change is saved to <code>data/z0d.json</code> and applied with one controlled, graceful node restart when it is safe (not during a wallet operation or voting duty).",
+            "Disabling Storage Saver later stops future pruning but <b>cannot restore proofs that were already removed</b>. The change is saved to <code>data/z0d.json</code> and applied with one controlled, graceful node restart when it is safe (not during a wallet operation or voting duty)." +
+            (info.customPolicy
+              ? (info.cfg && info.cfg.archive
+                  ? "<br><br><b>Archive mode is on in data/z0d.json.</b> Enabling Storage Saver switches archive mode off and replaces those storage keys with the Storage Saver profile."
+                  : info.saverManaged
+                    ? "<br><br><b>The storage keys in data/z0d.json were changed outside Storage Saver.</b> Enabling writes the Storage Saver profile in their place."
+                    : "<br><br><b>A custom storage configuration is in data/z0d.json.</b> Enabling Storage Saver replaces those storage keys with the Storage Saver profile.")
+              : ""),
           confirmText: "Enable Storage Saver",
         }
       : {
@@ -5669,6 +5681,8 @@ function saverProfilesHtml(st, s) {
 let saverProfileBusy = false;
 async function setStorageProfile(profile) {
   if (saverProfileBusy) return;
+  const s = S.status || {};
+  const info = saverInfo(s.storage || {}, s);
   const msgs = {
     "one-day": {
       title: "Use the one-day storage profile?",
@@ -5695,6 +5709,16 @@ async function setStorageProfile(profile) {
   };
   const m = msgs[profile];
   if (!m) return;
+  const note = info.customPolicy
+    ? (profile === "stock"
+        ? (info.saverManaged ? "" : "<br><br><b>Your custom storage configuration is kept unchanged:</b> Stock turns Storage Saver off without modifying data/z0d.json.")
+        : (info.cfg && info.cfg.archive
+            ? "<br><br><b>Archive mode is on in data/z0d.json.</b> This profile switches archive mode off and replaces those storage keys."
+            : info.saverManaged
+              ? ""
+              : "<br><br><b>A custom storage configuration is in data/z0d.json.</b> This profile replaces those storage keys."))
+    : "";
+  if (note) m.body += note;
   const ok = await confirmDlg(m);
   if (!ok) return;
   saverProfileBusy = true;
