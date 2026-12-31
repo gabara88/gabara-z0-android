@@ -592,6 +592,45 @@ contains "$CL" 'pending — press Restart on the Mining page to apply' "F089: cl
 if [ -e "$BASE/run/miner.args" ]; then bad "F089: no legacy miner.args needed" "run/miner.args exists"; else ok "F089: the configured flag does not depend on a legacy run/miner.args file"; fi
 rm -f "$BASE/run/miner.json"
 
+# 11e. WP4 (F141/F144/F145/F147/F148): tiny wallet-busy probe, update-pending marker, stale report
+# source, install outcome in /api/app-update.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/wallet/busy"); check 401 "$code" "WP4 F148: GET /api/wallet/busy requires auth"
+curl -s -H "Cookie: $COOKIE" "$URL/api/wallet/busy" -o "$BASE/wbusy0.json"
+WB0="$(cat "$BASE/wbusy0.json")"
+contains "$WB0" '"busy":false' "WP4 F148: idle wallet probe reports busy false"
+contains "$WB0" '"busy_job":null' "WP4 F148: idle wallet probe reports busy_job null"
+contains "$WB0" '"busy_name":null' "WP4 F148: idle wallet probe reports busy_name null"
+contains "$WB0" '"update_pending":false' "WP4 F148: idle wallet probe reports update_pending false"
+contains "$WB0" '"update_pending_id":null' "WP4 F147 review: idle wallet probe reports update_pending_id null"
+TT=$(curl -s -o /dev/null -w '%{time_total}' -H "Cookie: $COOKIE" "$URL/api/wallet/busy")
+if awk -v t="$TT" 'BEGIN { exit !(t < 2.0) }'; then ok "WP4 F148: busy probe answers from memory (${TT}s < 2s)"; else bad "WP4 F148: busy probe too slow" "${TT}s"; fi
+mkdir -p "$BASE/run"; printf '1700000000\n' > "$BASE/run/update.pending"
+curl -s -H "Cookie: $COOKIE" "$URL/api/wallet/busy" -o "$BASE/wbusy1.json"; contains "$(cat "$BASE/wbusy1.json")" '"update_pending":true' "WP4 F147: busy probe reports update_pending true with the marker"
+contains "$(cat "$BASE/wbusy1.json")" '"update_pending_id":"1700000000"' "WP4 F147 review: busy probe echoes the marker content as update_pending_id"
+printf 'nonce-api-smoke\nsecond\n' > "$BASE/run/update.pending"
+contains "$(curl -s -H "Cookie: $COOKIE" "$URL/api/wallet/busy")" '"update_pending_id":"nonce-api-smoke"' "WP4 F147 review: update_pending_id is the first trimmed marker line (the install guard's nonce)"
+printf '1700000000\n' > "$BASE/run/update.pending"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"cmd":"bonds","args":{}}' "$URL/api/wallet/cmd")" 'an app update is pending' "WP4 F147: wallet CLI jobs are refused while an update is pending"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"method":"transfer","params":{}}' "$URL/api/wallet/rpc")" 'an app update is pending' "WP4 F147: signing wallet RPC transfers are refused while an update is pending"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon")" 'an app update is pending' "WP4 F147: staking daemon start is refused while an update is pending"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"method":"get_balance","params":{}}' "$URL/api/wallet/rpc")" 'wallet is locked' "WP4 F147: read-only wallet RPC is not refused for the pending update (normal lock refusal)"
+rm -f "$BASE/run/update.pending"
+curl -s -H "Cookie: $COOKIE" "$URL/api/wallet/busy" -o "$BASE/wbusy2.json"; contains "$(cat "$BASE/wbusy2.json")" '"update_pending":false' "WP4 F147: clearing the marker restores update_pending false"
+contains "$(cat "$BASE/wbusy2.json")" '"update_pending_id":null' "WP4 F147 review: clearing the marker restores update_pending_id null"
+contains "$(curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"cmd":"bonds","args":{}}' "$URL/api/wallet/cmd")" 'wallet is locked' "WP4 F147: after the marker is cleared commands fail on the normal lock check"
+contains "$(curl -s -H "Cookie: $COOKIE" "$URL/api/app-update")" '"install":null' "WP4 F144: /api/app-update exposes install null before any install result"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"source":"owner/repo"}' "$URL/api/app-update/source" -o "$BASE/r.json"
+printf '{"ok":true,"source":"other/repo","update_available":true}\n' > "$BASE/run/app-updates.json"
+printf '{"ok":false,"status":3,"status_name":"cancelled","message":"Installation aborted by user","text":"The update was not installed — cancelled or aborted before completion.","at":1700000000}\n' > "$BASE/run/app-update-install.json"
+AP="$(curl -s -H "Cookie: $COOKIE" "$URL/api/app-update")"
+contains "$AP" '"report":null' "WP4 F145: a report whose source differs from the configured source is stale (not served)"
+contains "$AP" '"install":{' "WP4 F144: the install outcome is served in /api/app-update"
+contains "$AP" '"status_name":"cancelled"' "WP4 F144: the install outcome carries the receiver status name"
+printf '{"ok":true,"source":"owner/repo","update_available":false}\n' > "$BASE/run/app-updates.json"
+contains "$(curl -s -H "Cookie: $COOKIE" "$URL/api/app-update")" '"source":"owner/repo"' "WP4 F145: a report for the current source is served"
+rm -f "$BASE/run/app-update-install.json" "$BASE/run/app-updates.json"
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' -d '{"source":""}' "$URL/api/app-update/source" -o "$BASE/r.json"
+
 # 12. logout invalidates the session (the device token cookie keeps working — WebView bridge)
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/logout"); check 303 "$code" "logout redirects"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $COOKIE" "$URL/api/status"); check 401 "$code" "session invalid after logout"

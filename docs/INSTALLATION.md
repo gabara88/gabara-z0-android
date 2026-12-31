@@ -26,8 +26,9 @@ on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and secur
 
 The official release is the signed APK on the
 [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases)
-(`GabaraZ0Node-v2.2.0-release.apk`) or an in-app update (Settings → Updates). A build from
-source produces the debuggable `dist/apk/z0node.apk`; install it on the device with:
+(`GabaraZ0Node-v<version>-release.apk` — the current release v3.0.3 is
+`GabaraZ0Node-v3.0.3-release.apk`, versionCode 33) or an in-app update (Settings → Updates). A
+build from source produces the debuggable `dist/apk/z0node.apk`; install it on the device with:
 
 ```bash
 adb install -r dist/apk/z0node.apk
@@ -90,15 +91,21 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
    create or import with the
    24-word recovery phrase — the phrase and passphrase are never written to disk in plaintext,
    never logged and never returned by the API) or to external watch-only signing.
-6. **Storage Saver (automatic on fresh installs since v2.2.0).** After setup the Storage
-   Saver is ON and shows **Waiting for initial sync**. Once the node has been genuinely caught up
-   for a sustained period, the app saves `{"prune_depth":20160,"prune_without_finality":true,
-   "statements_cache_mb":256}` to `data/z0d.json` and performs one controlled graceful restart
-   when no wallet operation or voting duty is active. Older proofs may then be permanently
-   removed; read [PRUNING.md](PRUNING.md) first. Existing installations and custom `z0d.json`
-   storage settings are not changed automatically; use the permanent switch in Settings →
-   Storage or Node & Storage → Storage / Pruning. Turning it OFF stops future pruning but cannot
-   restore proofs already removed.
+6. **Storage Saver (automatic on fresh installs since v2.2.0; one-day profile since v3.0.0).**
+   After setup Storage Saver is ON and shows **Waiting for initial sync**. Once the node has been
+   genuinely caught up for a sustained period, the app arms the **one-day** profile — it saves
+   `{"prune_depth":2880,"prune_without_finality":true,"statements_cache_mb":256}` to
+   `data/z0d.json` (2,880 blocks ≈ one day of full proofs; the upstream z0 3.0.0 default depth)
+   and performs one controlled graceful restart when no wallet operation or voting duty is
+   active. Only about one day of full proofs is kept and a reorganisation deeper than 2,880
+   blocks is not followed; older proofs may then be permanently removed — read
+   [PRUNING.md](PRUNING.md) first. The **seven-day** profile (20,160 blocks + 256 MiB cache) is
+   an opt-in: turn the Storage Saver switch ON or use the retention-profiles card
+   (**Seven days · 20,160 blocks** / **One day · 2,880 blocks** / **Stock · 40,320 blocks**) in
+   Settings → Storage or Node & Storage → Storage. Turning Storage Saver OFF writes the stock
+   retention profile (40,320 blocks, `prune_without_finality:false`, unbounded cache) — it does
+   not remove the keys, and it cannot restore proofs already removed. Existing installations and
+   custom `z0d.json` storage settings are not changed automatically.
 
 ## Keeping it running (24/7)
 
@@ -131,7 +138,17 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
   **Check for Updates**), shows the available version, release notes and download size, and
   verifies the SHA-256, package name, a strictly newer versionCode and the signing identity
   before handing it to Android's installer after your confirmation. It refuses downgrades and
-  differently signed builds and stays blocked while a wallet operation is running. It defaults
+  differently signed builds and stays blocked while a wallet operation is running (including
+  create/create-watch/restore jobs; an update-pending marker also pauses new wallet commands
+  while Android's confirmation dialog is open). A running staking daemon does not block the
+  install, but the dialog warns that automatic attestations stop and must be started again after
+  unlocking. A cancelled or failed Android install is shown as a banner on the Updates card; a
+  verified download survives a page reload (re-validated from disk) and is cleaned up after an
+  install, cancel/failure or a changed update source; a failed or missing update check (for
+  example an offline 12 h automatic check) or saving the unchanged update source keeps the
+  verified download and **Install update** stays available — it is discarded only when a
+  successful check offers a different APK or the update source is changed or cleared. It
+  defaults
   to the project repository `gabara88/gabara-z0-android`; enter another `owner/repo` or GitHub
   URL to override it, or **Clear** to disable checks until a source is entered again. It
   selects the highest semantic version among all published (non-draft) releases, not simply the
@@ -143,11 +160,34 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
   reported).
 - **Upstream releases** (z0, z0-Miner, z0-Wallet) are shown separately; the dashboard does not
   replace upstream binaries automatically.
-- `scripts/update_android.sh --deploy [apk] [--graceful]` is a PC-side verified deployment flow
-  for a connected device: checksum + signature check, backup of the installed APK, voter
-  key/journal hash snapshot, optional graceful node stop, `pm install -r`, post-install health
-  checks and automatic rollback on failure. Deploying an APK stops the wallet/staking daemon and
-  locks the wallet; unlock and restart automatic attestations afterwards.
+- `scripts/update_android.sh --deploy [apk] [--graceful] [--force]` is a PC-side verified
+  deployment flow for a connected device: checksum + signature check, backup of the installed
+  APK, voter key/journal hash snapshot, wallet-busy guard (refused while a wallet job or a
+  `z0-wallet`/`pa2-prover`/`sa2-prover` process is active; the optional long-running staking
+  daemon `z0-wallet … staking-daemon` is recognised from its command line and does not block;
+  an unreadable busy state — failed `adb forward`, empty/unreadable token or another probe
+  error — fails closed unless `--force`; a dashboard older than v3.1.0 that answers HTTP 404
+  for `/api/wallet/busy` is read through `GET /api/status` `wallet.busy_job`), optional graceful
+  stop of a running node (`--graceful`), `pm install -r`, post-install health checks and
+  automatic rollback on failure. It **needs a debuggable test-signed build**
+  (`Z0_RELEASE=0`, `adb shell run-as` is refused for non-debuggable installs):
+  a non-debuggable release APK or a non-debuggable installed app is refused up front. A node
+  stopped by `--graceful` is started again after the install and also when the install-time
+  wallet guard refuses (nothing is installed then). Post-install
+  verification waits through a first replay while its logged percentage advances; when the node
+  was stopped on purpose in the dashboard (`run/stopped`), held by low storage
+  (`run/low_storage.flag`) or all services were stopped (`run/user-stopped`), the update is
+  verified without RPC (installed version/versionCode, bundled `bin/z0d` hash, v3 migration marker
+  where the service restarts, dashboard) and `--graceful` never starts a stopped node.
+  `--build` rebuilds and deploys the debuggable APK that build produced (`dist/apk/z0node.apk`;
+  `--apk` overrides); `--build` with `Z0_RELEASE=1` is refused before building — the release APK
+  cannot go through this flow (build it with `scripts/build_android.sh` then
+  `Z0_RELEASE=1 bash scripts/build_apk.sh`; official releases are installed in-app or with
+  `adb install -r`). The check-only mode reports an unreachable release
+  feed as `check failed for <repo>` and exits non-zero. Deploying an APK stops the running
+  processes, including the wallet/staking daemon, and locks the wallet; unlock and restart
+  automatic attestations afterwards (the staking daemon is stopped by the install, not refused
+  by the guard).
 
 ## Uninstall / factory reset
 

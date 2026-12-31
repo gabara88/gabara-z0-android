@@ -159,6 +159,57 @@ ok() { CHECKS=$((CHECKS + 1)); echo "ok   - $1"; }
 hit() { CHECKS=$((CHECKS + 1)); HITS=$((HITS + 1)); echo "HIT  - $1"; }
 cd "$ROOT" || exit 2
 
+# ---------------------------------------------------------------- reviewed synthetic long-form z01
+# test vectors (WP4 review)
+# The long-form address rule (z01 followed by 100+ [0-9a-z]) flags any such literal in tracked /
+# project files outside the upstream native/z0 test vectors. A few committed WP3 UI/helper test
+# vectors are CONSTRUCTED synthetic Bech32m strings, not wallet addresses, and are allowlisted
+# here by exact path AND exact content (nothing else in those files is exempt):
+#   - tests/host/com/gabara/z0node/WP3HelpersTest.java: the ADDR_A constant, "z01" followed
+#     only by 'a' (2870 times) — a placeholder built by the test itself;
+#   - tests/ui/fixtures/address-valid.txt, address-valid2.txt, address-badcheck.txt: single-line
+#     fixture files whose repeated "zyg3" motif was written by hand; the sha256 of the reviewed
+#     file is pinned below, so editing a fixture to a real-looking address flags it again;
+#   - any literal containing "fixture" (z012fixtureaddress..., z012fixturelongaddress...) is a
+#     placeholder by construction (already used by the earlier rule).
+# Everything else (a random-looking long-form z01 literal) is still a HIT, and the hit message
+# lists only the non-excluded files.
+LONG_ADDR_SHA_VALID="e5e34a006615cd0bd4326b73a28439fb012c347190b1bba0dd62e5cc8c93d80b"
+LONG_ADDR_SHA_VALID2="88e372cbe19bbdc7d06d80856b347b4444fac7ea03dbcfa3e95fe2682b011ebc"
+LONG_ADDR_SHA_BADCHECK="ba585adaf53a3f463c2437116b78f72bec675ba3ef5a0b2daa1282101892c0f0"
+long_addr_reviewed_vector() { # <repo-relative path> <literal>: 0 = reviewed synthetic vector at this path
+  case "$1" in
+    tests/host/com/gabara/z0node/WP3HelpersTest.java)
+      [ "${#2}" -eq 2873 ] && [ "$(printf '%s' "$2" | tr -d 'a')" = "z01" ] ;;
+    tests/ui/fixtures/address-valid.txt|tests/ui/fixtures/address-valid2.txt|tests/ui/fixtures/address-badcheck.txt)
+      local want
+      case "$1" in
+        tests/ui/fixtures/address-valid.txt) want="$LONG_ADDR_SHA_VALID" ;;
+        tests/ui/fixtures/address-valid2.txt) want="$LONG_ADDR_SHA_VALID2" ;;
+        *) want="$LONG_ADDR_SHA_BADCHECK" ;;
+      esac
+      [ "$(sha256sum "$ROOT/$1" 2>/dev/null | awk '{print $1}')" = "$want" ] && [ "$2" = "$(tr -d '\r\n' < "$ROOT/$1")" ] ;;
+    *) return 1 ;;
+  esac
+}
+long_addr_file_flagged() { # <repo-relative path>: 0 = contains a long-form literal that is NOT excluded
+  local rel="$1" lit
+  while IFS= read -r lit; do
+    [ -n "$lit" ] || continue
+    case "$lit" in *[fF][iI][xX][tT][uU][rR][eE]*) continue ;; esac
+    long_addr_reviewed_vector "$rel" "$lit" && continue
+    return 0
+  done < <(grep -I -o -E -- 'z01[0-9a-z]{100,}' "$ROOT/$rel" 2>/dev/null || true)
+  return 1
+}
+long_addr_scan_files() { # stdin: repo-relative candidate paths -> prints the non-excluded ones
+  local rel
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if long_addr_file_flagged "$rel"; then printf '%s\n' "$rel"; fi
+  done
+}
+
 # ---------------------------------------------------------------- UTF-16 index (cached per target)
 UTF16_N=0
 declare -A UTF16_IDX=()
@@ -232,10 +283,11 @@ if [ -n "$ship_src" ]; then hit "personal profile/home path hard-coded in shippe
 ship_cred="$(git grep -I -l -E -- "$PAT_CRED" -- app dashboard scripts config patches native tests/host tests/punchtest tests/locktest ':!scripts/secret_scan.sh' 2>/dev/null || true)"
 if [ -n "$ship_cred" ]; then hit "credential-shaped literal in shipped sources: $(echo "$ship_cred" | tr '\n' ' ')"; else ok "no credential-shaped literal in shipped sources"; fi
 # Wallet addresses: only the 62-character donation address is intentionally public. A long-form
-# address (100+ characters after the prefix) must not sit in tracked files; upstream test vectors
-# and placeholder addresses that contain "fixture" are excluded.
-long_addr="$(git grep -I -h -o -E -- 'z01[0-9a-z]{100,}' -- . ':!native/z0*' 2>/dev/null | grep -v -i 'fixture' || true)"
-if [ -n "$long_addr" ]; then hit "long-form z0 address literal in tracked files (outside upstream test vectors): $(git grep -I -l -E -- 'z01[0-9a-z]{100,}' -- . ':!native/z0*' 2>/dev/null | tr '\n' ' ')"; else ok "no long-form z0 wallet address literal in tracked files outside upstream test vectors (test fixtures use 'fixture' placeholders; the public donation address is 62 characters)"; fi
+# address (100+ characters after the prefix) must not sit in tracked files; upstream test vectors,
+# placeholder addresses that contain "fixture" and the reviewed synthetic test vectors allowlisted
+# above (exact path + exact content) are excluded; the hit lists only the non-excluded files.
+long_addr_files="$( (git grep -I -l -E -- 'z01[0-9a-z]{100,}' -- . ':!native/z0*' 2>/dev/null || true) | long_addr_scan_files | tr '\n' ' ' | sed 's/ $//')"
+if [ -n "$long_addr_files" ]; then hit "long-form z0 address literal in tracked files (outside upstream test vectors and reviewed synthetic fixtures): $long_addr_files"; else ok "no long-form z0 wallet address literal in tracked files outside upstream test vectors and reviewed synthetic fixtures (test fixtures use 'fixture' placeholders or the allowlisted synthetic vectors; the public donation address is 62 characters)"; fi
 if [ "$TERMS_N" -gt 0 ]; then
   t_tree="$(terms_raw_match "$ROOT" dir)"
   if [ -n "$t_tree" ]; then hit "personal term(s) $t_tree found somewhere in the working tree"; else ok "no personal term from the terms file ($TERMS_N terms) in the working tree"; fi
@@ -508,11 +560,11 @@ if [ "$ALL_FILES" = 1 ]; then
   tr '\n' '\0' < "$TMP/tree-text.txt" | xargs -0 -r grep -l -I -E -- "$PAT_CRED" 2>/dev/null | grep -v -E '/scripts/secret_scan\.sh$' > "$TMP/hit-cred.txt" || true
   if [ -s "$TMP/hit-cred.txt" ]; then hit "credential-shaped literal in project text files: $(sed "s|^$ROOT/||" "$TMP/hit-cred.txt" | head -5 | tr '\n' ' ')"; else ok "no credential-shaped literal in $n_txt text files (scanner itself excluded)"; fi
   tr '\n' '\0' < "$TMP/tree-text.txt" | xargs -0 -r grep -l -I -E -- 'z01[0-9a-z]{100,}' 2>/dev/null > "$TMP/hit-longaddr.txt" || true
-  grep -v -E "^$ROOT/native/" "$TMP/hit-longaddr.txt" > "$TMP/hit-longaddr-proj.txt" || true
   n_upaddr="$(grep -c -E "^$ROOT/native/" "$TMP/hit-longaddr.txt" 2>/dev/null || true)"; n_upaddr="${n_upaddr:-0}"
+  grep -v -E "^$ROOT/native/" "$TMP/hit-longaddr.txt" | sed "s|^$ROOT/||" | long_addr_scan_files > "$TMP/hit-longaddr-proj.txt" || true
   if [ -s "$TMP/hit-longaddr-proj.txt" ]; then
-    if grep -v -i 'fixture' "$TMP/hit-longaddr-proj.txt" | grep -q .; then hit "long-form z0 address literal in project text files: $(sed "s|^$ROOT/||" "$TMP/hit-longaddr-proj.txt" | head -5 | tr '\n' ' ')"; else ok "long-form z0 address literals in project text files are 'fixture' placeholders only"; fi
-  elif [ "$n_upaddr" -gt 0 ]; then ok "no long-form z0 address literal outside the unmodified upstream native/ test vectors ($n_upaddr upstream file(s) contain upstream test vectors; not flagged)"; else ok "no long-form z0 address literal in project text files"; fi
+    hit "long-form z0 address literal in project text files: $(head -5 "$TMP/hit-longaddr-proj.txt" | tr '\n' ' ')"
+  elif [ "$n_upaddr" -gt 0 ]; then ok "no long-form z0 address literal outside the unmodified upstream native/ test vectors and the reviewed synthetic fixtures ($n_upaddr upstream file(s) contain upstream test vectors; not flagged)"; else ok "no long-form z0 address literal in project text files outside the reviewed synthetic fixtures"; fi
   if [ "$TERMS_N" -gt 0 ]; then
     th=""; i=1; for t in "${TERMS[@]}"; do
       if tr '\n' '\0' < "$TMP/tree-text.txt" | xargs -0 -r grep -l -I -i -F -e "$t" 2>/dev/null | grep -q .; then th="$th T$i"; fi

@@ -16,6 +16,10 @@
 # and a missing run/app-version gives update_available null with the release still reported. The
 # fake wallet, voter key, chain file and Storage Saver settings in the isolated base must stay
 # byte-identical. Nothing is downloaded or installed and no real network is used.
+# WP4 F145 (section 6): four concurrent z0-updater --app runs writing the same --out path against
+# a slow loopback mock always leave complete, parseable JSON with no temp files; a source change
+# made while a check for the old source is in flight leaves the late old-source report stale
+# (GET /api/app-update serves report:null) until a fresh check writes a report for the new source.
 # Usage: bash tests/ui/update_sim_test.sh   (needs cargo + rustc on PATH)
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -256,6 +260,48 @@ contains "$S" '"configured":false' "cleared source stays disabled"
 contains "$S" '"report":null' "no report while the source is cleared"
 AFTER_REQ="$(grep -c . "$REQLOG" 2>/dev/null || true)"
 check "$BEFORE_REQ" "$AFTER_REQ" "cleared source makes no network request"
+
+# 6. WP4 F145: concurrent updater runs to the same --out path and a source change during an
+# in-flight check. A slow second mock (delay 500 ms) makes the updater processes overlap.
+RACEPORT=18125
+"$MOCK" "$RACEPORT" "$(W "$RELEASES")" "$(W "$BASE/race-mock.log")" 500 >"$BASE/race-mock.out" 2>&1 &
+RPID=$!
+trap 'kill $PID $MPID $RPID 2>/dev/null; command -v taskkill >/dev/null 2>&1 && { taskkill //F //PID $PID >/dev/null 2>&1; taskkill //F //PID $MPID >/dev/null 2>&1; taskkill //F //PID $RPID >/dev/null 2>&1; }; rm -rf "$BASE"' EXIT
+for i in $(seq 1 20); do curl -s -o /dev/null -m 2 "http://127.0.0.1:$RACEPORT/ping" && break; sleep 0.2; done
+write_release v2.2.1 "Gabara Z0 Android v2.2.1" false "Security fixes and setup improvements." 57733000
+json_ok() { perl -MJSON::PP -0777 -ne 'eval { decode_json($_) }; exit($@ ? 1 : 0)' "$1" 2>/dev/null; }
+json_field() { perl -MJSON::PP -0777 -ne 'my $j = decode_json($_); my $v = $j->{'"$2"'}; print(defined($v) ? $v : "null")' "$1" 2>/dev/null; }
+RACE="$BASE/run/race-app-updates.json"
+race_bad=0; race_rounds=4
+for round in $(seq 1 $race_rounds); do
+  rm -f "$RACE" "$RACE".tmp*
+  rpids=""
+  for k in 1 2 3 4; do
+    Z0_UPDATER_API_BASE="http://127.0.0.1:$RACEPORT" "$UPD" --app --source gabara88/gabara-z0-android --current "2.2.0 (29)" --out "$(W "$RACE")" >/dev/null 2>&1 &
+    rpids="$rpids $!"
+  done
+  for p in $rpids; do wait "$p" 2>/dev/null; done
+  if ! json_ok "$RACE"; then race_bad=$((race_bad + 1)); fi
+  if [ "$(json_field "$RACE" latest)" != "2.2.1" ]; then race_bad=$((race_bad + 1)); fi
+  if ls "$RACE".tmp* >/dev/null 2>&1; then race_bad=$((race_bad + 1)); fi
+done
+check 0 "$race_bad" "F145: 4 concurrent updater runs x $race_rounds rounds always leave complete, parseable JSON (latest 2.2.1) with no temp files"
+# Source change while a check for the old source is in flight: the late report must not be served.
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"source":"example-owner/example-repo"}' "$URL/api/app-update/source" -o "$BASE/state.json"
+contains "$(cat "$BASE/state.json")" '"source":"example-owner/example-repo"' "F145: source switched to the old repository before the in-flight check"
+Z0_UPDATER_API_BASE="http://127.0.0.1:$RACEPORT" "$UPD" --app --source-file "$(W "$BASE/run/app-update-source.txt")" --version-file "$(W "$BASE/run/app-version")" --out "$(W "$BASE/run/app-updates.json")" >/dev/null 2>&1 &
+UPID=$!
+for i in $(seq 1 60); do grep -q 'example-owner/example-repo' "$BASE/race-mock.log" 2>/dev/null && break; sleep 0.05; done
+curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"source":"gabara88/gabara-z0-android"}' "$URL/api/app-update/source" -o "$BASE/state.json"
+wait "$UPID" 2>/dev/null
+contains "$(cat "$BASE/run/app-updates.json" 2>/dev/null)" '"source": "example-owner/example-repo"' "F145: the in-flight old-source check finished after the source change and wrote its report"
+S="$(app_get)"
+contains "$S" '"source":"gabara88/gabara-z0-android"' "F145: the dashboard has the new source"
+contains "$S" '"report":null' "F145: the late report of the old source is treated as stale and not served"
+app_check "F145: a fresh check for the new source writes a report for it"
+contains "$S" '"source":"gabara88/gabara-z0-android"' "F145: the new report carries the new source"
+contains "$S" '"latest":"2.2.1"' "F145: the new report is served"
+contains "$(cat "$BASE/run/app-updates.json")" '"source": "gabara88/gabara-z0-android"' "F145: the report on disk is for the new source"
 
 echo
 echo "Update simulation: $PASS passed, $FAIL failed"

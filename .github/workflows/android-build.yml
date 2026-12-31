@@ -2,9 +2,13 @@ name: android-build
 
 # Builds every ARM64 Android binary and the Gabara Z0 Node APK on a GitHub-hosted Ubuntu runner
 # from the sources in this repository (native/ is pristine upstream; scripts/build_android.sh
-# applies patches/ and cross-compiles; scripts/build_apk.sh assembles and signs the APK).
-# STATUS: authored 2026-12-28 - not yet executed on a CI runner.
-# Expect to adjust SDK package names on the first run.
+# applies patches/ and cross-compiles; scripts/build_apk.sh assembles and signs the APK), then
+# runs the privacy/secret scan over the tree, Git history, the built ARM64 binaries and the
+# built APK (scripts/secret_scan.sh, added 2027-01-01 in the v3.1.0 remediation; no --terms file
+# is supplied in CI, so personal name/hostname/balance terms are not checked there).
+# STATUS: authored 2026-12-28 - NOT yet executed on a CI runner (status unchanged as of
+# 2027-01-01; no android-build.yml run is recorded). Expect to adjust SDK package names on the
+# first run.
 #
 # Trigger: manual, or push a tag like android-v*. Official release tags (v2.2.0, v2.2.1, ...) are
 # built and verified locally from the release checklist; this workflow is not required for them.
@@ -114,6 +118,9 @@ jobs:
           ls -la dist/apk
           cat dist/apk/z0node*.apk.sha256
           (cd dist/apk && sha256sum -c z0node*.apk.sha256)
+
+      - name: Privacy and secret scan (tree, history, ARM64 binaries, built APK)
+        run: bash scripts/secret_scan.sh
 
       - name: Upload ARM64 binaries + APK
         uses: actions/upload-artifact@v4

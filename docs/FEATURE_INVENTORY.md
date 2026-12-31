@@ -1,6 +1,6 @@
-# Feature inventory — dashboard v6 → v7 (Phase 18, v2.2.0-rc1)
+# Feature inventory — dashboard v7 (current app v3.0.3; Phase 18 / v2.2.0-rc1 baseline)
 
-> **v3.0.0 note:** new in this release: Z0 v3.0.0 core (suite 5 `PA2-MAIN-D2W` at block 60,480, free short-address registration, weekly voting keys, seven-epoch claim window, participation-weighted claims at 63,360, emission reset at 72,000), the safe asset/config migration, **Replaying saved blocks N%**, separate app/embedded-core/running-core versions, the Storage retention profiles card (seven days, one day, stock) and the read-only proxy methods `getparticipation`, `getfreeregistration`, `getstakepool`. See [MIGRATION_V3.md](MIGRATION_V3.md).
+> **v3.0.x notes:** v3.0.0 added the Z0 v3.0.0 core (suite 5 `PA2-MAIN-D2W` at block 60,480, free short-address registration, weekly voting keys, seven-epoch claim window, participation-weighted claims at 63,360, emission reset at 72,000), the safe asset/config migration, **Replaying saved blocks N%**, separate app/embedded-core/running-core versions, the Storage retention profiles card (seven days, one day, stock) and the read-only proxy methods `getparticipation`, `getfreeregistration`, `getstakepool` (see [MIGRATION_V3.md](MIGRATION_V3.md)). v3.0.1 (app 3.0.1, versionCode 31) added the **Node screen** entry directly in the dashboard sidebar below **System** (calling `Z0Native.openNodeScreen`; on phones also **System → Services → Open node screen**) and the portal **Reload** control; v3.0.2 (code 32) fixed the in-app update confirmation; v3.0.3 (code 33) embeds Z0 core v3.0.1 (faster multi-peer sync, checkpoints to block 53,000, no consensus change). The v3.1.0 remediation is recorded in CHANGELOG `[Unreleased]`; WP4 also updated the Updates card (download retry after failure, install-outcome banner, verified-download recovery after reload, automatic-attestations warning for a running staking daemon) and the Settings → Storage profile row (rendered from the active profile).
 
 > **WP3 (v3.1.0) note:** application functionality fixes — one-shot mining (Stop miner clears
 > `run/miner.want`; enabled → paused state), saved-vs-active miner configuration
@@ -15,9 +15,10 @@
 > binding). See CHANGELOG `[Unreleased]` and docs/USER_GUIDE.md.
 
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
-in the v2.2.0-rc1 dashboard (v7, 8 sections) and lists what is new. Each row was checked against
-the UI source (`dashboard/src/ui.js`), the API smoke test (`tests/ui/api_smoke.sh`) and the UI
-self-test (`tests/ui/selftest.js`, 527 steps — 478 at WP2 C4 plus the 48 WP3 steps and 1 WP3 review-fix step).
+in the current dashboard (v7, 8 sections, plus the native **Node screen** entry) and lists what
+is new. Each row was checked against the UI source (`dashboard/src/ui.js`), the API smoke test
+(`tests/ui/api_smoke.sh`) and the UI self-test (`tests/ui/selftest.js`, 547 steps — 478 at WP2
+C4, +48 WP3 steps, +1 WP3 review-fix step and +15 WP4 steps).
 
 **Nothing was removed.** Endpoints, wallet modes, confirmations and safety rules are unchanged;
 new requirements (CSRF header, fresh re-authentication for value-moving actions, explicit consent
@@ -39,6 +40,7 @@ for the staking daemon) are added on sensitive actions only.
 | System | **System** | Resources · Services · Diagnostics & Logs · Device |
 | Logs | **System** | Diagnostics (searchable viewer); also Staking → Advanced |
 | Settings | **Settings** | Wallet security · Access & security · Staking automation · Node · Storage · Mining · Appearance · Alerts · Updates · Backup & recovery · Advanced · Performance · About (13 sub-tabs) |
+| — (native) | **Node screen** (sidebar entry directly below **System**, v3.0.1; on phones **System → Services → Open node screen**) | Native `MainActivity` screen: node/sync/storage/battery/background cards, Advanced details, Open control panel / Start / Stop all / Reload; calls `Z0Native.openNodeScreen` |
 
 On screens ≤ 1023 px wide the eight sections are also in the fixed bottom navigation bar. The
 desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui` cookie.
@@ -65,7 +67,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Receive address + QR (`showQr`) | Wallet → Receive (QR modal, Copy, Expand) |
 | Payment-request QR (`makeRequestQr`) | Wallet → Receive → Request QR |
 | Address shortening/copy (`copyText`) | Wallet → address chip (short + Copy + Expand modal with full 2873-char address) |
-| Subaddresses list / new address (`newAddress`) | Wallet → New address flow; My addresses card |
+| Subaddresses list / new address (`newAddress`) | Wallet → **New subaddress** flow (modal "New subaddress" / "Create subaddress"); My addresses card |
 | Transfer history (`get_transfers`) | Wallet → Transaction History: filters (All / Received / Sent / Rewards / Staking), search, time range (All time / Last 24 h / Last 7 days), Refresh, detail modal (new) |
 | Send: preview → confirm → proof job (`previewSend`, `confirmSend`, `pollJob`) | Wallet → Send modal (same flow + fresh-auth step) |
 | Backup export (`doBackup`) | Wallet → More → Backup; Settings → Backup & recovery |
@@ -130,6 +132,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Days to safe-stop (`storage_est`, StoragePolicy v2) | Node & Storage → Storage: the Storage Forecast & Safe-Stop card and the Storage Saver card show **Estimated remaining lifespan** — days to the 5 GiB safe-stop reserve from measured physical (allocated) growth (labelled estimate; "Calculating after synchronisation" / "Collecting samples" instead of a number) |
 | Filesystem + hole punch | Storage → filesystem compatibility card |
 | Pruning status and Storage Saver readiness | Node & Storage → Pruning: the Gabara Storage Saver card (five states, permanent ON/OFF switch with confirmation and irreversible-removal warning), policy details and "How pruning affects recovery" (rc11; see §3b) |
+| — (new) | **Storage retention profiles** card (v3.0.0): **Seven days · 20,160 blocks** (Storage Saver ON), **One day · 2,880 blocks (upstream default)** (fresh-install automatic profile) and **Stock · 40,320 blocks, checkpoint only**; each button posts `POST /api/storage/profile` `{"profile":"one-day"|"seven-day"|"stock"}` after a confirmation dialog. Settings → Storage also shows a **Storage Saver profile** row rendered from the configured profile (`prune_depth`, `prune_without_finality`, `statements_cache_mb`). |
 | — (new) | External storage (microSD/USB) card: explicitly "Not implemented in this build" |
 
 ### System (v6) → System (v7)
@@ -149,7 +152,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Capability | v7 location |
 |---|---|
 | Updater status / last check | Node & Storage → Updates; Settings → Updates summary |
-| Gabara app updates (default source `gabara88/gabara-z0-android`, custom `owner/repo` override, Clear disables, automatic check every 12 h) | Settings → Updates and Node & Storage → Updates — installed version, source, Check for Updates, latest version, release notes, download & verify, install |
+| Gabara app updates (default source `gabara88/gabara-z0-android`, custom `owner/repo` override, Clear disables, automatic check every 12 h) | Settings → Updates and Node & Storage → Updates — installed version, source, Check for Updates, latest version, release notes, download & verify, install; v3.1.0 (WP4): Download re-enabled after a failed/successful download, Install blocked by every wallet job (incl. create/create-watch/restore), "Update not installed" banner from Android's install result, verified download re-validated after a page reload, automatic-attestations warning when the staking daemon runs (does not block the install) |
 
 ### Settings (v6) → Settings (v7)
 | Capability (v6) | v7 location (sub-tab) |
@@ -160,7 +163,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | QR scanner | Send Z0 → Scan QR code button (in-app only; CAMERA permission requested on first use; no dedicated Settings sub-tab) |
 | Onboarding wizard reset / rerun (`startWizard`) | Settings → Advanced → Run setup wizard |
 | About / version | Settings → About (About the Developer, donation) + Settings → Advanced + sidebar footer + topbar |
-| — (new) | Access & security (token, device-lock protection, Stop all services), Appearance (dark/light theme, sidebar collapse), Alerts (toggles), Backup & recovery (last backup time), Node, Storage, Mining, Staking automation (info), Updates, Performance (six profiles), About |
+| — (new) | Access & security (token, device-lock protection, Stop all services), Appearance (dark/light theme, sidebar collapse), Alerts (toggles), Backup & recovery (last backup time), Node, Storage (Storage Saver card, retention profiles card, profile row, estimator), Mining, Staking automation (info), Updates, Performance (six profiles), About |
 
 ## 3. New capabilities in v2.2.0-rc1
 

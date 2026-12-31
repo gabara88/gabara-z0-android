@@ -307,6 +307,17 @@ public class NodeService extends Service {
         // cleanup matches the ".v3tmp" suffix in run/ and only removes files older than 60 s
         // (never a temp that is being written right now).
         cleanupRunTmps();
+        // WP4 F147/F100: a service start means no app update is pending any more (the install
+        // either did not happen or the app was replaced); clear the install-pending marker,
+        // drop a success outcome, and delete leftover verified update files once the installed
+        // versionCode reached the version recorded in update.apk.verified.
+        try {
+            new File(run, "update.pending").delete();
+            File instOut = new File(run, "app-update-install.json");
+            if (instOut.isFile() && readText(instOut).contains("\"ok\":true")) instOut.delete();
+            AppUpdate.cleanupInstalledUpdateFiles(new File(base, "updates"), appVersionCode());
+        } catch (Throwable ignored) {
+        }
         sMinerGuard = minerGuard;
         sRunDir = run;
         sLogFile = new File(logs, "service.log");

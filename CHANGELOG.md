@@ -1,9 +1,12 @@
 # Changelog
 
-All notable changes to Gabara Z0 Android. Official releases follow the version progression
-`2.2.0` → `2.2.1` → `2.2.2` → `2.3.0` (patch releases for fixes, a minor release for new
-features; each release increments `versionCode`). Earlier `v2.x.0-rcN` entries are pre-release
-history; dates are the year-month of the local build.
+All notable changes to Gabara Z0 Android. The released line follows the version progression
+`2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` (each release increments `versionCode`); the
+next planned release is **v3.1.0** (versionCode 34), whose remediation work packages are listed
+under `[Unreleased]` (local branch `fix/wp1-safety`; not yet released, signed for production or
+published). Earlier `v2.x.0-rcN` entries are pre-release history; dates are the year-month of
+the local build. The `2.2.1` / `2.2.2` / `2.3.0` progression mentioned in older entries below
+was superseded by the v3.0.0 release.
 
 ## [Unreleased]
 
@@ -730,11 +733,140 @@ history; dates are the year-month of the local build.
       with the unix-only tests; os_lock 12, stake_journal 8, vote_duty 8, z0d bin 7);
       Android aapt2/javac rc=0. Docs: README, CONTRIBUTING, USER_GUIDE, TROUBLESHOOTING,
       ARCHITECTURE, FEATURE_INVENTORY, BUILD_GUIDE, MIGRATION_V3, SECURITY, tests/ui/README.
-- **README main page screens (v2.2.0):** the README main page shows a small curated set of app
-  screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
-  Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)
-  and Node & Storage → Storage (phone). All are fixture captures with fictitious demo data and
-  none shows wallet balances or addresses; the full capture set stays local and git-ignored.
+
+  - WP4 — update tooling, documentation and release hygiene (audit F028, F029, F040–F042, F047–F049,
+    F061, F068, F079, F099–F103, F111–F113, F115–F118, F140–F142, F144, F145, F147, F148; branch
+    `fix/wp1-safety`, not released):
+    - `scripts/update_android.sh`: **F029** the verified flow needs a debuggable test-signed
+      build — a non-debuggable release APK or a non-debuggable installed app (`adb shell run-as`
+      refused) is refused up front with a clear message; **F040** `--build` removes the stale
+      output first, builds with the current `Z0_RELEASE` (`dist/apk/z0node-release.apk` when
+      `Z0_RELEASE=1`, else `dist/apk/z0node.apk`), verifies the candidate's mtime against the
+      build start and deploys that candidate (`--apk` override; `--deploy` defaults to the same
+      release/debug choice) — review fix: `--build` with `Z0_RELEASE=1` is refused before
+      building instead of building a release APK the deploy step always refuses;
+      **F042** wallet-busy guard before the install steps and again right
+      before `pm install -r` (refuses exit 5 while a wallet job is busy — `/api/wallet/busy` —
+      or a `z0-wallet`/`pa2-prover`/`sa2-prover` process runs; unreadable busy state fails
+      closed unless `--force`, which never overrides a detected busy job); **F028** replay-aware
+      health wait (parses `z0d: loading blocks N%` / `height H (replayed R blocks)` / `RPC on
+      http`; extends the deadline while the percentage advances or the log is fresh, bounded by
+      `Z0_REPLAY_MAX_SECS`; RPC/voter not required during a replay; the service-log check now
+      reads from the LAST `service created` line); **F041** an install over an intentionally
+      stopped node (`run/stopped`), a low-storage hold (`run/low_storage.flag`) or a user-stopped
+      install (`run/user-stopped`) is verified without RPC (installed versionName/versionCode,
+      bundled `bin/z0d` hash, v3 migration marker when the service restarts, dashboard) and
+      `--graceful` is skipped so a stopped node is never started; **F099** check mode reports
+      `check failed for <repo>` and exits 2 when any release feed cannot be fetched/parsed,
+      never "Everything up to date". Tests: new `tests/host/test_update_android.sh` (**217
+      checks** after the WP4 review fixes; sourced functions against a synthetic device, a fake
+      clock for the replay deadline and full-script check mode with a fake curl) and
+      `test_update_health.sh` (20) unchanged and green.
+    - Update UX (F140 F141 F142 F144 F145 F147 F148 F100): a failed or finished download clears
+      `appUpdateDl.busy` so **Download & verify update** is enabled again without a reload
+      (F140); create/create-watch/restore jobs already reserve the busy slot (WP1 F065) and are
+      pinned through `AppUpdate.statusHasBusyJob`/`updateInstallBlockReason` (F141); a running
+      or starting staking daemon does not block the install but the card and the confirmation
+      dialog state that installing stops automatic attestations and they must be restarted
+      after unlocking (F142); `UpdateInstallReceiver` writes `run/app-update-install.json`
+      (`ok`, `status`, `status_name`, `message`, `text`, `at`) and the Updates card shows a red
+      **Update not installed** banner for cancelled/failed results, cleared on success or a new
+      check/install (F144); `z0-updater` writes reports through a per-process, per-write temp
+      name (`.tmp-<pid>-<seq>`) and the dashboard treats a report whose `source` differs from
+      the current source as stale (F145); the native installer writes the `run/update.pending`
+      marker before the PackageInstaller session, re-checks the busy state before the commit,
+      and the dashboard refuses new wallet jobs / daemon start / signing RPC transfers while it
+      exists (cleared by the receiver's final result or `NodeService.onCreate`, F147); the
+      native guard uses the new tiny `GET /api/wallet/busy` probe (in-memory state, 4 s read
+      timeout, one retry, `/api/status` fallback on 404, explicit "Could not verify" wording,
+      F148); the verified APK (~48 MB) is deleted after a successful install commit, on a final
+      cancel/failure result, when the update source changes and on service start when the
+      installed versionCode reached it, and `appUpdatePending()`/`discardAppUpdate()` bridge
+      methods re-validate the stored verified update after a reload so **Install update** is
+      available without re-downloading (F100; `app-update-install.json`, update.pending,
+      `appUpdatePending`, `discardAppUpdate` documented). Tests: updater 12 → **13** (concurrent
+      `write_report` test); dashboard Rust 125 → **128** on Windows (**133** unix expected; not
+      run on the Windows host); Java `WP4HelpersTest` (AppUpdate busy/outcome/verified helpers)
+      **41** checks (35 + 6 F147-review `update_pending_id` parser checks) and
+      `WP4InstallGuardTest` (AppUpdateManager.install() on host Android stubs against a loopback
+      busy mock) **45** new checks (others unchanged: 367 / 63 / 106 / 102 / 97 / 204 / 30); API
+      smoke 370 → **392** (+18 in section 11e + 4 WP4 review-fix `update_pending_id` checks);
+      UI self-test 527 → **547** (+15 WP4 steps + 5 WP4 review-fix steps; fixture
+      `&install=failed|cancelled|pending|ok`, `&daemon=0|1`; report
+      `wp2/WP4-fix-selftest-report.json`, first WP4 run 542 steps in
+      `wp2/WP4-selftest-report.json`; the checked-in `selftest-report.json` stays the 527-step
+      WP3 report); update simulation 88 → **97** (+9: concurrent updater runs and a source
+      change during an in-flight check; the mock server accepts an optional delay argument).
+    - WP4 adversarial review fixes (22 confirmed findings, 1 refuted; 2027-01-01):
+      `scripts/update_android.sh` — the optional staking daemon (`z0-wallet … staking-daemon`,
+      read from `/proc/<pid>/cmdline` through run-as like the app) no longer blocks deploys
+      while wallet CLI jobs and pa2/sa2-prover still do; a `--graceful`-stopped node is started
+      again when the install-time wallet guard refuses; replay progress is printed to stderr
+      while waiting; the busy probe checks the `adb forward` exit status, treats curl 52/56
+      through a working forward as "dashboard not listening" (idle), curl 7 / a failed forward
+      / an empty or unreadable token as unknown (fail closed) and falls back to
+      `GET /api/status` `wallet.busy_job` on HTTP 404 from a pre-WP4 dashboard; `--build` with
+      `Z0_RELEASE=1` is refused before building; `--help` prints the whole header; the F028
+      replay tests use valid `<100%` progress and a fake clock (removing the deadline-extension
+      lines fails 11 checks). In-app install guard (F147 self-deadlock): the install-pending
+      marker carries a random nonce echoed by `/api/wallet/busy` as `update_pending_id`
+      (`WalletMon::busy_json`); the guard refuses up front when a marker already exists, creates
+      its own marker with an atomic exclusive create, ignores `update_pending` only when the
+      echoed nonce is its own (busy/busy_job and any foreign/missing nonce still refuse) and
+      releases only its own marker; `WP4InstallGuardTest` drives the real `install()`. UI
+      (F100 regression): the verified download is discarded only on authoritative evidence (a
+      successful report whose APK URL/version differs, or a source change/clear); a failed
+      check, a missing report or saving the unchanged source keep it and Install update stays
+      available (`appUpdateVerifiedBlock`); the upstream-release banner and update policy now
+      say the PC verified flow deploys debuggable test-signed builds only (official releases:
+      in-app update or `adb install -r`). CI: the `ui-selftest` job runs on `windows-latest`
+      with Git Bash steps (not yet executed on a runner). Privacy scan: the long-form address
+      rule flags only non-exempt literals and carries a content-pinned allowlist for the WP3
+      synthetic test vectors (clean tree: 0 hits). Docs: `minSdkVersion` badging lines in
+      ARCHITECTURE/BUILD_GUIDE, patch-order wording, ROADMAP core versions (3.0.1 only in app
+      3.0.3), API.md transport/bridge sync-vs-async accuracy, docs/SECURITY.md PC-side
+      deployment bullet, USER_GUIDE "New subaddress", INSTALLATION/TROUBLESHOOTING/
+      USER_GUIDE/SECURITY update-script wording.
+    - Wallet-job temp secrets (F068): view key, backup + recovery key, voter answer and pairing
+      files live in `run/secrets/` (0700 dir, 0600 files) and carry the owning dashboard pid
+      (`-p<pid>`); live job progress files are `run/job-p<pid>-<id>.out|.err`; `WalletMon::new`
+      sweeps files whose owning pid is gone and any tagged/legacy file older than 24 h, never
+      touching a live process's files. Test: `stale_wallet_temp_secrets_are_swept_and_live_files_kept`.
+    - Documentation reconciliation (F047–F049, F061, F079, F101–F103, F111–F113, F115–F118):
+      ARCHITECTURE (ten-patch stack, upstream pins z0 v3.0.1 / z0-Wallet v3.0.1 / z0-Miner
+      v1.0.0 / z0-Voter docs-only, v3 state files `run/migration-v3.json`, `run/core-version`,
+      `run/z0d.json.before-v3`, `data/network-superseded-v2`, `run/secrets/`, the v3 retention
+      profiles and `POST /api/storage/profile`, the stock-profile OFF behaviour, the 3.0.3 (33)
+      / v3.0.1 sample status, targetSdk 28 with the D3 rationale, the full 28-method bridge list
+      and the note on the three uncalled compatibility helpers, link to `docs/API.md`);
+      **new `docs/API.md`** (complete 42-arm HTTP route table + `POST /login` / `GET /logout`,
+      auth/CSRF/limits, the 28 `@JavascriptInterface` bridge methods including the five
+      previously undocumented legacy routes); INSTALLATION (one-day 2,880 fresh-install
+      profile, `GabaraZ0Node-v3.0.3-release.apk`, update-flow behaviour); USER_GUIDE (v2.2.0
+      history labelled, desktop-script and in-app update notes); ROADMAP/SECURITY/CHANGELOG
+      (current release v3.0.3, v3.0.x line, v2.2.0 README item moved to its release);
+      FEATURE_INVENTORY (Node screen entry, retention-profiles card, New subaddress, v3.0.x
+      notes, 547 steps); TROUBLESHOOTING (no "current in v2.2.0", new exit-code/update rows);
+      BUILD_GUIDE (targetSdk 28, pristine v3.0.1, current counts); COMPATIBILITY_MATRIX
+      (targetSdk 28); tests/ui/README (547 steps, 527-step checked-in report, 392 API checks,
+      97 update-sim checks, fixture `POST /api/storage/profile` and `&replay=N`, Java +41
+      WP4HelpersTest and +45 WP4InstallGuardTest);
+      README/CONTRIBUTING counts and CI status. UI F079: the Settings → Storage profile row is
+      rendered from the configured profile (`saverProfileRowHtml`), and the stale "v2.2.0 APK"
+      / "z0 3.0.0 core" strings were already corrected in WP3 (F054).
+    - CI (F113): `.github/workflows/ci.yml` adds JDK 17, `test_update_health.sh`,
+      `test_update_android.sh`, `api_smoke.sh`, `update_sim_test.sh`,
+      `test_v220_updater_compat.sh`, the extended shell syntax check and a `ui-selftest` job
+      (rustc fixture server + pwsh + preinstalled Chrome); `android-build.yml` runs
+      `scripts/secret_scan.sh` over the built binaries/APK and keeps its honest "not yet
+      executed" status; headers state that only the v3.0.3 `host-tests` run is recorded
+      (run 52732698100) and that the new steps/jobs have NOT run on a GitHub runner yet.
+    - Tests: Android hardening contract 1130 → **1360** (WP4 contract section + review-fix
+      checks); dashboard `cargo build --locked` ok; `cargo test` 128 (Windows) / 133 unix
+      expected; updater 13; Java 367 / 63 / 106 / 102 / 97 / 204 / 30 / **41** / **45**; API
+      smoke **392**; UI self-test **547/547**; update simulation **97**; update-health 20;
+      v2.2.0 compat 44; `test_update_android.sh` **217**; `bash -n scripts/*.sh tests/host/*.sh
+      tests/ui/*.sh` ok; Android aapt2/javac rc=0; `tests/ui/selftest-report.json` unchanged.
 
 ## [3.0.3] — 2026-12
 
@@ -916,6 +1048,12 @@ candidate; every rc11 feature below is included.
   `tests/ui/` and writes to a local, git-ignored `screenshots/` folder.
 - Tests: dashboard Rust 45, updater 4, API smoke 174, UI self-test 301, host Java helpers 71 +
   StoragePolicy 57, update-health 18, update simulation 45; privacy scan 140 checks, 0 hits.
+
+- **README main page screens (v2.2.0):** the README main page shows a small curated set of app
+  screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
+  Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)
+  and Node & Storage → Storage (phone). All are fixture captures with fictitious demo data and
+  none shows wallet balances or addresses; the full capture set stays local and git-ignored.
 
 ## [2.2.0-rc11] — 2026-12
 

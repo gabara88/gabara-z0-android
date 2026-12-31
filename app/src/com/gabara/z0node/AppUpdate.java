@@ -89,17 +89,207 @@ final class AppUpdate {
      * True when the dashboard status JSON reports an active wallet operation (wallet.busy_job
      * not null). Used by the native install path so an update is never installed while a wallet
      * operation is running, even if the UI state is stale.
+     * WP4 F148: also understands the tiny /api/wallet/busy probe shape ({"busy":true|false,
+     * "busy_job":N|null,...}): busy_job decides when present, otherwise "busy":true counts.
      */
     static boolean statusHasBusyJob(String statusJson) {
         if (statusJson == null) return false;
         int i = statusJson.indexOf("\"busy_job\"");
-        if (i < 0) return false;
-        int c = statusJson.indexOf(':', i + 10);
+        if (i >= 0) {
+            int c = statusJson.indexOf(':', i + 10);
+            if (c < 0) return false;
+            int p = c + 1;
+            while (p < statusJson.length() && Character.isWhitespace(statusJson.charAt(p))) p++;
+            if (p >= statusJson.length()) return false;
+            return !statusJson.startsWith("null", p);
+        }
+        int b = statusJson.indexOf("\"busy\"");
+        if (b < 0) return false;
+        int c = statusJson.indexOf(':', b + 6);
         if (c < 0) return false;
         int p = c + 1;
         while (p < statusJson.length() && Character.isWhitespace(statusJson.charAt(p))) p++;
-        if (p >= statusJson.length()) return false;
-        return !statusJson.startsWith("null", p);
+        return statusJson.startsWith("true", p);
+    }
+
+    /** WP4 F147: the tiny /api/wallet/busy probe also reports a pending app update. */
+    static boolean busyJsonUpdatePending(String busyJson) {
+        if (busyJson == null) return false;
+        int i = busyJson.indexOf("\"update_pending\"");
+        if (i < 0) return false;
+        int c = busyJson.indexOf(':', i + 16);
+        if (c < 0) return false;
+        int p = c + 1;
+        while (p < busyJson.length() && Character.isWhitespace(busyJson.charAt(p))) p++;
+        return busyJson.startsWith("true", p);
+    }
+
+    /**
+     * WP4 F147 review: the nonce the dashboard echoes as "update_pending_id" in
+     * /api/wallet/busy (the content of run/update.pending written by the install guard), or ""
+     * when the field is absent, null or not a string. The guard ignores update_pending only when
+     * this equals the nonce it wrote itself; any other value (or "") is a foreign/concurrent
+     * pending marker and stays a refusal.
+     */
+    static String busyJsonUpdatePendingId(String busyJson) {
+        if (busyJson == null) return "";
+        int i = busyJson.indexOf("\"update_pending_id\"");
+        if (i < 0) return "";
+        int c = busyJson.indexOf(':', i + 19);
+        if (c < 0) return "";
+        int p = c + 1;
+        while (p < busyJson.length() && Character.isWhitespace(busyJson.charAt(p))) p++;
+        if (p >= busyJson.length() || busyJson.charAt(p) != '"') return "";
+        int e = busyJson.indexOf('"', p + 1);
+        if (e < 0) return "";
+        return busyJson.substring(p + 1, e);
+    }
+
+    // ---- WP4 F144: Android PackageInstaller result outcome (run/app-update-install.json) ----
+    // Values mirror android.content.pm.PackageInstaller (kept here so this class stays free of
+    // Android imports and host-testable).
+    static final int INSTALL_STATUS_PENDING_USER_ACTION = -1;
+    static final int INSTALL_STATUS_SUCCESS = 0;
+    static final int INSTALL_STATUS_FAILURE = 1;
+    static final int INSTALL_STATUS_FAILURE_BLOCKED = 2;
+    static final int INSTALL_STATUS_FAILURE_ABORTED = 3;
+    static final int INSTALL_STATUS_FAILURE_INVALID = 4;
+    static final int INSTALL_STATUS_FAILURE_CONFLICT = 5;
+    static final int INSTALL_STATUS_FAILURE_STORAGE = 6;
+    static final int INSTALL_STATUS_FAILURE_INCOMPATIBLE = 7;
+    static final int INSTALL_STATUS_FAILURE_TIMEOUT = 8;
+
+    /** Short machine-readable name of a PackageInstaller status code. */
+    static String installStatusName(int status) {
+        switch (status) {
+            case INSTALL_STATUS_SUCCESS: return "installed";
+            case INSTALL_STATUS_PENDING_USER_ACTION: return "pending";
+            case INSTALL_STATUS_FAILURE_BLOCKED: return "blocked";
+            case INSTALL_STATUS_FAILURE_ABORTED: return "cancelled";
+            case INSTALL_STATUS_FAILURE_INVALID: return "invalid";
+            case INSTALL_STATUS_FAILURE_CONFLICT: return "conflict";
+            case INSTALL_STATUS_FAILURE_STORAGE: return "storage";
+            case INSTALL_STATUS_FAILURE_INCOMPATIBLE: return "incompatible";
+            case INSTALL_STATUS_FAILURE_TIMEOUT: return "timeout";
+            case INSTALL_STATUS_FAILURE: return "failed";
+            default: return status < 0 ? "pending" : "failed";
+        }
+    }
+
+    /** Owner-facing explanation of an install result (used by the dashboard banner). */
+    static String installStatusText(int status, String message) {
+        String m = message == null || message.equals("null") ? "" : message.trim();
+        String base;
+        switch (status) {
+            case INSTALL_STATUS_SUCCESS: base = "The update was installed."; break;
+            case INSTALL_STATUS_PENDING_USER_ACTION: base = "Android's install confirmation is open."; break;
+            case INSTALL_STATUS_FAILURE_ABORTED: base = "The update was not installed — cancelled or aborted before completion."; break;
+            case INSTALL_STATUS_FAILURE_BLOCKED: base = "The update was not installed — Android blocked it (check device policy / unknown-sources permission)."; break;
+            case INSTALL_STATUS_FAILURE_INVALID: base = "The update was not installed — Android rejected the package as invalid."; break;
+            case INSTALL_STATUS_FAILURE_CONFLICT: base = "The update was not installed — package conflict with the installed app."; break;
+            case INSTALL_STATUS_FAILURE_STORAGE: base = "The update was not installed — storage problem while installing."; break;
+            case INSTALL_STATUS_FAILURE_INCOMPATIBLE: base = "The update was not installed — incompatible with this device or Android version."; break;
+            case INSTALL_STATUS_FAILURE_TIMEOUT: base = "The update was not installed — the install timed out."; break;
+            default: base = "The update was not installed — Android reported an install failure."; break;
+        }
+        if (status == INSTALL_STATUS_SUCCESS) return base;
+        return m.isEmpty() ? base : base + " (" + (m.length() > 180 ? m.substring(0, 180) + "…" : m) + ")";
+    }
+
+    /** JSON string literal (quoted, with control characters escaped). */
+    static String jsonString(String s) {
+        if (s == null) s = "";
+        StringBuilder sb = new StringBuilder(s.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"') sb.append("\\\"");
+            else if (c == '\\') sb.append("\\\\");
+            else if (c == '\n') sb.append("\\n");
+            else if (c == '\r') sb.append("\\r");
+            else if (c == '\t') sb.append("\\t");
+            else if (c < 0x20 || c == 0x2028 || c == 0x2029) sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+            else sb.append(c);
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    /** WP4 F144: the JSON written to run/app-update-install.json for one PackageInstaller result. */
+    static String installOutcomeJson(int status, String message, long atSecs) {
+        String msg = message == null || message.equals("null") ? "" : message.trim();
+        return "{\"ok\":" + (status == INSTALL_STATUS_SUCCESS)
+                + ",\"status\":" + status
+                + ",\"status_name\":" + jsonString(installStatusName(status))
+                + ",\"message\":" + jsonString(msg)
+                + ",\"text\":" + jsonString(installStatusText(status, msg))
+                + ",\"at\":" + atSecs + "}";
+    }
+
+    // ---- WP4 F100: verified update manifest (update.apk.verified) and cleanup ----
+
+    /** Parsed update.apk.verified: line 1 sha256, line 2 versionCode, line 3 versionName,
+     *  line 4 apkUrl, line 5 shaUrl, line 6 apkName (lines 4-6 were added in v3.1.0 and may be
+     *  absent in files written by older versions). */
+    static final class Verified {
+        String sha256 = "";
+        long versionCode = -1;
+        String versionName = "";
+        String apkUrl = "";
+        String shaUrl = "";
+        String apkName = "";
+    }
+
+    static Verified parseVerified(String text) {
+        if (text == null) return null;
+        String[] lines = text.split("\\r?\\n", -1);
+        if (lines.length < 2) return null;
+        Verified v = new Verified();
+        v.sha256 = lines[0].trim();
+        if (!isSha256Hex(v.sha256)) return null;
+        try {
+            v.versionCode = Long.parseLong(lines[1].trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        if (v.versionCode <= 0) return null;
+        v.versionName = lines.length > 2 ? lines[2].trim() : "";
+        v.apkUrl = lines.length > 3 ? lines[3].trim() : "";
+        v.shaUrl = lines.length > 4 ? lines[4].trim() : "";
+        v.apkName = lines.length > 5 ? lines[5].trim() : "";
+        return v;
+    }
+
+    /**
+     * WP4 F100: delete the verified update files (update.apk, update.apk.verified,
+     * update.apk.tmp) from the updates directory. Returns how many files were removed.
+     */
+    static int deleteUpdateFiles(File updatesDir) {
+        if (updatesDir == null) return 0;
+        int n = 0;
+        for (String name : new String[]{"update.apk", "update.apk.verified", "update.apk.tmp"}) {
+            File f = new File(updatesDir, name);
+            if (f.isFile() && f.delete()) n++;
+        }
+        return n;
+    }
+
+    /**
+     * WP4 F100: called when the node service starts. Deletes leftover verified update files when
+     * the installed versionCode already reached the versionCode recorded in update.apk.verified
+     * (the update happened, or the recorded file is unusable). Returns files removed.
+     */
+    static int cleanupInstalledUpdateFiles(File updatesDir, long installedVersionCode) {
+        if (updatesDir == null) return 0;
+        File ver = new File(updatesDir, "update.apk.verified");
+        if (!ver.isFile()) return 0;
+        Verified v = null;
+        try {
+            v = parseVerified(new String(java.nio.file.Files.readAllBytes(ver.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+        }
+        if (v == null || installedVersionCode >= v.versionCode) return deleteUpdateFiles(updatesDir);
+        return 0;
     }
 
     /**

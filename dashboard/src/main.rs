@@ -1150,14 +1150,27 @@ fn app_update_auto(root: &Path) -> bool {
 }
 
 /// Current Gabara app-update state for Settings → Updates and Node → Updates.
+/// WP4 F145: a report whose `source` differs from the current update source (or a report while
+/// no source is configured) is stale and treated as "not checked yet" — an in-flight check for
+/// the previous source can no longer be shown against the new one.
+/// WP4 F144: `install` is the outcome written by Android's UpdateInstallReceiver
+/// (run/app-update-install.json: status, status_name, message, ok, at) or null.
 fn app_update_state(root: &Path) -> String {
     let source = app_update_source(root);
-    let report = json_or_null(fs::read_to_string(root.join("run/app-updates.json")).ok());
+    let mut report = json_or_null(fs::read_to_string(root.join("run/app-updates.json")).ok());
+    if !matches!(report, J::Null) {
+        let rep_source = report.get("source").and_then(|v| v.s()).unwrap_or("");
+        if source.is_empty() || rep_source != source {
+            report = J::Null;
+        }
+    }
+    let install = json_or_null(fs::read_to_string(root.join("run/app-update-install.json")).ok());
     J::Obj(vec![
         ("configured".into(), J::Bool(!source.is_empty())),
         ("source".into(), if source.is_empty() { J::Null } else { J::Str(source) }),
         ("auto".into(), J::Bool(app_update_auto(root))),
         ("report".into(), report),
+        ("install".into(), install),
     ])
     .to_json()
 }
@@ -1201,6 +1214,8 @@ fn app_update_check(root: &Path) -> Result<String, String> {
     if source.is_empty() {
         return Ok(app_update_state(root));
     }
+    // WP4 F144: a new update check clears the previous install outcome banner.
+    let _ = fs::remove_file(root.join("run/app-update-install.json"));
     let bin = root.join("bin").join(if cfg!(windows) { "z0-updater.exe" } else { "z0-updater" });
     if !bin.is_file() {
         return Err("the bundled updater binary (bin/z0-updater) is missing".into());
@@ -4540,6 +4555,10 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
             respond(&mut s, "200 OK", "application/json", "", &body);
         }
         // ---- Phase 17: wallet bridge, node read proxy, QR, miner/onboarding/settings ----
+        // WP4 F148: tiny authenticated wallet-busy probe for the native install guard and the PC
+        // deploy script — in-memory summary state only, no node/wallet RPC (answers in ms even
+        // while /api/status waits on a slow z0d).
+        ("GET", "/api/wallet/busy") => respond(&mut s, "200 OK", "application/json", "", &b.wallet.busy_json()),
         ("POST", "/api/wallet/unlock") => {
             let pass = parse_json(&r.body).ok().and_then(|j| j.get("passphrase").and_then(|p| p.s().map(|x| x.to_string()))).unwrap_or_default();
             jreply(&mut s, b.wallet.unlock(&pass));
@@ -5550,6 +5569,39 @@ mod security_tests {
         assert!(!dir.join("run/app-updates.json").exists());
         // Saving the default repository explicitly restores the configured state.
         assert!(app_update_save_source(&dir, r#"{"source":"gabara88/gabara-z0-android"}"#).unwrap().contains("\"source\":\"gabara88/gabara-z0-android\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WP4 F145/F144: a report written for a different update source is stale and not served;
+    /// the install outcome file is exposed as `install` and cleared by a new check.
+    #[test]
+    fn app_update_state_drops_stale_source_reports_and_exposes_install_outcome() {
+        let dir = temp_dir("appupdate-wp4");
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/app-update-source.txt"), "owner/repo\n").unwrap();
+        fs::write(dir.join("run/app-updates.json"), r#"{"ok":true,"source":"owner/repo","latest":"3.1.0","update_available":true}"#).unwrap();
+        let j = parse_json(&app_update_state(&dir)).unwrap();
+        assert_eq!(j.path("report.source").and_then(|v| v.s()), Some("owner/repo"), "matching source report is served");
+        // A report from the previous source (in-flight check finishing after a source change) is stale.
+        fs::write(dir.join("run/app-updates.json"), r#"{"ok":true,"source":"other/repo","latest":"3.1.0","update_available":true}"#).unwrap();
+        let j = parse_json(&app_update_state(&dir)).unwrap();
+        assert_eq!(j.get("report").cloned(), Some(J::Null), "report for another source is treated as stale");
+        assert_eq!(j.get("install").cloned(), Some(J::Null), "no install outcome yet");
+        // Receiver outcome (F144).
+        fs::write(dir.join("run/app-update-install.json"), r#"{"ok":false,"status":3,"status_name":"cancelled","message":"user cancelled","at":1700000000}"#).unwrap();
+        fs::write(dir.join("run/app-updates.json"), r#"{"ok":true,"source":"owner/repo","update_available":false}"#).unwrap();
+        let j = parse_json(&app_update_state(&dir)).unwrap();
+        assert_eq!(j.path("install.status").and_then(|v| v.f()), Some(3.0));
+        assert_eq!(j.path("install.ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.path("report.source").and_then(|v| v.s()), Some("owner/repo"));
+        // A new manual check clears the previous install outcome before running the updater.
+        let _ = app_update_check(&dir);
+        assert!(!dir.join("run/app-update-install.json").exists(), "a new check clears the old install outcome");
+        // A report while no source is configured is never served.
+        fs::write(dir.join("run/app-update-source.txt"), "").unwrap();
+        let j = parse_json(&app_update_state(&dir)).unwrap();
+        assert_eq!(j.get("configured").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.get("report").cloned(), Some(J::Null));
         let _ = fs::remove_dir_all(&dir);
     }
 

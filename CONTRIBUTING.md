@@ -14,8 +14,10 @@ consensus rules, block format and network protocol live upstream in
   locally and ignored.
 - Keep the upstream trees in `native/` pristine (unmodified release snapshots). Put every local
   change in `patches/` so it can be reviewed and offered upstream.
-- Do not reduce the pruning depth below the reorg horizon (20,160 blocks) or delete unfinalized
-  blocks.
+- Do not silently change the Storage Saver seven-day profile depth (20,160 blocks) or the stock
+  retention profile (40,320 blocks, checkpoint only) and never delete unfinalized blocks. The
+  one-day profile (2,880 blocks, the upstream z0 3.0.0 default) is the explicit fresh-install /
+  opt-in choice and must stay clearly labelled as a shorter reorganisation window.
 - Test fixtures and screenshots must use fictitious demo wallets and devices only.
 
 ## Where changes go
@@ -34,18 +36,20 @@ consensus rules, block format and network protocol live upstream in
 
 ```bash
 # 1. host-side tests (no device needed)
-(cd dashboard && cargo test --release --locked)            # 125 unit tests on Windows (130 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --release --locked)    # 12 tests
-Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 checks
-bash tests/host/test_android_hardening.sh                   # 1130 Android source-contract checks
+(cd dashboard && cargo test --release --locked)            # 128 unit tests on Windows (133 on unix expected; unix not run here)
+(cd dashboard/updater && cargo test --release --locked)    # 13 tests
+Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks
+bash tests/host/test_android_hardening.sh                   # 1360 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests               # also the z0-node statements, statements_cache, prune, pruning_staking and epoch_roots produce_final suites (the ~66k-block bond-exit test is #[ignore]d)
 bash tests/host/test_update_health.sh                       # 20 checks
+bash tests/host/test_update_android.sh                      # 217 checks (update_android.sh host tests)
 
 # 2. UI self-test and API smoke (fictitious fixtures; see tests/ui/README.md)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server
 tests/ui/fixture_server &
 bash tests/ui/api_smoke.sh
+bash tests/ui/update_sim_test.sh
 
 # 3. ARM64 build from source (applies patches/ to native/z0 automatically)
 export ANDROID_NDK_HOME=/path/to/android-ndk-r28c RUSTUP_TOOLCHAIN=1.96.0

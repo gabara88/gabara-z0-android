@@ -206,6 +206,11 @@ SIGN_ARGS=(sign --ks "$(W "$KS")" --ks-pass "env:Z0_KS_PASS" --key-pass "env:Z0_
 unset Z0_KS_PASS Z0_KEY_PASS
 "$JAVA" -jar "$(W "$APKSIGNER_JAR")" verify --print-certs "$(W "$OUT/$OUTNAME")" | head -4
 "$AAPT2" dump badging "$(W "$OUT/$OUTNAME")" | head -3
+# F117: record the manifest SDK levels of the built APK (minSdkVersion 28 / targetSdkVersion 28,
+# decision D3 — the platform android.jar is API 36, the app targets 28 on purpose; see
+# docs/ARCHITECTURE.md and docs/COMPATIBILITY_MATRIX.md).
+echo "== SDK levels (aapt2 badging):"
+"$AAPT2" dump badging "$(W "$OUT/$OUTNAME")" | grep -E '^(minSdkVersion|targetSdkVersion):' || true
 # F092: the compiled manifest must carry networkSecurityConfig and no usesCleartextTraffic.
 MAN=$("$AAPT2" dump xmltree "$(W "$OUT/$OUTNAME")" --file AndroidManifest.xml)
 if ! printf '%s\n' "$MAN" | grep -q 'networkSecurityConfig'; then

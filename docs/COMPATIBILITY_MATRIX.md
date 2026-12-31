@@ -1,6 +1,16 @@
 # Device compatibility matrix
 
 > **v3.0.0 note:** device requirements are unchanged (Android 9+, ARM64, 4 GB+ RAM, 60 GB+ free recommended). The v3.0.0 update was validated with host and fixture tests (see the release notes); the in-place update from the production-signed 2.2.0 APK was not observed on a physical device in this release run.
+>
+> **SDK levels (F117, decision D3):** the manifest keeps `minSdkVersion 28` **and
+> `targetSdkVersion 28`** while the APK is compiled/linked against the Android 16 platform
+> (`android-36`, build-tools 37.0.0). targetSdk 28 is deliberate for 24/7 supervision (legacy
+> foreground-service start from boot/package-replaced, 15-minute alarm re-arm, notification
+> behaviour); on Android 16 the app therefore runs in target-SDK compatibility mode. Raising
+> targetSdk to 34/35/36 is a separate compatibility-tested change and is not part of v3.1.0 —
+> runtime behaviour after such a bump is unverified. See
+> [ARCHITECTURE.md](ARCHITECTURE.md#android-sdk-levels--targetsdk-28-decision-d3-f117) and
+> [BUILD_GUIDE.md](BUILD_GUIDE.md).
 
 **Honest status: compatibility beyond the reference device is not yet validated.** The app was
 developed and tested on one reference device, a Samsung Galaxy Tab A11+ (ARM64, Android 16,

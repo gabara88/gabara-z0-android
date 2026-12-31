@@ -1550,6 +1550,23 @@ public class DashboardActivity extends Activity {
             }, "z0-app-update-install").start();
         }
 
+        /**
+         * WP4 F100: re-validate the verified update stored on disk after a page reload or app
+         * restart ({"pending":true, version_code, version_name, apk_url, sha_url, apk_name} or
+         * {"pending":false}); stale files are deleted. Re-hashes the ~48 MB file, so the page
+         * calls it once per load while no download is active.
+         */
+        @JavascriptInterface
+        public String appUpdatePending() {
+            return AppUpdateManager.pendingUpdate(DashboardActivity.this).toString();
+        }
+
+        /** WP4 F100: delete a verified update that no longer matches the offered release/source. */
+        @JavascriptInterface
+        public boolean discardAppUpdate() {
+            return AppUpdateManager.discardVerified(DashboardActivity.this);
+        }
+
         @JavascriptInterface
         public boolean isFreshForRestore() {
             return BackupManager.isFresh(DashboardActivity.this);

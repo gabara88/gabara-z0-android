@@ -19,7 +19,7 @@ a sub-page to its tab and from any tab to Overview, and only leaves the app at O
 | Section | What you do there |
 |---|---|
 | **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the turquoise ring beside the balance holds the **wallet status eye** (open only while the spending session is confirmed unlocked; closed with the white G when locked, disconnected or attestation-only); quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
-| **Wallet** | Unlock / Lock; balance; Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New address |
+| **Wallet** | Unlock / Lock; balance; Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New subaddress |
 | **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring. **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
 | **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
 | **Mining** | Off by default. Hashrate chart, pool status, config, accepted/rejected, thermal protection, Start/Stop/Restart |
@@ -75,7 +75,7 @@ one-day profile with the unbounded cache).
 **What's new in v2.2.0 (dashboard, native screen, launcher):**
 
 - **Official release:** versionName `2.2.0`, versionCode 29, production release signing key. Gabara App Updates now show the available version, release notes and download size, require confirmation, refuse downgrades and incompatible builds, and stay blocked while a wallet operation is running.
-- **Automatic Storage Saver on fresh installations.** A fresh install starts with the switch
+- **Automatic Storage Saver on fresh installations (v2.2.0 behaviour; since v3.0.0 the fresh-install profile is the one-day profile — `prune_depth` 2880 with the same 256 MiB cache — and the seven-day 20,160 profile below is the opt-in switch ON / retention-profiles card).** A fresh install starts with the switch
   ON and the status 🔵 **Waiting for initial sync**. Once the node is genuinely caught up — the
   app's synchronisation state **Synchronized**: running, RPC answering, height above 0, at least
   one outbound peer, tip not stalled, tip age at most 600 s, not paused or replaying — and then
@@ -697,8 +697,30 @@ node restart loops show up in `service.log`.
 - `bash scripts/storage_measure.sh <label>` — brief read-only ADB session that records apparent
   size, allocated blocks, `df`, `manager.state`, `z0d` I/O counters and soak.jsonl counters into
   `logs/storage-series.csv` (kills the ADB server afterwards unless `--keep-adb`).
-- `bash scripts/update_android.sh` — check releases; `--deploy [apk] [--graceful]` — verified
-  install; `--build` — rebuild everything from `native/` and deploy.
+- `bash scripts/update_android.sh` — check releases (an unreachable feed is reported as
+  `check failed for <repo>` with a non-zero exit, never "up to date"); `--deploy [apk]
+  [--graceful] [--force]` — verified install for a **debuggable test-signed build** (refused for
+  a non-debuggable release APK/installed app; refuses while a wallet job or wallet/prover
+  process is active — the optional long-running staking daemon `z0-wallet … staking-daemon` is
+  not a wallet job and does not block — failing closed on an unreadable busy state unless
+  `--force`; an older dashboard without `/api/wallet/busy` is read through `/api/status`;
+  `--graceful` starts a running node again after the install, also when the install-time wallet
+  guard refuses; waits through a replay while its percentage advances; verifies a node that was
+  stopped on purpose / low-storage / user-stopped without RPC and never starts it); `--build` —
+  rebuild everything from `native/` and deploy the debuggable APK this build produced
+  (`dist/apk/z0node.apk`; `--apk` overrides) — `--build` with `Z0_RELEASE=1` is refused before
+  building because the release APK cannot go through this flow (build it with
+  `scripts/build_android.sh` + `Z0_RELEASE=1 bash scripts/build_apk.sh`; official releases are
+  installed in-app or with `adb install -r`).
+- **In-app update behaviour (v3.1.0):** a failed download re-enables **Download & verify
+  update** immediately (retry without reload); create/create-watch/restore wallet jobs block
+  **Install update** like every wallet job; a running staking daemon does not block the install,
+  but the card and the confirmation dialog state that installing stops automatic attestations
+  and they must be started again after unlocking; a cancelled or failed Android install is
+  shown as a **Update not installed** banner on the Updates card; a verified download survives
+  a page reload (re-validated from disk and re-offered when it still matches the release) and
+  the ~48 MB file is removed after a successful install commit, a cancel/failure, a changed
+  update source or when the installed version already reached it.
 - `bash scripts/move_data_to_sdcard.sh` — **experimental draft, never run, not supported**:
   moving the chain database to a microSD card is not implemented in this build (chain data stays
   in app-private internal storage, and exFAT cards have no hole punching). Read the script and

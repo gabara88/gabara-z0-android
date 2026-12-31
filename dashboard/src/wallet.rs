@@ -587,11 +587,180 @@ fn tail_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Live progress tail of a non-sensitive running job (`run/job-<id>.out|.err`, written by the
-/// official wallet CLI; stdout first, then stderr). Sensitive jobs never expose a progress tail.
+// ---------------------------------------------------------------------------------------------
+// WP4 F068: wallet-job temporary files. Secrets written for a CLI job (exported view key, backup
+// + recovery key, voter answer/pairing file) live in run/secrets/ (0700 dir, 0600 files) and,
+// like the live progress files run/job-p<pid>-<id>.out|.err, carry the owning dashboard process
+// id ("-p<pid>"). A crash can no longer leave them behind indefinitely: the next WalletMon::new
+// sweeps files whose owning pid is gone, and any tagged or legacy (untagged) file older than
+// 24 h. Files of a live process are never touched.
+// ---------------------------------------------------------------------------------------------
+const STALE_WALLET_TEMP_SECS: u64 = 24 * 60 * 60;
+
+fn secrets_dir(root: &Path) -> PathBuf {
+    root.join("run/secrets")
+}
+
+fn ensure_secrets_dir(root: &Path) -> PathBuf {
+    let d = secrets_dir(root);
+    let _ = fs::create_dir_all(&d);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+    }
+    d
+}
+
+/// A unique secret temp file for this dashboard process inside run/secrets/.
+fn secret_file(root: &Path, stem: &str, ext: &str) -> PathBuf {
+    let d = ensure_secrets_dir(root);
+    d.join(format!("{stem}-{}-{}-p{}.{ext}", now(), rand_hex(root), std::process::id()))
+}
+
+/// Write a secret temp file with 0600 permissions (unix; the 0700 run/secrets/ dir also guards
+/// it elsewhere).
+fn write_secret_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    fs::write(path, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Live progress files of a non-sensitive job, tagged with the owning dashboard pid (F068).
+fn job_stream_paths(root: &Path, id: u64) -> (PathBuf, PathBuf) {
+    let dir = root.join("run");
+    (dir.join(format!("job-p{}-{id}.out", std::process::id())), dir.join(format!("job-p{}-{id}.err", std::process::id())))
+}
+
+/// Whether a process with this pid is alive. On unix /proc/<pid> answers for foreign processes;
+/// elsewhere only this process can own a live job of this dashboard (a foreign pid is treated
+/// as gone, so a leftover from a crashed process is swept).
+fn temp_pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// The "-p<pid>" owner tag of a wallet-job temp file name (`...-p1234.json`, `...-p1234.out`),
+/// or None for legacy untagged names.
+fn temp_owner_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".out").or_else(|| name.strip_suffix(".err")).unwrap_or(name);
+    let stem = match stem.rfind('.') {
+        Some(i) => &stem[..i],
+        None => stem,
+    };
+    // "-p<pid>" either ends the stem (viewkey-...-p123.txt) or is followed by "-<id>"
+    // (job-p123-7.err).
+    let mut rest = stem;
+    while let Some(i) = rest.find("-p") {
+        let after = &rest[i + 2..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let next = after[digits.len()..].chars().next();
+        if !digits.is_empty() && digits.len() <= 10 && (next.is_none() || next == Some('-')) {
+            if let Ok(pid) = digits.parse() {
+                return Some(pid);
+            }
+        }
+        rest = &rest[i + 2..];
+    }
+    None
+}
+
+/// True when a temp file is stale: its owning pid is not alive, or it is older than 24 h (covers
+/// legacy untagged files and recycled pids). Files of this or another live process are kept.
+fn stale_wallet_temp(path: &Path, name: &str, now_s: u64) -> bool {
+    let age = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| now_s.saturating_sub(d.as_secs()))
+        .unwrap_or(u64::MAX);
+    if age > STALE_WALLET_TEMP_SECS {
+        return true;
+    }
+    match temp_owner_pid(name) {
+        Some(pid) => !temp_pid_alive(pid),
+        None => false,
+    }
+}
+
+fn is_wallet_temp_name(name: &str) -> bool {
+    name.starts_with("viewkey-")
+        || name.starts_with("restore-")
+        || name.starts_with("voter-answer-")
+        || name.starts_with("voter-pairing-")
+        || ((name.ends_with(".out") || name.ends_with(".err")) && name.starts_with("job-"))
+}
+
+/// WP4 F068: sweep stale wallet-job temporary secret files (run/secrets/*, legacy run/viewkey-*,
+/// run/restore-*, run/voter-answer-*, run/voter-pairing-*, run/job-*.out|.err). Returns the number
+/// of files removed. Never deletes a file of a live job (pid tag alive and younger than 24 h).
+fn sweep_stale_wallet_temps(root: &Path) -> usize {
+    let now_s = now();
+    let mut removed = 0usize;
+    let sweep = |dir: &Path, all_files: bool, removed: &mut usize| {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !all_files && !is_wallet_temp_name(&name) {
+                continue;
+            }
+            let p = e.path();
+            if stale_wallet_temp(&p, &name, now_s) && fs::remove_file(&p).is_ok() {
+                *removed += 1;
+            }
+        }
+    };
+    sweep(&secrets_dir(root), true, &mut removed);
+    sweep(&root.join("run"), false, &mut removed);
+    removed
+}
+
+/// WP4 F147: an app update was handed to Android's PackageInstaller and is waiting for the
+/// confirmation / install. New wallet jobs, staking-daemon starts and signing RPC calls are
+/// refused until the update completes (new process) or the install result/cancel clears it.
+const UPDATE_PENDING_FILE: &str = "run/update.pending";
+const UPDATE_PENDING_MSG: &str = "an app update is pending — the app is restarting to install it; wallet operations are paused until then";
+
+fn update_pending(root: &Path) -> bool {
+    root.join(UPDATE_PENDING_FILE).exists()
+}
+
+/// WP4 F147 review: the install-pending marker carries the nonce the native install guard wrote
+/// into it. GET /api/wallet/busy echoes it as `update_pending_id` so the guard can tell its OWN
+/// marker from a foreign/concurrent one: after writing the marker it re-checks only the wallet
+/// busy/busy_job fields and ignores `update_pending` solely when the echoed id is its own nonce.
+/// A marker without a usable id is echoed as null (the guard then fails closed).
+fn update_pending_id(root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(root.join(UPDATE_PENDING_FILE)).ok()?;
+    let id = raw.lines().next().unwrap_or("").trim();
+    if id.is_empty() || id.len() > 128 { return None; }
+    Some(id.to_string())
+}
+
+/// Live progress tail of a non-sensitive running job (`run/job-p<pid>-<id>.out|.err`, written by
+/// the official wallet CLI; stdout first, then stderr). Sensitive jobs never expose a tail.
 fn job_progress_text(root: &Path, id: u64) -> String {
-    let o = tail_file_text(&root.join(format!("run/job-{id}.out")), 4000);
-    let e = tail_file_text(&root.join(format!("run/job-{id}.err")), 4000);
+    let (op, ep) = job_stream_paths(root, id);
+    let o = tail_file_text(&op, 4000);
+    let e = tail_file_text(&ep, 4000);
     let mut p = String::new();
     if !o.trim().is_empty() {
         p.push_str(o.trim_end());
@@ -1156,6 +1325,12 @@ impl WalletMon {
         // other mode a leftover daemon is treated like any other orphan and stopped.
         let full_mode = fs::read_to_string(root.join("run/wallet.mode")).map(|s| s.trim() == "full").unwrap_or(false);
         let adopted = adopt_or_kill_orphans(&wallet, full_mode);
+        // WP4 F068: remove wallet-job temporary secret files left behind by a crashed session
+        // (only files whose owning pid is gone, or untagged files older than 24 h).
+        let swept = sweep_stale_wallet_temps(root);
+        if swept > 0 {
+            eprintln!("z0-dashboard: removed {swept} stale wallet-job temporary file(s) left by an earlier session");
+        }
         let saved_sync = fs::read_to_string(root.join("run/wallet.sync.json")).ok().and_then(|s| crate::parse_json(&s).ok());
         let snum = |k: &str| saved_sync.as_ref().and_then(|j| j.get(k)).and_then(|v| v.f()).map(|v| v as u64);
         let sstr = |k: &str| saved_sync.as_ref().and_then(|j| j.get(k)).and_then(|v| v.s()).map(|s| s.to_string()).filter(|s| !s.is_empty());
@@ -1865,6 +2040,11 @@ impl WalletMon {
         if mode == "external" && !EXTERNAL_RPC_METHODS.contains(&method.as_str()) {
             return Err(format!("method {method} is disabled in external (watch-only) wallet mode"));
         }
+        // WP4 F147: an update is pending (PackageInstaller confirmation open): signing/creating
+        // RPC transfers are refused; read-only polling (get_balance/get_height/...) still works.
+        if update_pending(&self.root) && (FRESH_RPC_METHODS.contains(&method.as_str()) || method == "new_address" || method == "getnewaddress") {
+            return Err(UPDATE_PENDING_MSG.into());
+        }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
         if st.daemon_starting {
@@ -2040,7 +2220,7 @@ impl WalletMon {
         let clean_fail = clean.clone();
         let spawned = std::thread::Builder::new().name(format!("wallet-job-{id}")).spawn(move || {
             let files = if stream {
-                Some((mon.root.join(format!("run/job-{id}.out")), mon.root.join(format!("run/job-{id}.err"))))
+                Some(job_stream_paths(&mon.root, id))
             } else {
                 None
             };
@@ -2203,6 +2383,11 @@ impl WalletMon {
         if mode == "voting-only" {
             return Err("wallet mode is voting-only".into());
         }
+        // WP4 F147: an update is pending (APK handed to PackageInstaller, waiting for the
+        // Android confirmation): no new wallet job may start and be killed mid-flight.
+        if update_pending(&self.root) {
+            return Err(UPDATE_PENDING_MSG.into());
+        }
         let cmd = req.get("cmd").and_then(|v| v.s()).unwrap_or("").to_string();
         let a = req.get("args").cloned().unwrap_or(J::Obj(vec![]));
         let sarg = |k: &str| a.get(k).and_then(|v| v.s()).map(|s| s.to_string());
@@ -2245,16 +2430,11 @@ impl WalletMon {
                 if vk.trim().is_empty() {
                     return Err("paste the view key exported from the signing wallet".into());
                 }
-                let _ = fs::create_dir_all(self.root.join("run"));
-                // Unique per request: a concurrent request refused by the busy reservation below
-                // cleans up only its own temp file, never the one of the running job.
-                let tmp = self.root.join(format!("run/viewkey-{}-{}.txt", now(), rand_hex(&self.root)));
-                fs::write(&tmp, vk.trim()).map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-                }
+                // WP4 F068: unique per request in the 0700 run/secrets/ dir, 0600, tagged with
+                // this dashboard pid so a crash leftover is swept at the next start. A concurrent
+                // request refused by the busy reservation below cleans up only its own temp file.
+                let tmp = secret_file(&self.root, "viewkey", "txt");
+                write_secret_file(&tmp, vk.trim().as_bytes()).map_err(|e| e.to_string())?;
                 let args = vec!["--wallet".into(), wallet.to_string_lossy().into(), "create-watch".into(), "--view-key".into(), tmp.to_string_lossy().into(), "--birthday".into(), birthday.to_string()];
                 clean.push(tmp);
                 ("create-watch", false, true, args)
@@ -2264,7 +2444,9 @@ impl WalletMon {
             // no longer slip between the check and the reservation) and reserve the busy slot.
             let (id, refusal) = {
                 let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-                if st.busy.is_some() || st.pass.is_some() {
+                if update_pending(&self.root) {
+                    (0, Some(UPDATE_PENDING_MSG.to_string()))
+                } else if st.busy.is_some() || st.pass.is_some() {
                     (0, Some("lock the wallet before creating a new wallet file".to_string()))
                 } else if st.rpc.is_some() {
                     (0, Some("wallet service is busy".to_string()))
@@ -2325,21 +2507,17 @@ impl WalletMon {
                 args.extend(["--phrase-env".into(), PHRASE_ENV.into()]);
                 envs.push((PHRASE_ENV.to_string(), SecretBytes::from_str(phrase.trim())));
             } else if let (Some(bk), Some(rk)) = (sarg("backup"), sarg("recovery_key")) {
-                let _ = fs::create_dir_all(self.root.join("run"));
-                // Unique per request: a concurrent request refused by the busy reservation below
-                // cleans up only its own temp files, never those of the running job.
+                // WP4 F068: both the backup and its recovery key are secret material: 0600 files
+                // in the 0700 run/secrets/ dir, tagged with this dashboard pid; unique per request
+                // so a refused concurrent request cleans up only its own temp files.
                 let ts = format!("{}-{}", now(), rand_hex(&self.root));
-                let b = self.root.join(format!("run/restore-{ts}.json"));
-                let k = self.root.join(format!("run/restore-{ts}.key"));
-                fs::write(&b, bk).map_err(|e| e.to_string())?;
-                if let Err(e) = fs::write(&k, rk.trim()) {
+                let d = ensure_secrets_dir(&self.root);
+                let b = d.join(format!("restore-{ts}-p{}.json", std::process::id()));
+                let k = d.join(format!("restore-{ts}-p{}.key", std::process::id()));
+                write_secret_file(&b, bk.as_bytes()).map_err(|e| e.to_string())?;
+                if let Err(e) = write_secret_file(&k, rk.trim().as_bytes()) {
                     let _ = fs::remove_file(&b);
                     return Err(e.to_string());
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&k, fs::Permissions::from_mode(0o600));
                 }
                 clean.push(b.clone());
                 clean.push(k.clone());
@@ -2350,7 +2528,9 @@ impl WalletMon {
             // ONE lock: re-check every precondition atomically and reserve the busy slot.
             let (id, refusal) = {
                 let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-                if st.busy.is_some() || st.pass.is_some() {
+                if update_pending(&self.root) {
+                    (0, Some(UPDATE_PENDING_MSG.to_string()))
+                } else if st.busy.is_some() || st.pass.is_some() {
                     (0, Some("lock the wallet before restoring into a new wallet file".to_string()))
                 } else if st.rpc.is_some() {
                     (0, Some("wallet service is busy".to_string()))
@@ -2389,6 +2569,11 @@ impl WalletMon {
 
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
+        // WP4 F147: re-check the install-pending marker under the state lock (the early check
+        // ran before taking it; an install may have started in between).
+        if update_pending(&self.root) {
+            return Err(UPDATE_PENDING_MSG.into());
+        }
         if st.pass.is_none() {
             return Err("wallet is locked: unlock it first".into());
         }
@@ -2601,7 +2786,8 @@ impl WalletMon {
                 if !self.root.join("data/voter/voter.key").exists() {
                     return Err("no voter key on this device yet".into());
                 }
-                let pf = self.root.join(format!("run/voter-pairing-{}.txt", now()));
+                // WP4 F068: the pairing file carries pairing secret material: 0700 run/secrets/.
+                let pf = secret_file(&self.root, "voter-pairing", "txt");
                 let _ = fs::remove_file(&pf);
                 let bin = exe(&self.root, "z0-voter");
                 let addr = self.voter_addr();
@@ -2651,8 +2837,9 @@ impl WalletMon {
                 if ans.trim().is_empty() {
                     return Err("paste the voter's answer".into());
                 }
-                let f = self.root.join(format!("run/voter-answer-{}.txt", now()));
-                fs::write(&f, ans.trim()).map_err(|e| e.to_string())?;
+                // WP4 F068: the voter's answer is a secret: 0600 in run/secrets/, pid-tagged.
+                let f = secret_file(&self.root, "voter-answer", "txt");
+                write_secret_file(&f, ans.trim().as_bytes()).map_err(|e| e.to_string())?;
                 clean.push(f.clone());
                 args.extend(["voter-import".into(), f.to_string_lossy().into()]);
             }
@@ -2948,6 +3135,11 @@ impl WalletMon {
                 Ok("{\"ok\":true,\"daemon_running\":false}".into())
             }
             "start" => {
+                // WP4 F147: never start the staking daemon while an app update is pending (the
+                // install would kill it right away).
+                if update_pending(&self.root) {
+                    return Err(UPDATE_PENDING_MSG.into());
+                }
                 if self.restore_pending() {
                     return Err(RESTORE_PENDING_MSG.into());
                 }
@@ -3223,6 +3415,27 @@ impl WalletMon {
             ("prover_sa2_detail".into(), detail("staking prover", sa2_bin_ok, sa2_keys.is_some(), &node_sa2)),
         ]);
         obj.to_json()
+    }
+
+    /// WP4 F147/F148: tiny wallet-busy probe for the native install guard (AppUpdateManager) and
+    /// the PC deploy script. Reads only the in-memory summary state — no node RPC, no wallet
+    /// RPC, no filesystem scan (only the pending-marker file's nonce) — so it answers in
+    /// milliseconds even while /api/status waits on a slow z0d. busy is true whenever a wallet
+    /// job (including create/create-watch/restore) holds the busy slot; update_pending reports a
+    /// pending app update (F147) and update_pending_id echoes the marker's nonce (or null), so
+    /// the in-app install guard ignores only the marker it wrote itself (F147 review).
+    pub fn busy_json(&self) -> String {
+        let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = update_pending(&self.root);
+        let pending_id = if pending { update_pending_id(&self.root) } else { None };
+        J::Obj(vec![
+            ("busy".into(), J::Bool(st.busy.is_some())),
+            ("busy_job".into(), st.busy.map(|b| J::Num(b as f64)).unwrap_or(J::Null)),
+            ("busy_name".into(), if st.busy_name.is_empty() { J::Null } else { J::Str(st.busy_name.clone()) }),
+            ("update_pending".into(), J::Bool(pending)),
+            ("update_pending_id".into(), pending_id.map(J::Str).unwrap_or(J::Null)),
+        ])
+        .to_json()
     }
 
     /// Last successful `z0-wallet bonds` output (cached by `finish_job`): `{"at": unix, "out":
@@ -3745,7 +3958,8 @@ mod tests {
         fs::create_dir_all(dir.join("run")).unwrap();
         let w = Arc::new(WalletMon::new(&dir));
         let id = w.new_job("stake", false, false);
-        fs::write(dir.join(format!("run/job-{id}.err")), "bond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\n").unwrap();
+        let (_, jerr) = job_stream_paths(&dir, id);
+        fs::write(&jerr, "bond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\n").unwrap();
         {
             let mut st = w.st.lock().unwrap();
             st.busy = Some(id);
@@ -4282,15 +4496,16 @@ mod tests {
         assert!(w.unlock("password123").unwrap_err().contains("a wallet operation is running"));
         assert!(w.set_mode("full").unwrap_err().contains("a wallet operation is running"));
         assert!(w.lock().unwrap_err().contains("a wallet operation is running"));
-        // The refused second create-watch must not have deleted the running job's view-key file.
-        let viewkey_files = || fs::read_dir(dir.join("run")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("viewkey-")).count();
+        // The refused second create-watch must not have deleted the running job's view-key file
+        // (WP4 F068: the view key lives in the 0700 run/secrets/ directory).
+        let viewkey_files = || fs::read_dir(dir.join("run/secrets")).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("viewkey-")).count()).unwrap_or(0);
         assert_eq!(viewkey_files(), 1, "the running job's temp view-key file is still there");
         assert!(w.cmd(&watch_req()).unwrap_err().contains("lock the wallet before creating"));
         assert_eq!(viewkey_files(), 1, "the refused request cleaned only its own temp file");
         assert_eq!(w.mode(), "external", "the refused mode switch changed nothing");
         assert!(wait_job_done(&w, id2, 8000), "the create-watch stub job finishes");
         assert!(busy_cleared(&w), "busy_job and busy_name are cleared after create-watch");
-        let key_left = fs::read_dir(dir.join("run")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("viewkey-"));
+        let key_left = fs::read_dir(dir.join("run/secrets")).map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("viewkey-"))).unwrap_or(false);
         assert!(!key_left, "the temp view-key file is removed after the job");
 
         // ---- restore (full mode) ----
@@ -5286,6 +5501,152 @@ mod tests {
             w.stop_daemon(&mut st);
             assert!(!w.daemon_alive(&mut st), "stop_daemon ends the restricted daemon");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WP4 F068: wallet-job temp secrets live in 0700 run/secrets/ with 0600 files, carry the
+    /// owning dashboard pid, and stale leftovers are swept at the next WalletMon::new: files
+    /// tagged with a dead pid and legacy untagged files older than 24 h are removed; files of a
+    /// live process and fresh untagged files are kept.
+    #[test]
+    fn stale_wallet_temp_secrets_are_swept_and_live_files_kept() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run/secrets")).unwrap();
+        let me = std::process::id();
+        // A pid that is certainly not this process (dead on unix; foreign pids count as gone on
+        // non-unix hosts).
+        let dead: u32 = if me == 999_999 { 999_998 } else { 999_999 };
+        let sec = dir.join("run/secrets");
+        let dead_viewkey = sec.join(format!("viewkey-1-aa-p{dead}.txt"));
+        let dead_restore_key = sec.join(format!("restore-1-bb-p{dead}.key"));
+        let dead_restore_json = sec.join(format!("restore-1-bb-p{dead}.json"));
+        let dead_answer = sec.join(format!("voter-answer-1-p{dead}.txt"));
+        let dead_job_err = dir.join(format!("run/job-p{dead}-7.err"));
+        let live_viewkey = sec.join(format!("viewkey-2-cc-p{me}.txt"));
+        let live_job_out = dir.join(format!("run/job-p{me}-3.out"));
+        let legacy_old_viewkey = dir.join("run/viewkey-1700000000.txt");
+        let legacy_old_restore = dir.join("run/restore-1700000000.key");
+        let legacy_old_job = dir.join("run/job-9.out");
+        let legacy_fresh = dir.join("run/voter-answer-1700000001.txt");
+        let unrelated_old = dir.join("run/state.json");
+        for p in [
+            &dead_viewkey,
+            &dead_restore_key,
+            &dead_restore_json,
+            &dead_answer,
+            &dead_job_err,
+            &live_viewkey,
+            &live_job_out,
+            &legacy_old_viewkey,
+            &legacy_old_restore,
+            &legacy_old_job,
+            &legacy_fresh,
+            &unrelated_old,
+        ] {
+            fs::write(p, "temp").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
+        for p in [&legacy_old_viewkey, &legacy_old_restore, &legacy_old_job, &unrelated_old] {
+            fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(old).unwrap();
+        }
+        // New secret files are written 0600 in the 0700 dir.
+        let fresh = secret_file(&dir, "probe", "txt");
+        write_secret_file(&fresh, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&sec).unwrap().permissions().mode() & 0o777, 0o700, "run/secrets is 0700");
+            assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600, "secret file is 0600");
+        }
+        assert_eq!(temp_owner_pid(&format!("viewkey-1-aa-p{dead}.txt")), Some(dead));
+        assert_eq!(temp_owner_pid(&format!("job-p{dead}-7.err")), Some(dead));
+        assert_eq!(temp_owner_pid("viewkey-1700000000.txt"), None);
+
+        let w = Arc::new(WalletMon::new(&dir));
+        // Dead-pid crash leftovers are gone immediately (including a fresh untagged live file
+        // check below: the fresh probe was created by THIS live process, so it is kept).
+        assert!(!dead_viewkey.exists(), "dead-pid view key swept");
+        assert!(!dead_restore_key.exists(), "dead-pid recovery key swept");
+        assert!(!dead_restore_json.exists(), "dead-pid backup swept");
+        assert!(!dead_answer.exists(), "dead-pid voter answer swept");
+        assert!(!dead_job_err.exists(), "dead-pid job progress file swept");
+        assert!(!legacy_old_viewkey.exists(), "legacy view key older than 24 h swept");
+        assert!(!legacy_old_restore.exists(), "legacy recovery key older than 24 h swept");
+        assert!(!legacy_old_job.exists(), "legacy job progress file older than 24 h swept");
+        assert!(live_viewkey.exists(), "this live process's view key is kept");
+        assert!(live_job_out.exists(), "this live process's job file is kept");
+        assert!(fresh.exists(), "this live process's fresh secret is kept");
+        assert!(legacy_fresh.exists(), "a fresh untagged legacy file is kept until it ages out");
+        assert!(unrelated_old.exists(), "unrelated files are never touched");
+        let _ = w;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WP4 F147/F148: the tiny busy probe answers from the in-memory summary state only, and an
+    /// update-pending marker refuses new wallet jobs, daemon starts and signing RPC transfers
+    /// (read-only RPC still answers / fails on the lock as before) until it is cleared.
+    #[test]
+    fn update_pending_marker_blocks_wallet_work_and_busy_probe_is_light() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-pending-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let bj = crate::parse_json(&w.busy_json()).unwrap();
+        assert_eq!(bj.get("busy").and_then(|v| v.b()), Some(false));
+        assert!(bj.get("busy_job").map_or(false, |v| matches!(v, J::Null)));
+        assert_eq!(bj.get("update_pending").and_then(|v| v.b()), Some(false));
+        assert!(bj.get("update_pending_id").map_or(false, |v| matches!(v, J::Null)), "no marker -> null pending id");
+        {
+            let mut st = w.st.lock().unwrap();
+            st.busy = Some(7);
+            st.busy_name = "create".into();
+        }
+        let bj = crate::parse_json(&w.busy_json()).unwrap();
+        assert_eq!(bj.get("busy").and_then(|v| v.b()), Some(true));
+        assert_eq!(bj.get("busy_job").and_then(|v| v.f()), Some(7.0));
+        assert_eq!(bj.get("busy_name").and_then(|v| v.s()), Some("create"));
+        {
+            let mut st = w.st.lock().unwrap();
+            st.busy = None;
+            st.busy_name.clear();
+        }
+        // Pending install marker.
+        fs::write(dir.join("run/update.pending"), format!("{}\n", now())).unwrap();
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"create","args":{"passphrase":"password123"}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("an app update is pending"), "{e}");
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"bonds","args":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("an app update is pending"), "{e}");
+        let e = w.daemon_action(&crate::parse_json(r#"{"action":"start","consent":true}"#).unwrap()).unwrap_err();
+        assert!(e.contains("an app update is pending"), "{e}");
+        let e = w.rpc(&crate::parse_json(r#"{"method":"transfer","params":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("an app update is pending"), "{e}");
+        let e = w.rpc(&crate::parse_json(r#"{"method":"getnewaddress","params":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("an app update is pending"), "{e}");
+        // Read-only RPC is not refused for the pending update (it fails later on the lock).
+        let e = w.rpc(&crate::parse_json(r#"{"method":"get_balance","params":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("wallet is locked"), "{e}");
+        let bj = crate::parse_json(&w.busy_json()).unwrap();
+        assert_eq!(bj.get("update_pending").and_then(|v| v.b()), Some(true));
+        // F147 review: the probe echoes the marker's nonce so the native guard can recognise its
+        // own marker (the timestamp written above here); the id follows the file content.
+        let want_id = now().to_string();
+        assert_eq!(bj.get("update_pending_id").and_then(|v| v.s()), Some(want_id.as_str()));
+        fs::write(dir.join("run/update.pending"), "nonce-abc123\nsecond-line\n").unwrap();
+        let bj = crate::parse_json(&w.busy_json()).unwrap();
+        assert_eq!(bj.get("update_pending_id").and_then(|v| v.s()), Some("nonce-abc123"), "first line trimmed is the id");
+        fs::write(dir.join("run/update.pending"), "\n").unwrap();
+        let bj = crate::parse_json(&w.busy_json()).unwrap();
+        assert_eq!(bj.get("update_pending").and_then(|v| v.b()), Some(true));
+        assert!(bj.get("update_pending_id").map_or(false, |v| matches!(v, J::Null)), "an empty id is echoed as null (guard fails closed)");
+        // Clearing the marker (install result / cancel) lifts the refusal.
+        fs::remove_file(dir.join("run/update.pending")).unwrap();
+        let bj = crate::parse_json(&w.busy_json()).unwrap();
+        assert_eq!(bj.get("update_pending").and_then(|v| v.b()), Some(false));
+        assert!(bj.get("update_pending_id").map_or(false, |v| matches!(v, J::Null)), "marker cleared -> null pending id");
+        let e = w.rpc(&crate::parse_json(r#"{"method":"transfer","params":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("wallet is locked"), "after clearing the marker the normal lock refusal applies: {e}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

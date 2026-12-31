@@ -2,12 +2,18 @@
 # Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupPolicy, BackupZip,
 # KeeperHeartbeat, LogScrub, MinerActive, MinerGuard, NodeRpcJson, RelockPolicy, ReplayLog,
 # StoragePolicy, SyncPolicy, VaultPolicy, WatchdogPolicy):
-# JavaHelpersTest (see its final total line), StoragePolicyTest (57 checks), AssetSyncTest
-# (71 checks, incl. ReplayLog), SyncPolicyTest (WP2 D1), NodeRpcJsonTest (WP2 D2),
-# C2HelpersTest (WP2 C2: KeeperHeartbeat, WatchdogPolicy, MinerGuard) and WP3HelpersTest (WP3:
-# MinerActive — running-argv snapshot and the CPU-workers cap / applied-cap rule; the
-# pending-restart rule lives on the dashboard side in main.rs). These
-# classes have no Android imports, so they compile and run on a normal JDK 17.
+# JavaHelpersTest (367 checks), StoragePolicyTest (63 checks), AssetSyncTest/ReplayLog
+# (106 checks), SyncPolicyTest (102 checks, WP2 D1), NodeRpcJsonTest (97 checks, WP2 D2),
+# C2HelpersTest (204 checks, WP2 C2: KeeperHeartbeat, WatchdogPolicy, MinerGuard),
+# WP3HelpersTest (30 checks, WP3: MinerActive — running-argv snapshot and the CPU-workers cap /
+# applied-cap rule; the pending-restart rule lives on the dashboard side in main.rs),
+# WP4HelpersTest (41 checks, WP4: AppUpdate busy/install-outcome/verified-update helpers —
+# F141/F144/F148/F100, plus the F147 review update_pending_id parser) and
+# WP4InstallGuardTest (45 checks, WP4 F147 review): drives the REAL AppUpdateManager.install()
+# (app/src) compiled against the minimal Android stubs in tests/host/android-stubs and a
+# loopback mock dashboard that flips update_pending to true once run/update.pending exists —
+# proves the guard's own marker no longer self-deadlocks the in-app install while a foreign or
+# concurrent pending marker still refuses. Everything compiles and runs on a normal JDK 17.
 # Usage: bash tests/host/run_java_tests.sh
 #   needs a JDK 17: Z0_JDK_BIN, <repo>/tools/android/ext/jdk-*/bin, or javac on PATH (CI runners).
 set -euo pipefail
@@ -49,7 +55,8 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/tests/host/com/gabara/z0node/SyncPolicyTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/NodeRpcJsonTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/C2HelpersTest.java")" \
-  "$(W "$ROOT/tests/host/com/gabara/z0node/WP3HelpersTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WP3HelpersTest.java")" \
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WP4HelpersTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
 grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.JavaHelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.StoragePolicyTest
@@ -58,3 +65,26 @@ grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.NodeRpcJsonTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.C2HelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WP3HelpersTest
+"$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WP4HelpersTest
+
+# WP4 F147 review: AppUpdateManager.install() against the Android stubs + a loopback busy mock.
+GUARD_OUT="$OUT/guard"
+mkdir -p "$GUARD_OUT"
+"$JAVAC" -encoding UTF-8 -source 8 -target 8 -Xlint:-options -d "$(W "$GUARD_OUT")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/AppUpdate.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/AppUpdateManager.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/app/PendingIntent.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/Context.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/Intent.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/IntentSender.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/pm/PackageInfo.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/pm/PackageInstaller.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/pm/PackageManager.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/pm/Signature.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/content/pm/SigningInfo.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/android/os/Build.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/com/gabara/z0node/UpdateInstallReceiver.java")" \
+  "$(W "$ROOT/tests/host/android-stubs/org/json/JSONObject.java")" \
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WP4InstallGuardTest.java")" 2>"$OUT/javac-guard.log" || { cat "$OUT/javac-guard.log" >&2; exit 1; }
+grep -v "warning: \[options\]" "$OUT/javac-guard.log" >&2 || true
+"$JAVA" -cp "$(W "$GUARD_OUT")" com.gabara.z0node.WP4InstallGuardTest

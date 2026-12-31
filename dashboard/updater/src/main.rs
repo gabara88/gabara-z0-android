@@ -475,14 +475,27 @@ fn app_report_from_releases(releases_json: &str, source: &str, current: &str) ->
     })
 }
 
+/// WP4 F145: the report is written to a per-process, per-write temp name and renamed over the
+/// final path, so the 12 h automatic check (NodeService) and a manual check (POST
+/// /api/app-update/check) running at the same time can never truncate or overwrite each other's
+/// temp file; the last complete report wins and the JSON is always parseable.
 fn write_report(path: &str, report: &Value) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let text = serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into());
     if let Some(dir) = std::path::Path::new(path).parent() {
-        let _ = fs::create_dir_all(dir);
+        if !dir.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(dir);
+        }
     }
-    let tmp = format!("{path}.tmp");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = format!("{path}.tmp-{}-{seq}", std::process::id());
     if fs::write(&tmp, &text).is_ok() {
-        let _ = fs::rename(&tmp, path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -1185,5 +1198,56 @@ mod tests {
         ] {
             assert!(keys.contains(&k), "report key {k} missing");
         }
+    }
+
+    /// WP4 F145: concurrent write_report calls to the same path use unique per-process,
+    /// per-write temp names; a reader always sees complete, parseable JSON (or no file during
+    /// the instant of a rename) and no temp file is left behind.
+    #[test]
+    fn concurrent_report_writes_never_corrupt_the_json() {
+        let dir = std::env::temp_dir().join(format!("z0-updater-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app-updates.json");
+        let ps = path.to_string_lossy().to_string();
+        let ps2 = ps.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) || reads == 0 {
+                if let Ok(s) = fs::read_to_string(&ps2) {
+                    assert!(serde_json::from_str::<Value>(&s).is_ok(), "report JSON was corrupted during concurrent writes: {s:?}");
+                    reads += 1;
+                }
+            }
+            reads
+        });
+        let mut hs = Vec::new();
+        for t in 0..6 {
+            let p = ps.clone();
+            hs.push(std::thread::spawn(move || {
+                for i in 0..40 {
+                    let v = json!({"ok": true, "source": "o/r", "thread": t, "i": i, "pad": "x".repeat(2048)});
+                    write_report(&p, &v);
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let reads = reader.join().unwrap();
+        assert!(reads > 0, "the reader observed at least one complete report");
+        let final_v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(final_v.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

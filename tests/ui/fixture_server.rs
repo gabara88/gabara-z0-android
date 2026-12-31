@@ -21,6 +21,10 @@
 //!        "prerelease_only" newer v4.0.0-rc1 not offered to a stable install;
 //!        "failed" a network error report). Both &history= and &update= are query parameters
 //!        of GET /__state (there is no /__config route).
+//!        WP4 update fixtures (query parameters of GET /__state, reset by &set=):
+//!        &install=failed|cancelled|pending|ok selects the `install` outcome returned by
+//!        /api/app-update (run/app-update-install.json, F144; cleared by a new check) and
+//!        &daemon=0|1 sets wallet.daemon_running (F142 staking-daemon install notice).
 //!        WP3 mining/bond fixtures (also query parameters of GET /__state, reset by &set=):
 //!        &minerpending=1 (running miner whose saved config — new address, rig tab-b22,
 //!        8 threads — differs from the active args; perf cap low), &minerwaiting=1 (want=true,
@@ -244,6 +248,9 @@ struct St {
     /// ("available" | "uptodate" | "cannot_compare" | "installed_unreadable" |
     /// "prerelease_only" | "failed"); set with /__state?update=..., reset by /__state?set=.
     update_mode: String,
+    /// WP4 F144: app-update install outcome fixture ("failed" | "cancelled" | "pending" | "ok")
+    /// returned as `install` by /api/app-update and cleared by a new check; &install=...
+    update_install: String,
     actions: Vec<String>,
     next_job: u64,
     jobs: HashMap<u64, String>,
@@ -323,15 +330,38 @@ fn fixture_token(n: u8) -> String {
     }
     s
 }
+/// WP4 F144: synthetic UpdateInstallReceiver outcome (run/app-update-install.json) for the
+/// update card banner: "failed" | "cancelled" | "pending" | "ok". Empty/unknown = null.
+fn fixture_install_outcome(mode: &str) -> String {
+    let at = now();
+    match mode {
+        "failed" => format!(
+            "{{\"ok\":false,\"status\":1,\"status_name\":\"failed\",\"message\":\"INSTALL_FAILED_VERIFICATION_FAILURE\",\"text\":\"The update was not installed — Android reported an install failure. (INSTALL_FAILED_VERIFICATION_FAILURE)\",\"at\":{at}}}"
+        ),
+        "cancelled" => format!(
+            "{{\"ok\":false,\"status\":3,\"status_name\":\"cancelled\",\"message\":\"Installation aborted by user\",\"text\":\"The update was not installed — cancelled or aborted before completion. (Installation aborted by user)\",\"at\":{at}}}"
+        ),
+        "pending" => format!(
+            "{{\"ok\":false,\"status\":-1,\"status_name\":\"pending\",\"message\":\"android.intent.action.INSTALL_PACKAGE\",\"text\":\"Android's install confirmation is open.\",\"at\":{at}}}"
+        ),
+        "ok" => format!(
+            "{{\"ok\":true,\"status\":0,\"status_name\":\"installed\",\"message\":\"\",\"text\":\"The update was installed.\",\"at\":{at}}}"
+        ),
+        _ => "null".into(),
+    }
+}
+
 fn app_update_state_json(g: &St) -> String {
     let configured = !g.update_source.is_empty();
     let rep = if configured && !g.update_report.is_empty() { g.update_report.clone() } else { "null".into() };
+    let install = if g.update_install.is_empty() { "null".to_string() } else { fixture_install_outcome(&g.update_install) };
     format!(
-        "{{\"configured\":{},\"source\":{},\"auto\":{},\"report\":{}}}",
+        "{{\"configured\":{},\"source\":{},\"auto\":{},\"report\":{},\"install\":{}}}",
         configured,
         if configured { jstr(&g.update_source) } else { "null".into() },
         g.update_auto,
-        rep
+        rep,
+        install
     )
 }
 /// WP2 C4 (F097/F098): app-update report variants. `mode` = "available" (default, identical to
@@ -385,6 +415,7 @@ impl St {
             update_auto: true,
             update_report: String::new(),
             update_mode: "available".into(),
+            update_install: String::new(),
             actions: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
@@ -462,6 +493,7 @@ impl St {
         self.update_auto = true;
         self.update_report = String::new();
         self.update_mode = "available".into();
+        self.update_install = String::new();
         match name {
             "full" => {
                 *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
@@ -1673,6 +1705,8 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             let rep = fixture_update_report(&g.update_source.clone(), &g.update_mode.clone());
             g.update_report = rep;
+            // WP4 F144: a new check clears the previous install outcome banner.
+            g.update_install.clear();
             g.actions.push("appupdate:check".into());
             respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
         }
@@ -2233,6 +2267,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.slow_started = 0;
             g.job_polls.clear();
             g.fake_busy = None;
+            g.update_install.clear();
             g.fake_daemon_paused = false;
             g.rpc_fail = false;
             g.rpc_locked = false;
@@ -2358,6 +2393,17 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(u) = q.get("update") {
                 g.update_mode = u.clone();
+            }
+            // WP4 F144/F142 fixtures: &install=failed|cancelled|pending|ok (app-update install
+            // outcome banner) and &daemon=0|1 (staking daemon running for the install warning).
+            if let Some(ins) = q.get("install") {
+                g.update_install = match ins.as_str() {
+                    "failed" | "cancelled" | "pending" | "ok" => ins.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(d) = q.get("daemon") {
+                g.w.daemon = d == "1";
             }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";

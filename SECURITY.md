@@ -108,12 +108,32 @@ source before relying on it for significant funds.
   fresh passphrase confirmation); logs written by earlier versions are scrubbed in place
   (`z0v1:[redacted]`) by `NodeService` before z0d starts. Raw logs may still contain other
   diagnostic text and must be redacted before sharing.
-- **Update pipeline.** `scripts/update_android.sh` verifies the APK signature and, when the
-  `.sha256` sidecar is present, the APK's SHA-256 before installing (a mismatch refuses; a
-  missing sidecar only prints the computed hash); it backs up the running APK, snapshots voter
-  key/journal hashes and restores the previous APK automatically when the node does not come up
-  healthy. Android itself
-  refuses upgrades signed with a different key. Gabara app updates (Settings → Updates) use a
+- **Update pipeline.** `scripts/update_android.sh` is a PC-side flow for **debuggable
+  test-signed builds only** (`adb shell run-as` is refused on non-debuggable installs; a
+  non-debuggable release APK or installed app is refused up front with a clear message, WP4
+  F029). It verifies the APK signature and, when the `.sha256` sidecar is present, the APK's
+  SHA-256 before installing (a mismatch refuses; a missing sidecar only prints the computed
+  hash); it backs up the running APK, snapshots voter key/journal hashes, refuses while a wallet
+  job or a `z0-wallet`/`pa2-prover`/`sa2-prover` process is active — the optional long-running
+  staking daemon (`z0-wallet … staking-daemon`, identified from its cmdline) is not a wallet
+  job and does not block — and fails closed on an unreadable busy state unless `--force` (WP4
+  F042; the probe falls back to `/api/status` on HTTP 404 from an older dashboard); it waits
+  through a first replay while its logged percentage advances, verifies an install over an
+  intentionally stopped / low-storage / user-stopped node without RPC (never starting it, WP4
+  F028/F041), starts a `--graceful`-stopped node again on every exit path (including an
+  install-time wallet-guard refusal), restores the previous APK automatically when the node
+  does not come up healthy, and refuses `--build` with `Z0_RELEASE=1` up front (the release APK
+  never goes through this flow; official releases use the in-app update or `adb install -r`).
+  Check mode reports an unreachable release feed as a failed check (non-zero exit), never "up
+  to date" (F099). Android itself
+  refuses upgrades signed with a different key. In-app update downloads are cleaned up after a
+  successful install commit, cancel/failure or a changed source; a verified download is
+  re-validated from disk after a page reload (F100), Android's install result (cancelled/failed)
+  is written to `run/app-update-install.json` and shown as a banner (F144), an install-pending
+  marker (`run/update.pending`) pauses new wallet jobs / daemon start / signing RPC while the
+  Android confirmation is open (F147), and the native install guard uses the tiny
+  `GET /api/wallet/busy` probe (no node RPC, one retry, clear "could not verify" wording, F148).
+  Gabara app updates (Settings → Updates) use a
   GitHub Releases repository only — by default the project repository
   `gabara88/gabara-z0-android`; another `owner/repo` can be entered, and **Clear** disables the
   check ("Update source not configured."). Releases are checked automatically every 12 h and on
@@ -139,7 +159,10 @@ source before relying on it for significant funds.
   Details: [docs/SECURITY.md](docs/SECURITY.md), [docs/RECOVERY.md](docs/RECOVERY.md).
 - **Repository hygiene.** No keystore, password, token, voter key, journal, wallet file, personal
   path, device serial or production database is committed to shipped code. Test fixtures use
-  fictitious wallet and device data only. `scripts/secret_scan.sh` scans the tree, the entire
+  fictitious wallet and device data only (placeholder `fixture` addresses and a few reviewed
+  synthetic long-form test vectors that are allowlisted by exact path + content in
+  `scripts/secret_scan.sh`; any other long-form `z01…` literal is flagged).
+  `scripts/secret_scan.sh` scans the tree, the entire
   project folder (`--all-files`), the Git history, compiled binaries, both APKs and nested
   archives/archives with image metadata and UTF-16 support before any release. See
   [docs/SECURITY.md](docs/SECURITY.md) and [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md).

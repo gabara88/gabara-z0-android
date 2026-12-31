@@ -779,7 +779,11 @@ window.z0NativeCb = function (op, ok, data) {
   } else if (op === "appUpdate") {
     const info = parseNativeJson(data) || {};
     const prev = S.appUpdateDl || {};
-    S.appUpdateDl = Object.assign({ kind: "update" }, prev, info);
+    // WP4 F140: the native result objects carry stage done/error (progress updates carry
+    // stage "downloading"): only a finished download or a failure clears the busy flag, so the
+    // Download button is enabled again after a failure (retry) or success (Download again).
+    const busyNow = !(info.stage === "done" || info.stage === "error");
+    S.appUpdateDl = Object.assign({ kind: "update" }, prev, info, { busy: busyNow });
     if (info.stage === "done") toast(info.msg || "Update downloaded and verified", "ok", 2600);
     else if (info.stage === "error") toast(info.msg || "Update download failed", "bad", 3600);
     renderView(false);
@@ -945,12 +949,86 @@ async function ensureAccessData() {
   if (p) S.perm = p;
   rerenderLive(["access"]);
 }
+/* WP4 F100: re-validate the verified update stored on disk (update.apk + update.apk.verified)
+   after a page reload / app restart. When it is still the offered release's APK the Install
+   button is re-enabled without downloading again; a stale file (different release/source,
+   already installed, invalid) is discarded by the native side. Never installs anything.
+   WP4 F100 review: the verified ~48 MB APK is discarded ONLY on authoritative evidence that
+   the offered APK changed — a successful report (rep.ok !== false) whose apk.url / latest
+   version differs from the stored manifest, or an explicit source change/clear (saveUpdateSource).
+   A missing report (not checked yet) or a failed check (rep.ok === false, e.g. offline or
+   rate-limited 12 h auto-check) proves nothing about the offered APK and keeps the verified
+   download and its Install-ready state. */
+function verifiedUpdateDl(pv) {
+  return {
+    kind: "update",
+    busy: false,
+    done: true,
+    pct: 100,
+    stage: "done",
+    version_name: pv.version_name || "",
+    version_code: pv.version_code || null,
+    apk_url: pv.apk_url || "",
+    sha_url: pv.sha_url || "",
+    apk_name: pv.apk_name || "",
+    msg: "Update " + (pv.version_name ? pv.version_name + " " : "") + "is downloaded and verified on this device — Install update can be used without downloading it again.",
+  };
+}
+async function restoreVerifiedUpdateState() {
+  if (!nativeHas("appUpdatePending")) return;
+  const cur = S.appUpdateDl && S.appUpdateDl.kind === "update" ? S.appUpdateDl : null;
+  if (cur && cur.busy) return;
+  let p = null;
+  try {
+    p = parseNativeJson(Z0Native.appUpdatePending());
+  } catch (e) {
+    p = null;
+  }
+  if (!p || typeof p !== "object") return;
+  const rep = S.appUpdate && S.appUpdate.report && typeof S.appUpdate.report === "object" ? S.appUpdate.report : null;
+  const apk = rep && rep.apk && typeof rep.apk === "object" ? rep.apk : null;
+  if (p.pending === true) {
+    const repOk = !!rep && rep.ok !== false;
+    const urlMatch = !!(repOk && apk && p.apk_url && apk.url && String(apk.url) === String(p.apk_url));
+    const verMatch = !!(repOk && apk && !p.apk_url && p.version_name && rep.latest && String(rep.latest) === String(p.version_name));
+    const urlMismatch = !!(repOk && apk && apk.url && p.apk_url && String(apk.url) !== String(p.apk_url));
+    const verMismatch = !!(repOk && apk && !p.apk_url && p.version_name && rep.latest && String(rep.latest) !== String(p.version_name));
+    if (urlMatch || verMatch) {
+      S.appUpdateDl = verifiedUpdateDl(p);
+    } else if (urlMismatch || verMismatch) {
+      if (nativeHas("discardAppUpdate")) {
+        try {
+          Z0Native.discardAppUpdate();
+        } catch (e) {}
+        S.appUpdateDl = null;
+      }
+    } else if (!cur || !cur.done) {
+      // No authoritative report yet (rep null, rep.ok === false or no apk asset): keep the
+      // verified file and show the Install-ready state.
+      S.appUpdateDl = verifiedUpdateDl(p);
+    }
+  } else if (cur && cur.done) {
+    // The verified file is no longer stored (cancelled/failed install cleanup, source change).
+    S.appUpdateDl = null;
+  }
+}
 async function ensureAppUpdate() {
   try {
     S.appUpdate = await getJ("/api/app-update");
   } catch (e) {}
+  await restoreVerifiedUpdateState();
   rerenderLive(["updates"]);
 }
+/* WP4 F144: after Android's install dialog closes (cancel/failure returns to the page) refresh
+   the app-update state so the install outcome banner appears without a manual re-check. */
+function refreshAppUpdateOnResume() {
+  if (!nativeHas("installAppUpdate")) return;
+  const onUpdates = (S.tab === "settings" && (S.sub.settings || "wallet") === "updates") || (S.tab === "node" && (S.sub.node || "node") === "updates");
+  if (!onUpdates) return;
+  ensureAppUpdate().catch(() => {});
+}
+if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("focus", refreshAppUpdateOnResume);
+if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAppUpdateOnResume(); });
 function tokenStrengthLabel(bits) {
   const b = num(bits, num(S.status && S.status.auth_bits));
   if (b == null) return "—";
@@ -1080,6 +1158,14 @@ async function checkAppUpdate() {
   try {
     S.appUpdate = await postJ("/api/app-update/check", {});
     const rep = S.appUpdate && S.appUpdate.report;
+    // WP4 F100: a fresh report may offer a different release — re-validate the stored verified
+    // update against it (kept when it is the same APK, discarded when it is stale). A failed
+    // check (rep.ok === false) is not evidence that the offered APK changed: the verified
+    // download and its Install-ready state are kept (F100 review).
+    if (!(rep && rep.ok === false)) {
+      if (S.appUpdateDl && S.appUpdateDl.kind === "update" && S.appUpdateDl.done) S.appUpdateDl = null;
+      await restoreVerifiedUpdateState();
+    }
     if (rep && rep.ok === false) toast(rep.error || "Update check failed", "bad", 3200);
     else if (rep && rep.update_available === true) toast("Update available: " + (rep.latest || rep.tag || ""), "ok");
     else if (rep && rep.update_available === null) toast("Cannot compare versions: " + appUpdateCompareMessage(rep), "bad", 3600);
@@ -1093,9 +1179,27 @@ async function checkAppUpdate() {
 }
 async function saveUpdateSource() {
   const v = String(formOr("upd.src", "")).trim();
+  const prevSource = S.appUpdate && S.appUpdate.source ? String(S.appUpdate.source) : "";
+  const prevReport = S.appUpdate && S.appUpdate.report && typeof S.appUpdate.report === "object" ? S.appUpdate.report : null;
   try {
     S.appUpdate = await postJ("/api/app-update/source", { source: v });
     delete S.forms["upd.src"];
+    // WP4 F100: a changed/cleared update source invalidates and removes a verified update
+    // downloaded from the previous repository. Saving the UNCHANGED source must keep it
+    // (F100 review): the server clears the stored report on every save, which is not evidence
+    // that the offered APK changed, so the previous report is restored.
+    const newSource = S.appUpdate && S.appUpdate.source ? String(S.appUpdate.source) : "";
+    if (newSource !== prevSource) {
+      if (S.appUpdateDl && S.appUpdateDl.kind === "update") S.appUpdateDl = null;
+      if (nativeHas("discardAppUpdate")) {
+        try {
+          Z0Native.discardAppUpdate();
+        } catch (e) {}
+      }
+    } else if (prevReport && (!S.appUpdate.report || typeof S.appUpdate.report !== "object")) {
+      S.appUpdate.report = prevReport;
+    }
+    await restoreVerifiedUpdateState();
     toast(v ? "Update source saved" : "Update source cleared", "ok");
   } catch (e) {
     toast(e.message, "bad");
@@ -1132,6 +1236,15 @@ function updateInstallBlockReason() {
   const nm = wl.busy_name ? " (" + String(wl.busy_name) + ")" : "";
   return "A wallet operation" + nm + " is in progress. Wait for it to finish before installing the update — installing restarts the app.";
 }
+/* WP4 F142: a running/starting staking daemon does NOT block an install (deliberate: the daemon
+   cannot be resumed automatically after a restart without the passphrase), but the owner is
+   told explicitly that automatic attestations stop and must be started again after unlocking. */
+function updateDaemonNotice() {
+  const wl = (S.status && S.status.wallet) || {};
+  if (!(wl.daemon_running === true || wl.daemon_starting === true)) return "";
+  const how = wl.daemon_starting === true && wl.daemon_running !== true ? "starting" : "running";
+  return "Automatic attestations (the staking daemon) are " + how + ": installing stops automatic attestations, and they must be started again after unlocking the wallet.";
+}
 async function installAppUpdate() {
   if (!nativeHas("installAppUpdate")) return;
   const block = updateInstallBlockReason();
@@ -1142,10 +1255,11 @@ async function installAppUpdate() {
   const dl = S.appUpdateDl && S.appUpdateDl.kind === "update" ? S.appUpdateDl : null;
   const rep = S.appUpdate && S.appUpdate.report;
   const ver = dl && dl.version_name ? dl.version_name : rep && rep.latest ? String(rep.latest) : "the update";
+  const daemonNote = updateDaemonNotice();
   const ok = await confirmDlg({
     title: "Install update",
     icon: "download",
-    body: `Install <b>${esc(String(ver))}</b>? Android will ask you to confirm and the app will restart. Your wallet, voter key and journal, chain data, settings and Storage Saver settings stay in place.`,
+    body: `Install <b>${esc(String(ver))}</b>? Android will ask you to confirm and the app will restart. Your wallet, voter key and journal, chain data, settings and Storage Saver settings stay in place.${daemonNote ? " <b>" + esc(daemonNote) + "</b>" : ""}`,
     confirmText: "Install update",
     cancelText: "Cancel",
   });
@@ -6529,6 +6643,27 @@ function saverProfilesHtml(st, s) {
   </div>`;
 }
 
+/* WP4 F079: Settings → Storage "Storage Saver profile" row, rendered from the actual configured
+   profile (saverInfo().cfg — fresh installs arm the one-day 2,880-block profile; the switch ON
+   profile is seven days / 20,160 blocks + 256 MiB cache; OFF writes the stock retention profile
+   40,320 blocks + checkpoint-only + unbounded cache instead of removing the keys). */
+function saverProfileRowHtml(info) {
+  const c = (info && info.cfg) || {};
+  const p = (info && info.pol) || {};
+  if (c.archive === true || p.archive === true) return "archive — every block and proof is kept (pruning is off)";
+  const depth = c.depth != null ? String(Math.round(num(c.depth))) : "—";
+  const fin = c.withoutFinality === true ? "true" : "false";
+  const cache = c.cacheMb != null ? String(Math.round(num(c.cacheMb))) : "unbounded";
+  let qual;
+  if (info.state === "pending") qual = "saved profile — applies when the node restarts";
+  else if (info.switchOn && info.state === "active") qual = "applied on the running node";
+  else if (info.switchOn) qual = "Storage Saver profile (switch ON)";
+  else qual = "stock retention profile (Storage Saver OFF) — disabling writes this stock profile instead of removing the keys";
+  let extra = "";
+  if (info.state === "active" && info.run && info.run.cacheFailed === true) extra = " · statements cache running unbounded (startup compaction failed)";
+  return `<code>prune_depth ${esc(depth)}</code> · <code>prune_without_finality ${fin}</code> · <code>statements_cache_mb ${esc(cache)}</code> — ${esc(qual + extra)}`;
+}
+
 let saverProfileBusy = false;
 async function setStorageProfile(profile) {
   if (saverProfileBusy) return;
@@ -6688,13 +6823,13 @@ function nodeUpdates() {
       })
       .join("")}</tbody></table></div>`;
     if (u.error) items += `<div class="banner bad mt8">${icon("alert")}<div class="bn-body">${esc(String(u.error))}</div></div>`;
-    if (u.update_available) items += `<div class="banner warn mt8">${icon("alert")}<div class="bn-body">A newer official release exists. Official releases ship x86_64 binaries only — the tablet build is produced on a PC with <code>bash scripts/update_android.sh --build</code> and installed through the verified flow (checksum, signature, health checks, automatic rollback).</div></div>`;
+    if (u.update_available) items += `<div class="banner warn mt8">${icon("alert")}<div class="bn-body">A newer official release exists. Official releases ship x86_64 binaries only. The PC-side verified flow (<code>bash scripts/update_android.sh --build</code>) deploys only debuggable test-signed builds (<code>Z0_RELEASE=0</code>): it refuses release-signed APKs (<code>Z0_RELEASE=1</code>) and release-signed installs. An official production release is installed from the release-signed APK through the app's own in-app update (Updates card) or with <code>adb install -r</code>.</div></div>`;
     else items += `<div class="note mt8">Checked ${esc(fmtDateTime(u.checked_at))} by z0-updater (every 6 hours). Official releases are x86_64; a newer tag is rebuilt for Android on a PC.</div>`;
   } else {
     items = `<div class="empty">${icon("download")}<b>No update check yet</b><span>z0-updater runs within 2 minutes of the service starting and every 6 hours.</span></div>`;
   }
   return appUpdateCard() + `<div class="grid g2 mt16"><div class="card"><div class="card-h"><div class="card-ic blue">${icon("layers")}</div><h2>Official z0 Upstream Releases</h2><span class="sp"></span><span class="chip neutral">Separate from app updates</span></div>${items}</div>
-    <div class="card"><div class="card-h"><div class="card-ic">${icon("info")}</div><h2>App Build</h2></div><div class="rows tight">${krow("Installed app", esc(String(s.app_version || "—")))}${krow("Embedded core (z0d)", esc(String(s.core_version || "—")) + (s.core_running_version ? " · running z0d reports " + esc(String(s.core_running_version)) : ""))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Dashboard", "loopback 127.0.0.1:8080 · v7 interface")}${krow("Update policy", "verified deploy with checksum, signature, health checks and automatic rollback (<code>scripts/update_android.sh</code>)")}${krow("Release channel", "official release — experimental software, use with caution; not security-audited; see SECURITY.md")}</div></div>
+    <div class="card"><div class="card-h"><div class="card-ic">${icon("info")}</div><h2>App Build</h2></div><div class="rows tight">${krow("Installed app", esc(String(s.app_version || "—")))}${krow("Embedded core (z0d)", esc(String(s.core_version || "—")) + (s.core_running_version ? " · running z0d reports " + esc(String(s.core_running_version)) : ""))}${krow("Upstream z0", esc(String(s.upstream_z0_version || "—")))}${krow("Dashboard", "loopback 127.0.0.1:8080 · v7 interface")}${krow("Update policy", "in-app update from the configured GitHub Releases repository (SHA-256, package, versionCode and signing identity verified; Android confirms every install). The PC verified deploy with checksum, signature, health checks and automatic rollback (<code>scripts/update_android.sh</code>) is for debuggable test-signed builds only (<code>Z0_RELEASE=0</code>).")}${krow("Release channel", "official release — experimental software, use with caution; not security-audited; see SECURITY.md")}</div></div>
   </div>`;
 }
 
@@ -6998,7 +7133,7 @@ function settingsStorage() {
   return `${saverSwitchHtml(st, s)}${saverProfilesHtml(st, s)}<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Settings &amp; Estimator</h2></div>
     <div class="rows tight">
       ${krow(STORAGE_SAVER_NAME, `<span class="chip ${info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral"}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span> — ${esc(info.explanation)}`)}
-      ${krow("Storage Saver profile", `<code>prune_depth 20160</code> · <code>prune_without_finality true</code> · <code>statements_cache_mb 256</code> — applied when the switch is ON`)}
+      ${krow("Storage Saver profile", saverProfileRowHtml(info))}
       ${krow("Network finality", info.finalityOn ? "Active" : "Inactive" + " — not required for Storage Saver")}
       ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? " of " + fmtBytes(z.totalB) + " total" : ""))}
       ${krow("Physical blockchain size", fmtBytes(st.chain_allocated_bytes != null ? st.chain_allocated_bytes : st.chain_logical_bytes) + (st.chain_allocated_bytes != null ? " allocated · logical " + fmtBytes(st.chain_logical_bytes) : " logical"))}
@@ -7065,6 +7200,24 @@ function settingsUpdates() {
 }
 
 /* ---- Phase 22: Gabara App Updates card (shared by Settings → Updates and Node → Updates) ---- */
+/* WP4 F100 review: a verified update already on this device (S.appUpdateDl.done) stays
+   installable even when no current report offers it (report missing / failed check / cannot
+   compare versions): the native side re-verifies the stored APK (SHA-256, package, newer
+   versionCode, signing identity) on install, so a failed check must not hide or destroy it. */
+function appUpdateVerifiedBlock(dl, wBlock) {
+  if (!dl || dl.kind !== "update" || !dl.done) return "";
+  let out = `<div class="banner ok mt8">${icon("check-circle")}<div class="bn-body">${esc(String(dl.msg || "Update downloaded and verified"))}</div></div>`;
+  if (!nativeHas("downloadAppUpdate")) return out;
+  const jsq = (v) => esc(JSON.stringify(String(v == null ? "" : v)));
+  const hasDl = !!(dl.apk_url && dl.sha_url && dl.apk_name);
+  out += `<div class="rowf mt8">`;
+  if (hasDl) out += `<button class="btn btn-primary" onclick="downloadAppUpdate(${jsq(dl.apk_url)}, ${jsq(dl.sha_url)}, ${jsq(dl.apk_name)})">${icon("download")}Download again</button>`;
+  out += `<button class="btn btn-blue" onclick="installAppUpdate()" ${wBlock ? "disabled" : ""}>${icon("check-circle")}Install update</button></div>`;
+  if (wBlock) out += `<div class="banner warn mt8">${icon("alert")}<div class="bn-body">${esc(wBlock)}</div></div>`;
+  const dNotice = updateDaemonNotice();
+  if (dNotice) out += `<div class="banner warn mt8" id="appUpdateDaemonNotice">${icon("alert")}<div class="bn-body">${esc(dNotice)}</div></div>`;
+  return out;
+}
 function appUpdateCard() {
   const au = S.appUpdate;
   const rep = au && au.report && typeof au.report === "object" ? au.report : null;
@@ -7091,9 +7244,19 @@ function appUpdateCard() {
   } else {
     const rows = [krow("Installed application", esc(String(current))), krow("Update source", `<span class="mono tiny">${esc(String(au.source || ""))}</span>`)];
     if (rep && rep.checked_at) rows.push(krow("Last checked", esc(fmtDateTime(rep.checked_at)) + (rep.ok === false ? ` · <span class="bad">check failed</span>` : "")));
+    // WP4 F144: Android's install result (UpdateInstallReceiver → run/app-update-install.json).
+    // A cancelled or failed install shows a red banner with the reason; success and the
+    // in-progress "pending" state show nothing. Cleared by a new check or a new install.
+    const inst = au.install && typeof au.install === "object" ? au.install : null;
+    if (inst && inst.ok === false && inst.status_name !== "pending" && inst.status !== -1) {
+      const instText = inst.text || ("The update was not installed (" + String(inst.status_name || ("status " + String(inst.status))) + ")." + (inst.message ? " " + String(inst.message) : ""));
+      body += `<div class="banner bad mt8" id="appUpdateInstallOutcome">${icon("alert")}<div class="bn-body"><b>Update not installed.</b> ${esc(String(instText))} Download and verify the update again, then tap Install update to retry.</div></div>`;
+    }
+    const verifiedNow = S.appUpdateDl && S.appUpdateDl.kind === "update" ? S.appUpdateDl : null;
     if (rep && rep.ok === false) {
       body += `<div class="banner bad mt8">${icon("alert")}<div class="bn-body">${esc(String(rep.error || "Update check failed"))}</div></div>`;
       body += `<div class="rows tight mt8">${rows.join("")}</div>`;
+      body += appUpdateVerifiedBlock(verifiedNow, updateInstallBlockReason());
     } else if (cmpNull) {
       const rel = rep.release && typeof rep.release === "object" ? rep.release : null;
       const tag = rep.tag != null && String(rep.tag) !== "" ? String(rep.tag)
@@ -7105,6 +7268,7 @@ function appUpdateCard() {
         const notes = String(rel.notes || "").trim();
         body += `<div class="mt12"><div class="don-label">Release notes${rel.name ? " — " + esc(String(rel.name)) : ""}</div><pre class="code update-notes">${esc(notes || "No release notes were published with this release.")}</pre></div>`;
       }
+      body += appUpdateVerifiedBlock(verifiedNow, updateInstallBlockReason());
     } else if (rep && rep.latest) {
       const upd = rep.update_available === true;
       const rel = rep.release && typeof rep.release === "object" ? rep.release : null;
@@ -7131,6 +7295,10 @@ function appUpdateCard() {
             body += `<div class="rowf mt8"><button class="btn btn-primary" onclick="downloadAppUpdate(${jsq(apk.url)}, ${jsq(sum.url)}, ${jsq(apk.name)})" ${dl && dl.busy ? "disabled" : ""}>${icon("download")}${dl && dl.done ? "Download again" : "Download & verify update"}</button><button class="btn btn-blue" onclick="installAppUpdate()" ${dl && dl.done && !wBlock ? "" : "disabled"}>${icon("check-circle")}Install update</button></div>`;
             body += `<div class="note mt8">Installing asks you to confirm and then asks Android to confirm the update. Your wallet, voter key and voting journal, chain data, settings, Storage Saver settings and access token are preserved. The app restarts and the wallet locks until you unlock it again. Equal or older versions and differently signed builds are refused.</div>`;
             if (wBlock) body += `<div class="banner warn mt8">${icon("alert")}<div class="bn-body">${esc(wBlock)}</div></div>`;
+            // WP4 F142: a running/starting staking daemon does not block the install, but the
+            // owner is warned that automatic attestations stop and must be restarted manually.
+            const dNotice = updateDaemonNotice();
+            if (dNotice) body += `<div class="banner warn mt8" id="appUpdateDaemonNotice">${icon("alert")}<div class="bn-body">${esc(dNotice)}</div></div>`;
           } else {
             body += `<div class="note mt8">Downloading and installing the update is done inside the Gabara Z0 Node app on the device; a browser shows the release information only.</div>`;
           }
@@ -7138,6 +7306,7 @@ function appUpdateCard() {
       }
     } else {
       body += `<div class="rows tight mt8">${rows.join("")}${krow("Latest available version", `<span class="mut">not checked yet</span>`)}</div>`;
+      body += appUpdateVerifiedBlock(verifiedNow, updateInstallBlockReason());
     }
     body += `<div class="rowf mt12"><button class="btn btn-primary" onclick="checkAppUpdate()" ${busy ? "disabled" : ""}>${icon("refresh")}${busy ? "Checking…" : "Check for Updates"}</button><button class="btn btn-ghost" onclick="toggleAutoUpdate()">${icon(auto ? "check-circle" : "x")}Automatic checks: ${auto ? "on" : "off"}</button></div>`;
   }

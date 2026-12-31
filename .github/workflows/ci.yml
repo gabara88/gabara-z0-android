@@ -3,12 +3,26 @@ name: ci
 # Host-side checks that need no Android device: dashboard and updater unit tests, the pure-Java
 # helper tests, the hole-punch test tool on an ext4 runner directory and on tmpfs, a private-key /
 # keystore check of the source tree, patch applicability, the Android hardening source contract
-# (manifest/NSC, FLAG_SECURE/background lock, unseal guard, docs) and a shell syntax check; the
-# wallet-lock-tests job runs tests/host/run_native_tests.sh — the ten-patch stack applied to a
-# clean copy of native/z0 and the z0-wallet + z0d bin test suites on Linux (the same cfg(unix)
-# flock(2) code the Android build ships). (The full privacy scan is scripts/secret_scan.sh.)
-# Authored 2026-12-28; extended for the WP1 safety patch 2026-12-31. Not yet executed on a GitHub
-# runner — the same suites run on the Windows host (validation logs).
+# (manifest/NSC, FLAG_SECURE/background lock, unseal guard, docs), shell syntax checks (scripts/,
+# tests/host/, tests/ui/), the update tooling host tests (tests/host/test_update_health.sh and
+# tests/host/test_update_android.sh), the host API smoke test (tests/ui/api_smoke.sh), the update
+# simulation against the loopback mock API (tests/ui/update_sim_test.sh) and the v2.2.0 updater
+# compatibility test (tests/host/test_v220_updater_compat.sh, JDK 17); the ui-selftest job runs
+# the 547-step UI self-test (tests/ui/run_selftest.ps1 with pwsh + Chrome, fixture_server on
+# 127.0.0.1:18120) on windows-latest (WP4 review: run_selftest.ps1 is Windows-oriented and the
+# suite was developed and run on Windows; Git Bash steps build and start the fixture server);
+# the wallet-lock-tests job runs tests/host/run_native_tests.sh — the ten-patch
+# stack applied to a clean copy of native/z0 and the z0-wallet + z0d bin test suites on Linux (the
+# same cfg(unix) flock(2) code the Android build ships). The full privacy scan
+# (scripts/secret_scan.sh, which needs the built ARM64 binaries and APK) runs in the
+# android-build workflow; without a --terms file personal terms are not checked in CI.
+#
+# Status: the host-tests job of this workflow was executed on a GitHub runner for the v3.0.3
+# snapshot (run 52732698100, conclusion success; recorded in the local audit evidence). The
+# steps and jobs added for the v3.1.0 remediation on 2027-01-01 (update tooling tests, API smoke,
+# update simulation, v2.2.0 compatibility, the ui-selftest job on windows-latest and the extended
+# shell check) have NOT yet been executed on a GitHub runner; their underlying suites were run
+# locally on a Windows host (Git Bash / pwsh / Chrome), not on the ubuntu-latest host-tests job.
 
 
 on:
@@ -32,14 +46,34 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal
           rustc +1.96.0 --version
 
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Dashboard unit tests
         run: (cd dashboard && cargo +1.96.0 test --locked)
 
       - name: Updater unit tests
         run: (cd dashboard/updater && cargo +1.96.0 test --locked)
 
-      - name: Pure-Java helper tests (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync, ReplayLog)
+      - name: Pure-Java helper tests (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync, ReplayLog; WP4InstallGuardTest drives AppUpdateManager.install() on host Android stubs)
         run: bash tests/host/run_java_tests.sh
+
+      - name: Update tooling host tests (update_android.sh replay/stopped/wallet guard/offline check)
+        run: |
+          bash tests/host/test_update_health.sh
+          bash tests/host/test_update_android.sh
+
+      - name: API smoke test (real host z0-dashboard, isolated temp base, no device)
+        run: bash tests/ui/api_smoke.sh
+
+      - name: Update simulation (real z0-dashboard + z0-updater --app against the loopback mock API)
+        run: bash tests/ui/update_sim_test.sh
+
+      - name: v2.2.0 updater compatibility (frozen v2.2.0 snapshots, JDK 17)
+        run: Z0_JDK_BIN="$JAVA_HOME/bin" bash tests/host/test_v220_updater_compat.sh
 
       - name: Hole-punch test tool — build and run (ext4 work dir)
         run: |
@@ -76,7 +110,46 @@ jobs:
         run: bash tests/host/test_android_hardening.sh
 
       - name: Shell syntax check
-        run: for f in scripts/*.sh; do bash -n "$f"; done
+        run: for f in scripts/*.sh tests/host/*.sh tests/ui/*.sh; do bash -n "$f"; done
+
+  # UI self-test (WP4 F113; WP4 review: windows-latest). The fixture server is compiled with
+  # rustc (std only) and drives Chrome through tests/ui/run_selftest.ps1 (pwsh + the preinstalled
+  # Chrome). The job runs on windows-latest because run_selftest.ps1 is Windows-oriented (default
+  # Chrome path C:\Program Files\Google\Chrome\Application\chrome.exe, $env:TEMP) and the suite
+  # was developed and executed on a Windows host; the steps use Git Bash (shell: bash) for the
+  # fixture server, the health wait and the report grep.
+  # Never executed on a GitHub runner yet (authored 2027-01-01 in the v3.1.0 remediation); the
+  # same 547-step suite was executed on the Windows host against the same fixture server.
+  ui-selftest:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust 1.96.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustc +1.96.0 --version
+
+      - name: Build the fixture server
+        shell: bash
+        run: rustc +1.96.0 --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
+
+      - name: Run the UI self-test (pwsh + Chrome)
+        shell: bash
+        run: |
+          ./tests/ui/fixture_server.exe 18120 > fixture_server.log 2>&1 &
+          FX=$!
+          trap 'kill $FX 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do curl -s -o /dev/null -m 2 http://127.0.0.1:18120/__log && break; sleep 0.25; done
+          CHROME="C:/Program Files/Google/Chrome/Application/chrome.exe"
+          if [ ! -f "/c/Program Files/Google/Chrome/Application/chrome.exe" ]; then
+            CHROME="$(command -v chrome || command -v google-chrome || echo "$CHROME")"
+          fi
+          mkdir -p logs
+          pwsh -NoProfile -File tests/ui/run_selftest.ps1 -Chrome "$CHROME" -OutFile logs/selftest-ci.json -TimeoutSec 600
+          grep -q '"ok":true' logs/selftest-ci.json
 
   # z0-wallet's Android lock code is cfg(unix): on the Linux host the os_lock and stake_journal
   # test binaries compile and run the exact flock(2) path the Android build uses. Separate job so

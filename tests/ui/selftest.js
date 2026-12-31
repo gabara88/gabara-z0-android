@@ -2102,7 +2102,17 @@
     step("settings/node: node configuration + controls", /Node Configuration & Controls/.test(txt("#view")) && !!anyBtn(q("#view"), "Restart"));
     sub("Storage");
     await sleep(250);
-    step("settings/storage: ON/OFF switch, profile row, estimator info and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 20160/.test(txt("#view")) && /prune_without_finality true/.test(txt("#view")) && /statements_cache_mb 256/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
+    step("settings/storage: ON/OFF switch, profile row, estimator info and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 40320/.test(txt("#view")) && /prune_without_finality false/.test(txt("#view")) && /statements_cache_mb unbounded/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
+    // WP4 F079: the Storage Saver profile row is rendered from the actual configured profile
+    // (no hardcoded 20,160 string) and states the v3 OFF semantics (stock profile written, keys
+    // not removed). The fresh-install one-day profile and the seven-day switch profile render
+    // their own values.
+    step("WP4 F079: Storage Saver profile row is dynamic (stock 40,320 / checkpoint-only / unbounded) and says OFF writes the stock profile instead of removing the keys", /prune_depth 40320/.test(txt("#view")) && /stock retention profile \(Storage Saver OFF\)/.test(txt("#view")) && /instead of removing the keys/.test(txt("#view")) && !/prune_depth 20160/.test(txt("#view")), txt("#view").match(/prune_depth[^—]*—[^.]{0,60}/) ? txt("#view").match(/prune_depth[^—]*—[^.]{0,60}/)[0] : "");
+    await fetch("/__state?saver=active"); await window.__z0.refreshStatus(true); await sleep(220);
+    step("WP4 F079: active seven-day profile row shows prune_depth 20160 + statements_cache_mb 256 applied on the running node", /prune_depth 20160/.test(txt("#view")) && /prune_without_finality true/.test(txt("#view")) && /statements_cache_mb 256/.test(txt("#view")) && /applied on the running node/.test(txt("#view")));
+    await fetch("/__state?saver=cachefail"); await window.__z0.refreshStatus(true); await sleep(220);
+    step("WP4 F079: active one-day profile row shows prune_depth 2880 + statements_cache_mb 256 and notes the unbounded cache fallback", /prune_depth 2880/.test(txt("#view")) && /statements_cache_mb 256/.test(txt("#view")) && /startup compaction failed/.test(txt("#view")));
+    await fetch("/__state?saver=base"); await window.__z0.refreshStatus(true); await sleep(220);
     sub("Mining");
     await sleep(250);
     step("settings/mining: off by default + honest enabled/limits summary", /Mining Settings/.test(txt("#view")) && /off by default/.test(txt("#view")) && /mining stays enabled until you press Stop miner/.test(txt("#view")) && /hard ceiling 45 °C/.test(txt("#view")) && !/never starts automatically/.test(txt("#view")));
@@ -2224,6 +2234,161 @@
       renderView(true);
     }
     await fetch("/__state?update=available");
+    // ---- WP4 (F140 F141 F142 F144 F100): app update card fixes ----
+    {
+      const prevNative = window.Z0Native;
+      const prevDl = S.appUpdateDl;
+      window.Z0Native = Object.assign({}, prevNative || {}, { downloadAppUpdate: function () {}, installAppUpdate: function () {} });
+      await reset();
+      setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");
+      click(btn(q("#view"), "Save"));
+      await until(() => hasAction("appupdate:source:gabara88/gabara-z0-android"), 3000);
+      await sleep(200);
+      S.appUpdateDl = null;
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => hasAction("appupdate:check") && /2\.2\.1/.test(txt("#view")), 4000);
+      renderView(true);
+      // F140: failed and finished downloads clear the busy flag (retry / Download again).
+      S.appUpdateDl = { kind: "update", busy: true, pct: 30, msg: "Downloading update… 30%", done: false };
+      renderView(true);
+      const f140BusyBtn = q('#view button[onclick^="downloadAppUpdate"]');
+      window.z0NativeCb("appUpdate", true, JSON.stringify({ stage: "error", done: false, msg: "Checksum mismatch — the downloaded file does not match the published SHA-256. Update refused." }));
+      const f140ErrBtn = q('#view button[onclick^="downloadAppUpdate"]');
+      const f140ErrTxt = txt("#appUpdateCard");
+      step("WP4 F140: a failed update download clears busy so Download & verify update is enabled again without a reload", !!f140BusyBtn && f140BusyBtn.disabled === true && !!f140ErrBtn && !f140ErrBtn.disabled && S.appUpdateDl.busy === false && S.appUpdateDl.done === false && /Checksum mismatch/.test(f140ErrTxt) && /Download & verify update/.test(f140ErrTxt), JSON.stringify({ busy: S.appUpdateDl.busy, done: S.appUpdateDl.done }));
+      window.z0NativeCb("appUpdate", true, JSON.stringify({ stage: "done", done: true, pct: 100, msg: "Update downloaded and verified — SHA-256 matches.", version_name: "2.2.1" }));
+      const f140DoneBtn = q('#view button[onclick^="downloadAppUpdate"]');
+      const f140InstBtn = q('#view button[onclick^="installAppUpdate"]');
+      step("WP4 F140: a finished update download clears busy (Download again enabled, Install update enabled)", S.appUpdateDl.busy === false && S.appUpdateDl.done === true && !!f140DoneBtn && !f140DoneBtn.disabled && /Download again/.test(f140DoneBtn.textContent) && !!f140InstBtn && !f140InstBtn.disabled, JSON.stringify({ busy: S.appUpdateDl.busy, done: S.appUpdateDl.done }));
+      // F141: the busy slot of a create/create-watch/restore job blocks Install.
+      const wlS = S.status.wallet || {};
+      const prevBusy = wlS.busy_job, prevName = wlS.busy_name, prevDaemonRun = wlS.daemon_running;
+      wlS.busy_job = 31; wlS.busy_name = "create";
+      renderView(true);
+      const f141Btn = q('#view button[onclick^="installAppUpdate"]');
+      const f141Reason = updateInstallBlockReason();
+      step("WP4 F141: a create/restore wallet job holding busy_job disables Install update with the wallet-operation reason", !!f141Btn && f141Btn.disabled && /wallet operation/i.test(f141Reason) && /create/.test(f141Reason) && /wallet operation/i.test(txt("#appUpdateCard")), f141Reason);
+      wlS.busy_job = prevBusy == null ? null : prevBusy;
+      wlS.busy_name = prevName == null ? null : prevName;
+      // F142: the running staking daemon warns but does not block the install.
+      wlS.daemon_running = true; wlS.busy_job = null; wlS.busy_name = null;
+      renderView(true);
+      const F142_SENT = "Automatic attestations (the staking daemon) are running: installing stops automatic attestations, and they must be started again after unlocking the wallet.";
+      const f142Card = txt("#appUpdateCard");
+      const f142Btn = q('#view button[onclick^="installAppUpdate"]');
+      const f142Notice = updateDaemonNotice();
+      step("WP4 F142: a running staking daemon adds the explicit automatic-attestations stop warning banner without blocking Install", f142Card.includes(F142_SENT) && !!q("#appUpdateDaemonNotice") && !!f142Btn && !f142Btn.disabled && f142Notice === F142_SENT, f142Notice);
+      wlS.daemon_running = false;
+      renderView(true);
+      const f142Off = updateDaemonNotice() === "" && !/Automatic attestations \(the staking daemon\)/.test(txt("#appUpdateCard"));
+      step("WP4 F142: no attestations warning when the staking daemon is not running", f142Off);
+      const prevConfirm = window.confirmDlg;
+      let f142DialogBody = "";
+      window.confirmDlg = async function (o) { f142DialogBody = String((o && o.body) || ""); return false; };
+      wlS.daemon_running = true;
+      await installAppUpdate();
+      window.confirmDlg = prevConfirm;
+      wlS.daemon_running = prevDaemonRun == null ? true : prevDaemonRun;
+      renderView(true);
+      step("WP4 F142: the Install update confirmation dialog carries the automatic-attestations stop sentence", f142DialogBody.includes(F142_SENT), f142DialogBody.slice(0, 220));
+      // F144: install outcome banner from run/app-update-install.json.
+      await fetch("/__state?install=cancelled");
+      await ensureAppUpdate();
+      await sleep(150);
+      const f144Cancel = txt("#appUpdateCard");
+      step("WP4 F144: a cancelled Android install shows a red 'Update not installed' banner with the receiver's reason", !!q("#appUpdateInstallOutcome") && /Update not installed\./.test(f144Cancel) && /cancelled or aborted/.test(f144Cancel) && /Installation aborted by user/.test(f144Cancel), f144Cancel.slice(0, 220));
+      await fetch("/__state?install=pending");
+      await ensureAppUpdate();
+      await sleep(120);
+      const f144PendingHidden = !q("#appUpdateInstallOutcome") && !/Update not installed\./.test(txt("#appUpdateCard"));
+      await fetch("/__state?install=ok");
+      await ensureAppUpdate();
+      await sleep(120);
+      const f144OkHidden = !q("#appUpdateInstallOutcome");
+      await fetch("/__state?install=failed");
+      await ensureAppUpdate();
+      await sleep(120);
+      const f144Fail = txt("#appUpdateCard");
+      step("WP4 F144: pending and success outcomes show no banner; a failed install shows the failure banner with Android's message", f144PendingHidden && f144OkHidden && !!q("#appUpdateInstallOutcome") && /android reported an install failure/i.test(f144Fail) && /INSTALL_FAILED_VERIFICATION_FAILURE/.test(f144Fail), f144Fail.slice(0, 220));
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => hasAction("appupdate:check"), 4000);
+      await sleep(250);
+      step("WP4 F144: a new update check clears the install outcome banner", !q("#appUpdateInstallOutcome") && !/Update not installed\./.test(txt("#appUpdateCard")));
+      // F100: verified update state survives a page reload (re-validated by the native side).
+      await sleep(150);
+      const F100_URL = "https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk";
+      let f100Discarded = 0;
+      window.Z0Native = Object.assign({}, prevNative || {}, { downloadAppUpdate: function () {}, installAppUpdate: function () {},
+        appUpdatePending: function () { return JSON.stringify({ pending: true, version_code: 30, version_name: "2.2.1", apk_url: F100_URL, sha_url: F100_URL + ".sha256", apk_name: "GabaraZ0Node-v2.2.1-release.apk" }); },
+        discardAppUpdate: function () { f100Discarded++; return true; } });
+      S.appUpdateDl = null;
+      await ensureAppUpdate();
+      await sleep(150);
+      const f100Inst = q('#view button[onclick^="installAppUpdate"]');
+      const f100Card = txt("#appUpdateCard");
+      step("WP4 F100: after a reload the verified update on disk re-enables Install update without downloading again", !!f100Inst && !f100Inst.disabled && !!S.appUpdateDl && S.appUpdateDl.done === true && S.appUpdateDl.busy === false && /downloaded and verified on this device/.test(f100Card), JSON.stringify({ done: S.appUpdateDl && S.appUpdateDl.done, dis: f100Inst && f100Inst.disabled }));
+      window.Z0Native.appUpdatePending = function () { return JSON.stringify({ pending: true, version_code: 30, version_name: "2.2.2", apk_url: "https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.2/GabaraZ0Node-v2.2.2-release.apk" }); };
+      S.appUpdateDl = null;
+      await ensureAppUpdate();
+      await sleep(150);
+      const f100DiscBtn = q('#view button[onclick^="installAppUpdate"]');
+      step("WP4 F100: a verified file for a different release/source is discarded and Install stays disabled", f100Discarded === 1 && (!S.appUpdateDl || !S.appUpdateDl.done) && !!f100DiscBtn && f100DiscBtn.disabled, "discarded=" + f100Discarded);
+      window.Z0Native.appUpdatePending = function () { return JSON.stringify({ pending: false }); };
+      S.appUpdateDl = { kind: "update", done: true, busy: false, msg: "old" };
+      await ensureAppUpdate();
+      await sleep(150);
+      const f100GoneBtn = q('#view button[onclick^="downloadAppUpdate"]');
+      const f100InstGone = q('#view button[onclick^="installAppUpdate"]');
+      step("WP4 F100: a vanished verified file clears the done state (Download enabled, Install disabled)", S.appUpdateDl == null && !!f100GoneBtn && !f100GoneBtn.disabled && !!f100InstGone && f100InstGone.disabled, JSON.stringify(S.appUpdateDl));
+      // WP4 review #11 (F100 regression): a failed Check for Updates, a failed report refreshed on
+      // the Updates tab (the 12 h auto-check), a missing report and saving the UNCHANGED update
+      // source must NOT discard the verified download; Install update stays available.
+      window.Z0Native.appUpdatePending = function () { return JSON.stringify({ pending: true, version_code: 30, version_name: "2.2.1", apk_url: F100_URL, sha_url: F100_URL + ".sha256", apk_name: "GabaraZ0Node-v2.2.1-release.apk" }); };
+      await fetch("/__state?update=failed");
+      const f100FailChecks = (await actions()).filter((x) => x === "appupdate:check").length;
+      click(btn(q("#view"), "Check for Updates"));
+      for (let i = 0; i < 80 && (await actions()).filter((x) => x === "appupdate:check").length <= f100FailChecks; i++) await sleep(50);
+      await sleep(250);
+      const f100FailCheckCard = txt("#appUpdateCard");
+      step("WP4 F100 review: a failed Check for Updates does not discard the verified download", f100Discarded === 1 && !!S.appUpdate && S.appUpdate.report && S.appUpdate.report.ok === false && /network error: fixture/.test(f100FailCheckCard) && !(S.appUpdateDl && S.appUpdateDl.done), "discarded=" + f100Discarded + " ok=" + !!(S.appUpdate && S.appUpdate.report && S.appUpdate.report.ok));
+      await ensureAppUpdate();
+      await sleep(150);
+      const f100FailBtn = q('#view button[onclick^="installAppUpdate"]');
+      const f100FailCard = txt("#appUpdateCard");
+      step("WP4 F100 review: a failed update report (12 h auto-check) keeps the verified download (no discard) and Install update stays enabled", f100Discarded === 1 && !!f100FailBtn && !f100FailBtn.disabled && !!S.appUpdateDl && S.appUpdateDl.done === true && /network error: fixture/.test(f100FailCard) && /downloaded and verified on this device/.test(f100FailCard), JSON.stringify({ discarded: f100Discarded, done: S.appUpdateDl && S.appUpdateDl.done, btn: !!f100FailBtn, dis: f100FailBtn && f100FailBtn.disabled }));
+      S.appUpdate = Object.assign({}, S.appUpdate, { report: null });
+      await restoreVerifiedUpdateState();
+      renderView(true);
+      await sleep(80);
+      const f100NoRepBtn = q('#view button[onclick^="installAppUpdate"]');
+      step("WP4 F100 review: a missing report (null) keeps the verified download and Install update enabled", f100Discarded === 1 && !!S.appUpdateDl && S.appUpdateDl.done === true && !!f100NoRepBtn && !f100NoRepBtn.disabled && /downloaded and verified on this device/.test(txt("#appUpdateCard")), "discarded=" + f100Discarded + " btn=" + !!f100NoRepBtn + " done=" + !!(S.appUpdateDl && S.appUpdateDl.done));
+      await fetch("/__state?update=available");
+      const f100OkChecks = (await actions()).filter((x) => x === "appupdate:check").length;
+      click(btn(q("#view"), "Check for Updates"));
+      for (let i = 0; i < 80 && (await actions()).filter((x) => x === "appupdate:check").length <= f100OkChecks; i++) await sleep(50);
+      await sleep(250);
+      const f100PreSaveSrc = S.appUpdate && S.appUpdate.source;
+      const f100SrcBefore = (await actions()).filter((x) => x === "appupdate:source:gabara88/gabara-z0-android").length;
+      setVal("upd.src", "gabara88/gabara-z0-android");
+      click(btn(q("#view"), "Save"));
+      for (let i = 0; i < 80 && (await actions()).filter((x) => x === "appupdate:source:gabara88/gabara-z0-android").length <= f100SrcBefore; i++) await sleep(50);
+      await sleep(250);
+      const f100SameBtn = q('#view button[onclick^="installAppUpdate"]');
+      step("WP4 F100 review: saving the unchanged update source keeps the verified download (no discard) and Install update enabled", f100PreSaveSrc === "gabara88/gabara-z0-android" && f100Discarded === 1 && !!f100SameBtn && !f100SameBtn.disabled && !!S.appUpdateDl && S.appUpdateDl.done === true && !!S.appUpdate && !!S.appUpdate.report && S.appUpdate.report.ok === true && /downloaded and verified on this device/.test(txt("#appUpdateCard")), "discarded=" + f100Discarded + " btn=" + !!f100SameBtn + " src=" + f100PreSaveSrc + " ok=" + !!(S.appUpdate && S.appUpdate.report && S.appUpdate.report.ok));
+      // WP4 F029 review (dashboard wording): the upstream-release banner and the update-policy
+      // row of Node -> Updates (nodeUpdates()) no longer claim the official release build goes
+      // through the PC verified flow. (The Settings -> Updates view shows the compact upstream
+      // card; the banner lives in nodeUpdates(), rendered here as HTML text.)
+      S.status.updates.update_available = true;
+      const f029Banner = String(nodeUpdates()).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+      S.status.updates.update_available = false;
+      renderView(true);
+      step("WP4 F029 review: the upstream banner and update policy say the PC verified flow deploys debuggable test-signed builds only (official releases: in-app update or adb install -r)", /deploys only debuggable test-signed builds/.test(f029Banner) && /Z0_RELEASE=0/.test(f029Banner) && /refuses release-signed APKs/.test(f029Banner) && /adb install -r/.test(f029Banner) && /is for debuggable test-signed builds only/.test(f029Banner) && !/is produced on a PC with/.test(f029Banner) && /A newer official release exists/.test(f029Banner), f029Banner.slice(Math.max(0, f029Banner.indexOf("A newer official release")), f029Banner.indexOf("A newer official release") + 300));
+      window.Z0Native = prevNative;
+      S.appUpdateDl = prevDl;
+      await fetch("/__state?install=");
+      renderView(true);
+    }
     sub("Backup & recovery");
     await sleep(250);
     const bkv = txt("#view");

@@ -205,11 +205,24 @@ raw log files on disk are not rewritten.
 
 ## Update and backup security
 
-- **PC-side deployment** (`scripts/update_android.sh --deploy`): verifies the APK signature and,
+- **PC-side deployment** (`scripts/update_android.sh --deploy`): a verified flow for **debuggable
+  test-signed builds only** — a non-debuggable release APK or a non-debuggable installed app is
+  refused up front (`adb shell run-as` is refused for non-debuggable installs, F029), and
+  `--build` with `Z0_RELEASE=1` is refused before building. It verifies the APK signature and,
   when the `.sha256` sidecar is present, the APK's SHA-256 (a mismatch refuses; a missing
-  sidecar only prints the computed hash); backs up the installed APK, snapshots voter key/journal hashes, optionally
-  stops the node gracefully, runs `pm install -r`, checks the node comes back healthy (RPC,
-  height not regressed, voter files unchanged) and rolls back to the backup APK on failure.
+  sidecar only prints the computed hash); backs up the installed APK and snapshots voter
+  key/journal hashes; refuses while a wallet job or a `z0-wallet`/`pa2-prover`/`sa2-prover`
+  process is active — the optional long-running staking daemon (`z0-wallet … staking-daemon`,
+  identified from `/proc/<pid>/cmdline` like the app does) is not a wallet job and does not
+  block (F142) — reading `GET /api/wallet/busy` through a loopback `adb forward` with a
+  `GET /api/status` (`wallet.busy_job`) fallback when an older dashboard answers HTTP 404, and
+  failing closed on any unreadable state (failed forward, empty/unreadable token, other errors)
+  unless `--force` (F042); optionally stops a running node gracefully (`--graceful`), runs
+  `pm install -r`, checks the node comes back healthy (RPC, height not regressed, voter files
+  unchanged; a first replay is waited for while its logged percentage advances, F028; a node
+  stopped on purpose, under a low-storage hold or user-stopped is verified without RPC and never
+  started, F041); a `--graceful`-stopped node is started again on every exit path, including an
+  install-time wallet-guard refusal; and it rolls back to the backup APK on failure.
 - **In-app updates:** the update source is a GitHub Releases repository — the project repository
   `gabara88/gabara-z0-android` by default, overridable with another `owner/repo`, and disabled
   when cleared ("Update source not configured."). Releases are checked automatically every 12 h
@@ -221,7 +234,9 @@ raw log files on disk are not rewritten.
   after an in-app confirmation and the system confirmation. Equal or lower versionCodes and
   differently signed packages are refused; installation is refused while a wallet operation is
   active. An in-place update preserves wallet, voter, chain, settings and Storage Saver data.
-  Future releases follow `2.2.1` → `2.2.2` → `2.3.0`. The updater selects the highest semantic
+  The released line is `2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` (the current official
+  release is v3.0.3, versionCode 33); the next planned release is v3.1.0 (remediation, not yet
+  released — production signing and publishing require the owner's approval). The updater selects the highest semantic
   version among published (non-draft) releases (`vX.Y.Z`, `X.Y.Z` or `android-vX.Y.Z` tags),
   treats a release as a pre-release when GitHub flags it or its tag carries a pre-release
   suffix, offers a stable installation stable releases only, and reports a comparison it could
@@ -300,7 +315,16 @@ and [RECOVERY.md](RECOVERY.md) before enabling it on data you may need to verify
   the entire project folder including ignored/untracked files (`--all-files`), the compiled
   binaries and both APKs, including TAR/TAR.GZ/GZ/XZ/BZ2 archives, nested archives, image metadata
   and UTF-16 text, against credential patterns, personal path patterns and an optional private
-  terms file. Run it before any publication; its hit output never prints secret values.
+  terms file. Run it before any publication; its hit output never prints secret values. Its
+  long-form z0-address rule flags any `z01…` literal of 100+ characters in tracked/project
+  files outside the upstream `native/z0` test vectors. Only two kinds are exempt: literals
+  containing `fixture` (placeholder addresses such as `z012fixtureaddress…`), and an explicit,
+  content-pinned allowlist of reviewed synthetic test vectors — the three
+  `tests/ui/fixtures/address-valid.txt`, `address-valid2.txt` and `address-badcheck.txt`
+  fixtures (matched by exact file sha256) and the all-`a` `ADDR_A` placeholder constant in
+  `tests/host/com/gabara/z0node/WP3HelpersTest.java` (exact path + exact content); see the
+  comment in `scripts/secret_scan.sh`. Any other long-form literal is a hit, and the hit message
+  lists only the non-excluded files.
 - The only wallet address shipped in the app is the developer's public donation address shown
   in Settings → About ("Made by Gabara"); it is the only address intended to be public.
 

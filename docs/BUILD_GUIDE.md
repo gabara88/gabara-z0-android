@@ -31,7 +31,10 @@ put-only appends, background compaction, bulk sync before the file lock, stale t
 non-fatal startup; companion `patches/android-statements-cache.md`) and
 `android-v3-storage-tests` (621 lines: `tests/pruning_staking.rs`, `tests/epoch_roots.rs`
 produce_final pruned-block test) — on the same base, and the
-ten-patch stack applies in CI order and in `scripts/build_android.sh` order; the companion
+ten-patch stack is listed in CI / host-test order (and applies in that order in
+`tests/host/run_native_tests.sh` and CI; `scripts/build_android.sh` applies the three
+`upstream-wallet-*` patches first, then `android-lock-fallbacks` and the remaining patches);
+the companion
 markdown files for `android-statements-cache`, `android-journal-safety` and
 `android-log-privacy` carry the current line counts and sha256; WP3 added the tenth patch
 `upstream-wallet-claim-binding-pairing` — the ten patches are):
@@ -64,7 +67,7 @@ Fresh checkouts are unaffected.
 | Android NDK | r28c | `ANDROID_NDK_HOME` (clang/linker for aarch64, `llvm-strip`) |
 | Android build-tools | 37.0.0 | `aapt2`, `zipalign`, `lib/d8.jar`, `lib/apksigner.jar` (`Z0_BUILD_TOOLS_DIR`) |
 | JDK | 17 | `java`, `javac`, `jar`, `keytool` (`Z0_JDK_BIN`) |
-| Android platform | API 36 (`android.jar`) | `Z0_ANDROID_JAR` |
+| Android platform | API 36 (`android.jar`) | `Z0_ANDROID_JAR`; the manifest declares **minSdkVersion 28 and targetSdkVersion 28** (decision D3 — see below and [ARCHITECTURE.md](ARCHITECTURE.md#android-sdk-levels--targetsdk-28-decision-d3-f117)) |
 | Host tools | bash, `git`, coreutils (`sha256sum`), `tar`, `unzip`, `zip`, `gzip`/`xz`/`bzip2`, `iconv`, Perl 5 (core `Compress::Zlib`) | for the build scripts and the privacy scanner helpers |
 
 Tested on Linux/WSL and Windows Git Bash (with MSYS paths). If the environment variables are not
@@ -89,6 +92,18 @@ native binaries link against; the APK itself is minSdk 28 / Android 9), `RUSTUP_
 `app/assets/bin/core-version.txt`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
 Cargo fetches crates from crates.io into the normal cargo cache; the `Cargo.lock` files pin
 versions.
+
+**Android SDK levels (F117, decision D3).** The APK is compiled and linked against the Android 16
+platform (`android-36`, build-tools 37.0.0) but the manifest keeps `minSdkVersion="28"` and
+`targetSdkVersion="28"` (`app/AndroidManifest.xml`). targetSdk 28 is deliberate for the app's
+24/7 supervision (legacy foreground-service start from `BootReceiver` on boot / package-replaced,
+the 15-minute `AlarmManager` watchdog re-arm, notification behaviour); on Android 16 the app runs
+in target-SDK compatibility mode. The cleartext rule is tightened independently by the
+loopback-only network security config. Raising targetSdk to 34/35/36 is a separate
+compatibility-tested change and is not part of v3.1.0. `scripts/build_apk.sh` ends by printing the
+badging `minSdkVersion` / `targetSdkVersion` lines of the APK it built. Details:
+[ARCHITECTURE.md](ARCHITECTURE.md#android-sdk-levels--targetsdk-28-decision-d3-f117) and
+[COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md).
 
 What the script does:
 
@@ -174,22 +189,23 @@ What the script does:
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 125 tests on Windows (130 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --release --locked)   # 12 tests
+(cd dashboard && cargo test --release --locked)           # 128 tests on Windows (133 on unix expected; unix not run here)
+(cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 checks
-bash tests/host/test_android_hardening.sh                          # 1130 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks
+bash tests/host/test_android_hardening.sh                          # 1360 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
+bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests: replay/stopped/wallet guard/offline check)
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
-bash tests/ui/api_smoke.sh               # 370 checks against the real host dashboard binary
-bash tests/ui/update_sim_test.sh         # 88 checks: isolated update flow + simulated newer releases (incl. 4b version selection)
-# self-test (527 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+bash tests/ui/api_smoke.sh               # 392 checks against the real host dashboard binary
+bash tests/ui/update_sim_test.sh         # 97 checks: isolated update flow + simulated newer releases (incl. 4b version selection and 6 concurrent runs / source change)
+# self-test (547 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
 # a git-ignored local folder — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -249,18 +265,19 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.0.3)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 125 tests on Windows (130 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --locked)                   # 12 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 checks
-bash tests/host/test_android_hardening.sh                       # 1130 Android source-contract checks
+(cd dashboard && cargo test --locked)                           # 128 tests on Windows (133 on unix expected; unix not run here)
+(cd dashboard/updater && cargo test --locked)                   # 13 tests
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 + 30 + 41 + 45 checks
+bash tests/host/test_android_hardening.sh                       # 1360 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
 bash tests/host/test_update_health.sh                           # 20 checks
+bash tests/host/test_update_android.sh                          # 217 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (frozen v2.2.0 snapshots under tests/host/v220 vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 527 steps
-bash tests/ui/api_smoke.sh                                      # 370 checks
-bash tests/ui/update_sim_test.sh                                # 88 checks
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 547 steps
+bash tests/ui/api_smoke.sh                                      # 392 checks
+bash tests/ui/update_sim_test.sh                                # 97 checks
 ```
 
 The one-command form is `bash tests/host/run_native_tests.sh`: it extracts a clean copy of
@@ -300,7 +317,7 @@ which `run_native_tests.sh` runs; the pre-existing pairing test now calls the pu
 is one of the 195 lib tests; `rpc_refresh_save` is added by
 `patches/upstream-wallet-rpc-flush-save.patch`),
 `cargo test -p z0-node --lib` (store tests that rewrite files fail on a Windows host with
-`PermissionDenied` on pristine v3.0.0 too; unix-only integration tests `tests/prune.rs`,
+`PermissionDenied` on pristine v3.0.1 too; unix-only integration tests `tests/prune.rs`,
 `tests/stripped_sync.rs` and `tests/statements_cache.rs` need a Linux/macOS host),
 `cargo test -p z0-node --test statements_cache --test payment_suites`,
 `cargo test -p z0-ledger --lib --test duty_weighted_claims --test weekly_keys --test staking`.

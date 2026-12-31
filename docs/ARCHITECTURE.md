@@ -1,6 +1,8 @@
 # Architecture
 
-> **v3.0.3 note:** `native/z0` is Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in app 3.0.0–3.0.2); Android storage changes live in `patches/android-v3-storage.patch` and `android-statements-cache.patch`. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
+> **v3.0.3 note:** `native/z0` is Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in app 3.0.0–3.0.2); Android storage changes live in `patches/android-v3-storage.patch`, `android-statements-cache.patch` and (tests only) `android-v3-storage-tests.patch`; the ten-patch stack applied to `native/z0` is listed under [Build and patches](#build-and-patches) and `Z0D_GIT_DESCRIBE=gdb20455` embeds the core version. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
+>
+> **v3.1.0 remediation note:** the native bridge surface (28 `@JavascriptInterface` methods of `window.Z0Native`) and the complete dashboard HTTP route inventory are documented in `docs/API.md` ([API.md](API.md)); the manifest keeps `minSdkVersion 28` / `targetSdkVersion 28` (decision D3 — see [Android SDK levels](#android-sdk-levels--targetsdk-28-decision-d3-f117) and [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).
 
 Gabara Z0 Node is an Android app that supervises the official Z0 node software (built from the
 pristine upstream snapshots with the patches listed below) plus this project's dashboard and
@@ -47,7 +49,7 @@ updater. Everything runs as the app's own Linux user (uid of
 | `BootReceiver` | `app/src/.../BootReceiver.java` | starts the service on boot and after an app update |
 | `WatchdogReceiver` | `app/src/.../WatchdogReceiver.java` | periodic re-arm alarm |
 | `MainActivity` | `app/src/.../MainActivity.java` | native Node screen (the dashboard sidebar entry "Node screen", below System; on phones System → Services → Open node screen): dark cards for node status, synchronisation, storage (with Storage Saver status), battery temperature and background operation; buttons Open control panel / Start node service / Stop all services / Reload control panel; collapsed Advanced section (device, ABIs, PIDs, RPC, loopback URL, hidden-token note, `adb forward`, log paths); reads `run/manager.state` and `run/storage-saver.json`; never shows the dashboard token |
-| `DashboardActivity` | `app/src/.../DashboardActivity.java` | in-app WebView control panel: sets `z0dash` cookie from `run/dashboard-token`, loopback-only navigation, `window.Z0Native` bridge (vault + QR scan callbacks via `evaluateJavascript`); device-lock screen (screen off / device lock / leaving the app from the dashboard, the Node screen or the QR scanner; R1: returning from any app-launched system prompt — SAF picker, Keyguard confirmation, Settings, notification permission dialog, the Node screen's battery-optimisation prompt, the QR scanner's camera permission dialog (both report back through `notePromptReauth()`) — re-locks through `RelockPolicy.shouldLockAfterPrompt` unless a Keyguard confirmation just returned RESULT_OK (result delivered before onResume; a ROM delivering it later causes an extra prompt only); the app's own Node screen and QR scanner return without an extra lock; the locked state and the pending-prompt marker (`prompt_pending`) are persisted across an activity relaunch or process restart; recorded even before the WebView exists), scoped `FLAG_SECURE` while locked, while a one-time secret overlay is on screen (`setSensitiveScreen`) or while in the background (`backgroundSecure` set in `onPause`/`onStop` before the super call, R5), Recents snapshot also disabled on API 33+, single-use unseal arming after a verified Keyguard result, `REQ_SEAL` Keyguard prompt before sealing the passphrase |
+| `DashboardActivity` | `app/src/.../DashboardActivity.java` | in-app WebView control panel: sets `z0dash` cookie from `run/dashboard-token`, loopback-only navigation (foreign URLs are never loaded; `window.Z0Native` is injected only into the loopback page at `http://127.0.0.1:8080`; the 18 void bridge methods report through `evaluateJavascript` into `window.z0NativeCb(op, ok, data)`, while the 10 boolean/String-returning methods — `secureStoreAvailable`, `hasSealed`, `sealedFormat`, `deviceSecure`, `scannerAvailable`, `permissionStatus`, `appUpdateSupported`, `appUpdatePending`, `discardAppUpdate` and `isFreshForRestore` — return their value synchronously to the page); the 28-method `window.Z0Native` bridge — `secureStoreAvailable`, `sealedFormat`, `hasSealed`, `deviceSecure`, `scannerAvailable`, `sealPassphrase`, `unsealPassphrase`, `forgetPassphrase`, `scanQr`, `recoverAccess`, `recoverToken`, `permissionStatus`, `requestNotifications`, `requestBatteryExemption`, `openSecuritySettings`, `stopAllServices`, `appUpdateSupported`, `openNodeScreen`, `downloadAppUpdate`, `installAppUpdate`, `appUpdatePending` (WP4 F100), `discardAppUpdate` (WP4 F100), `isFreshForRestore`, `exportAppBackup`, `importAppBackup`, `copySensitive`, `setSensitiveScreen`, `activateRestoredSigning` (the exact list is in [API.md](API.md#native-bridge-windowz0native); `secureStoreAvailable`, `appUpdateSupported` and `isFreshForRestore` are not called by any shipped page and are kept as compatibility helpers; the full list is pinned by the hardening contract); device-lock screen (screen off / device lock / leaving the app from the dashboard, the Node screen or the QR scanner; R1: returning from any app-launched system prompt — SAF picker, Keyguard confirmation, Settings, notification permission dialog, the Node screen's battery-optimisation prompt, the QR scanner's camera permission dialog (both report back through `notePromptReauth()`) — re-locks through `RelockPolicy.shouldLockAfterPrompt` unless a Keyguard confirmation just returned RESULT_OK (result delivered before onResume; a ROM delivering it later causes an extra prompt only); the app's own Node screen and QR scanner return without an extra lock; the locked state and the pending-prompt marker (`prompt_pending`) are persisted across an activity relaunch or process restart; recorded even before the WebView exists), scoped `FLAG_SECURE` while locked, while a one-time secret overlay is on screen (`setSensitiveScreen`) or while in the background (`backgroundSecure` set in `onPause`/`onStop` before the super call, R5), Recents snapshot also disabled on API 33+, single-use unseal arming after a verified Keyguard result, `REQ_SEAL` Keyguard prompt before sealing the passphrase |
 | `WalletVault` | `app/src/.../WalletVault.java` | optional Android Keystore AES-256-GCM sealing of the passphrase (`run/wallet.sealed`): new `v2:` seals use the auth-bound time-bound Keystore key `z0-wallet-unlock-v2` (usable 30 s after a device-credential confirmation; API 30+ `setUserAuthenticationParameters(30, AUTH_DEVICE_CREDENTIAL \| AUTH_BIOMETRIC_STRONG)`, API 28–29 `setUserAuthenticationValidityDurationSeconds(30)`), legacy `v1:` seals with the non-auth-bound key `z0-wallet-unlock-v1` still open, are labelled as the old format (the bridge exposes `sealedFormat()`) and are upgraded to v2 on the next device-lock unseal or save (a failed migration keeps the v1 file and still returns the passphrase; a screen-lock change does not invalidate v1); a screen-lock change deletes only the unusable v2 sealed file and v2 alias and asks the owner to re-save, a transient Keystore error while unsealing keeps the saved file, and an unusable v2 alias is regenerated on the next save; the app also enforces `armUnseal()` only after RESULT_OK (single-use; `disarmUnseal()` on exit); forget deletes the file and both aliases (`VaultPolicy` holds the pure-Java format/alias rules used by `WalletVault`) |
 | `QrScanActivity` | `app/src/.../QrScanActivity.java` | optional camera QR scanner (platform camera NV21 preview + ZXing core 3.5.3 on a background thread), runtime CAMERA permission; when the camera permission dialog actually paused the scanner it reports back through `DashboardActivity.notePromptReauth()` so the dashboard re-locks on return (R1) |
 
@@ -58,7 +60,10 @@ bin/     z0d z0-voter z0-dashboard z0-updater z0-wallet z0-wallet-rpc z0-miner p
          (extracted from APK assets when the APK's lastUpdateTime changes, tracked in run/assets.stamp)
 data/    blocks.z0 blocks.z0.statements blocks.z0.prune checkpoint.z0
          genesis.json peers.txt p2p-identity rpc-token installed-releases.json
-         voter/{voter.key, voter.json, votes, votes.lock}
+         z0d.json (optional operator config; Storage Saver/retention profiles write prune keys here)
+         network-superseded-v2/ (WP2 C3/F146: the legacy app-managed network files moved aside when
+          the v3.0.0 network bundle replaced them; not deleted)
+         voter/{voter.key, voter.json, votes, votes.lock} (restored journals: votes.old)
          wallet/ (absent in voting-only mode; z0-wallet.json, optional .voter pairing file, export/)
          verifier-cache/ epoch-roots/ payment-suites/ stake-suites/ witness/ archive/
          (genesis.json, payment-suites/, stake-suites/, epoch-roots/ are extracted from the APK
@@ -68,16 +73,28 @@ logs/    z0d.log service.log dashboard.log updater.log miner.log (trimmed in pla
          history.jsonl (+ .1) — minute telemetry samples (seeded from soak.jsonl, 2 MB rotation)
 run/     dashboard-token dashboard-sessions.json (remembered browser sessions, hashes only)
          manager.state keeper.pid keeper.heartbeat app-version assets.stamp updates.json app-updates.json
-         app-update-source.txt app-update-auto app-lock.json perf.json
-         storage.history storage.stat storage.alloc.history storage.warn volumes.txt
-         [ctl, stopped, user-stopped, low_storage.flag, voter.addr, z0d.json in data/]
-         [wallet.mode, wallet.lock_minutes, wallet-rpc-token, wallet.sealed, prover.slot,
-          miner.json (saved config), miner.want (one-shot enabled request), miner.active.json
-          (argv of the running miner, WP3 F005), onboarding.json, temporary voter-pairing files]
-         [wallet: wallet.want, wallet.sync.json, wallet.opstats, walletjob, job.done, job-<id>.out|.err]
+         app-update-source.txt app-update-auto app-update-install.json (WP4 F144: last
+          UpdateInstallReceiver outcome: status, status_name, message, ok, text, at)
+         update.pending (WP4 F147: APK handed to PackageInstaller, confirmation open — new wallet
+          jobs / daemon start / signing RPC are refused until the result or the new service start)
+         app-lock.json perf.json storage.history storage.stat storage.alloc.history storage.warn volumes.txt
+         [v3.0.0 migration (NodeService/AssetSync): migration-v3.json ({"complete":bool,"code":…,
+          "fresh":bool,"origin":…}), core-version (installed embedded core, e.g. 3.0.1 (gdb20455)),
+          replay-pending.json (first-replay-after-update marker, consumed when the replay opens the
+          store), z0d.json.before-v3 (pre-migration copy of the operator config), previous-device/]
+         [ctl, stopped, user-stopped, low_storage.flag, voter.addr, wallet.mode, wallet.lock_minutes,
+          wallet-rpc-token, wallet.sealed, prover.slot, miner.json (saved config), miner.want
+          (one-shot enabled request), miner.active.json (argv of the running miner, WP3 F005),
+          onboarding.json, machine-id]
+         [wallet: wallet.want, wallet.sync.json, wallet.opstats, walletjob, job.done,
+          job-p<pid>-<id>.out|.err (live progress of a non-sensitive job, WP4 F068)]
+         [wallet job secrets (WP4 F068): run/secrets/ (0700 dir) holds 0600, pid-tagged temporary
+          files viewkey-*-p<pid>.txt, restore-*-p<pid>.json/.key, voter-answer-*-p<pid>.txt,
+          voter-pairing-*-p<pid>.txt; swept at WalletMon::new when the owning pid is gone or the
+          file is older than 24 h; job-*.out|.err older than 24 h are swept too]
          [v2.2: wallet.bonds.json (cached bonds output), wallet.last-backup, addressbook.json]
-         [rc11: install.json (fresh vs existing install), saver.auto.json (Storage Saver decision
-          state), storage-saver.json (compact copy for the native screen)]
+         [rc11: install.json (fresh vs existing install plus origin), saver.auto.json (Storage Saver
+          decision state), storage-saver.json (compact copy for the native screen)]
 ```
 
 `run/keeper.heartbeat` (`"<epoch_secs> <pid>\n"`, rewritten atomically by `NodeService` every 2 s
@@ -86,11 +103,27 @@ tick) is the keeper liveness signal: `keeper_alive` is true iff the heartbeat is
 exists; never consulted on Android). Both files are deleted by `deleteKeeperFiles()` on
 `ACTION_STOP`, ctl `stop-all` and `onDestroy`.
 
-`z0d.json` (operator configuration, read by `z0d` from the data directory) is optional. Gabara
-Storage Saver writes its three profile keys (`prune_depth` 20160, `prune_without_finality` true,
-`statements_cache_mb` 256) and removes `archive` if it was set on activation or switch ON; switch
-OFF removes the three keys (earlier custom values of those keys are not restored). All other
-keys are preserved. `run/storage.sim-mb` is an acceptance-test-only hook (see
+`z0d.json` (operator configuration, read by `z0d` from the data directory) is optional. Since
+v3.0.0 there are three retention profiles (see [PRUNING.md](PRUNING.md) and
+[MIGRATION_V3.md](MIGRATION_V3.md)):
+
+- **one-day** (`prune_depth` 2880, `prune_without_finality` true, `statements_cache_mb` 256) —
+  the upstream z0 3.0.0 default depth; a **fresh installation** arms it automatically (auto mode)
+  after the first caught-up sync, and `POST /api/storage/profile {"profile":"one-day"}` selects
+  it explicitly;
+- **seven-day / Storage Saver ON** (`prune_depth` 20160, `prune_without_finality` true,
+  `statements_cache_mb` 256) — the Gabara Storage Saver profile written when the switch is turned
+  ON (or `POST /api/storage/profile {"profile":"seven-day"}`);
+- **stock / Storage Saver OFF** (`prune_depth` 40320, `prune_without_finality` false, no
+  `statements_cache_mb`, i.e. an unbounded statements cache, proofs pruned only below the
+  assume-valid checkpoint) — the z0 2.2.0 stock retention; switching Storage Saver OFF
+  (`saver_z0d_set_legacy_stock`) writes this stock retention profile instead of removing the
+  keys, and `POST /api/storage/profile {"profile":"stock"}` selects it explicitly. An `archive` setting in
+  the operator's file is respected (a custom/archive configuration is never overwritten by the
+  automatic path).
+
+Earlier custom values of those keys are intentionally replaced when a profile is chosen; all
+other `z0d.json` keys are preserved. `run/storage.sim-mb` is an acceptance-test-only hook (see
 [USER_GUIDE.md](USER_GUIDE.md#storage-simulation-test-hook)).
 
 ## Supervision and recovery
@@ -320,7 +353,7 @@ The dashboard's status builder combines its own reads with `manager.state` (beca
 appends one full status JSON object per minute to `logs/soak.jsonl` (rotated at 5 MB):
 
 ```json
-{"now":…, "app_version":"2.2.0 (29)", "upstream_z0_version":"v2.0.0", "keeper_alive":true,
+{"now":…, "app_version":"3.0.3 (33)", "upstream_z0_version":"v3.0.1", "keeper_alive":true,
  "node":{…,"height":…,"peers":{…},"uptime_secs":…,"rpc_ok":true,…},
  "voter":{…,"uptime_secs":…,"votes_reported":…},
  "finality":{…}, "system":{"cpu_percent":…,"mem_available_kb":…,"battery_level":…,
@@ -466,10 +499,41 @@ compact copy for the native startup screen. `NodeService` writes `run/install.js
 growth fallback; `MainActivity` renders status cards, and `app/res/` supplies the adaptive
 launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 
+**Retention profiles (v3.0.0, F048/F079).** `status().storage_saver.profile` reports the configured
+profile; Settings → Storage renders its `prune_depth` / `prune_without_finality` /
+`statements_cache_mb` row from the actual profile (never a hardcoded string).
+`POST /api/storage/profile` with `{"profile":"one-day"|"seven-day"|"stock"}` selects one of the
+three retention profiles: **one-day** (`prune_depth` 2880 + 256 MiB cache — the upstream z0 3.0.0
+default), **seven-day** (= Storage Saver ON, 20160 + 256 MiB cache) or **stock** (= Storage Saver
+OFF, 40320 blocks, `prune_without_finality` false, unbounded statements cache, `statements_cache_mb`
+removed). Each choice goes through the same ownership / one-shot-claim rules as the ON/OFF switch
+and requests at most one graceful restart. Automatic mode (`saver.auto.json`, `user:"auto"`) arms
+the **one-day** profile on a fresh installation after the first caught-up sync; existing
+installations keep the 2.2.0 stock profile until the owner picks a profile or turns Storage Saver
+ON. The one-day profile is a shorter reorganisation window (deeper reorgs are not followed) and its
+confirmation says so (see [PRUNING.md](PRUNING.md)). `GET /api/wallet/busy` is the tiny
+authenticated install-guard probe for the native installer and the PC deploy script: it answers
+from the in-memory wallet summary state (`busy`, `busy_job`, `busy_name`, `update_pending`) with no
+node or wallet RPC, so it responds in milliseconds even while `/api/status` waits on a slow z0d.
+
 ## Build and patches
 
-- `native/` holds pristine upstream snapshots: z0 `v3.0.1` (`db20455`; v3.0.0 `0647314` in app 3.0.0-3.0.2), z0-Miner `v1.0.0`
-  (`f8e739e`), z0-Wallet `v2.1.0` (`722c0cb`), z0-Voter (`40889d7`).
+- `native/` holds pristine upstream snapshots: z0 `v3.0.1` (`db20455`; v3.0.0 `0647314` in app
+  3.0.0–3.0.2; `Z0D_GIT_DESCRIBE=gdb20455` embeds the core version in `z0d`), z0-Miner `v1.0.0`
+  (`f8e739e`), z0-Wallet `v3.0.1` (`db20455`), z0-Voter (docs-only upstream materials; the
+  `z0-voter` binary is built from `native/z0`'s z0-wallet crate). The ten patches below are
+  listed in the CI / test order of `tests/host/run_native_tests.sh` and `.github/workflows/ci.yml`:
+  `android-lock-fallbacks`, `upstream-wallet-rpc-owner-binder`, `upstream-wallet-dry-run-safety`,
+  `upstream-wallet-rpc-flush-save`, `android-v3-storage`, `android-statements-cache`,
+  `android-v3-storage-tests`, `android-journal-safety`, `android-log-privacy` and
+  `upstream-wallet-claim-binding-pairing`. `scripts/build_android.sh` applies the ten patches in
+  a different order: the three `upstream-wallet-*` patches (`upstream-wallet-rpc-owner-binder`,
+  `upstream-wallet-dry-run-safety`, `upstream-wallet-rpc-flush-save`) first, then
+  `android-lock-fallbacks`, `android-v3-storage`, `android-statements-cache`,
+  `android-v3-storage-tests`, `android-journal-safety`, `android-log-privacy` and
+  `upstream-wallet-claim-binding-pairing` (both orders apply cleanly to the pristine snapshot:
+  the Android build uses the `build_android.sh` order and the host native tests / CI use the
+  CI order).
 - `patches/android-lock-fallbacks.patch` adds file-lock fallbacks for Android to the z0-wallet
   crate (used by `z0-voter`, `z0-wallet` and `z0-wallet-rpc`): `os_lock` calls `flock(2)` on the
   open file descriptor on unix (Android and Linux; Rust's `File::try_lock` is unsupported on
@@ -581,6 +645,25 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
 - `scripts/build_android.sh` applies the patches (idempotently) and cross-compiles every binary;
   `scripts/build_apk.sh` links the manifest, compiles the Java sources, converts with `d8`,
   aligns and signs the APK (`docs/BUILD_GUIDE.md`).
+
+### Android SDK levels — targetSdk 28 (decision D3, F117)
+
+`app/AndroidManifest.xml` declares `minSdkVersion="28"` (Android 9) and `targetSdkVersion="28"`,
+while the APK is compiled and linked against the Android 16 platform (`android-36`; build-tools
+37.0.0; `scripts/build_apk.sh`). `targetSdkVersion 28` is deliberate (owner decision D3): the app
+relies on legacy target-SDK behaviour for its 24/7 supervision — starting the foreground service
+from `BootReceiver` on `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` and from the 15-minute
+`AlarmManager` watchdog re-arm, notification behaviour without the Android 13 runtime
+notification-permission gate, and background battery-exemption handling. The network rules do not
+rely on that legacy mode: the loopback-only network security config
+(`app/res/xml/network_security_config.xml`, cleartext only to `127.0.0.1` and `localhost`, never
+app-wide) is referenced by the manifest and checked by `scripts/build_apk.sh`. On Android 16 the
+app therefore runs in target-SDK compatibility mode. Raising `targetSdkVersion` to 34/35/36 is a
+separate, compatibility-tested change (foreground-service types, exact/inexact alarms, the
+`POST_NOTIFICATIONS` runtime prompt, storage model) and is **not** part of v3.1.0; runtime
+behaviour after such a bump is unverified. `scripts/build_apk.sh` prints the badging
+`minSdkVersion` / `targetSdkVersion` lines of every built APK. See also
+[COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) and [BUILD_GUIDE.md](BUILD_GUIDE.md).
 
 ## Security posture (summary)
 
