@@ -312,18 +312,28 @@ files, so the binary hashes can be compared between two builds without unpacking
 `dist/apk/z0node.apk.sha256` holds the APK hash in the same `<hash> *<name>` form as
 `sha256sum -b`.
 
-**Honest reproducibility note.** A rebuild from the same commit with the same toolchain is
-expected to be functionally identical (`z0d version` → `3.0.1 (gdb20455)`, badging versionCode
-34 / versionName 3.1.0, same patch stack), but **byte-for-byte identical outputs are not
-guaranteed**: Rust builds can embed compiler or panic metadata, the cross-compiled C/QEMU and
-prover outputs may carry build paths or timestamps that the privacy remaps do not normalise, and
-an APK is a ZIP container whose entries carry timestamps (and its signing block can differ per
-run). Record the SHA-256 of `dist/android-arm64/*`, `dist/apk/z0node.apk(.sha256)` and the
-per-binary lines of `app/assets/bin/SHA256SUMS` for every build and compare them when rebuilding;
-a difference is not by itself a source difference — confirm by comparing the badging output,
-`core-version.txt`, `bin/SHA256SUMS` and the build logs. The release-candidate build record
-(commit, patch hashes, toolchain, commands, output hashes) is kept with the local deliverables,
-not in the repository.
+**Reproducibility: measured behaviour and the prover root cause.** Two clean builds of the same
+commit with the same toolchain at *different* checkout directories produce byte-identical
+`z0d`, `z0-voter`, `z0-wallet`, `z0-wallet-rpc`, `z0-miner`, `z0-dashboard` and `z0-updater`
+(7 of 9), and identical `classes.dex`, `resources.arsc`, `AndroidManifest.xml`, resources and
+network bundle, but slightly different `pa2-prover` and `sa2-prover`. The cause is
+**checkout-path dependence of the two proving backends**: the `pqzk` workspaces
+(`native/z0/circuits/stake-air/pqzk`, `.../payment-air/pqzk`) are standalone `[workspace]` roots
+whose path dependencies and `[patch]` overrides lie outside the workspace directory; Cargo
+hashes such out-of-workspace path packages with their absolute path into the crate
+disambiguator (`-C metadata`), which perturbs rustc symbol hashes and code layout (section
+sizes shift; strings and semantics are unchanged — the 27 `--remap-path-prefix` remaps keep the
+binaries free of checkout-path strings). There is **no run-to-run randomness**: two clean
+builds at the **same** absolute directory are byte-identical for all nine binaries. To reproduce
+the provers byte-for-byte, build from the same canonical checkout path and clean the target
+directories between runs; `-C codegen-units=1` and `-C lto=fat` do not remove the path
+dependence. An APK signed with a test keystore regenerated per checkout differs by the signing
+key; pass the same `Z0_KEYSTORE` to compare the APK bytes. Record the SHA-256 of
+`dist/android-arm64/*`, `dist/apk/z0node.apk(.sha256)` and the per-binary lines of
+`app/assets/bin/SHA256SUMS` for every build; compare the badging output, `core-version.txt`,
+`bin/SHA256SUMS` and the build logs when rebuilding. The release-candidate build record (commit,
+patch hashes, toolchain, commands, output hashes) is kept with the local deliverables, not in
+the repository.
 
 ## Tests
 

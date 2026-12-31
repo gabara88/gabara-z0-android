@@ -42,6 +42,12 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     an acceptance-plan item.
   - Counts updated: Java 1075 (AssetSync 126), dashboard Rust 131 Windows / 135 Linux, hardening
     1472.
+  - **Prover reproducibility root cause** (`wp2/PROVER_REPRO_FINDINGS.md`): `pa2-prover` /
+    `sa2-prover` are checkout-path dependent, not run-to-run random — the standalone `pqzk`
+    workspaces use path dependencies outside the workspace directory, which Cargo hashes by
+    absolute path into the crate disambiguator (`-C metadata`), perturbing symbol hashes and
+    code layout; same-path clean rebuilds are byte-identical. The `docs/BUILD_GUIDE.md`
+    reproducible-build note records the measured behaviour and the canonical-path rule.
 
 - **Eclipse wallet eye (visual refinement; replacement of the circular wallet eye only):**
   - `dashboard/src/gabara-wallet-eye.js` now draws the supplied **Eclipse eye** locally on a
