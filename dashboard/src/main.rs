@@ -112,6 +112,11 @@ fn jstr(s: &str) -> String {
     o
 }
 
+/// F094: maximum number of nested containers ({ / [) the JSON parser accepts. Pre-auth bodies
+/// such as '{[[[…' are parsed by the handler thread before any authentication, so the depth is
+/// bounded (64 nested containers still parse; the 65th returns "json nesting too deep").
+const MAX_JSON_DEPTH: usize = 64;
+
 struct P<'a> {
     b: &'a [u8],
     i: usize,
@@ -124,10 +129,17 @@ impl<'a> P<'a> {
         }
     }
     fn val(&mut self) -> Result<J, String> {
+        self.val_at(0)
+    }
+    /// Parse one value; `depth` is the number of containers already open around it.
+    fn val_at(&mut self, depth: usize) -> Result<J, String> {
         self.ws();
         let c = *self.b.get(self.i).ok_or("eof")?;
         match c {
             b'{' => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err("json nesting too deep".into());
+                }
                 self.i += 1;
                 let mut v = Vec::new();
                 self.ws();
@@ -137,7 +149,7 @@ impl<'a> P<'a> {
                 }
                 loop {
                     self.ws();
-                    let k = match self.val()? {
+                    let k = match self.val_at(depth + 1)? {
                         J::Str(s) => s,
                         _ => return Err("key".into()),
                     };
@@ -146,7 +158,7 @@ impl<'a> P<'a> {
                         return Err(":".into());
                     }
                     self.i += 1;
-                    let x = self.val()?;
+                    let x = self.val_at(depth + 1)?;
                     v.push((k, x));
                     self.ws();
                     match self.b.get(self.i) {
@@ -160,6 +172,9 @@ impl<'a> P<'a> {
                 }
             }
             b'[' => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err("json nesting too deep".into());
+                }
                 self.i += 1;
                 let mut v = Vec::new();
                 self.ws();
@@ -168,7 +183,7 @@ impl<'a> P<'a> {
                     return Ok(J::Arr(v));
                 }
                 loop {
-                    v.push(self.val()?);
+                    v.push(self.val_at(depth + 1)?);
                     self.ws();
                     match self.b.get(self.i) {
                         Some(b',') => self.i += 1,
@@ -663,6 +678,52 @@ fn regenerate_dash_token(b: &Base) -> Result<String, String> {
 /// Current device token (copy).
 fn cur_dash_token(b: &Base) -> String {
     b.dash_token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// F091: current credential values that must never appear in log text returned by the API: the
+/// device dashboard token, the per-process CSRF token and the node-RPC / wallet-RPC bearer
+/// tokens. Only token-shaped values (>= 16 characters of token alphabet) are returned.
+fn log_secrets(b: &Base) -> Vec<String> {
+    let mut v = vec![cur_dash_token(b), b.csrf.clone()];
+    for p in ["data/rpc-token", "run/wallet-rpc-token"] {
+        if let Ok(t) = fs::read_to_string(b.root.join(p)) {
+            let t = t.trim();
+            if !t.is_empty() {
+                v.push(t.to_string());
+            }
+        }
+    }
+    v.retain(|s| s.len() >= 16 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')));
+    v
+}
+
+/// F091/G8: redact the log-derived string fields of the wallet summary embedded in /api/status:
+/// `busy_progress` (tail of a running job's output) and `last_error` (a wallet-rpc / wallet-daemon
+/// log excerpt or z0-voter stderr excerpt). Other fields are left untouched.
+fn redact_wallet_status_fields(j: &mut J, secrets: &[String]) {
+    if let J::Obj(v) = j {
+        for (k, val) in v.iter_mut() {
+            if (k == "busy_progress" || k == "last_error") && matches!(val, J::Str(_)) {
+                if let J::Str(s) = val {
+                    *s = insights::redact_log(s, secrets);
+                }
+            }
+        }
+    }
+}
+
+/// F091/G8: select the last prune event / prune error line (and the event count) from the
+/// REDACTED z0d.log tail — never from the raw file — so `last_prune_event`, `last_prune_error`
+/// and the `storage_saver.detail` derived from it never carry raw credential text.
+fn prune_log_summary(redacted_z0d_tail: &str) -> (String, String, usize) {
+    let prune_events: Vec<&str> = redacted_z0d_tail.lines().filter(|l| l.contains("dropped the proofs of") || l.contains("proof pruning")).collect();
+    let last_prune_event = prune_events.last().map(|s| s.trim().to_string()).unwrap_or_default();
+    let prune_errs: Vec<&str> = redacted_z0d_tail
+        .lines()
+        .filter(|l| l.contains("z0d: proof pruning") || l.contains("released no space") || l.contains("proof pruning skipped"))
+        .collect();
+    let last_prune_error = prune_errs.last().map(|s| s.trim().to_string()).unwrap_or_default();
+    (last_prune_event, last_prune_error, prune_events.len())
 }
 
 /// App-lock setting (Settings → Access & security; read by the Android DashboardActivity):
@@ -2581,7 +2642,10 @@ fn status(b: &Arc<Base>) -> String {
     let ip = ipout.split("inet ").nth(1).and_then(|x| x.split('/').next()).unwrap_or("").to_string();
 
     // --- logs ---
-    let zlog = tail_file(&root.join("logs/z0d.log"), 60_000);
+    // F091: every log tail returned by /api/status is redacted at this API boundary (the raw
+    // files on disk are not rewritten).
+    let secrets = log_secrets(b);
+    let zlog = insights::redact_log(&tail_file(&root.join("logs/z0d.log"), 60_000), &secrets);
     let last_lines: Vec<&str> = zlog.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
     let err_lines: Vec<&str> = zlog
         .lines()
@@ -2714,15 +2778,11 @@ fn status(b: &Arc<Base>) -> String {
             tip_h.saturating_sub(d)
         })
     };
-    let plog = tail_file(&root.join("logs/z0d.log"), 400_000);
-    let prune_events: Vec<&str> = plog.lines().filter(|l| l.contains("dropped the proofs of") || l.contains("proof pruning")).collect();
-    let last_prune_event = prune_events.last().map(|s| s.trim().to_string()).unwrap_or_default();
+    // F091/G8: the prune scan reads the REDACTED z0d.log tail (last_prune_event /
+    // last_prune_error are returned by /api/status and copied into storage_saver.detail).
+    let plog = insights::redact_log(&tail_file(&root.join("logs/z0d.log"), 400_000), &secrets);
+    let (last_prune_event, last_prune_error, prune_events_len) = prune_log_summary(&plog);
     let reclaimed_logged = parse_reclaimed_log_bytes(&plog);
-    let prune_errs: Vec<&str> = plog
-        .lines()
-        .filter(|l| l.contains("z0d: proof pruning") || l.contains("released no space") || l.contains("proof pruning skipped"))
-        .collect();
-    let last_prune_error = prune_errs.last().map(|s| s.trim().to_string()).unwrap_or_default();
     let fs_type = fs_type_of(&root.join("data"));
     let free_mb = stor_avail / 1024.0;
     let (days_left, full_at) = match growth_mbd {
@@ -2857,7 +2917,7 @@ fn status(b: &Arc<Base>) -> String {
         ("full_at".into(), full_at),
         ("last_prune_event".into(), os_s(&last_prune_event)),
         ("last_prune_error".into(), os_s(&last_prune_error)),
-        ("prune_events_in_log".into(), J::Num(prune_events.len() as f64)),
+        ("prune_events_in_log".into(), J::Num(prune_events_len as f64)),
         ("blocks_per_day".into(), J::Num(blocks_per_day)),
         ("recent_whole_count".into(), num_or_null(scan.map(|s| s.recent_whole_count))),
         ("recent_whole_bytes".into(), num_or_null(scan.map(|s| s.recent_whole_bytes))),
@@ -2897,7 +2957,10 @@ fn status(b: &Arc<Base>) -> String {
         node_low_storage,
     );
     let wallet_summary_str = b.wallet.summary_json(height.f().map(|v| v as u64), node_pa2_active.clone(), node_sa2_active.clone(), node_syncing);
-    let wallet_json = parse_json(&wallet_summary_str).unwrap_or(J::Null);
+    let mut wallet_json = parse_json(&wallet_summary_str).unwrap_or(J::Null);
+    // F091/G8: the wallet summary carries log-derived strings (busy_progress = job output tail,
+    // last_error = wallet-rpc/daemon log excerpt) — redact them at the API boundary.
+    redact_wallet_status_fields(&mut wallet_json, &secrets);
     let wallet_busy = wallet_json.get("busy_job").map_or(false, |v| !matches!(v, J::Null));
     let votes_mtime = fs::metadata(root.join("data/voter/votes"))
         .and_then(|m| m.modified())
@@ -2969,9 +3032,11 @@ fn status(b: &Arc<Base>) -> String {
             s
         }
     };
-    let job_out = if job_cmd.is_empty() { String::new() } else { tail_chars(fs::read_to_string(root.join(format!("logs/job-{job_cmd}.out"))).unwrap_or_default(), 6000) };
-    let job_err = if job_cmd.is_empty() { String::new() } else { tail_chars(fs::read_to_string(root.join(format!("logs/job-{job_cmd}.err"))).unwrap_or_default(), 2500) };
-    let wlog = tail_file(&root.join("logs/wallet.log"), 12_000);
+    // F091/G8: redact BEFORE truncating — a cut inside a Bearer/token value would drop the
+    // marker and leave the token suffix unmasked.
+    let job_out = if job_cmd.is_empty() { String::new() } else { tail_chars(insights::redact_log(&fs::read_to_string(root.join(format!("logs/job-{job_cmd}.out"))).unwrap_or_default(), &secrets), 6000) };
+    let job_err = if job_cmd.is_empty() { String::new() } else { tail_chars(insights::redact_log(&fs::read_to_string(root.join(format!("logs/job-{job_cmd}.err"))).unwrap_or_default(), &secrets), 2500) };
+    let wlog = insights::redact_log(&tail_file(&root.join("logs/wallet.log"), 12_000), &secrets);
     let wlog_tail: Vec<&str> = wlog.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect();
     // ---- updates report (written by z0-updater every 6 h) and keeper watchdog state ----
     let updates = json_or_null(fs::read_to_string(root.join("run/updates.json")).ok());
@@ -3159,30 +3224,57 @@ fn parse_query(q: &str) -> HashMap<String, String> {
     m
 }
 
-fn read_req(s: &mut TcpStream) -> Option<Req> {
+/// F094: maximum request body accepted on any route except /login (keeps the 200-contact address
+/// book — ~0.9 MiB worst case — and the sealed-key restore payload working).
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// /login only carries a token (form or {"token":"..."}, well under 1 KiB).
+const MAX_LOGIN_BODY_BYTES: usize = 16 * 1024;
+/// Request header block cap (unchanged from the pre-hardening reader).
+const MAX_HEADER_BYTES: usize = 65_536;
+
+fn body_limit_for(path: &str) -> usize {
+    if path == "/login" {
+        MAX_LOGIN_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
+/// Read one HTTP request. `Err("")` means the peer closed or timed out (no response);
+/// `Err("400 Bad Request")` / `Err("413 Payload Too Large")` are HTTP statuses `handle()` answers.
+/// The body cap is enforced from Content-Length before any body byte is read and again while
+/// reading, so pre-auth requests cannot make the handler read without bound.
+fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
+    const BAD: &str = "400 Bad Request";
+    const TOO_LARGE: &str = "413 Payload Too Large";
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end;
     loop {
-        let n = s.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = match s.read(&mut tmp) {
+            Ok(0) => return Err(""),
+            Ok(n) => n,
+            Err(_) => return Err(""),
+        };
         buf.extend_from_slice(&tmp[..n]);
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             header_end = p + 4;
             break;
         }
-        if buf.len() > 65_536 {
-            return None;
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(BAD);
         }
+    }
+    if header_end > MAX_HEADER_BYTES {
+        return Err(BAD);
     }
     let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
     let mut lines = head.lines();
-    let mut rl = lines.next()?.split_whitespace();
-    let method = rl.next()?.to_string();
-    let target = rl.next()?.to_string();
+    let request_line = lines.next().ok_or(BAD)?;
+    let mut rl = request_line.split_whitespace();
+    let method = rl.next().ok_or(BAD)?.to_string();
+    let target = rl.next().ok_or(BAD)?.to_string();
     let (path_s, query_s) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let path = path_s.to_string();
     let query = parse_query(query_s);
@@ -3192,17 +3284,31 @@ fn read_req(s: &mut TcpStream) -> Option<Req> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let clen: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let clen: usize = match headers.get("content-length") {
+        Some(v) => v.trim().parse::<usize>().map_err(|_| BAD)?,
+        None => 0,
+    };
+    let limit = body_limit_for(&path);
+    if clen > limit {
+        return Err(TOO_LARGE);
+    }
     let mut body = buf[header_end..].to_vec();
+    if body.len() > limit {
+        return Err(TOO_LARGE);
+    }
     while body.len() < clen {
-        let n = s.read(&mut tmp).ok()?;
-        if n == 0 {
-            break;
-        }
+        let n = match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Err(""),
+        };
         body.extend_from_slice(&tmp[..n]);
+        if body.len() > limit {
+            return Err(TOO_LARGE);
+        }
     }
     body.truncate(clen);
-    Some(Req { method, path, query, headers, body: String::from_utf8_lossy(&body).to_string() })
+    Ok(Req { method, path, query, headers, body: String::from_utf8_lossy(&body).to_string() })
 }
 
 fn cookie_token(r: &Req) -> Option<String> {
@@ -3379,12 +3485,27 @@ fn perf_save(root: &Path, body: &str) -> Result<String, String> {
 }
 
 fn handle(b: &Arc<Base>, mut s: TcpStream) {
-    let Some(r) = read_req(&mut s) else { return };
+    let r = match read_req(&mut s) {
+        Ok(r) => r,
+        Err("") => return,
+        Err(status) => {
+            let body = if status.starts_with("413") { "{\"error\":\"request body too large\"}" } else { "{\"error\":\"bad request\"}" };
+            respond(&mut s, status, "application/json", "", body);
+            return;
+        }
+    };
     let path = r.path.as_str();
     if r.method == "POST" && path == "/login" {
         // body: token=<hex> (form) or {"token":"..."}
         let token = if r.body.trim_start().starts_with('{') {
-            parse_json(&r.body).ok().and_then(|j| j.get("token").and_then(|t| t.s().map(|x| x.to_string()))).unwrap_or_default()
+            // F094: malformed or over-deep JSON is a 400 and never counts as a token attempt.
+            match parse_json(&r.body) {
+                Ok(j) => j.get("token").and_then(|t| t.s().map(|x| x.to_string())).unwrap_or_default(),
+                Err(_) => {
+                    respond(&mut s, "400 Bad Request", "text/plain; charset=utf-8", "", "bad request");
+                    return;
+                }
+            }
         } else {
             r.body
                 .split('&')
@@ -3457,7 +3578,7 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
             respond(&mut s, "200 OK", "application/json", "", &j);
         }
         ("GET", "/api/logs") => {
-            let j = insights::logs_json(&b.root, &r.query);
+            let j = insights::logs_json(&b.root, &r.query, &log_secrets(b));
             respond(&mut s, "200 OK", "application/json", "", &j);
         }
         ("GET", "/api/wallet/bonds") => jreply(&mut s, Ok(b.wallet.bonds_cache())),
@@ -3693,9 +3814,10 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
             jreply(&mut s, Ok("{\"ok\":true}".into()));
         }
         ("GET", "/api/wallet/logs") => {
+            let sec = log_secrets(b);
             let obj = J::Obj(vec![
-                ("daemon".into(), J::Str(b.wallet.daemon_log_tail(5000))),
-                ("rpc".into(), J::Str(b.wallet.rpc_log_tail(3000))),
+                ("daemon".into(), J::Str(insights::redact_log(&b.wallet.daemon_log_tail(5000), &sec))),
+                ("rpc".into(), J::Str(insights::redact_log(&b.wallet.rpc_log_tail(3000), &sec))),
             ]);
             respond(&mut s, "200 OK", "application/json", "", &obj.to_json());
         }
@@ -4657,6 +4779,100 @@ mod security_tests {
         assert_eq!(normalize_update_repo("https://github.com/owner/repo/tree/main"), None);
         assert_eq!(normalize_update_repo("owner/re po"), None);
         assert_eq!(normalize_update_repo(""), None);
+    }
+
+    /// F094: the JSON parser bounds nesting depth (64 containers) so a pre-auth body such as
+    /// '{[[[' cannot overflow the handler thread stack.
+    #[test]
+    fn json_parser_rejects_excessive_nesting() {
+        // 64 nested arrays / objects still parse.
+        let ok = parse_json(&format!("{}{}", "[".repeat(64), "]".repeat(64)));
+        assert!(matches!(ok, Ok(J::Arr(_))), "64 nested arrays parse: {ok:?}");
+        let ok = parse_json(&format!("{}1{}", "{\"a\":".repeat(64), "}".repeat(64)));
+        assert!(matches!(ok, Ok(J::Obj(_))), "64 nested objects parse: {ok:?}");
+        // 65 nested arrays and 65 nested objects are rejected with the depth error.
+        let e = parse_json(&format!("{}{}", "[".repeat(65), "]".repeat(65))).unwrap_err();
+        assert_eq!(e, "json nesting too deep");
+        let e = parse_json(&format!("{}1{}", "{\"a\":".repeat(65), "}".repeat(65))).unwrap_err();
+        assert_eq!(e, "json nesting too deep");
+        // The attack prefix '{' + 200 nested '[' is rejected without recursing beyond the limit.
+        let e = parse_json(&format!("{{{}{}}}", "[".repeat(200), "]".repeat(200))).unwrap_err();
+        assert_eq!(e, "json nesting too deep", "attack prefix rejected at the depth limit, not by stack overflow");
+        // Ordinary JSON still parses unchanged.
+        let j = parse_json(r#"{"token":"abc","n":[1,{"k":true}],"s":"x y"}"#).unwrap();
+        assert_eq!(j.get("token").and_then(|v| v.s()), Some("abc"));
+        assert_eq!(j.get("n").and_then(|v| v.idx(1)).and_then(|v| v.get("k")).and_then(|v| v.b()), Some(true));
+    }
+
+    /// Serve `raw` from a loopback client and call read_req on the server side of the connection.
+    /// The client keeps the connection open (no EOF) until read_req has returned, so the body
+    /// caps must be decided from the headers; returns the result and how long read_req took.
+    fn read_req_over_loopback(raw: Vec<u8>) -> (Result<Req, &'static str>, Duration) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let d2 = Arc::clone(&done);
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = c.write_all(&raw);
+            while !d2.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let t0 = Instant::now();
+        let r = read_req(&mut c);
+        let elapsed = t0.elapsed();
+        done.store(true, Ordering::Relaxed);
+        drop(c);
+        let _ = h.join();
+        (r, elapsed)
+    }
+
+    /// F094: request body caps — 16 KiB for /login, 2 MiB for every other route — are enforced
+    /// from Content-Length before any body is read, and a malformed Content-Length is a 400.
+    #[test]
+    fn request_body_limit_and_login_malformed_json() {
+        assert_eq!(body_limit_for("/login"), 16 * 1024);
+        assert_eq!(body_limit_for("/api/wallet/cmd"), 2 * 1024 * 1024);
+        assert_eq!(body_limit_for("/api/auth/fresh"), 2 * 1024 * 1024);
+        assert_eq!(MAX_LOGIN_BODY_BYTES, 16_384);
+        assert_eq!(MAX_BODY_BYTES, 2_097_152);
+        // Oversized /login body: 413 from the headers alone (no 5 s wait for the body).
+        let (r, t) = read_req_over_loopback(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 16385\r\n\r\n".to_vec());
+        assert_eq!(r.err(), Some("413 Payload Too Large"));
+        assert!(t < Duration::from_millis(1000), "413 answered immediately from Content-Length ({t:?})");
+        // Oversized body on any other route: 413 from the headers alone.
+        let (r, t) = read_req_over_loopback(b"POST /api/x HTTP/1.1\r\nHost: x\r\nContent-Length: 2097153\r\n\r\n".to_vec());
+        assert_eq!(r.err(), Some("413 Payload Too Large"));
+        assert!(t < Duration::from_millis(1000), "413 answered immediately from Content-Length ({t:?})");
+        // A non-numeric Content-Length is a 400.
+        let (r, _) = read_req_over_loopback(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 12abc\r\n\r\n".to_vec());
+        assert_eq!(r.err(), Some("400 Bad Request"));
+        // A missing request line is a 400.
+        let (r, _) = read_req_over_loopback(b"\r\n\r\n".to_vec());
+        assert_eq!(r.err(), Some("400 Bad Request"));
+        // A header block over 64 KiB is a 400.
+        let (r, _) = read_req_over_loopback(vec![b'A'; 70_000]);
+        assert_eq!(r.err(), Some("400 Bad Request"));
+        // A normal POST within the limits parses with its body intact.
+        let body = r#"{"cmd":"bonds"}"#;
+        let raw = format!("POST /api/wallet/cmd HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        let (r, _) = read_req_over_loopback(raw.into_bytes());
+        let req = r.expect("a normal POST within the limits is accepted");
+        assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/api/wallet/cmd"));
+        assert_eq!(req.body, body);
+        // /login at exactly its 16 KiB limit is accepted; the body is read up to Content-Length.
+        let body = vec![b'a'; 16_384];
+        let mut raw = b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 16384\r\n\r\n".to_vec();
+        raw.extend_from_slice(&body);
+        let (r, _) = read_req_over_loopback(raw);
+        let req = r.expect("/login body of exactly 16 KiB is accepted");
+        assert_eq!(req.path, "/login");
+        assert_eq!(req.body.len(), 16_384);
     }
 }
 
@@ -5834,5 +6050,109 @@ mod saver_tests {
         assert_eq!(v2.get("state").and_then(|x| x.s()), Some("disabled"));
         assert_eq!(v2.get("sub").and_then(|x| x.s()), Some("stock-one-day"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// F091/F8/F9/G8: the wallet summary embedded in /api/status has its log-derived string
+    /// fields redacted: `busy_progress` (job output tail) and `last_error` (wallet-rpc/daemon log
+    /// or z0-voter stderr excerpt); other fields stay untouched.
+    #[test]
+    fn redact_wallet_status_fields_masks_log_derived_strings() {
+        let token = "d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5";
+        let bearer = "AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789";
+        let secret = "Q".repeat(80);
+        let mut j = parse_json(&format!(
+            r#"{{"mode":"full","busy_progress":"progress: Bearer {bearer} token={token} z0v1:[::1]:39771:00112233445566778899aabbccddeeff:{secret}","last_error":"z0-wallet-rpc exited (exit status: 1): Authorization: Bearer {bearer}","last_balance":"balance 1.0 Z0","busy_job":7}}"#
+        ))
+        .unwrap();
+        redact_wallet_status_fields(&mut j, &[token.to_string()]);
+        let out = j.to_json();
+        for s in [token, bearer, secret.as_str()] {
+            assert!(!out.contains(s), "secret leaked: {s}: {out}");
+        }
+        assert_eq!(j.get("busy_progress").and_then(|v| v.s()), Some("progress: Bearer [redacted] token=[redacted] z0v1:[redacted]"), "{out}");
+        assert_eq!(j.get("last_error").and_then(|v| v.s()), Some("z0-wallet-rpc exited (exit status: 1): Authorization: Bearer [redacted]"), "{out}");
+        assert_eq!(j.get("last_balance").and_then(|v| v.s()), Some("balance 1.0 Z0"), "non-log fields are untouched");
+        assert_eq!(j.get("busy_job").and_then(|v| v.f()), Some(7.0), "non-string fields are untouched");
+        // Null log fields and a non-object value are left alone.
+        let mut nulls = parse_json(r#"{"busy_progress":null,"last_error":null}"#).unwrap();
+        redact_wallet_status_fields(&mut nulls, &[]);
+        assert_eq!(nulls.to_json(), r#"{"busy_progress":null,"last_error":null}"#);
+        let mut n = J::Null;
+        redact_wallet_status_fields(&mut n, &[]);
+        assert_eq!(n, J::Null);
+    }
+
+    /// F091/F8/F11/F18/G8: /api/status derives last_prune_event / last_prune_error (and through
+    /// it storage_saver.detail) from the REDACTED z0d.log tail, so a prune-keyword line carrying
+    /// a credential is masked; the raw on-disk text is untouched.
+    #[test]
+    fn prune_status_lines_are_selected_from_the_redacted_log() {
+        let token = "tok0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+        let bearer = "AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789";
+        let cookie = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let fp = "00112233445566778899aabbccddeeff";
+        let secret = "Q".repeat(80);
+        let raw = format!(
+            "z0d: boot\n\
+             z0d: proof pruning skipped: rpc error: Authorization: Bearer {bearer} (token={token}) end\n\
+             z0d: dropped the proofs of 2880 stored blocks: z0v1:[fd00::1%wlan0]:39771:{fp}:{secret} end\n\
+             z0d: released no space: z0dash={cookie}\n"
+        );
+        let secrets = vec![token.to_string()];
+        let redacted = insights::redact_log(&raw, &secrets);
+        let (ev, err, count) = prune_log_summary(&redacted);
+        assert_eq!(count, 2, "proof-pruning lines: {ev} | {err}");
+        assert_eq!(ev, "z0d: dropped the proofs of 2880 stored blocks: z0v1:[redacted] end", "{ev}");
+        assert_eq!(err, "z0d: released no space: z0dash=[redacted]", "{err}");
+        // The storage_saver view of a running Storage Saver profile copies last_prune_error into
+        // its `detail` (state error / sub failing): the detail must carry the masked line only.
+        let nowu = now_unix();
+        let saver_a = SaverAuto {
+            user_on: Some(true),
+            profile_depth: SAVER_DEPTH,
+            fingerprint: "d20160:finality:cache256".into(),
+            verified_at: nowu - 50,
+            initialized_at: nowu - 100,
+            ..Default::default()
+        };
+        let saver_o = SaverObs {
+            now: nowu,
+            install_fresh: Some(false),
+            node_running: true,
+            rpc_ok: true,
+            height: 100,
+            peers_out: 2,
+            tip_age: Some(30.0),
+            stalled: Some(false),
+            wallet_busy: false,
+            voter_voting_recent: false,
+            node_user_stopped: false,
+            low_storage_stop: false,
+            running_known: true,
+            running: RunningPruneConfig { known: true, archive: false, depth: Some(SAVER_DEPTH), explicit: true, without_finality: false, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) },
+            configured: PruneConfig { depth: Some(SAVER_DEPTH), archive: false, explicit: true, without_finality: true, checkpoint_only: false, cache_mb: Some(SAVER_CACHE_MB) },
+            replay_active: false,
+        };
+        let sv = saver_view(&saver_a, &saver_o, &err, true);
+        assert_eq!(sv.get("state").and_then(|v| v.s()), Some("error"), "{}", sv.to_json());
+        assert_eq!(sv.get("sub").and_then(|v| v.s()), Some("failing"), "{}", sv.to_json());
+        let detail = sv.get("detail").and_then(|v| v.s()).unwrap_or("").to_string();
+        assert_eq!(detail, err, "storage_saver.detail carries the redacted last_prune_error: {detail}");
+        assert_eq!(detail, "z0d: released no space: z0dash=[redacted]");
+        let blob = format!("{ev}\n{err}\n{}", sv.to_json());
+        for s in [token, bearer, cookie, fp, secret.as_str()] {
+            assert!(!blob.contains(s), "raw credential reached status/saver text: {s}: {blob}");
+            assert!(!redacted.contains(s), "raw credential in the redacted tail: {s}: {redacted}");
+        }
+        assert!(redacted.contains("z0d: proof pruning skipped: rpc error: Authorization: Bearer [redacted] (token=[redacted]) end"), "the skipped-prune line is masked, not dropped: {redacted}");
+        assert!(blob.contains("z0v1:[redacted]"), "{blob}");
+        // A prune error survives as the selected error line only in masked form.
+        let (ev2, err2, _) = prune_log_summary(&insights::redact_log("z0d: proof pruning skipped: test Bearer AbCdEf0123456789AbCdEf0123456789 end\n", &[]));
+        assert_eq!(err2, "z0d: proof pruning skipped: test Bearer [redacted] end");
+        assert_eq!(ev2, err2, "the skipped-prune line is both the last event and the last error");
+        // Without any prune line the summary is empty and the count is 0.
+        assert_eq!(prune_log_summary("z0d: boot\nz0d: peer connected\n"), (String::new(), String::new(), 0));
+        // The raw log file content itself is never passed here: status() redacts before summary.
+        assert!(raw.contains(bearer) && !redacted.contains(bearer));
     }
 }

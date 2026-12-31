@@ -1457,7 +1457,22 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 return;
             }
             if cmd == "voter-code" {
-                st.lock().unwrap().actions.push("cmd:voter-code".into());
+                // F066: the pairing code honours the locked and fresh-auth states like the real
+                // dashboard bridge (unlocked wallet, no running job, fresh passphrase window).
+                let mut g = st.lock().unwrap();
+                if !g.w.unlocked {
+                    drop(g);
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"wallet is locked: unlock it first\"}");
+                    return;
+                }
+                if g.w.fresh == 0 {
+                    g.actions.push("reauth_required:voter-code".into());
+                    drop(g);
+                    respond(&mut s, "200 OK", "application/json", "{\"error\":\"reauth required: confirm your wallet passphrase to continue\"}");
+                    return;
+                }
+                g.actions.push("cmd:voter-code".into());
+                drop(g);
                 respond(&mut s, "200 OK", "application/json", "{\"code\":\"z0voter-fixture-pairing-code-0123456789abcdef\"}");
                 return;
             }

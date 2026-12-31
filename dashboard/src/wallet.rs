@@ -40,13 +40,21 @@
 //!   CLI jobs (bonds, rewards, addresses, transfers, pending, balance, notes, sync, receive)
 //!   never extend the idle timer, so a session left open locks itself after `lock_minutes`.
 //! * fresh authentication: actions that move value, export key material, change the voter
-//!   pairing or start the daemon require the passphrase to be confirmed again within
-//!   `FRESH_SECS`; `unlock` and `fresh_auth` open that window. The CLI commands that move value
-//!   (send, stake, unstake and consolidate, like the RPC `consolidate`) need it unless the job
-//!   really runs with the CLI's `--dry-run` flag. Dry-run previews are read-only on disk (no
-//!   wallet, staking keystore, claim-key or stake-queue writes, nothing submitted) and do not
-//!   pause the staking daemon; requesting a preview for a command without a CLI dry-run mode is
-//!   refused instead of running the command for real.
+//!   pairing, show the voter pairing code or start the daemon require the passphrase to be
+//!   confirmed again within `FRESH_SECS`; `unlock` and `fresh_auth` open that window. The CLI
+//!   commands that move value (send, stake, unstake and consolidate, like the RPC `consolidate`)
+//!   need it unless the job really runs with the CLI's `--dry-run` flag. Dry-run previews are
+//!   read-only on disk (no wallet, staking keystore, claim-key or stake-queue writes, nothing
+//!   submitted) and do not pause the staking daemon; requesting a preview for a command without
+//!   a CLI dry-run mode is refused instead of running the command for real.
+//! * passphrase-confirmation throttle (F093): the in-memory confirmations (`fresh_auth` and
+//!   `unlock` while the session is already unlocked) are throttled server-side — 5 free failures,
+//!   then progressive 1/2/4/8 s delays, and a 300 s lockout after 10 failures within 10 minutes —
+//!   persisted in `run/wallet.authguard.json` so a dashboard restart cannot reset it. A correct
+//!   confirmation (or a full Argon2id unlock) clears it; delays sleep outside the wallet mutex,
+//!   concurrent confirmations are serialized (fresh_gate) and the throttle/lockout is
+//!   re-evaluated after each delay before the passphrase is compared; the file never contains a
+//!   passphrase. Log excerpts embedded in wallet error messages are redacted (F091).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -102,6 +110,135 @@ pub const REAUTH_MSG: &str = "reauth required: confirm your wallet passphrase to
 /// Consent required to start the staking daemon (it signs attestations unattended for the bonds).
 pub const CONSENT_MSG: &str = "starting automatic attestations needs explicit consent (consent:true): the daemon signs attestations for your bonds while it runs";
 
+/// F093: server-side throttle for the in-memory passphrase confirmations (`fresh_auth` and the
+/// already-unlocked branch of `unlock`). 5 failures are free, then each further attempt waits a
+/// progressive delay (1/2/4/8/8 s); 10 failures within 600 s lock the throttle for 300 s. The
+/// state is persisted in `run/wallet.authguard.json` so a dashboard restart cannot reset it.
+/// Concurrent confirmations are serialized by `WalletMon::fresh_gate` (the delay sleeps with the
+/// wallet-state mutex released, so status/lock/RPC stay responsive), and the gate is re-evaluated
+/// after the sleep before any passphrase is compared — a burst of parallel requests therefore
+/// pays each progressive delay in turn and sees the lockout instead of all comparing at once.
+const FRESH_MAX_FAILS: u32 = 5;
+const FRESH_FAIL_WINDOW_SECS: u64 = 600;
+const FRESH_LOCKOUT_FAILS: u32 = 10;
+const FRESH_LOCKOUT_SECS: u64 = 300;
+const FRESH_DELAY_BASE_MS: u64 = 1000;
+const FRESH_DELAY_MAX_MS: u64 = 8000;
+/// File holding the persisted confirmation throttle (counters only, never a passphrase).
+const FRESH_GUARD_FILE: &str = "run/wallet.authguard.json";
+
+/// Persisted failure counter / lockout for the in-memory passphrase confirmation.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct FreshThrottle {
+    /// Unix time of the first failure in the current window (0 when there is none).
+    window_start: u64,
+    fails: u32,
+    /// Unix time until which attempts are refused without comparing (0 = not locked out).
+    locked_until: u64,
+}
+
+/// The decision of `FreshThrottle::delay_before_attempt`: proceed after `ms` milliseconds of
+/// progressive delay, or refuse until the lockout expires in `secs` seconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FreshGate {
+    Proceed(u64),
+    Locked(u64),
+}
+
+impl FreshThrottle {
+    /// Drop an expired lockout (all state) or failures older than the window.
+    fn prune(&mut self, now: u64) {
+        if self.locked_until != 0 && now >= self.locked_until {
+            *self = FreshThrottle::default();
+        } else if self.locked_until == 0 && self.fails > 0 && now.saturating_sub(self.window_start) > FRESH_FAIL_WINDOW_SECS {
+            self.fails = 0;
+            self.window_start = 0;
+        }
+    }
+
+    /// Gate an attempt: `Locked(secs)` when a lockout is active, otherwise `Proceed(ms)` with
+    /// 0 for the first 5 failures and 1/2/4/8 s (capped at 8 s) after that.
+    fn delay_before_attempt(&mut self, now: u64) -> FreshGate {
+        self.prune(now);
+        if self.locked_until > now {
+            return FreshGate::Locked(self.locked_until - now);
+        }
+        if self.fails < FRESH_MAX_FAILS {
+            return FreshGate::Proceed(0);
+        }
+        let shift = (self.fails - FRESH_MAX_FAILS).min(3);
+        let ms = FRESH_DELAY_BASE_MS.saturating_mul(1u64 << shift).min(FRESH_DELAY_MAX_MS);
+        FreshGate::Proceed(ms)
+    }
+
+    /// Count one failed comparison; the 10th failure within the window locks out for 300 s.
+    fn record_failure(&mut self, now: u64) {
+        self.prune(now);
+        if self.fails == 0 {
+            self.window_start = now;
+        }
+        self.fails = self.fails.saturating_add(1);
+        if self.fails >= FRESH_LOCKOUT_FAILS {
+            self.locked_until = now.saturating_add(FRESH_LOCKOUT_SECS);
+        }
+    }
+
+    /// A correct confirmation clears the throttle completely.
+    fn record_success(&mut self) {
+        *self = FreshThrottle::default();
+    }
+
+    fn is_clean(&self) -> bool {
+        self.fails == 0 && self.locked_until == 0
+    }
+}
+
+/// Load the persisted confirmation throttle (`run/wallet.authguard.json`), pruned against `now`.
+/// A corrupt/missing file yields a clean state; an expired state is removed from disk.
+fn fresh_throttle_load(root: &Path, now: u64) -> FreshThrottle {
+    let path = root.join(FRESH_GUARD_FILE);
+    let mut t = FreshThrottle::default();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(j) = crate::parse_json(&raw) {
+            let n = |k: &str| j.get(k).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64).unwrap_or(0);
+            t.window_start = n("window_start");
+            t.fails = n("fails").min(u32::MAX as u64) as u32;
+            t.locked_until = n("locked_until");
+        }
+    }
+    let before = t;
+    t.prune(now);
+    if before != t && t.is_clean() {
+        let _ = fs::remove_file(&path);
+    }
+    t
+}
+
+/// Persist the confirmation throttle atomically (counters only, 0600 on unix); a clean state
+/// removes the file.
+fn fresh_throttle_save(root: &Path, t: &FreshThrottle) {
+    let path = root.join(FRESH_GUARD_FILE);
+    if t.is_clean() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let dir = root.join("run");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let body = format!("{{\"window_start\":{},\"fails\":{},\"locked_until\":{}}}", t.window_start, t.fails, t.locked_until);
+    let tmp = dir.join("wallet.authguard.json.tmp");
+    if fs::write(&tmp, &body).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+}
+
 /// Read-only z0d RPC methods the UI proxy may call (signing/submitting methods are never
 /// proxied: wallet operations go through the official wallet binaries).
 const NODE_READ_METHODS: &[&str] = &[
@@ -156,6 +293,8 @@ struct St {
     daemon_paused: bool,
     /// Unix time until which the passphrase counts as freshly confirmed (sensitive actions).
     fresh_until: u64,
+    /// F093: failure counter / lockout of the in-memory passphrase confirmations.
+    fresh_throttle: FreshThrottle,
     busy: Option<u64>,
     /// Name of the running CLI job (for clear "operation already running" errors).
     busy_name: String,
@@ -202,6 +341,11 @@ struct Job {
 pub struct WalletMon {
     root: PathBuf,
     st: Mutex<St>,
+    /// F093/F7: serializes the in-memory passphrase confirmations (`fresh_auth` and the
+    /// already-unlocked branch of `unlock`) so concurrent requests cannot bypass the throttle or
+    /// the lockout. Lock order everywhere: `fresh_gate` first, then `st` (never the reverse).
+    /// The progressive delay sleeps while holding this gate but with `st` released.
+    fresh_gate: Mutex<()>,
     jobs: Mutex<Vec<Job>>,
     next_id: AtomicU64,
 }
@@ -252,6 +396,31 @@ fn tail_from(path: &Path, from: u64, max: usize) -> String {
     } else {
         t[t.len() - max..].to_string()
     }
+}
+
+/// F091/G8: current credential values reachable from the wallet bridge: the dashboard device
+/// token, the node-RPC bearer token and the wallet-RPC bearer token. The dashboard CSRF token
+/// and session cookies are in-memory/request-scoped and not known here; `redact_log`'s patterns
+/// still mask `z0dash=`, `Bearer`, `token=` and `z0v1:` forms. Only token-shaped values
+/// (>= 16 characters of token alphabet) are returned.
+fn wallet_log_secrets(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for p in ["run/dashboard-token", "data/rpc-token", "run/wallet-rpc-token"] {
+        if let Ok(t) = fs::read_to_string(root.join(p)) {
+            let t = t.trim();
+            if !t.is_empty() {
+                v.push(t.to_string());
+            }
+        }
+    }
+    v.retain(|s| s.len() >= 16 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')));
+    v
+}
+
+/// F091/G8: redact credential material from a wallet log excerpt before it is embedded in an
+/// error string returned by the API or stored in `last_error` (status `wallet.last_error`).
+fn redact_wallet_log(root: &Path, text: &str) -> String {
+    crate::insights::redact_log(text, &wallet_log_secrets(root))
 }
 
 fn tail_text(path: &Path, max: usize) -> String {
@@ -367,12 +536,12 @@ fn apply_dry_run_flag(cmd: &str, args: &mut Vec<String>, requested_dry: bool) ->
 
 /// CLI commands that need a fresh passphrase confirmation: the value-moving commands unless the
 /// job really runs as a read-only CLI dry-run preview (then it signs, submits and writes
-/// nothing), key exports, voter pairing and starting the staking daemon. `consolidate` is in the
-/// list like the RPC method of the same name.
+/// nothing), key exports, voter pairing (including showing the pairing code) and starting the
+/// staking daemon. `consolidate` is in the list like the RPC method of the same name.
 fn cmd_needs_fresh(cmd: &str, dry: bool) -> bool {
     match cmd {
         "send" | "stake" | "unstake" | "consolidate" => !dry,
-        "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import" | "staking-daemon" => true,
+        "withdraw" | "claim-rewards" | "backup" | "show-phrase" | "export-view-key" | "voter-pair-local" | "voter-pair" | "voter-unpair" | "voter-setup" | "voter-request" | "voter-import" | "voter-code" | "staking-daemon" => true,
         _ => false,
     }
 }
@@ -1008,6 +1177,7 @@ impl WalletMon {
                 daemon_cancel: false,
                 daemon_paused: false,
                 fresh_until: 0,
+                fresh_throttle: fresh_throttle_load(root, now()),
                 busy: None,
                 busy_name: String::new(),
                 last_balance: None,
@@ -1024,6 +1194,7 @@ impl WalletMon {
                 last_sync_error_at: snum("error_unix"),
                 sync_saved,
             }),
+            fresh_gate: Mutex::new(()),
             jobs: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
         }
@@ -1292,7 +1463,9 @@ impl WalletMon {
         let t0 = Instant::now();
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = tail_from(&log, log_start, 300);
+                // F091/G8: the excerpt is embedded in the error returned by the API and stored in
+                // last_error — redact credential material before exposing it.
+                let tail = redact_wallet_log(&self.root, &tail_from(&log, log_start, 300));
                 let msg = if tail.is_empty() { format!("z0-wallet-rpc exited ({status})") } else { format!("z0-wallet-rpc exited ({status}): {tail}") };
                 return Err(msg);
             }
@@ -1418,22 +1591,60 @@ impl WalletMon {
     }
 
     /// Fresh authentication: confirm the wallet passphrase again for sensitive actions (moving
-    /// value, exporting key material, changing the voter pairing, starting the staking daemon).
-    /// Compares against the passphrase held in memory for the unlocked session and opens a
-    /// `FRESH_SECS` window. It never logs the passphrase and never writes it to disk.
+    /// value, exporting key material, changing the voter pairing, showing the pairing code,
+    /// starting the staking daemon). Compares against the passphrase held in memory for the
+    /// unlocked session and opens a `FRESH_SECS` window. It never logs the passphrase and never
+    /// writes it to disk. Wrong confirmations are throttled by `FreshThrottle` (F093): the
+    /// progressive delay sleeps with the wallet-state mutex released so lock/status/RPC stay
+    /// responsive, while `fresh_gate` serializes the in-memory confirmations so a burst of
+    /// concurrent requests cannot bypass the delay or the lockout (F7/F14). The gate is
+    /// re-evaluated after the sleep before the passphrase is compared; a locked wallet (or an
+    /// active lockout) is refused before any comparison.
     pub fn fresh_auth(&self, pass: &str) -> Result<String, String> {
+        // F093/F7: mutex order is always fresh_gate -> st.
+        let _gate = self.fresh_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
-        let Some(held) = st.pass.as_ref() else {
+        if st.pass.is_none() {
             return Err("wallet is locked: unlock it first".into());
-        };
-        if !crate::ct_eq_bytes(pass.as_bytes(), held.as_slice()) {
+        }
+        // Progressive delay: sleep with `st` released and the gate held, then re-evaluate the
+        // throttle (Locked -> refuse without comparing). `delay_before_attempt` only reads the
+        // state, so with the gate held the delay normally stays the same after the sleep and the
+        // loop ends after one wait; the loop is bounded (at most 4 sleeps) in case it changes.
+        let mut slept_ms: u64 = 0;
+        let mut rounds = 0u32;
+        loop {
+            let ms = match st.fresh_throttle.delay_before_attempt(now()) {
+                FreshGate::Locked(secs) => return Err(format!("too many failed passphrase attempts; try again in {secs} s")),
+                FreshGate::Proceed(ms) => ms,
+            };
+            if ms == 0 || ms <= slept_ms || rounds >= 4 {
+                break;
+            }
+            rounds += 1;
+            slept_ms = ms;
+            drop(st);
+            std::thread::sleep(Duration::from_millis(ms));
+            st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            self.tick_locked(&mut st);
+            if st.pass.is_none() {
+                return Err("wallet is locked: unlock it first".into());
+            }
+        }
+        let matches = st.pass.as_ref().is_some_and(|held| crate::ct_eq_bytes(pass.as_bytes(), held.as_slice()));
+        if !matches {
             st.last_error = "fresh authentication failed (wrong passphrase)".into();
+            let nowu = now();
+            st.fresh_throttle.record_failure(nowu);
+            fresh_throttle_save(&self.root, &st.fresh_throttle);
             return Err("passphrase is incorrect".into());
         }
+        st.last_error.clear();
+        st.fresh_throttle.record_success();
+        fresh_throttle_save(&self.root, &st.fresh_throttle);
         self.touch(&mut st);
         st.fresh_until = now() + FRESH_SECS;
-        st.last_error.clear();
         Ok(format!("{{\"ok\":true,\"seconds\":{FRESH_SECS}}}"))
     }
 
@@ -1537,6 +1748,11 @@ impl WalletMon {
         if pass.len() < 8 {
             return Err("passphrase is too short (the wallet needs at least 8 bytes)".into());
         }
+        // F093/F7: the in-memory confirmation branch shares the throttle with fresh_auth and is
+        // serialized by the same gate (mutex order fresh_gate -> st). The full Argon2id path
+        // (wallet not unlocked) keeps its behaviour; holding the gate while it starts the RPC is
+        // acceptable.
+        let _gate = self.fresh_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
         if st.daemon_starting {
@@ -1553,22 +1769,63 @@ impl WalletMon {
         if st.pass.is_some() {
             // Already unlocked: verify the passphrase anyway — this is also how a fresh
             // confirmation works (an unlocked session alone never extends the fresh window).
-            let matches = st.pass.as_ref().is_some_and(|held| crate::ct_eq_bytes(pass.as_bytes(), held.as_slice()));
-            if !matches {
-                st.last_error = "wrong passphrase".into();
-                return Err("passphrase is incorrect".into());
+            // F093: this in-memory check shares the FreshThrottle with fresh_auth (the official
+            // full Argon2id unlock below is never blocked by it, and both paths run under the
+            // fresh_gate). The progressive delay sleeps with `st` released and the gate held;
+            // the gate is re-evaluated afterwards (Locked -> refuse without comparing; F7/F14).
+            let mut slept_ms: u64 = 0;
+            let mut rounds = 0u32;
+            loop {
+                let wait_ms = match st.fresh_throttle.delay_before_attempt(now()) {
+                    FreshGate::Locked(secs) => return Err(format!("too many failed passphrase attempts; try again in {secs} s")),
+                    FreshGate::Proceed(ms) => ms,
+                };
+                if wait_ms == 0 || wait_ms <= slept_ms || rounds >= 4 {
+                    break;
+                }
+                rounds += 1;
+                slept_ms = wait_ms;
+                // Sleep outside the wallet mutex; re-check the session afterwards.
+                drop(st);
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                self.tick_locked(&mut st);
+                if st.daemon_starting {
+                    return Err("the staking daemon is starting; wait for it to finish".into());
+                }
+                if st.busy.is_some() {
+                    return Err("a wallet operation is running; wait for it to finish".into());
+                }
+                // If the wallet was locked while waiting, `st.pass` is None now and the request
+                // falls through to the normal full Argon2id unlock below.
             }
-            self.ensure_rpc(&mut st)?;
-            self.touch(&mut st);
-            st.fresh_until = now() + FRESH_SECS;
-            st.last_error.clear();
-            return Ok("{\"ok\":true,\"unlocked\":true}".into());
+            if st.pass.is_some() {
+                let matches = st.pass.as_ref().is_some_and(|held| crate::ct_eq_bytes(pass.as_bytes(), held.as_slice()));
+                if !matches {
+                    st.last_error = "wrong passphrase".into();
+                    let nowu = now();
+                    st.fresh_throttle.record_failure(nowu);
+                    fresh_throttle_save(&self.root, &st.fresh_throttle);
+                    return Err("passphrase is incorrect".into());
+                }
+                st.fresh_throttle.record_success();
+                fresh_throttle_save(&self.root, &st.fresh_throttle);
+                self.ensure_rpc(&mut st)?;
+                self.touch(&mut st);
+                st.fresh_until = now() + FRESH_SECS;
+                st.last_error.clear();
+                return Ok("{\"ok\":true,\"unlocked\":true}".into());
+            }
         }
         let mut bytes = pass.as_bytes().to_vec();
         match self.start_rpc(&mut st, &bytes) {
             Ok(()) => {
                 st.pass = Some(SecretBytes::new(std::mem::take(&mut bytes)));
                 st.generation = st.generation.wrapping_add(1);
+                // A correct full unlock (slow Argon2id verification) clears any in-memory
+                // confirmation throttle and is never blocked by it.
+                st.fresh_throttle.record_success();
+                fresh_throttle_save(&self.root, &st.fresh_throttle);
                 self.touch(&mut st);
                 st.fresh_until = now() + FRESH_SECS;
                 st.last_error.clear();
@@ -2129,19 +2386,6 @@ impl WalletMon {
         if mode == "external" {
             return Err("external (watch-only) wallet mode cannot sign or change the wallet; use the signing wallet on your PC".into());
         }
-        if cmd == "voter-code" {
-            if !self.root.join("data/voter/voter.key").exists() {
-                return Err("no voter key on this device yet".into());
-            }
-            let bin = exe(&self.root, "z0-voter");
-            let addr = self.voter_addr();
-            let out = Command::new(&bin).arg("--dir").arg(self.root.join("data/voter")).args(["code", "--address", &addr]).stdin(Stdio::null()).output().map_err(|e| format!("z0-voter: {e}"))?;
-            if !out.status.success() {
-                return Err(format!("z0-voter code failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Ok(J::Obj(vec![("code".into(), J::Str(code))]).to_json());
-        }
 
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_locked(&mut st);
@@ -2154,6 +2398,26 @@ impl WalletMon {
         }
         if st.daemon_starting {
             return Err("the staking daemon is starting; wait for it to finish and try again".into());
+        }
+        // F066: the voter pairing code is a pairing secret: it is only shown with an unlocked
+        // wallet, no running job and a fresh passphrase confirmation. The state lock is
+        // released before spawning z0-voter. `unlock()` opens the fresh window, so a
+        // just-unlocked owner sees the code without a second prompt.
+        if cmd == "voter-code" {
+            if !self.root.join("data/voter/voter.key").exists() {
+                return Err("no voter key on this device yet".into());
+            }
+            Self::require_fresh(&st)?;
+            self.touch(&mut st);
+            drop(st);
+            let bin = exe(&self.root, "z0-voter");
+            let addr = self.voter_addr();
+            let out = Command::new(&bin).arg("--dir").arg(self.root.join("data/voter")).args(["code", "--address", &addr]).stdin(Stdio::null()).output().map_err(|e| format!("z0-voter: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("z0-voter code failed: {}", redact_wallet_log(&self.root, String::from_utf8_lossy(&out.stderr).trim())));
+            }
+            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(J::Obj(vec![("code".into(), J::Str(code))]).to_json());
         }
         // One owned passphrase copy for this request (wiped when dropped); it moves into the
         // child environment of the job or is used for the daemon start.
@@ -2343,7 +2607,7 @@ impl WalletMon {
                 let addr = self.voter_addr();
                 let out = Command::new(&bin).arg("--dir").arg(self.root.join("data/voter")).args(["pairing-file", "--address", &addr]).arg(&pf).stdin(Stdio::null()).output().map_err(|e| format!("z0-voter: {e}"))?;
                 if !out.status.success() {
-                    return Err(format!("z0-voter pairing-file failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                    return Err(format!("z0-voter pairing-file failed: {}", redact_wallet_log(&self.root, String::from_utf8_lossy(&out.stderr).trim())));
                 }
                 clean.push(pf.clone());
                 args.extend(["voter-pair".into(), format!("@{}", pf.display())]);
@@ -2611,7 +2875,8 @@ impl WalletMon {
         let mut failure: Option<String> = None;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = tail_from(&log, log_start, 700);
+                // F091/G8: redact the daemon log excerpt before it reaches last_error / the API.
+                let tail = redact_wallet_log(&self.root, &tail_from(&log, log_start, 700));
                 failure = Some(if tail.is_empty() {
                     format!("staking daemon exited ({status})")
                 } else {
@@ -4294,7 +4559,7 @@ mod tests {
             assert!(!cmd_needs_fresh(cmd, true), "{cmd} preview is read-only");
         }
         for cmd in [
-            "withdraw", "claim-rewards", "backup", "show-phrase", "export-view-key", "voter-pair-local", "voter-pair", "voter-unpair", "voter-setup", "voter-request", "voter-import", "staking-daemon",
+            "withdraw", "claim-rewards", "backup", "show-phrase", "export-view-key", "voter-pair-local", "voter-pair", "voter-unpair", "voter-setup", "voter-request", "voter-import", "voter-code", "staking-daemon",
         ] {
             assert!(cmd_needs_fresh(cmd, false) && cmd_needs_fresh(cmd, true), "{cmd} always needs fresh auth");
         }
@@ -4559,6 +4824,419 @@ mod tests {
         let argv = argv_now();
         assert!(argv.iter().any(|a| a == "recover-bonds"), "{argv:?}");
         assert!(!argv.iter().any(|a| a == "--reconcile-existing"), "no flag unless requested: {argv:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // WP1 security hardening (F066 voter pairing code, F093 fresh-auth throttle)
+    // ---------------------------------------------------------------------------------------
+
+    /// F066: showing the voter pairing code requires an unlocked wallet, no running job and a
+    /// fresh passphrase confirmation (the code contains the pairing secret).
+    #[test]
+    fn voter_code_requires_unlocked_wallet_and_fresh_auth() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-votercode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::create_dir_all(dir.join("data/voter")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        fs::write(dir.join("data/voter/voter.key"), "fixture-voter-key").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let req = || crate::parse_json(r#"{"cmd":"voter-code","args":{}}"#).unwrap();
+        // Locked wallet: the existing locked error, never a z0-voter spawn attempt.
+        let e = w.cmd(&req()).unwrap_err();
+        assert_eq!(e, "wallet is locked: unlock it first", "a locked wallet refuses the pairing code first: {e}");
+        // Unlocked but the fresh window is closed: the existing reauth error.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+        }
+        let e = w.cmd(&req()).unwrap_err();
+        assert_eq!(e, REAUTH_MSG, "voter-code requires a fresh passphrase confirmation: {e}");
+        // Unlocked with a fresh window: the gate passes and z0-voter is invoked (no binary in
+        // this fixture root, so the error names z0-voter — not locked / reauth). The request is
+        // user activity and extends the idle timer.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.fresh_until = now() + 60;
+            st.last_activity = now() - 30;
+        }
+        let before = w.st.lock().unwrap().last_activity;
+        let e = w.cmd(&req()).unwrap_err();
+        assert!(e.contains("z0-voter"), "with an open fresh window the request reaches the CLI: {e}");
+        assert!(!e.contains("wallet is locked") && !e.contains(REAUTH_MSG), "{e}");
+        assert!(w.st.lock().unwrap().last_activity > before, "showing the pairing code is user activity");
+        // cmd_needs_fresh lists voter-code too (defence if the branch ever moves).
+        assert!(cmd_needs_fresh("voter-code", false) && cmd_needs_fresh("voter-code", true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F093: the in-memory passphrase confirmation (fresh_auth and unlock-when-already-unlocked)
+    /// is throttled (5 free failures, then 1/2/4/8 s delays, lockout at 10 failures for 300 s),
+    /// persisted to run/wallet.authguard.json across dashboard restarts, and cleared by a
+    /// correct confirmation.
+    #[test]
+    fn fresh_auth_and_reunlock_are_throttled_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-throttle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/wallet.mode"), "full\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"correcthorse".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+        }
+        // 5 free failures: immediate "passphrase is incorrect".
+        for i in 1..=5 {
+            let e = w.fresh_auth("wrongpass").unwrap_err();
+            assert_eq!(e, "passphrase is incorrect", "failure {i}: {e}");
+        }
+        // The 6th wrong call pays the first 1 s progressive delay.
+        let t6 = Instant::now();
+        let e = w.fresh_auth("wrongpass").unwrap_err();
+        let d6 = t6.elapsed();
+        assert_eq!(e, "passphrase is incorrect");
+        assert!(d6 >= Duration::from_millis(900), "the 6th failure after 5 free ones is delayed (took {d6:?})");
+        // Failures 7..10 pay 2/4/8/8 s delays; the 10th failure locks out for 300 s.
+        for i in 7..=10 {
+            let e = w.fresh_auth("wrongpass").unwrap_err();
+            assert_eq!(e, "passphrase is incorrect", "failure {i}: {e}");
+        }
+        // The 11th call is refused without comparing, even with the correct passphrase.
+        let t11 = Instant::now();
+        let e = w.fresh_auth("correcthorse").unwrap_err();
+        assert!(e.contains("too many failed passphrase attempts"), "the 11th call is locked out without comparing: {e}");
+        assert!(t11.elapsed() < Duration::from_millis(500), "a locked-out attempt returns immediately: {:?}", t11.elapsed());
+        // Persisted: the auth guard file holds the counters, never a passphrase.
+        let guard = fs::read_to_string(dir.join("run/wallet.authguard.json")).expect("run/wallet.authguard.json is written on failure");
+        assert!(guard.contains("\"fails\":10"), "{guard}");
+        assert!(!guard.contains("wrongpass") && !guard.contains("correcthorse"), "the throttle file never contains a passphrase: {guard}");
+        // A dashboard restart (new WalletMon on the same root) still refuses.
+        let w2 = Arc::new(WalletMon::new(&dir));
+        {
+            let mut st = w2.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"correcthorse".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+        }
+        let e = w2.fresh_auth("correcthorse").unwrap_err();
+        assert!(e.contains("too many failed passphrase attempts"), "the lockout survives a dashboard restart: {e}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // A wrong attempt followed by the correct passphrase succeeds and clears the counter/file.
+        let dir = std::env::temp_dir().join(format!("z0wallet-throttle-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/wallet.mode"), "full\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"correcthorse".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+        }
+        assert_eq!(w.fresh_auth("wrongpass").unwrap_err(), "passphrase is incorrect");
+        assert!(dir.join("run/wallet.authguard.json").exists(), "the failed attempt was persisted");
+        assert!(w.fresh_auth("correcthorse").is_ok());
+        assert!(!dir.join("run/wallet.authguard.json").exists(), "the persisted throttle is cleared on success");
+        // The counter is clean again: the next failure is free (no progressive delay).
+        let t_free = Instant::now();
+        assert_eq!(w.fresh_auth("wrongpass").unwrap_err(), "passphrase is incorrect");
+        assert!(t_free.elapsed() < Duration::from_millis(500), "a cleared throttle starts from zero failures: {:?}", t_free.elapsed());
+        let _ = fs::remove_dir_all(&dir);
+
+        // unlock() on an already-unlocked wallet shares the same throttle.
+        let (w, dir) = unlocked_wallet_fixture("throttle-unlock");
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"correcthorse".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+        }
+        for i in 1..=5 {
+            let e = w.unlock("wrongpass").unwrap_err();
+            assert_eq!(e, "passphrase is incorrect", "unlock failure {i}: {e}");
+        }
+        let t6 = Instant::now();
+        let e = w.unlock("wrongpass").unwrap_err();
+        let d6 = t6.elapsed();
+        assert_eq!(e, "passphrase is incorrect");
+        assert!(d6 >= Duration::from_millis(900), "the 6th wrong unlock pays the shared progressive delay (took {d6:?})");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F093: FreshThrottle state machine against a synthetic clock: 5 free failures, then
+    /// 1/2/4/8/8 s delays, lockout at 10 failures for 300 s, 600 s failure window, success reset.
+    #[test]
+    fn fresh_auth_throttle_state_machine() {
+        let t = 1_000_000u64;
+        let mut th = FreshThrottle::default();
+        assert!(th.is_clean());
+        // 5 free failures.
+        for i in 0..5u64 {
+            assert_eq!(th.delay_before_attempt(t + i), FreshGate::Proceed(0), "free failure {}", i + 1);
+            th.record_failure(t + i);
+        }
+        assert_eq!(th.fails, 5);
+        // After 5 failures: 1 s, 2 s, 4 s, 8 s, 8 s.
+        let mut now = t + 5;
+        for want in [1000u64, 2000, 4000, 8000, 8000] {
+            assert_eq!(th.delay_before_attempt(now), FreshGate::Proceed(want), "delay for fails={}", th.fails);
+            th.record_failure(now);
+            now += 1;
+        }
+        // The 10th failure locked the throttle for 300 s.
+        assert_eq!(th.fails, 10);
+        assert_eq!(th.locked_until, t + 9 + 300);
+        assert_eq!(th.delay_before_attempt(now), FreshGate::Locked(300 - (now - (t + 9))));
+        assert_eq!(th.delay_before_attempt(t + 9 + 299), FreshGate::Locked(1));
+        // Once the lockout expires the state is reset and attempts proceed freely.
+        assert_eq!(th.delay_before_attempt(t + 9 + 300), FreshGate::Proceed(0));
+        assert!(th.is_clean() && th.fails == 0 && th.locked_until == 0 && th.window_start == 0);
+        // Failures older than the 600 s window are forgotten.
+        let mut th = FreshThrottle::default();
+        th.record_failure(t);
+        th.record_failure(t + 1);
+        assert_eq!(th.fails, 2);
+        assert_eq!(th.delay_before_attempt(t + 601), FreshGate::Proceed(0));
+        assert_eq!(th.fails, 0, "failures outside the 600 s window are cleared");
+        th.record_failure(t + 602);
+        assert_eq!(th.fails, 1);
+        assert_eq!(th.window_start, t + 602, "a new window starts with the first failure");
+        // record_success resets everything.
+        let mut th = FreshThrottle { window_start: t, fails: 9, locked_until: t + 300 };
+        th.record_success();
+        assert_eq!(th, FreshThrottle::default());
+        assert!(th.is_clean());
+    }
+
+    /// F7/F14: concurrent in-memory confirmations cannot bypass the FreshThrottle. `fresh_gate`
+    /// serializes them: with fails=5 the first wrong fresh_auth pays 1 s and the second (which
+    /// sees fails=6) pays 2 s — ~3 s in total, not ~1 s with both comparing in parallel; with
+    /// fails=9 the first sleeps 8 s and its wrong comparison locks out, so a request that arrived
+    /// during that sleep gets the lockout error without comparing (even with the right pass).
+    #[test]
+    fn fresh_auth_concurrent_requests_are_serialized_by_the_throttle() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-throttle-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/wallet.mode"), "full\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"correcthorse".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+            st.fresh_throttle = FreshThrottle { window_start: now(), fails: 5, locked_until: 0 };
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let t0 = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let w2 = Arc::clone(&w);
+            let b2 = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b2.wait();
+                let t = Instant::now();
+                let e = w2.fresh_auth("wrongpass").unwrap_err();
+                (e, t.elapsed())
+            }));
+        }
+        let results: Vec<(String, Duration)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let elapsed = t0.elapsed();
+        for (e, d) in &results {
+            assert_eq!(e, "passphrase is incorrect", "{e}");
+            assert!(*d >= Duration::from_millis(900), "every delayed confirmation actually waits: {d:?}");
+        }
+        assert!(elapsed >= Duration::from_millis(2800), "second concurrent request waits 1 s + 2 s (total {elapsed:?})");
+        assert!(elapsed < Duration::from_millis(6000), "only the serialized delays, no extra wait (total {elapsed:?})");
+        let mut durs: Vec<Duration> = results.iter().map(|(_, d)| *d).collect();
+        durs.sort();
+        assert!(durs[0] < Duration::from_millis(2200), "first request: 1 s delay then compare ({:?})", durs[0]);
+        assert!(durs[1] >= Duration::from_millis(2800), "second request: queued behind the gate, then 2 s ({:?})", durs[1]);
+        {
+            let st = w.st.lock().unwrap();
+            assert_eq!(st.fresh_throttle.fails, 7, "both comparisons recorded their failure");
+            assert_eq!(st.fresh_throttle.locked_until, 0);
+        }
+        drop(w);
+        let _ = fs::remove_dir_all(&dir);
+
+        // fails=9: the first attempt sleeps 8 s, then its wrong comparison is the 10th failure
+        // and sets the 300 s lockout. A request that arrived during the sleep must receive the
+        // lockout error WITHOUT comparing the (here correct) passphrase.
+        let dir = std::env::temp_dir().join(format!("z0wallet-throttle-conc-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/wallet.mode"), "full\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"correcthorse".to_vec()));
+            st.fresh_until = 0;
+            st.last_activity = now();
+            st.fresh_throttle = FreshThrottle { window_start: now(), fails: 9, locked_until: 0 };
+        }
+        let t0 = Instant::now();
+        let w1 = Arc::clone(&w);
+        let h1 = std::thread::spawn(move || w1.fresh_auth("wrongpass"));
+        std::thread::sleep(Duration::from_millis(250));
+        let t2 = Instant::now();
+        let e2 = w.fresh_auth("correcthorse").unwrap_err();
+        let d2 = t2.elapsed();
+        let e1 = h1.join().unwrap().unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(e1, "passphrase is incorrect", "the 10th failure is the comparison that locks out: {e1}");
+        assert!(e2.contains("too many failed passphrase attempts"), "a request arriving during the delay gets the lockout without comparing: {e2}");
+        assert!(d2 >= Duration::from_millis(7000), "the second request waited behind the gate: {d2:?}");
+        assert!(elapsed >= Duration::from_millis(7800), "one 8 s progressive delay in total: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(12000), "no extra wait: {elapsed:?}");
+        {
+            let st = w.st.lock().unwrap();
+            assert_eq!(st.fresh_throttle.fails, 10, "the correct passphrase was not compared after the lockout");
+            assert!(st.fresh_until == 0, "no fresh window was opened");
+            assert!(st.fresh_throttle.locked_until > now(), "the 300 s lockout is active");
+        }
+        assert!(!fs::read_to_string(dir.join("run/wallet.authguard.json")).map(|s| s.contains("correcthorse")).unwrap_or(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F091/F18/G8: wallet log excerpts embedded in error strings (start_rpc / start_daemon
+    /// tails, z0-voter stderr) are redacted with the tokens reachable from the wallet bridge
+    /// before they reach last_error / the API.
+    #[test]
+    fn wallet_log_excerpts_are_redacted_before_reaching_errors() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-redact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let dash = "d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5";
+        let rpc = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let wrpc = "99887766554433221100ffeeddccbbaa";
+        fs::write(dir.join("run/dashboard-token"), format!("{dash}\n")).unwrap();
+        fs::write(dir.join("data/rpc-token"), format!("{rpc}\n")).unwrap();
+        fs::write(dir.join("run/wallet-rpc-token"), format!("{wrpc}\n")).unwrap();
+        let secrets = wallet_log_secrets(&dir);
+        assert_eq!(secrets.len(), 3, "{secrets:?}");
+        let bearer = "AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789";
+        let cookie = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let secret = "Q".repeat(80);
+        let raw = format!(
+            "z0-wallet-rpc: listen error: z0dash={cookie}\n\
+             z0-wallet-rpc: rpc auth Bearer {bearer} failed\n\
+             z0-wallet-rpc: node token {rpc} wallet token {wrpc} dash {dash}\n\
+             z0-wallet-rpc: pairing code z0v1:[fd00::1%wlan0]:39771:00112233445566778899aabbccddeeff:{secret}\n"
+        );
+        let out = redact_wallet_log(&dir, &raw);
+        for s in [dash, rpc, wrpc, bearer, cookie, secret.as_str()] {
+            assert!(!out.contains(s), "secret leaked from wallet log excerpt: {s}: {out}");
+        }
+        assert!(out.contains("z0dash=[redacted]") && out.contains("Bearer [redacted]") && out.contains("z0v1:[redacted]"), "{out}");
+        assert!(!out.contains("fd00::1%wlan0]:39771") && !out.contains("39771:0011223344556677"), "{out}");
+        // Short / non-token files are ignored by the secrets helper; ordinary lines are unchanged.
+        fs::write(dir.join("run/dashboard-token"), "short").unwrap();
+        assert_eq!(wallet_log_secrets(&dir).len(), 2);
+        let normal = "z0-wallet: balance 1.0 Z0\n";
+        assert_eq!(redact_wallet_log(&dir, normal), normal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Owner verification (process recreation): a dashboard process restart (a new WalletMon
+    /// over the same data dir) restores no spending state — the session is locked, the fresh
+    /// window is closed and every sensitive operation is refused until the owner unlocks with
+    /// the passphrase; the persisted confirmation throttle stays in force across the restart,
+    /// and unlocking goes through the official wallet-rpc binary (no in-memory shortcut).
+    #[test]
+    fn process_restart_starts_locked_and_sensitive_ops_need_unlock_and_fresh() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{\"fixture\":true}").unwrap();
+        // Left behind by the previous instance: 7 wrong in-memory confirmations within the window.
+        let t0 = now().saturating_sub(10);
+        fs::write(dir.join("run/wallet.authguard.json"), format!("{{\"window_start\":{t0},\"fails\":7,\"locked_until\":0}}")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("unlocked").and_then(|v| v.b()), Some(false), "a restarted dashboard starts locked");
+        assert_eq!(j.get("fresh_secs_left").and_then(|v| v.f()), Some(0.0), "no fresh window survives a restart");
+        assert_eq!(j.get("daemon_starting").and_then(|v| v.b()), Some(false));
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(st.pass.is_none() && st.fresh_until == 0 && st.rpc.is_none(), "no spending state is restored");
+            assert_eq!(st.fresh_throttle.fails, 7, "the persisted confirmation throttle is loaded");
+            assert!(matches!(st.fresh_throttle.delay_before_attempt(now()), FreshGate::Proceed(ms) if ms >= 4000), "persisted failures still delay confirmations after a restart");
+        }
+        // Every sensitive operation is refused on the locked session before anything runs.
+        for c in ["send", "stake", "unstake", "consolidate", "withdraw", "claim-rewards", "backup", "show-phrase", "export-view-key", "voter-code", "voter-pair", "staking-daemon"] {
+            let req = crate::parse_json(&format!("{{\"cmd\":\"{c}\",\"args\":{{\"consent\":true}}}}")).unwrap();
+            let e = w.cmd(&req).unwrap_err();
+            assert_eq!(e, "wallet is locked: unlock it first", "{c} on a restarted locked wallet: {e}");
+        }
+        assert_eq!(w.fresh_auth("password123").unwrap_err(), "wallet is locked: unlock it first");
+        assert_eq!(w.rpc(&crate::parse_json("{\"method\":\"get_balance\",\"params\":{}}").unwrap()).unwrap_err(), "wallet is locked");
+        // Unlocking is the official wallet-rpc path (Argon2id in the bundled binary); with no
+        // binary in this fixture it fails and the session stays locked.
+        let e = w.unlock("wrongpass1").unwrap_err();
+        assert!(e.contains("z0-wallet-rpc"), "{e}");
+        assert!(w.st.lock().unwrap().pass.is_none(), "a failed unlock leaves the session locked");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Owner verification (restricted automatic staking): locking the spending session — the
+    /// auto-lock after lock_minutes idle and an explicit lock() — stops wallet-rpc and wipes the
+    /// passphrase but leaves the restricted staking daemon (`z0-wallet staking-daemon`, holding
+    /// only the staking keystore key K_s) alive and reported as running. Only the explicit
+    /// daemon stop (mode change / manual stop / a signing job that restarts it after) ends it.
+    #[test]
+    fn lock_and_auto_lock_keep_a_running_restricted_staking_daemon() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-daemonlock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("run/wallet.lock_minutes"), "0\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        let daemon = dummy_child();
+        let pid = daemon.id();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.daemon = Some(daemon);
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.fresh_until = now() + FRESH_SECS;
+            st.last_activity = now().saturating_sub(61);
+        }
+        fs::write(dir.join("run/wallet.lock_minutes"), "1\n").unwrap();
+        // The status tick sees the idle session and auto-locks only the spending side.
+        let j = crate::parse_json(&w.summary_json(None, None, None, false)).unwrap();
+        assert_eq!(j.get("unlocked").and_then(|v| v.b()), Some(false), "auto-lock locked the spending session");
+        assert_eq!(j.get("fresh_secs_left").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(j.get("daemon_running").and_then(|v| v.b()), Some(true), "restricted staking continues while spending is locked");
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(st.pass.is_none(), "the passphrase was wiped by the auto-lock");
+            assert_eq!(st.daemon.as_ref().map(|d| d.id()), Some(pid), "the staking daemon process is still attached");
+            assert!(w.daemon_alive(&mut st), "the restricted daemon is still alive after auto-lock");
+        }
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"backup","args":{}}"#).unwrap()).unwrap_err();
+        assert_eq!(e, "wallet is locked: unlock it first", "a sensitive operation is refused while the daemon keeps running: {e}");
+        // An explicit lock() reports the daemon running and does not stop it either.
+        let r = crate::parse_json(&w.lock().unwrap()).unwrap();
+        assert_eq!(r.get("unlocked").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("daemon_running").and_then(|v| v.b()), Some(true), "lock() keeps the restricted daemon running");
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(w.daemon_alive(&mut st) && st.daemon.as_ref().map(|d| d.id()) == Some(pid));
+            // Only the explicit stop (mode change, manual stop, signing job) ends the daemon.
+            w.stop_daemon(&mut st);
+            assert!(!w.daemon_alive(&mut st), "stop_daemon ends the restricted daemon");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

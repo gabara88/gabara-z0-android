@@ -34,9 +34,10 @@ consensus rules, block format and network protocol live upstream in
 
 ```bash
 # 1. host-side tests (no device needed)
-(cd dashboard && cargo test --release --locked)            # 74 unit tests (79 on unix)
+(cd dashboard && cargo test --release --locked)            # 88 unit tests (93 on unix)
 (cd dashboard/updater && cargo test --release --locked)    # 4 tests
 Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
+bash tests/host/test_android_hardening.sh                   # 129 Android source-contract checks
 bash tests/host/test_update_health.sh                       # 20 checks
 
 # 2. UI self-test and API smoke (fictitious fixtures; see tests/ui/README.md)

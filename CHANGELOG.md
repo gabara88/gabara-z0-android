@@ -150,6 +150,49 @@ history; dates are the year-month of the local build.
     8, `voter::` 10, plus the new `ever_issued` cases and the `stake_daemon` reopen-limit test)
     green; docs updated (SECURITY, RECOVERY §5b, USER_GUIDE, DATABASE_RECOVERY,
     ARCHITECTURE, MIGRATION_V3, BUILD_GUIDE, README, tests/ui/README).
+  - Security hardening (F066, F038, F092, F093, F094, F091, F067+F096): the voter pairing code
+    (`voter-code`) now requires an unlocked wallet, no running job and a fresh passphrase
+    confirmation (the **Show pairing code** button is disabled while locked/busy and goes
+    through the existing reauth dialog; the fixture server mirrors the gate). The in-memory
+    passphrase confirmations (`/api/auth/fresh` and unlocking an already-unlocked wallet) are
+    throttled server-side: 5 free failures, then 1/2/4/8 s progressive delays, and a 300 s
+    lockout after 10 failures within 10 minutes, persisted in `run/wallet.authguard.json` so a
+    dashboard restart cannot reset it (the delay sleeps outside the wallet mutex; a correct
+    confirmation or a full Argon2id unlock clears it; concurrent confirmations are serialized by
+    a gate and the throttle/lockout is re-evaluated after the sleep before comparing). Request
+    bodies are capped (16 KiB for `/login`, 2 MiB otherwise, checked from Content-Length before
+    reading; 400/413 responses), JSON nesting is bounded at 64 containers and malformed `/login`
+    JSON returns 400. Log text returned by `/api/status`, `/api/logs` and `/api/wallet/logs` is
+    redacted at the API boundary (current dashboard/CSRF/node-RPC/wallet-RPC tokens, `z0dash=`
+    cookies, Bearer tokens, `token=<hex>`, `"token":"<hex>"` and `z0v1:` pairing codes including
+    bracketed IPv6 literals and zone ids; the prune lines `last_prune_event`/`last_prune_error`
+    and the `storage_saver` detail derived from them, the wallet `busy_progress`/`last_error`
+    fields and wallet-rpc/daemon/z0-voter stderr excerpts embedded in wallet error strings are
+    redacted as well, and job tails are redacted before truncation; redaction precedes the log
+    search filter, so a query cannot probe for a token; raw files on disk are untouched).
+    Android: the manifest uses a loopback-only network security config
+    (`app/res/xml/network_security_config.xml`: cleartext only to 127.0.0.1/localhost; targetSdk
+    stays 28) instead of `usesCleartextTraffic="true"`, with build_apk.sh manifest/xmltree
+    guards; FLAG_SECURE is scoped to the locked state and one-time secret overlays
+    (`Z0Native.setSensitiveScreen`; sensitive result modals and the pairing-code modal), the
+    Recents snapshot is disabled on Android 13+. Leaving the app (Home/Recents/another app from
+    the dashboard, the Node screen or the QR scanner) and screen-off/device-lock re-lock the
+    dashboard (recorded even before the WebView exists; the locked state is persisted across an
+    activity relaunch or process restart); the app's own system prompts (selfNav: QR scanner +
+    camera permission dialog, SAF pickers, screen-lock confirmations, Node screen, permission
+    dialog, battery settings) do not trigger the lock, and leaving the app while one of those
+    prompts is on top re-locks on return only when the screen turned off or the device locked
+    meanwhile (the docs state this residual precisely). The in-app switch description and the
+    pairing-code/token wording now match the behaviour. `WalletVault.unseal` is armed only after
+    a verified Keyguard result (single-use, disarmed on every exit path) and the docs now state
+    that the Keystore key is not user-auth-bound (strict binding tracked as a follow-up).
+    Tests: dashboard Rust 74 → **88** on Windows (93 on unix; incl. IPv6 pairing-code redaction,
+    concurrent-throttle serialization, wallet excerpt/status-field redaction, redacted prune
+    selection, process-restart lock protection and restricted-daemon continuity), 41 new API
+    smoke checks (**276**), 8 new UI self-test steps (**386**), new
+    `tests/host/test_android_hardening.sh` (129 source-contract checks, also run by CI; CRLF-safe
+    brace-depth method extraction, build_apk.sh guards matched on code, REQ_CRED ordering), docs/UI
+    claims corrected.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

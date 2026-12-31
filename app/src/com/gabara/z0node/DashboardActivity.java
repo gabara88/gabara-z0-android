@@ -23,6 +23,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
@@ -51,11 +52,22 @@ import java.util.Locale;
  *   never put in a URL, never logged and never sent off the device. Navigation is restricted to
  *   the loopback origin. The dashboard server remembers the browser session and this screen
  *   signs in automatically on every open, so the token is not typed each time.
- * - Device-lock protection: when the screen turns off / the device locks (and the setting in
- *   Settings → Access & security is on, default on) the WebView is covered by a native lock
- *   screen and its rendering + JavaScript timers are paused; node, staking, voting and mining
- *   keep running in the foreground service. The user unlocks with the system Keyguard prompt
- *   (PIN, pattern, password or biometric).
+ * - Device-lock protection: when the screen turns off / the device locks, or the app is left
+ *   (Home, Recents, another app — the setting in Settings → Access & security is on, default on)
+ *   the WebView is covered by a native lock screen and its rendering + JavaScript timers are
+ *   paused; node, staking, voting and mining keep running in the foreground service. The user
+ *   unlocks with the system Keyguard prompt (PIN, pattern, password or biometric). The app's own
+ *   system prompts (QR scanner + camera permission dialog, SAF file pickers, screen-lock
+ *   confirmations, the Node screen, the permission dialog, battery settings) do not trigger the
+ *   lock; if the user leaves the app while one of those prompts is on top, the dashboard is
+ *   re-locked on return only when the screen turned off or the device locked while it was open.
+ *   The locked state is persisted (SharedPreferences "z0node_lock"/"dashboard_locked") so it
+ *   survives an activity relaunch (font scale / display size / locale change) or process death
+ *   while the app was backgrounded. The window sets FLAG_SECURE only while the dashboard is
+ *   locked or while a one-time secret overlay is on screen (Z0Native.setSensitiveScreen), and on
+ *   Android 13+ the Recents snapshot is disabled; the ordinary dashboard stays capturable by the
+ *   owner. The saved passphrase is unsealed only after a verified Keyguard result arms
+ *   WalletVault.armUnseal() for that one unseal.
  * - "Forgot access token?" on the sign-in page (and in Settings) recovers access offline after
  *   the same device-credential confirmation.
  * - A native bridge (window.Z0Native) adds what a web page cannot do alone: the Android
@@ -90,7 +102,20 @@ public class DashboardActivity extends Activity {
     private WebView web;
     private String lastToken = "";
     private boolean locked = false;
+    /** F038/G2: the dashboard was locked before the WebView existed; initWeb() applies the lock. */
+    private boolean lockWhenReady = false;
+    /** F038/G3: persisted "dashboard is locked" marker (survives an activity relaunch / process death). */
+    private static final String LOCK_PREFS = "z0node_lock";
+    private static final String LOCK_PREF_KEY = "dashboard_locked";
     private boolean destroyed = false;
+    /** F038: a one-time secret overlay (recovery phrase, backup key, view key, pairing code) is on screen. */
+    private boolean sensitiveScreen = false;
+    /** Whether FLAG_SECURE is currently set on the window (scoped: locked || sensitiveScreen). */
+    private boolean secureFlagOn = false;
+    /** True while this activity has launched (or is waiting on) its own child activity/prompt. */
+    private boolean selfNav = false;
+    /** Set by MainActivity/QrScanActivity when they are backgrounded: the dashboard locks on return. */
+    private static volatile boolean pendingBgLock = false;
     private boolean pendingUnseal = false;
     private boolean restoreActivateInFlight = false;
     private String pendingScanField = null;
@@ -109,7 +134,8 @@ public class DashboardActivity extends Activity {
             String a = i == null ? "" : String.valueOf(i.getAction());
             if (Intent.ACTION_SCREEN_OFF.equals(a)) {
                 pauseWeb();
-                if (web != null && lockEnabled() && WalletVault.deviceSecure(DashboardActivity.this)) lockNow();
+                // F038/G2: lock even before the WebView exists (lockNow() records lockWhenReady).
+                if (lockEnabled() && WalletVault.deviceSecure(DashboardActivity.this)) lockNow();
             }
         }
     };
@@ -143,6 +169,15 @@ public class DashboardActivity extends Activity {
         lockOverlay.setVisibility(View.GONE);
         frame.addView(lockOverlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(frame);
+
+        // F038: on Android 13+ the Recents snapshot shows the app icon instead of a live
+        // snapshot of the dashboard (owner screenshots/recordings and FLAG_SECURE are unaffected).
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                setRecentsScreenshotEnabled(false);
+            } catch (Throwable ignored) {
+            }
+        }
 
         try {
             registerReceiver(screenRx, new IntentFilter(Intent.ACTION_SCREEN_OFF));
@@ -228,7 +263,7 @@ public class DashboardActivity extends Activity {
                 b.setAllCaps(false);
                 b.setOnClickListener(v -> {
                     try {
-                        startActivity(new Intent(DashboardActivity.this, MainActivity.class));
+                        startChild(new Intent(DashboardActivity.this, MainActivity.class));
                     } catch (Throwable ignored) {
                     }
                 });
@@ -278,6 +313,9 @@ public class DashboardActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 loadRetries = 0;
+                // A reloaded page has no sensitive overlay on screen: drop the sensitive state.
+                sensitiveScreen = false;
+                applySecureFlag();
             }
 
             // On a cold start the app can ask for the page a moment before the dashboard
@@ -296,6 +334,9 @@ public class DashboardActivity extends Activity {
         });
         content.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         web.loadUrl(ORIGIN + "/");
+        // F038/G2: the app was left (or the screen turned off / the device locked) while the
+        // dashboard was waiting for the token / WebView — apply the pending lock now.
+        if (lockWhenReady) lockNow();
     }
 
     private void setCookieToken(String token) {
@@ -368,9 +409,85 @@ public class DashboardActivity extends Activity {
         }
     }
 
+    /**
+     * F038: FLAG_SECURE is scoped — set while the dashboard is locked or while a one-time secret
+     * overlay is on screen, cleared otherwise so an owner-controlled recording/screenshot of the
+     * ordinary dashboard still works.
+     */
+    private void applySecureFlag() {
+        boolean want = locked || sensitiveScreen;
+        if (want == secureFlagOn) return;
+        try {
+            if (want) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            secureFlagOn = want;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Called by MainActivity/QrScanActivity when they are backgrounded (not finishing/rotating). */
+    static void noteAppBackgrounded() {
+        pendingBgLock = true;
+    }
+
+    /** Launch this activity's own child activity/prompt without triggering the background lock. */
+    private void startChild(Intent i) {
+        selfNav = true;
+        try {
+            startActivity(i);
+        } catch (RuntimeException e) {
+            selfNav = false;
+            throw e;
+        } catch (Error e) {
+            selfNav = false;
+            throw e;
+        }
+    }
+
+    /** Like startChild() for a child that returns a result through onActivityResult(). */
+    private void startChildForResult(Intent i, int req) {
+        selfNav = true;
+        try {
+            startActivityForResult(i, req);
+        } catch (RuntimeException e) {
+            selfNav = false;
+            throw e;
+        } catch (Error e) {
+            selfNav = false;
+            throw e;
+        }
+    }
+
+    /** F038/G3: persist the locked marker so a recreated activity / new process stays locked. */
+    private void persistLocked(boolean on) {
+        try {
+            getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).edit().putBoolean(LOCK_PREF_KEY, on).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** F038/G3: whether a previous instance / process left the dashboard locked. */
+    private boolean persistedLocked() {
+        try {
+            return getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).getBoolean(LOCK_PREF_KEY, false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private void lockNow() {
-        if (web == null) return;
+        // F038/G2/G3: record and persist the locked state FIRST, even before the WebView exists
+        // (the app may be left during the token-wait startup window; initWeb() then applies it).
         locked = true;
+        persistLocked(true);
+        if (web == null) {
+            lockWhenReady = true;
+            if (lockMsg != null) lockMsg.setText("");
+            if (lockOverlay != null) lockOverlay.setVisibility(View.VISIBLE);
+            applySecureFlag();
+            return;
+        }
+        lockWhenReady = false;
         pauseWeb();
         try {
             web.setVisibility(View.INVISIBLE);
@@ -378,10 +495,13 @@ public class DashboardActivity extends Activity {
         }
         if (lockMsg != null) lockMsg.setText("");
         if (lockOverlay != null) lockOverlay.setVisibility(View.VISIBLE);
+        applySecureFlag();
     }
 
     private void hideLock() {
         locked = false;
+        lockWhenReady = false;
+        persistLocked(false);
         if (lockOverlay != null) lockOverlay.setVisibility(View.GONE);
         if (web != null) {
             try {
@@ -390,6 +510,7 @@ public class DashboardActivity extends Activity {
             }
         }
         resumeWeb();
+        applySecureFlag();
     }
 
     private void requestUnlock() {
@@ -404,7 +525,7 @@ public class DashboardActivity extends Activity {
                 if (lockMsg != null) lockMsg.setText("Device lock confirmation is not available on this device.");
                 return;
             }
-            startActivityForResult(i, REQ_UNLOCK);
+            startChildForResult(i, REQ_UNLOCK);
         } catch (Throwable t) {
             if (lockMsg != null) lockMsg.setText(shortErr(t));
         }
@@ -426,13 +547,30 @@ public class DashboardActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        selfNav = false;
+        // F038/G2: returning after the app was backgrounded (Home/Recents/another app/screen off,
+        // or the Node screen / QR scanner were on top) locks the dashboard again — also before
+        // the WebView exists (lockNow() then records lockWhenReady for initWeb()).
+        if (pendingBgLock) {
+            pendingBgLock = false;
+            if (!locked && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
+        }
+        // F038/G3: the locked state survives an activity relaunch (font scale / display size /
+        // locale config change) or process death while the app was backgrounded: a recreated
+        // activity or new process with the persisted marker comes back locked and needs the
+        // device credential. Turning the lock off, or removing the screen lock, clears the marker.
+        if (!lockEnabled() || !WalletVault.deviceSecure(this)) {
+            if (persistedLocked()) persistLocked(false);
+        } else if (!locked && persistedLocked()) {
+            lockNow();
+        }
+        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        boolean keyguard = km != null && km.isKeyguardLocked();
+        if (keyguard && !locked && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
         if (web == null) return;
         // Pick up a token replaced from another client (regenerate / restored backup): the
         // WebView cookie is refreshed from the app-private file, never from a URL.
         if (!locked) syncTokenFromFile();
-        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-        boolean keyguard = km != null && km.isKeyguardLocked();
-        if (keyguard && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
         if (locked) {
             pauseWeb();
             if (lockOverlay != null) lockOverlay.setVisibility(View.VISIBLE);
@@ -508,13 +646,22 @@ public class DashboardActivity extends Activity {
     protected void onPause() {
         clearSensitiveClip(true);
         pauseWeb();
-        // When the screen turns off / the device locks the activity is paused while the keyguard
-        // is showing: engage the native lock screen so the dashboard is not visible on resume.
-        if (web != null && lockEnabled() && WalletVault.deviceSecure(this)) {
-            KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-            if (km != null && km.isKeyguardLocked()) lockNow();
-        }
+        // F038: leaving the app (Home, Recents, another app, screen off / device lock) engages
+        // the native lock screen so the dashboard is not visible on resume. This activity's own
+        // child activities/prompts (selfNav: QR scanner, SAF pickers, Keyguard confirmations, the
+        // Node screen, the permission dialog) do not lock, so returning never double-prompts;
+        // finishing or rotating does not lock either. A screen lock set while a child prompt is
+        // open is still caught by screenRx and by onStop on return. F038/G2: the lock is recorded
+        // even before the WebView exists (lockNow() sets lockWhenReady; initWeb() applies it).
+        if (!selfNav && !isFinishing() && !isChangingConfigurations() && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        // F038: a second lock point for flows where onPause ran while selfNav was still set.
+        if (!selfNav && !isFinishing() && !isChangingConfigurations() && lockEnabled() && WalletVault.deviceSecure(this)) lockNow();
+        super.onStop();
     }
 
     // ---------------------------------------------------------------- native bridge
@@ -571,7 +718,7 @@ public class DashboardActivity extends Activity {
             runOnUiThread(() -> {
                 pendingScanField = sanitizeField(field);
                 try {
-                    startActivityForResult(new Intent(DashboardActivity.this, QrScanActivity.class), REQ_SCAN);
+                    startChildForResult(new Intent(DashboardActivity.this, QrScanActivity.class), REQ_SCAN);
                 } catch (Throwable t) {
                     pendingScanField = null;
                     cb("scan", false, "scanner unavailable: " + shortErr(t));
@@ -594,7 +741,7 @@ public class DashboardActivity extends Activity {
                         callJsRecoverFailed("Device lock confirmation is not available on this device.");
                         return;
                     }
-                    startActivityForResult(i, REQ_RECOVER);
+                    startChildForResult(i, REQ_RECOVER);
                 } catch (Throwable t) {
                     callJsRecoverFailed(shortErr(t));
                 }
@@ -616,7 +763,7 @@ public class DashboardActivity extends Activity {
                         cb("token", false, "Device lock confirmation is not available on this device.");
                         return;
                     }
-                    startActivityForResult(i, REQ_TOKEN);
+                    startChildForResult(i, REQ_TOKEN);
                 } catch (Throwable t) {
                     cb("token", false, shortErr(t));
                 }
@@ -660,8 +807,12 @@ public class DashboardActivity extends Activity {
                         cb("perm", true, "Notifications are already allowed");
                         return;
                     }
+                    // The system permission dialog pauses this activity: mark it as self-launched
+                    // so the background lock does not fire while it is open.
+                    selfNav = true;
                     requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
                 } catch (Throwable t) {
+                    selfNav = false;
                     cb("perm", false, shortErr(t));
                 }
             });
@@ -677,10 +828,10 @@ public class DashboardActivity extends Activity {
                         return;
                     }
                     Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
-                    startActivity(i);
+                    startChild(i);
                 } catch (Throwable t) {
                     try {
-                        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                        startChild(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
                     } catch (Throwable ignored) {
                     }
                 }
@@ -691,10 +842,10 @@ public class DashboardActivity extends Activity {
         public void openSecuritySettings() {
             runOnUiThread(() -> {
                 try {
-                    startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+                    startChild(new Intent(Settings.ACTION_SECURITY_SETTINGS));
                 } catch (Throwable t) {
                     try {
-                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                        startChild(new Intent(Settings.ACTION_SETTINGS));
                     } catch (Throwable ignored) {
                     }
                 }
@@ -723,7 +874,7 @@ public class DashboardActivity extends Activity {
         public void openNodeScreen() {
             runOnUiThread(() -> {
                 try {
-                    startActivity(new Intent(DashboardActivity.this, MainActivity.class));
+                    startChild(new Intent(DashboardActivity.this, MainActivity.class));
                 } catch (Throwable ignored) {
                 }
             });
@@ -755,10 +906,10 @@ public class DashboardActivity extends Activity {
                 if (r.optBoolean("needs_permission", false)) {
                     runOnUiThread(() -> {
                         try {
-                            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                            startChild(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
                         } catch (Throwable t) {
                             try {
-                                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES));
+                                startChild(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES));
                             } catch (Throwable ignored) {
                             }
                         }
@@ -801,7 +952,7 @@ public class DashboardActivity extends Activity {
                         return;
                     }
                     try {
-                        startActivityForResult(i, REQ_BACKUP_EXPORT_CRED);
+                        startChildForResult(i, REQ_BACKUP_EXPORT_CRED);
                     } catch (Throwable t) {
                         pendingBackupPass = null;
                         cb("backup", false, shortErr(t));
@@ -822,7 +973,7 @@ public class DashboardActivity extends Activity {
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("*/*");
                 try {
-                    startActivityForResult(i, REQ_BACKUP_IMPORT);
+                    startChildForResult(i, REQ_BACKUP_IMPORT);
                 } catch (Throwable t) {
                     pendingBackupPass = null;
                     cb("backupImport", false, "File picker is not available: " + shortErr(t));
@@ -854,7 +1005,7 @@ public class DashboardActivity extends Activity {
                 }
                 restoreActivateInFlight = true;
                 try {
-                    startActivityForResult(i, REQ_RESTORE_ACTIVATE);
+                    startChildForResult(i, REQ_RESTORE_ACTIVATE);
                 } catch (Throwable t) {
                     restoreActivateInFlight = false;
                     cb("restoreActivate", false, shortErr(t));
@@ -890,6 +1041,19 @@ public class DashboardActivity extends Activity {
                 }
             });
         }
+
+        /**
+         * F038: the page reports whether a one-time secret overlay (recovery phrase, backup +
+         * recovery key, view key, voter setup, pairing code) is on screen. FLAG_SECURE is set
+         * while it is, and released when the overlay closes or the page reloads.
+         */
+        @JavascriptInterface
+        public void setSensitiveScreen(final boolean on) {
+            runOnUiThread(() -> {
+                sensitiveScreen = on;
+                applySecureFlag();
+            });
+        }
     }
 
     /** Launch the SAF "create document" picker for an export already cleared by the gate. */
@@ -900,7 +1064,7 @@ public class DashboardActivity extends Activity {
         i.setType("application/octet-stream");
         i.putExtra(Intent.EXTRA_TITLE, "gabara-z0-node-backup-" + stamp + ".z0backup");
         try {
-            startActivityForResult(i, REQ_BACKUP_EXPORT);
+            startChildForResult(i, REQ_BACKUP_EXPORT);
         } catch (Throwable t) {
             pendingBackupPass = null;
             cb("backup", false, "File picker is not available: " + shortErr(t));
@@ -925,7 +1089,7 @@ public class DashboardActivity extends Activity {
                 return;
             }
             pendingUnseal = true;
-            startActivityForResult(i, REQ_CRED);
+            startChildForResult(i, REQ_CRED);
         } catch (Throwable t) {
             pendingUnseal = false;
             cb("unseal", false, shortErr(t));
@@ -936,6 +1100,7 @@ public class DashboardActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_NOTIF) {
+            selfNav = false;
             boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             cb("perm", granted, granted ? "Notifications allowed" : "Notifications were not allowed — enable them in Android Settings → Apps → Gabara Z0 Node → Notifications.");
         }
@@ -959,12 +1124,18 @@ public class DashboardActivity extends Activity {
                 cb("unseal", false, "device lock was not confirmed");
                 return;
             }
+            // F067/F096: the saved passphrase is unsealed only immediately after a verified
+            // device-credential result. WalletVault.armUnseal() is single-use (consumed before
+            // decryption) and is disarmed on every exit path; cancel/back never arms it.
+            WalletVault.armUnseal();
             new Thread(() -> {
                 try {
                     String pass = WalletVault.unseal(WalletVault.file(DashboardActivity.this));
                     cb("unseal", true, pass);
                 } catch (Throwable t) {
                     cb("unseal", false, "could not unseal the saved passphrase: " + shortErr(t));
+                } finally {
+                    WalletVault.disarmUnseal();
                 }
             }, "z0-vault-unseal").start();
         } else if (requestCode == REQ_UNLOCK) {
@@ -1164,6 +1335,8 @@ public class DashboardActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        // F067/F096: never leave a stale unseal authorization behind.
+        WalletVault.disarmUnseal();
         ui.removeCallbacksAndMessages(null);
         clearSensitiveClip(false);
         try {

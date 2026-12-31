@@ -172,8 +172,9 @@ scripts/             android_env.sh, build_android.sh, build_apk.sh, ZipFix.java
 config/              example configuration (z0d pruning/archive, voter.addr, storage simulation,
                      installed-releases.json)
 tests/host/          pure-Java helper tests (280) + StoragePolicy (57) + AssetSync/ReplayLog (71);
-                     update-health (20); published v2.2.0 updater compatibility (44)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 378-step self-test,
+                     Android hardening source contract (129); update-health (20); published v2.2.0
+                     updater compatibility (44)
+tests/ui/            UI harness: fixture server + fictitious fixtures, 386-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
                      tests/ui/README.md)
@@ -189,15 +190,16 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 74 tests on Windows (79 on unix)
+(cd dashboard && cargo test --release --locked)          # 88 tests on Windows (93 on unix)
 (cd dashboard/updater && cargo test --release --locked)  # 4 tests
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 280 + 57 + 71 checks
+bash tests/host/test_android_hardening.sh                          # 129 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (378 steps), API smoke test (235 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (386 steps), API smoke test (276 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

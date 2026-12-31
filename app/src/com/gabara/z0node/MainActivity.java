@@ -66,6 +66,12 @@ public class MainActivity extends Activity {
     private LinearLayout advancedBox;
     private Button allowBgBtn;
     private boolean advancedOpen = false;
+    /**
+     * True while this screen is launching its own child activity or system prompt (the control
+     * panel, or the battery-exemption Settings dialog). F038/F1: such self-launched prompts pause
+     * this activity with isFinishing()==false and must not be reported as the app being left.
+     */
+    private boolean selfNav = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -316,9 +322,11 @@ public class MainActivity extends Activity {
         fill.setColor(TURQ);
         open.setBackground(fill);
         open.setOnClickListener(v -> {
+            selfNav = true;
             try {
                 startActivity(new Intent(this, DashboardActivity.class));
             } catch (Throwable ignored) {
+                selfNav = false;
             }
         });
         box.addView(open, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)));
@@ -350,12 +358,14 @@ public class MainActivity extends Activity {
         // the app (same as a browser refresh) and bring the control panel to the front.
         Button reload = outlineButton("Reload control panel", FG2);
         reload.setOnClickListener(v -> {
+            selfNav = true;
             try {
                 Intent i = new Intent(this, DashboardActivity.class);
                 i.putExtra(DashboardActivity.EXTRA_RELOAD, true);
                 i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 startActivity(i);
             } catch (Throwable ignored) {
+                selfNav = false;
             }
         });
         LinearLayout.LayoutParams rlp2 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
@@ -440,15 +450,22 @@ public class MainActivity extends Activity {
     }
 
     private void requestBatteryExemption() {
+        // F038/F1: the system Settings prompt is this screen's own prompt — it must not trigger
+        // the dashboard background lock when the user comes back from it.
+        selfNav = true;
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            if (pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+            if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                selfNav = false;
+                return;
+            }
             Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
             startActivity(i);
         } catch (Throwable t) {
             try {
                 startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             } catch (Throwable ignored) {
+                selfNav = false;
             }
         }
     }
@@ -456,6 +473,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        selfNav = false;
         handler.post(poll);
     }
 
@@ -463,6 +481,9 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(poll);
+        // F038: if the app is backgrounded while the Node screen is on top, the dashboard locks on return.
+        // Our own child launches/Settings prompt (selfNav) do not lock.
+        if (!selfNav && !isFinishing() && !isChangingConfigurations()) DashboardActivity.noteAppBackgrounded();
     }
 
     // ------------------------------------------------------------------ refresh

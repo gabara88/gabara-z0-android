@@ -327,8 +327,120 @@ fn read_tail(path: &Path, max_bytes: u64) -> Option<(String, u64, bool)> {
     Some((s, size, truncated))
 }
 
-/// `/api/logs?file=z0d&q=&level=all&limit=200`
-pub fn logs_json(root: &Path, params: &HashMap<String, String>) -> String {
+/// Bytes that may appear in a token value: `[A-Za-z0-9._~+/=-]`.
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+/// Bytes that may appear in an upstream voter pairing code after `z0v1:`
+/// (`z0v1:<address>:<fingerprint>:<secret>`). The address is emitted verbatim upstream and may
+/// be a bracketed IPv6 literal with an optional zone id (`[fd00::1%wlan0]:39771`), so `[`, `]`
+/// and `%` belong to the run (F6/F10/F17: stopping at `[` leaked the address, fingerprint and
+/// 80-hex pairing secret).
+fn is_pairing_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'[' | b']' | b'%')
+}
+
+/// F091: redact credential material from log text returned by the API/UI (hand-written, no
+/// regex crate). The API/status boundary masks:
+///  - exact current secret values (`secrets`, each at least 16 token characters — the dashboard
+///    token, CSRF token and the node-RPC / wallet-RPC bearer tokens);
+///  - `z0dash=<cookie>` session cookies, `Bearer <token>` headers (ASCII case-insensitive
+///    scheme), `token=<hex 32..=128>`, `"token":"<hex 32..=128>"` and voter pairing codes
+///    `z0v1:<address>:<fingerprint>:<secret>` (the address may be a bracketed IPv6 literal
+///    with a zone id; the whole code up to the next delimiter is replaced by `z0v1:[redacted]`).
+/// Line breaks and every other byte (including UTF-8 text) are preserved so line counts and
+/// line numbers do not change; raw files on disk are never rewritten. Never fails.
+pub fn redact_log(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    // 1) exact values (never shorter than 16 characters: short words are not secrets).
+    for s in secrets {
+        if s.len() >= 16 {
+            out = out.replace(s.as_str(), "[redacted]");
+        }
+    }
+    // 2) credential markers, scanned over bytes (all markers are ASCII, so cuts are always at
+    // UTF-8 character boundaries).
+    let b = out.as_bytes();
+    let mut v: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        // z0dash=<token run, at least 8 bytes>
+        if b[i..].starts_with(b"z0dash=") {
+            let mut j = i + 7;
+            while j < b.len() && is_token_byte(b[j]) {
+                j += 1;
+            }
+            if j - (i + 7) >= 8 {
+                v.extend_from_slice(b"z0dash=[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        // "token":"<32..=128 hex chars>"
+        if b[i..].starts_with(b"\"token\":\"") {
+            let start = i + 9;
+            let mut j = start;
+            while j < b.len() && b[j].is_ascii_hexdigit() && j - start < 129 {
+                j += 1;
+            }
+            let n = j - start;
+            if (32..=128).contains(&n) && b.get(j) == Some(&b'"') {
+                v.extend_from_slice(b"\"token\":\"[redacted]\"");
+                i = j + 1;
+                continue;
+            }
+        }
+        // token=<32..=128 hex chars>
+        if b[i..].starts_with(b"token=") {
+            let start = i + 6;
+            let mut j = start;
+            while j < b.len() && b[j].is_ascii_hexdigit() && j - start < 129 {
+                j += 1;
+            }
+            let n = j - start;
+            if (32..=128).contains(&n) {
+                v.extend_from_slice(b"token=[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        // ASCII case-insensitive "bearer", at least one space/tab, then a token run (>= 8).
+        if i + 7 <= b.len() && b[i..i + 6].eq_ignore_ascii_case(b"bearer") && (b[i + 6] == b' ' || b[i + 6] == b'\t') {
+            let mut j = i + 6;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            let start = j;
+            while j < b.len() && is_token_byte(b[j]) {
+                j += 1;
+            }
+            if j - start >= 8 {
+                v.extend_from_slice(b"Bearer [redacted]");
+                i = j;
+                continue;
+            }
+        }
+        // z0v1:<address>:<fingerprint>:<secret> (upstream pairing-code format).
+        if b[i..].starts_with(b"z0v1:") {
+            let mut j = i + 5;
+            while j < b.len() && is_pairing_byte(b[j]) {
+                j += 1;
+            }
+            v.extend_from_slice(b"z0v1:[redacted]");
+            i = j;
+            continue;
+        }
+        v.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(v).unwrap_or_else(|_| out)
+}
+
+/// `/api/logs?file=z0d&q=&level=all&limit=200`. `secrets` (current token values, see
+/// `redact_log`) are masked BEFORE the search filter runs, so a search query can never be used
+/// as an oracle for a token value.
+pub fn logs_json(root: &Path, params: &HashMap<String, String>, secrets: &[String]) -> String {
     let now = now_unix();
     let files: Vec<J> = LOG_FILES
         .iter()
@@ -370,6 +482,7 @@ pub fn logs_json(root: &Path, params: &HashMap<String, String>) -> String {
     }
     match read_tail(&path, LOG_TAIL_BYTES) {
         Some((text, fsize, truncated)) => {
+            let text = redact_log(&text, secrets);
             let (lines, total, matched) = filter_lines(&text, q, level, limit);
             let arr: Vec<J> = lines
                 .into_iter()
@@ -563,7 +676,7 @@ mod tests {
         let mut p = HashMap::new();
         p.insert("file".into(), "z0d".into());
         p.insert("q".into(), "error".into());
-        let j = parse_json(&logs_json(&d, &p)).unwrap();
+        let j = parse_json(&logs_json(&d, &p, &[])).unwrap();
         assert_eq!(j.get("file").unwrap().s(), Some("z0d"));
         assert_eq!(j.get("matched").unwrap().f(), Some(1.0));
         assert_eq!(j.get("lines").unwrap().idx(0).unwrap().get("n").unwrap().f(), Some(2.0));
@@ -572,6 +685,132 @@ mod tests {
             J::Arr(a) => assert!(a.len() >= 6),
             _ => panic!("files"),
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// F091: redact_log masks exact current tokens and credential patterns, and leaves ordinary
+    /// log lines (including UTF-8, short token= values and normal z0d lines) byte-identical.
+    #[test]
+    fn logs_json_redacts_known_secrets_patterns_and_keeps_normal_lines() {
+        let dash = "d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5d4a5";
+        let rpc = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let wrpc = "99887766554433221100ffeeddccbbaa";
+        let secrets = vec![dash.to_string(), rpc.to_string(), wrpc.to_string(), "shortsecret".to_string()];
+        let cookie = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let bearer = "AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789";
+        let hex32 = "fedcba9876543210fedcba9876543210";
+        let pair_secret = "Q".repeat(80);
+        let text = format!(
+            "z0d: listening on 127.0.0.1:9930\n\
+             z0d: open {dash} rpc {rpc} wallet {wrpc}\n\
+             z0d: cookie z0dash={cookie}; Path=/\n\
+             z0d: header Authorization: Bearer {bearer}\n\
+             z0d: lower bearer    {bearer} ok\n\
+             z0d: form token={hex32}\n\
+             z0d: json \"token\":\"{hex32}\"\n\
+             z0d: pairing code z0v1:z0addr1test:{hex32}:{pair_secret} end\n\
+             z0d: short token=abc stays and shortsecret stays\n\
+             z0d: café ✓ 日本語 — normal UTF-8 line\n"
+        );
+        let out = redact_log(&text, &secrets);
+        for s in [dash, rpc, wrpc, cookie, bearer, hex32, pair_secret.as_str()] {
+            assert!(!out.contains(s), "secret leaked: {s}");
+        }
+        assert_eq!(out.matches("[redacted]").count(), 9, "{out}");
+        assert!(out.contains("z0d: open [redacted] rpc [redacted] wallet [redacted]\n"), "{out}");
+        assert!(out.contains("z0d: cookie z0dash=[redacted]; Path=/\n"), "{out}");
+        assert!(out.contains("z0d: header Authorization: Bearer [redacted]\n"), "{out}");
+        assert!(out.contains("z0d: lower Bearer [redacted] ok\n"), "{out}");
+        assert!(out.contains("z0d: form token=[redacted]\n"), "{out}");
+        assert!(out.contains("z0d: json \"token\":\"[redacted]\"\n"), "{out}");
+        assert!(out.contains("z0d: pairing code z0v1:[redacted] end\n"), "{out}");
+        // Short values, ordinary lines, UTF-8, line count and the trailing newline are preserved.
+        assert!(out.contains("z0d: short token=abc stays and shortsecret stays\n"), "{out}");
+        assert!(out.contains("z0d: café ✓ 日本語 — normal UTF-8 line\n"), "{out}");
+        assert_eq!(out.lines().count(), text.lines().count());
+        assert!(out.ends_with('\n'));
+        // Ordinary log text with no markers is byte-identical.
+        for normal in ["z0d: loading block 1\npeer connected\n", "z0d: RPC error: timeout\n", "normal line", ""] {
+            assert_eq!(redact_log(normal, &[]), normal);
+        }
+        // Secrets shorter than 16 characters are never exact-replaced.
+        assert_eq!(redact_log("x shortsecret y 1234567890123456", &["shortsecret".into(), "1234567890123456".into()]), "x shortsecret y [redacted]");
+    }
+
+    /// F6/F10/F17: a voter pairing code whose address is a bracketed IPv6 literal (with or
+    /// without a zone id) is fully masked to `z0v1:[redacted]` — no address, fingerprint or
+    /// 80-hex pairing secret survives (previously the run stopped at '[').
+    #[test]
+    fn redact_log_masks_bracketed_ipv6_pairing_codes() {
+        let fp = "00112233445566778899aabbccddeeff";
+        let secret = "ab".repeat(40);
+        let text = format!(
+            "z0d: pairing code z0v1:[::1]:39771:{fp}:{secret} end\n\
+             z0d: pairing code z0v1:[fd00::1%wlan0]:39771:{fp}:{secret} end\n\
+             z0d: pairing code z0v1:[2001:db8::1]:39771:{fp}:{secret}\n\
+             z0d: pairing code z0v1:[fd00::1%wlan0]:39771:{fp}:{secret}), done\n\
+             z0d: pairing code z0v1:z0addr1test:{fp}:{secret} end\n"
+        );
+        let out = redact_log(&text, &[]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "z0d: pairing code z0v1:[redacted] end", "{out}");
+        assert_eq!(lines[1], "z0d: pairing code z0v1:[redacted] end", "{out}");
+        assert_eq!(lines[2], "z0d: pairing code z0v1:[redacted]", "{out}");
+        assert_eq!(lines[3], "z0d: pairing code z0v1:[redacted]), done", "{out}");
+        assert_eq!(lines[4], "z0d: pairing code z0v1:[redacted] end", "{out}");
+        assert_eq!(out.matches("z0v1:[redacted]").count(), 5, "{out}");
+        // Nothing of the paired values leaks after `z0v1:`.
+        for s in [fp, secret.as_str()] {
+            assert!(!out.contains(s), "secret leaked: {s}: {out}");
+        }
+        for s in ["z0v1:[::", "z0v1:[fd00", "z0v1:[2001", "%wlan0]:39771", "]:39771:"] {
+            assert!(!out.contains(s), "pairing residue leaked: {s}: {out}");
+        }
+        assert_eq!(out.lines().count(), text.lines().count());
+        // A bracket run that is not after `z0v1:` is ordinary text (byte-identical).
+        let normal = "z0d: voter in [fd00::1%wlan0]:39771 answering\n";
+        assert_eq!(redact_log(normal, &[]), normal);
+    }
+
+    /// F091: logs_json redacts before filtering, so searching for a raw secret returns nothing
+    /// and the line numbers of other matches are unchanged.
+    #[test]
+    fn logs_json_redacts_before_filtering_and_keeps_line_numbers() {
+        let d = tmpdir("logsredact");
+        let token = "tok0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+        let log = format!(
+            "line one error\n\
+             z0d: opened with credential {token}\n\
+             line three error\n\
+             z0d: something else\n"
+        );
+        fs::write(d.join("logs/z0d.log"), &log).unwrap();
+        let secrets = vec![token.to_string()];
+        let mut p = HashMap::new();
+        p.insert("file".into(), "z0d".into());
+        let raw = logs_json(&d, &p, &secrets);
+        assert!(!raw.contains(token), "the raw token must not be returned");
+        let j = parse_json(&raw).unwrap();
+        assert_eq!(j.get("total_lines").unwrap().f(), Some(4.0));
+        assert_eq!(j.get("matched").unwrap().f(), Some(4.0));
+        assert_eq!(j.get("returned").unwrap().f(), Some(4.0));
+        let lines = j.get("lines").unwrap();
+        assert_eq!(lines.idx(1).unwrap().get("n").unwrap().f(), Some(2.0));
+        assert_eq!(lines.idx(1).unwrap().get("text").unwrap().s(), Some("z0d: opened with credential [redacted]"));
+        assert_eq!(lines.idx(3).unwrap().get("n").unwrap().f(), Some(4.0));
+        // Searching for the raw secret finds nothing (redaction precedes filter_lines).
+        p.insert("q".into(), token.to_string());
+        let jq = parse_json(&logs_json(&d, &p, &secrets)).unwrap();
+        assert_eq!(jq.get("matched").unwrap().f(), Some(0.0), "searching for the raw secret matches nothing");
+        assert_eq!(jq.get("returned").unwrap().f(), Some(0.0));
+        assert!(matches!(jq.get("lines"), Some(J::Arr(a)) if a.is_empty()));
+        // Filtering on other text keeps the original 1-based line numbers.
+        p.insert("q".into(), "error".into());
+        let je = parse_json(&logs_json(&d, &p, &secrets)).unwrap();
+        assert_eq!(je.get("matched").unwrap().f(), Some(2.0));
+        let el = je.get("lines").unwrap();
+        assert_eq!(el.idx(0).unwrap().get("n").unwrap().f(), Some(1.0));
+        assert_eq!(el.idx(1).unwrap().get("n").unwrap().f(), Some(3.0));
         let _ = fs::remove_dir_all(&d);
     }
 

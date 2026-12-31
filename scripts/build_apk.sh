@@ -5,7 +5,9 @@
 # Output: dist/apk/z0node.apk (+ dist/apk/z0node.apk.sha256). Version/label come from
 # app/AndroidManifest.xml (versionName 3.0.3, versionCode 33, application label
 # "Gabara Z0 Node", launcher label "Gabara Z0"). app/res/ holds the adaptive launcher icon
-# (black background, turquoise ring, white Gabara G; monochrome layer) and the dark AppTheme.
+# (black background, turquoise ring, white Gabara G; monochrome layer), the dark AppTheme and
+# res/xml/network_security_config.xml (cleartext only to 127.0.0.1/localhost; F092 — the manifest
+# must reference it and must not use android:usesCleartextTraffic).
 #
 # Bundled assets (app/assets/):
 #   bin/     9 ARM64 binaries + installed-releases.json   (z0d, z0-voter, z0-dashboard,
@@ -145,6 +147,11 @@ if [ "$RELEASE" = "1" ]; then
   OUTNAME="z0node-release.apk"
   echo "== release build: non-debuggable manifest ($MANIFEST)"
 fi
+# F092: refuse to build without the loopback-only network security config (and refuse app-wide
+# cleartext). Checked on the manifest that will actually be linked (release sed included).
+grep -q 'android:networkSecurityConfig="@xml/network_security_config"' "$MANIFEST" || { echo 'build_apk.sh: manifest must reference the loopback-only network security config' >&2; exit 1; }
+if grep -q 'android:usesCleartextTraffic="true"' "$MANIFEST"; then echo 'build_apk.sh: manifest must not set android:usesCleartextTraffic="true" (use the network security config)' >&2; exit 1; fi
+[ -f "$APP/res/xml/network_security_config.xml" ] || { echo 'build_apk.sh: app/res/xml/network_security_config.xml is missing' >&2; exit 1; }
 RES_ARGS=()
 if [ -d "$APP/res" ]; then
   echo "== aapt2 compile (resources: launcher icon, theme)"
@@ -199,6 +206,15 @@ SIGN_ARGS=(sign --ks "$(W "$KS")" --ks-pass "env:Z0_KS_PASS" --key-pass "env:Z0_
 unset Z0_KS_PASS Z0_KEY_PASS
 "$JAVA" -jar "$(W "$APKSIGNER_JAR")" verify --print-certs "$(W "$OUT/$OUTNAME")" | head -4
 "$AAPT2" dump badging "$(W "$OUT/$OUTNAME")" | head -3
+# F092: the compiled manifest must carry networkSecurityConfig and no usesCleartextTraffic.
+MAN=$("$AAPT2" dump xmltree "$(W "$OUT/$OUTNAME")" --file AndroidManifest.xml)
+if ! printf '%s\n' "$MAN" | grep -q 'networkSecurityConfig'; then
+  echo 'build_apk.sh: compiled manifest has no networkSecurityConfig — refusing' >&2; exit 1
+fi
+if printf '%s\n' "$MAN" | grep -q 'usesCleartextTraffic'; then
+  echo 'build_apk.sh: compiled manifest still has usesCleartextTraffic — refusing' >&2; exit 1
+fi
+echo "== manifest verified: networkSecurityConfig present, usesCleartextTraffic absent"
 if [ "$RELEASE" = "1" ]; then
   if "$AAPT2" dump badging "$(W "$OUT/$OUTNAME")" | grep -q 'application-debuggable'; then
     echo "build_apk.sh: release APK is marked debuggable — refusing (check the manifest sed step)" >&2; exit 1

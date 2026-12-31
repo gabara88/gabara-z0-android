@@ -355,11 +355,22 @@ let overlayOnClose = null;
 // as a confirm/job dialog) or null. A dialog opened over the wizard never replaces it; when the
 // dialog closes the wizard is restored at the same step with its entered choices intact.
 let overlayKind = null;
-function openOverlay(html, cls) {
+// F038: true while the overlay on screen shows a one-time secret (recovery phrase, backup +
+// recovery key, view key, voter key setup, pairing code). The Android app sets FLAG_SECURE
+// while locked or while a sensitive overlay is shown, and releases it when the overlay closes.
+let overlaySensitive = false;
+function setSensitiveScreen(on) {
+  try {
+    if (nativeHas("setSensitiveScreen")) Z0Native.setSensitiveScreen(!!on);
+  } catch (e) {}
+}
+function openOverlay(html, cls, sensitive) {
   const o = $("overlay");
   if (!o) return;
   overlayOnClose = null;
   overlayKind = "dialog";
+  overlaySensitive = sensitive === true;
+  setSensitiveScreen(overlaySensitive);
   o.innerHTML = `<div class="overlay" onclick="if(event.target===this)closeOverlay()"><div class="modal ${cls || ""}" role="dialog" aria-modal="true">${html}</div></div>`;
   document.documentElement.style.overflow = "hidden";
   const f = o.querySelector("input:not([type=hidden]):not([readonly]),textarea,select");
@@ -373,6 +384,8 @@ function openOverlay(html, cls) {
 }
 function closeOverlay(keep) {
   S.stakeGen = (S.stakeGen || 0) + 1;
+  overlaySensitive = false;
+  setSensitiveScreen(false);
   const o = $("overlay");
   if (!o) return;
   if (!keep && typeof overlayOnClose === "function") {
@@ -2220,7 +2233,7 @@ async function runJob(payload, opt) {
     if (last.out) btns = `<button class="btn btn-soft" onclick="copyText((document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("copy")}Copy</button>` + btns;
     if (opt.download && last.out) btns = `<button class="btn btn-blue" onclick="download(${JSON.stringify(opt.download).replace(/"/g, "&quot;")}, (document.getElementById('jobOut')||{textContent:''}).textContent)">${icon("download")}Download</button>` + btns;
   }
-  openOverlay(`${modalHead(title + (ok ? " · complete" : " · failed"), ok ? "check-circle" : "alert")}<div id="jobBody">${body}</div><div class="modal-foot">${btns}</div>`);
+  openOverlay(`${modalHead(title + (ok ? " · complete" : " · failed"), ok ? "check-circle" : "alert")}<div id="jobBody">${body}</div><div class="modal-foot">${btns}</div>`, undefined, last.sensitive === true);
   overlayOnClose = null;
   if (opt.onDone) opt.onDone(last);
   return last;
@@ -3527,7 +3540,7 @@ function viewWallet() {
         <div class="field"><label for="wu.pass">Wallet passphrase</label><input id="wu.pass" class="input" type="password" autocomplete="current-password" oninput="S.forms['wu.pass']=this.value" value="${esc(S.forms["wu.pass"] || "")}" onkeydown="if(event.key==='Enter')doUnlock()"></div>
         <div class="rowf mt12"><button class="btn btn-primary" onclick="doUnlock()" ${ws.busy ? "disabled" : ""}>${icon("unlock")}Unlock wallet</button>
         ${nativeSealed() ? `<button class="btn btn-soft" onclick="deviceUnseal()">${icon("shield-plain")}Unlock with device lock</button><button class="btn btn-ghost btn-sm" onclick="forgetSealed()">Forget saved passphrase</button>` : nativeHas("sealPassphrase") && nativeDeviceSecure() ? "" : ""}</div>
-        ${nativeSealed() ? `<div class="note mt8">A passphrase sealed by the Android Keystore (AES-256-GCM) is saved on this device; it is released only after the device screen lock is confirmed.</div>` : nativeHas("sealPassphrase") ? `<div class="note mt8">Tip: after unlocking you can save the passphrase sealed by the Android Keystore${nativeDeviceSecure() ? "" : " (set a device screen lock first)"}.</div>` : ""}
+        ${nativeSealed() ? `<div class="note mt8">A passphrase sealed by the Android Keystore (AES-256-GCM) is saved on this device; it is released only after confirming the device lock in the app first (the Keystore key itself is not tied to the screen lock).</div>` : nativeHas("sealPassphrase") ? `<div class="note mt8">Tip: after unlocking you can save the passphrase sealed by the Android Keystore${nativeDeviceSecure() ? "" : " (set a device screen lock first)"}.</div>` : ""}
         ${wl.last_error ? `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(wl.last_error)}</div></div>` : ""}
         <div class="note mt8">Provers: ${wl.prover_pa2 ? `<span class="ok">payment (pa2) ready</span>` : `<span class="warn">payment prover missing</span>`} · ${wl.prover_sa2 ? `<span class="ok">staking (sa2) ready</span>` : `<span class="warn">staking prover missing</span>`}${wl.prover_key_dir ? " · keys " + esc(wl.prover_key_dir) : ""}</div>
       </div>
@@ -3628,7 +3641,7 @@ async function doUnlock() {
       confirmDlg({
         title: "Remember passphrase",
         icon: "shield",
-        body: "Save the wallet passphrase encrypted with this device's Android Keystore, so you can unlock the wallet with the device screen lock (PIN, pattern, password or biometric) next time? You can remove it in Settings → Wallet security.",
+        body: "Save the wallet passphrase encrypted with this device's Android Keystore? Unlocking with the saved passphrase then requires confirming the device lock in the app first (PIN, pattern, password or biometric) — the Keystore key itself is not tied to the screen lock. You can remove it in Settings → Wallet security.",
         confirmText: "Save securely",
         cancelText: "Not now",
       }).then((ok) => {
@@ -4634,7 +4647,7 @@ function stakingVoting() {
   let pair = "";
   pair += krow("Wallet pairing", wl.has_voter_pairing ? `<span class="chip ok">${icon("check")}This wallet is paired with a voter</span>` : `<span class="chip neutral">Not paired</span>`);
   if (ws.mode === "full") {
-    pair += `<div class="rowf mt12"><button class="btn btn-primary" onclick="pairLocal()" ${!canPair ? "disabled" : ""}>${icon("link")}Pair the wallet with this tablet's voter</button><button class="btn btn-ghost" onclick="showVoterCode()">${icon("key")}Show pairing code</button><button class="btn btn-ghost" onclick="unpairWallet()" ${!canPair ? "disabled" : ""}>${icon("x")}Unpair</button></div>`;
+    pair += `<div class="rowf mt12"><button class="btn btn-primary" onclick="pairLocal()" ${!canPair ? "disabled" : ""}>${icon("link")}Pair the wallet with this tablet's voter</button><button class="btn btn-ghost" onclick="showVoterCode()" ${!canPair ? "disabled" : ""}>${icon("key")}Show pairing code</button><button class="btn btn-ghost" onclick="unpairWallet()" ${!canPair ? "disabled" : ""}>${icon("x")}Unpair</button></div>`;
     pair += `<details class="mt12" ${detAttr("pair-offline")}><summary class="note" style="cursor:pointer">Pair with a voter elsewhere (paste pairing code or use the offline request flow)</summary>
       <div class="field mt8"><label for="vp.code">Pairing code from <code>z0-voter code --address …</code> (contains the pairing secret)</label><input id="vp.code" class="input mono" oninput="S.forms['vp.code']=this.value" value="${esc(S.forms["vp.code"] || "")}"></div>
       <div class="rowf mt8"><button class="btn btn-soft btn-sm" onclick="pairCode()" ${!canPair ? "disabled" : ""}>Pair with code</button><button class="btn btn-ghost btn-sm" onclick="voterRequest()" ${!canPair ? "disabled" : ""}>Offline: create key request</button></div>
@@ -5235,10 +5248,13 @@ async function pairCode() {
   }
 }
 async function showVoterCode() {
+  // F066: the pairing code is a pairing secret — require an unlocked, non-busy spending wallet
+  // and a fresh passphrase confirmation (the existing reauth dialog re-prompts when expired).
+  if (!requireUnlockedFor("show the pairing code")) return;
   try {
-    const r = await postJ("/api/wallet/cmd", { cmd: "voter-code", args: {} });
+    const r = await withFresh(() => postJ("/api/wallet/cmd", { cmd: "voter-code", args: {} }), "show the voter pairing code");
     if (r && r.code) {
-      openOverlay(`${modalHead("Voter pairing code", "key", "Contains the pairing secret for this tablet's voter. Enter it only in your own wallet (on this device or a trusted PC). It is not logged.")}<div class="modal-body"><pre class="code" id="voterCode">${esc(r.code)}</pre></div><div class="modal-foot"><button class="btn btn-soft" onclick="copySensitiveText(document.getElementById('voterCode').textContent, 'Voter pairing code', this)">${icon("shield-plain")}Copy securely</button><button class="btn btn-ghost" onclick="closeOverlay()">Close</button></div>`, "wide");
+      openOverlay(`${modalHead("Voter pairing code", "key", "Contains the pairing secret for this tablet's voter. Enter it only in your own wallet (on this device or a trusted PC). It is not written to the dashboard's own logs; log text shown in the UI or APIs is redacted. Treat it like a password.")}<div class="modal-body"><pre class="code" id="voterCode">${esc(r.code)}</pre></div><div class="modal-foot"><button class="btn btn-soft" onclick="copySensitiveText(document.getElementById('voterCode').textContent, 'Voter pairing code', this)">${icon("shield-plain")}Copy securely</button><button class="btn btn-ghost" onclick="closeOverlay()">Close</button></div>`, "wide", true);
     } else if (r && r.error) toast(r.error, "bad");
   } catch (e) {
     toast(e.message, "bad");
@@ -6419,7 +6435,7 @@ function systemDiagnostics() {
       <button class="btn btn-blue" onclick="loadLogs(true).then(()=>renderView(true))">${icon("search")}Search</button>
     </div>
     <div id="logViewer"><div class="loading"><span class="spinner"></span>Loading log…</div></div>
-    <div class="note mt8">Reads the tail of the selected log file (1.5 MB) on the tablet. Wallet passphrases and tokens are never written to these logs. The search is case-insensitive; severity is inferred from common keywords.</div>
+    <div class="note mt8">Reads the tail of the selected log file (1.5 MB) on the tablet. Tokens, session cookies, Bearer headers and voter pairing codes are redacted before display; wallet passphrases are never written to these logs. The search is case-insensitive; severity is inferred from common keywords.</div>
   </div>`;
   html += `<div class="split mt16">
     <div class="card"><div class="card-h"><div class="card-ic red">${icon("alert")}</div><h2>Recent Errors &amp; Warnings (z0d.log)</h2></div><pre class="code">${esc((s.error_lines || []).join("\n") || "—")}</pre></div>
@@ -6490,8 +6506,8 @@ function settingsWallet() {
     </div>
   </div>`;
   html += `<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("shield")}</div><h2>Device Lock &amp; Saved Passphrase</h2></div>${nativeHas("sealPassphrase")
-    ? `<div class="note">Optional: the wallet passphrase can be saved sealed by the Android Keystore (AES-256-GCM, hardware-backed where the device has a TEE) so you unlock the wallet (or confirm sensitive actions) with the device screen lock (PIN, pattern, password or biometric) instead of typing the passphrase. It is never stored in plaintext; unsealing always requires confirming the device lock.</div><div class="rows tight mt8">${krow("Device screen lock", nativeDeviceSecure() ? `<span class="ok">set</span>` : `<span class="warn">not set — set one in Android Settings to enable this</span>`)}${krow("Saved passphrase", nativeSealed() ? `<span class="ok">saved (encrypted by the Android Keystore)</span>` : `<span class="mut">none</span>`)}</div>${nativeSealed() ? `<div class="rowf mt12"><button class="btn btn-ghost" onclick="forgetSealed()">${icon("trash")}Forget saved passphrase</button></div>` : ""}`
-    : `<div class="note">Available in the Gabara Z0 Node Android app: the passphrase can be saved sealed by the Android Keystore and unlocked with the device screen lock. In a browser the passphrase is only ever held in the dashboard's memory while unlocked.</div>`}</div>`;
+    ? `<div class="note">Optional: the wallet passphrase can be saved sealed by the Android Keystore (AES-256-GCM, hardware-backed where the device has a TEE) so you unlock the wallet (or confirm sensitive actions) by confirming the device screen lock (PIN, pattern, password or biometric) in the app instead of typing the passphrase. It is never stored in plaintext; unsealing always requires confirming the device lock in the app first — the Keystore key itself is not tied to the screen lock (Keystore-level user-auth binding is a tracked follow-up).</div><div class="rows tight mt8">${krow("Device screen lock", nativeDeviceSecure() ? `<span class="ok">set</span>` : `<span class="warn">not set — set one in Android Settings to enable this</span>`)}${krow("Saved passphrase", nativeSealed() ? `<span class="ok">saved (encrypted by the Android Keystore)</span>` : `<span class="mut">none</span>`)}</div>${nativeSealed() ? `<div class="rowf mt12"><button class="btn btn-ghost" onclick="forgetSealed()">${icon("trash")}Forget saved passphrase</button></div>` : ""}`
+    : `<div class="note">Available in the Gabara Z0 Node Android app: the passphrase can be saved sealed by the Android Keystore; unsealing always requires confirming the device lock in the app first. In a browser the passphrase is only ever held in the dashboard's memory while unlocked.</div>`}</div>`;
   return html;
 }
 function settingsStaking() {
@@ -6683,11 +6699,11 @@ function settingsAccess() {
       ${tokenBlock(false)}
     </div>
     <div class="card" id="cardLock"><div class="card-h"><div class="card-ic blue">${icon("lock")}</div><h2>Device Lock Protection</h2></div>
-      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks</div><div class="lr-s">Screen off / device locked: the dashboard is covered and its rendering and polling pause. Node, staking, voting and mining keep running in the background service.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks" onclick="saveAppLock(${!lock})"></button></div></div>
+      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause; unlock with your device lock. The app's own prompts (QR scanner, file picker, screen-lock confirmation, Node screen, permission dialog, battery settings) do not trigger it. Node, staking, voting and mining keep running in the background service. Turning this switch off disables all of this.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
       <div class="rows tight mt8">
         ${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock uses your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — set a screen lock in Android Settings to enable device authentication <button class="btn btn-ghost btn-sm" onclick="openSecuritySettings()">Open security settings</button>` : `<span class="mut">checked inside the app</span>`)}
         ${krow("Remembered session", "You stay signed in on this device; browser sessions survive dashboard restarts (idle 12 h, absolute 24 h)")}
-        ${krow("Screen off", "UI rendering and background polling pause; services continue")}
+        ${krow("Screen off / leaving the app", "UI rendering and background polling pause; services continue")}
         ${krow("Wallet lock", "Separate from dashboard access — locking the device never unlocks or locks the wallet by itself")}
       </div>
     </div>
@@ -6697,7 +6713,7 @@ function settingsAccess() {
         ${krow("Browser sign-in", "device token → server-side 256-bit session (only its SHA-256 hash is stored on disk)")}
         ${krow("CSRF protection", "per-process token in <code>X-Z0-CSRF</code> header + SameSite=Strict cookie + loopback Origin check")}
         ${krow("RPC access", "node proxy: read-only whitelist; wallet: official z0-wallet binaries through the bridge")}
-        ${krow("Secrets", "wallet passphrase only in memory while unlocked; tokens never logged; no TLS off-loopback")}
+        ${krow("Secrets", "wallet passphrase only in memory while unlocked; tokens redacted from logs; no TLS off-loopback")}
         ${krow("Build", `${esc(String(s.app_version || "—"))} · embedded core ${esc(String(s.core_version || "—"))} · dashboard v7 · upstream z0 ${esc(String(s.upstream_z0_version || "—"))}`)}
       </div>
       <div class="rowf mt12"><a class="btn btn-ghost" href="/classic">Open classic dashboard (v5)</a><a class="btn btn-ghost" href="/logout">${icon("lock")}Log out</a></div>
@@ -7165,6 +7181,8 @@ function closeWizard() {
   S.wizard.open = false;
   S.wizard.dismissed = true;
   overlayKind = null;
+  overlaySensitive = false;
+  setSensitiveScreen(false);
   const o = $("overlay");
   if (o) {
     o.innerHTML = "";
@@ -7357,8 +7375,8 @@ function renderWizard() {
     body += head("key", "Dashboard security", "The dashboard is reachable only on this device (127.0.0.1) and needs a per-device access token. You stay signed in on this device — no token typing every time the app opens.");
     body += `<div class="card"><div class="card-h"><div class="card-ic">${icon("key")}</div><h2>Access token</h2></div>${tokenBlock(true)}</div>`;
     body += `<div class="card mt12"><div class="card-h"><div class="card-ic blue">${icon("lock")}</div><h2>Device lock protection</h2></div>
-      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks</div><div class="lr-s">Screen off or device locked: the dashboard is covered and its rendering and polling pause. The node, staking, voting and mining services keep running.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks" onclick="saveAppLock(${!lock})"></button></div></div>
-      <div class="rows tight mt8">${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock with your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — add one in Android Settings to use device authentication` : `<span class="mut">checked inside the app</span>`)}${krow("Separate from the wallet", "Dashboard access and the wallet passphrase are independent; regenerating the token never touches funds, keys, bonds or the voter")}${krow("Forgot access token?", "Tap “Forgot access token?” on the sign-in screen and confirm your device PIN, password or biometric — it works offline")}${krow("Never exposed", "The token is not written to logs, URLs or release files; it stays in app-private storage")}</div>
+      <div class="lrow wrap"><div class="lr-ic neutral">${icon("lock")}</div><div class="lr-main"><div class="lr-t">Lock the dashboard when the device locks or the app is left</div><div class="lr-s">Screen off, device locked, or the app is left (Home / Recents / another app): the dashboard is covered and its rendering and polling pause. The app's own prompts (QR scanner, file picker, screen-lock confirmation, Node screen, permission dialog, battery settings) do not trigger it; turning this switch off disables all of this. The node, staking, voting and mining services keep running.</div></div><div class="lr-right"><button class="switch ${lock ? "on" : ""}" role="switch" aria-checked="${lock}" aria-label="Lock dashboard when the device locks or the app is left" onclick="saveAppLock(${!lock})"></button></div></div>
+      <div class="rows tight mt8">${krow("Device screen lock", ds === true ? `<span class="ok">set</span> — unlock with your PIN, pattern, password or biometric` : ds === false ? `<span class="warn">not set</span> — add one in Android Settings to use device authentication` : `<span class="mut">checked inside the app</span>`)}${krow("Separate from the wallet", "Dashboard access and the wallet passphrase are independent; regenerating the token never touches funds, keys, bonds or the voter")}${krow("Forgot access token?", "Tap “Forgot access token?” on the sign-in screen and confirm your device PIN, password or biometric — it works offline")}${krow("Never exposed", "Tokens are never written to the dashboard's own logs, URLs or release files and are redacted from any log text the UI or APIs return; they stay in app-private storage")}</div>
     </div>`;
     body += foot(true, "Next", "wizNext()", false);
   } else {
@@ -7386,6 +7404,8 @@ function renderWizard() {
   } else {
     o.innerHTML = `<div class="overlay"><div class="modal wide wiz-modal" role="dialog" aria-modal="true" aria-label="First-time setup">${body}</div></div>`;
   }
+  overlaySensitive = false;
+  setSensitiveScreen(false);
   overlayKind = "wizard";
   document.documentElement.style.overflow = "hidden";
   overlayOnClose = null;

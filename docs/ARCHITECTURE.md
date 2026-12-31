@@ -47,8 +47,8 @@ updater. Everything runs as the app's own Linux user (uid of
 | `BootReceiver` | `app/src/.../BootReceiver.java` | starts the service on boot and after an app update |
 | `WatchdogReceiver` | `app/src/.../WatchdogReceiver.java` | periodic re-arm alarm |
 | `MainActivity` | `app/src/.../MainActivity.java` | native Node screen (the dashboard sidebar entry "Node screen", below System; on phones System → Services → Open node screen): dark cards for node status, synchronisation, storage (with Storage Saver status), battery temperature and background operation; buttons Open control panel / Start node service / Stop all services / Reload control panel; collapsed Advanced section (device, ABIs, PIDs, RPC, loopback URL, hidden-token note, `adb forward`, log paths); reads `run/manager.state` and `run/storage-saver.json`; never shows the dashboard token |
-| `DashboardActivity` | `app/src/.../DashboardActivity.java` | in-app WebView control panel: sets `z0dash` cookie from `run/dashboard-token`, loopback-only navigation, `window.Z0Native` bridge (vault + QR scan callbacks via `evaluateJavascript`) |
-| `WalletVault` | `app/src/.../WalletVault.java` | optional Android Keystore AES-256-GCM sealing of the passphrase (`run/wallet.sealed`), Keyguard device-credential gate for unseal, forget |
+| `DashboardActivity` | `app/src/.../DashboardActivity.java` | in-app WebView control panel: sets `z0dash` cookie from `run/dashboard-token`, loopback-only navigation, `window.Z0Native` bridge (vault + QR scan callbacks via `evaluateJavascript`); device-lock screen (screen off / device lock / leaving the app from the dashboard, the Node screen or the QR scanner; not for the app's own system prompts — leaving while one of those is on top re-locks on return only if the screen turned off or the device locked meanwhile; the locked state is persisted across an activity relaunch or process restart; recorded even before the WebView exists), scoped `FLAG_SECURE` while locked or while a one-time secret overlay is on screen (`setSensitiveScreen`), Recents snapshot disabled on API 33+, single-use unseal arming after a verified Keyguard result |
+| `WalletVault` | `app/src/.../WalletVault.java` | optional Android Keystore AES-256-GCM sealing of the passphrase (`run/wallet.sealed`); the Keyguard device-credential gate is enforced by the app (`armUnseal()` only after RESULT_OK, single-use; `disarmUnseal()` on exit) — the Keystore key itself is not user-auth-bound (strict binding is a tracked follow-up); forget |
 | `QrScanActivity` | `app/src/.../QrScanActivity.java` | optional camera QR scanner (platform camera NV21 preview + ZXing core 3.5.3 on a background thread), runtime CAMERA permission |
 
 ## Data layout (app-private `files/z0/`, i.e. `/data/user/0/com.gabara.z0node/files/z0`)
@@ -282,9 +282,18 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   and voter listen on loopback unless the owner sets `run/voter.addr` to the tablet's LAN address.
 - Default mode is voting-only: no spending keys or wallet data on the tablet. Wallet modes
   (full / external watch-only) are opt-in; the passphrase is memory-only, zeroized on lock, never
-  logged; the optional Keystore vault stores ciphertext only and requires the device lock to
-  unseal.
-- Tokens and keys live in app-private files; see [SECURITY.md](SECURITY.md).
+  logged; the optional Keystore vault stores ciphertext only; unsealing always requires confirming
+  the device lock in the app first (the Keystore key itself is not tied to the screen lock;
+  Keystore-level user-auth binding is a tracked follow-up).
+- Tokens and keys live in app-private files; see [SECURITY.md](SECURITY.md). Log tails, the log
+  viewer, /api/wallet/logs and /api/status redact the current dashboard/RPC/wallet-RPC tokens
+  plus z0dash=, Bearer, token=<hex>, "token":"<hex>" and z0v1: pairing-code patterns (including
+  bracketed IPv6 literals and zone ids) at the API boundary; the prune lines
+  (last_prune_event / last_prune_error, and the storage_saver detail derived from them), the
+  wallet busy_progress / last_error fields and wallet log excerpts embedded in error strings are
+  redacted too, and job tails are redacted before truncation. The ordinary dashboard stays
+  capturable while one-time secrets and the locked screen set FLAG_SECURE. Cleartext HTTP is
+  allowed only to 127.0.0.1/localhost by the network security config (targetSdk stays 28).
 - Encrypted app backup (Android): the export gate is pure-Java policy (`BackupPolicy`) evaluated
   in the native bridge (`DashboardActivity`) and re-checked in `BackupManager` after the picker:
   device lock + Keyguard confirmation, 12-character passphrase minimum for new exports, and for
@@ -308,3 +317,11 @@ launcher icon and `AppTheme` compiled by `scripts/build_apk.sh`.
   `copySensitive` clipboard helper (`EXTRA_IS_SENSITIVE` on Android 13+, cleared after 45 s; on
   pause only when readable, otherwise the 45 s timer clears it) instead of generic
   Copy/Download; the browser fallback is an armed two-click confirm on the same button.
+  One-time secret overlays (recovery phrase, backup + recovery key, view key, voter setup,
+  pairing code) request native screen protection (`Z0Native.setSensitiveScreen`) while open.
+  The voter pairing code requires the unlocked wallet and a fresh passphrase confirmation; the
+  in-memory passphrase confirmations are throttled (5 free failures, progressive delays, 300 s
+  lockout after 10, persisted in `run/wallet.authguard.json`) and serialized (the delay sleeps
+  with the wallet state mutex released; the throttle/lockout is re-evaluated after the sleep
+  before comparing, so concurrent requests cannot bypass it). Request bodies are capped (16 KiB
+  for `/login`, 2 MiB otherwise) and JSON nesting is bounded at 64 containers.

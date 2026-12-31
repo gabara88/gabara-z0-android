@@ -355,11 +355,20 @@
     click(btn(modal(), "Preview"));
     await until(() => /Preview ready|Preview failed/.test(mtext()), 5000);
     step("wallet: dry-run preview needs no fresh confirmation", /Preview ready/.test(mtext()));
+    // F038 (WP1): a non-sensitive dialog (send confirm, reauth prompt) never requests screen
+    // protection (Z0Native.setSensitiveScreen).
+    const prevNativeNs = window.Z0Native;
+    window.__sec = [];
+    try {
+      window.Z0Native = Object.assign({}, prevNativeNs || {}, { setSensitiveScreen: function (on) { window.__sec.push(!!on); } });
+    } catch (e) {}
     click(q("#sendGoBtn"));
     await until(() => q("#cfYes"), 2500);
     click(q("#cfYes"));
     await until(() => /Confirm it's you/.test(mtext()) || /reauth/i.test(mtext()), 4000);
     step("reauth: sensitive action asks to confirm the passphrase again", /Confirm it's you/.test(mtext()));
+    step("screen (wp1): non-sensitive dialogs (send confirm, reauth prompt) never request FLAG_SECURE", window.__sec.length > 0 && window.__sec.indexOf(true) < 0, JSON.stringify(window.__sec));
+    window.Z0Native = prevNativeNs;
     const rp = q("#reauthPass");
     if (rp) {
       rp.value = "wrongpass";
@@ -394,16 +403,20 @@
     step("wallet: delete contact asks confirmation and removes it", qa("#overlay .modal .lrow").length === before, qa("#overlay .modal .lrow").length);
     await closeTop();
     // backup (sensitive job): no generic Copy/Download; the secure clipboard bridge only (TEST 20)
+    // F038 (WP1): the sensitive result overlay requests native screen protection and releases
+    // it when closed (Z0Native.setSensitiveScreen).
     const prevNativeBk = window.Z0Native;
     window.__sens = null;
+    window.__sec = [];
     try {
-      window.Z0Native = Object.assign({}, prevNativeBk || {}, { copySensitive: function (t, l) { window.__sens = { t: String(t), l: String(l) }; } });
+      window.Z0Native = Object.assign({}, prevNativeBk || {}, { copySensitive: function (t, l) { window.__sens = { t: String(t), l: String(l) }; }, setSensitiveScreen: function (on) { window.__sec.push(!!on); } });
     } catch (e) {}
     click(anyBtn(q("#view"), "Backup", true));
     await until(() => q("#cfYes"), 2500);
     step("wallet: backup confirm dialog warns output is shown once", /shown once/i.test(mtext()) || /shown once/.test(mtext()));
     click(q("#cfYes"));
     await waitJobDone(6000);
+    const bkSecOn = window.__sec.indexOf(true) >= 0 && window.__sec[window.__sec.length - 1] === true;
     const bkBtns = Array.from(document.querySelectorAll("#overlay .modal-foot button"));
     const bkCopySec = bkBtns.find((b) => /Copy securely/.test(b.textContent));
     step("wallet: backup job shows sensitive-output warning + secure copy (no generic Copy/Download)", /Export backup.*complete/.test(mtext()) && /sensitive output is shown once/i.test(mtext()) && !!bkCopySec && !bkBtns.some((b) => /Download/.test(b.textContent)) && !bkBtns.some((b) => /\bCopy\b/.test(b.textContent) && !/Copy securely/.test(b.textContent)), bkBtns.map((b) => b.textContent.trim()).join(" | "));
@@ -414,6 +427,8 @@
     step("wallet: 'Copy securely' calls Z0Native.copySensitive with the output text and job label (no generic clipboard)", !!window.__sens && window.__sens.t === bkOut && bkOut.length > 0 && /Export backup/.test(window.__sens.l) && window.__copied == null, JSON.stringify(window.__sens || {}).slice(0, 160));
     step("wallet: sensitive job dialog has no button calling copyText or download", !bkBtns.some((b) => /copyText\(|download\(/.test(b.getAttribute("onclick") || "")), bkBtns.map((b) => b.getAttribute("onclick") || "").join(" | ").slice(0, 200));
     await closeTop();
+    const bkSecOff = window.__sec.lastIndexOf(false) > window.__sec.lastIndexOf(true) && window.__sec.indexOf(true) >= 0;
+    step("wallet (wp1): sensitive backup result requests screen protection and releases it on close", bkSecOn && bkSecOff, JSON.stringify(window.__sec));
     window.Z0Native = prevNativeBk;
     step("wallet: backend received backup command", await hasAction("cmd:backup"));
     // lock spending, then unlock from the wallet panel
@@ -949,11 +964,66 @@
     step("voting: explanation why voting is not occurring yet", /Why voting may not be occurring yet/.test(vv) && /stake floor has not been met/.test(vv), vv.slice(0, 200));
     step("voting: key registration schedule tables (period + weekly)", /Period key registration/.test(vv) && /Weekly key registration/.test(vv));
     step("voting: pairing state shown as paired", /Wallet pairing/.test(vv) && /paired with a voter/.test(vv));
+    // F038 (WP1): the pairing-code modal is a sensitive overlay — it requests native screen
+    // protection while open and releases it on close. (window.Z0Native is undefined in the
+    // browser-mode self-test, so this also proves openOverlay/closeOverlay work without it.)
+    const prevNativePair = window.Z0Native;
+    window.__sec = [];
+    try {
+      window.Z0Native = Object.assign({}, prevNativePair || {}, { setSensitiveScreen: function (on) { window.__sec.push(!!on); } });
+    } catch (e) {}
     click(btn(q("#view"), "Show pairing code"));
     await until(() => /Voter pairing code/.test(mtext()), 2500);
     const pairCopy = btn(modal(), "Copy securely");
     step("voting: pairing code modal with secure copy button (sensitive clipboard helper)", /z0voter-fixture-pairing-code/.test(mtext()) && !!pairCopy && /copySensitiveText/.test(pairCopy.getAttribute("onclick") || "") && !btn(modal(), "Copy code"));
+    step("voting (wp1): pairing code modal (sensitive) requests screen protection", window.__sec.indexOf(true) >= 0 && window.__sec[window.__sec.length - 1] === true, JSON.stringify(window.__sec));
     await closeTop();
+    step("voting (wp1): closing the pairing code releases screen protection", window.__sec.lastIndexOf(false) > window.__sec.lastIndexOf(true) && window.__sec.indexOf(true) >= 0, JSON.stringify(window.__sec));
+    window.Z0Native = prevNativePair;
+    // F066 (WP1): the pairing code requires an unlocked, non-busy wallet and a fresh passphrase
+    // confirmation. Locked: the button is disabled and nothing is sent.
+    await setState("locked");
+    sub("Voting");
+    await sleep(350);
+    const pairBtnLocked = anyBtn(q("#view"), "Show pairing code");
+    const actsBeforeLocked = (await actions()).filter((x) => x === "cmd:voter-code").length;
+    click(pairBtnLocked);
+    await sleep(200);
+    step(
+      "voting (wp1): Show pairing code is disabled while the wallet is locked and sends nothing",
+      !!pairBtnLocked && pairBtnLocked.disabled === true && (await actions()).filter((x) => x === "cmd:voter-code").length === actsBeforeLocked && !/Voter pairing code/.test(mtext()),
+      JSON.stringify({ found: !!pairBtnLocked, disabled: pairBtnLocked ? pairBtnLocked.disabled : null })
+    );
+    await setState("full");
+    sub("Voting");
+    await sleep(250);
+    await reset();
+    await fetch("/__state?fresh=0");
+    await z.refreshStatus(true);
+    await sleep(200);
+    click(anyBtn(q("#view"), "Show pairing code"));
+    const reauthShown = await until(() => /Confirm it's you/.test(mtext()), 3500);
+    step("voting (wp1): an expired fresh window opens 'Confirm it's you' for the pairing code", reauthShown && /show the voter pairing code/.test(mtext()), mtext().slice(0, 180));
+    if (reauthShown) {
+      setVal("reauthPass", "wrongpass");
+      click(q("#reauthGo"));
+      await until(() => /incorrect/i.test(txt("#reauthErr")), 2500);
+      step("voting (wp1): a wrong passphrase is refused for the pairing code", /incorrect/i.test(txt("#reauthErr")) || /incorrect/i.test(mtext()), txt("#reauthErr"));
+      setVal("reauthPass", "password123");
+      click(q("#reauthGo"));
+    }
+    await until(() => /Voter pairing code/.test(mtext()), 3500);
+    const pairActs = await actions();
+    const iPairReauth = pairActs.indexOf("reauth_required:voter-code");
+    const iPairCmd = pairActs.indexOf("cmd:voter-code");
+    step(
+      "voting (wp1): reauth opens the pairing code modal (reauth_required then cmd recorded)",
+      /Voter pairing code/.test(mtext()) && /z0voter-fixture-pairing-code/.test(mtext()) && iPairReauth >= 0 && iPairCmd > iPairReauth,
+      JSON.stringify({ modal: /Voter pairing code/.test(mtext()), iPairReauth, iPairCmd, acts: pairActs.slice(-6) })
+    );
+    await closeTop();
+    await reset();
+    await setState("full");
 
     // network
     sub("Network");
@@ -1498,7 +1568,10 @@
     const lockSw = qa("#cardLock .switch")[0];
     if (lockSw) lockSw.click();
     await until(() => hasAction("applock:off"), 3000);
-    step("settings/access: device-lock toggle saves off via /api/app-lock", await hasAction("applock:off") && S.appLock && S.appLock.lock_on_screen_off === false);
+    // F5: the switch label/description cover the lock-on-leaving trigger, the app's own prompts
+    // that do not trigger it and that OFF disables all of it.
+    const lockCardTxt = txt(q("#cardLock"));
+    step("settings/access: device-lock toggle saves off via /api/app-lock", await hasAction("applock:off") && S.appLock && S.appLock.lock_on_screen_off === false && /Lock the dashboard when the device locks or the app is left/.test(lockCardTxt) && /app is left \(Home \/ Recents \/ another app\)/.test(lockCardTxt) && /do not trigger it/.test(lockCardTxt) && /Turning this switch off disables all of this/.test(lockCardTxt), lockCardTxt.slice(0, 200));
     const lockSw2 = qa("#cardLock .switch")[0];
     if (lockSw2) lockSw2.click();
     await until(() => hasAction("applock:on"), 3000);
@@ -1902,7 +1975,7 @@
     click(btn(modal(), "Next"));
     await until(() => /Step 4 of 5/.test(mtext()), 2500);
     wv = mtext();
-    step("wizard: step 4 dashboard security — token options, device-lock switch, forgot-token explanation", /Step 4 of 5/.test(wv) && /Dashboard security/.test(wv) && /Access token/.test(wv) && /Show token/.test(wv) && /Copy token/.test(wv) && /Regenerate token/.test(wv) && /Lock the dashboard when the device locks/.test(wv) && /Forgot access token\?/.test(wv) && qa("#overlay .modal .switch").length === 1);
+    step("wizard: step 4 dashboard security — token options, device-lock switch, forgot-token explanation", /Step 4 of 5/.test(wv) && /Dashboard security/.test(wv) && /Access token/.test(wv) && /Show token/.test(wv) && /Copy token/.test(wv) && /Regenerate token/.test(wv) && /Lock the dashboard when the device locks or the app is left/.test(wv) && /turning this switch off disables all of this/i.test(wv) && /Forgot access token\?/.test(wv) && qa("#overlay .modal .switch").length === 1);
     click(btn(modal(), "Next"));
     await until(() => /Step 5 of 5/.test(mtext()), 2500);
     wv = mtext();
@@ -1987,7 +2060,7 @@
     await sleep(200);
     click(btn(modal(), "Next"));
     await until(() => /Step 4 of 5/.test(mtext()), 2500);
-    step("fresh: dashboard security step shown", /Dashboard security/.test(mtext()) && /Access token/.test(mtext()) && /Lock the dashboard when the device locks/.test(mtext()));
+    step("fresh: dashboard security step shown", /Dashboard security/.test(mtext()) && /Access token/.test(mtext()) && /Lock the dashboard when the device locks or the app is left/.test(mtext()));
     click(btn(modal(), "Next"));
     await until(() => /Step 5 of 5/.test(mtext()), 2500);
     wv = mtext();

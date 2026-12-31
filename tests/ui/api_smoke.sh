@@ -191,6 +191,65 @@ contains "$(cat "$BASE/ab.json")" '"label":"Alice"' "address book echoes contact
 curl -s -H "Cookie: $COOKIE" "$URL/api/addressbook" -o "$BASE/ab2.json"; contains "$(cat "$BASE/ab2.json")" '"label":"Bob"' "address book persists"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"contacts":[{"label":"X","address":"not valid!"}]}' "$URL/api/addressbook" -o "$BASE/ab3.json"; contains "$(cat "$BASE/ab3.json")" '"error"' "address book rejects invalid addresses"
 curl -s -H "Cookie: $COOKIE" "$URL/api/wallet/bonds" -o "$BASE/bonds.json"; check "null" "$(cat "$BASE/bonds.json")" "bonds cache empty before any bonds job"
+# 7b. F091 (WP1): log tails, /api/logs and /api/status redact tokens and credential patterns.
+mkdir -p "$BASE/logs"
+FAKE_COOKIE="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+FAKE_BEARER="AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789"
+FAKE_FP="fedcba9876543210fedcba9876543210"
+FAKE_PAIR_SECRET="$(printf 'Q%.0s' $(seq 1 80))"
+FAKE_IPV6_PAIR_SECRET="$(printf 'R%.0s' $(seq 1 80))"
+FAKE_ZONE_PAIR_SECRET="$(printf 'S%.0s' $(seq 1 80))"
+FAKE_PRUNE_BEARER="9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
+PRUNE_REDACTED='z0d: proof pruning skipped: test Bearer [redacted] (token=[redacted]) end'
+{
+  printf 'z0d: log redaction test line one\n'
+  printf 'z0d: open with device token %s\n' "$TOKEN"
+  printf 'z0d: cookie z0dash=%s; Path=/\n' "$FAKE_COOKIE"
+  printf 'z0d: header Authorization: Bearer %s\n' "$FAKE_BEARER"
+  printf 'z0d: form token=%s\n' "$FAKE_FP"
+  printf 'z0d: pairing code z0v1:z0addr1test:%s:%s end\n' "$FAKE_FP" "$FAKE_PAIR_SECRET"
+  printf 'z0d: pairing code z0v1:[::1]:39771:%s:%s end\n' "$FAKE_FP" "$FAKE_IPV6_PAIR_SECRET"
+  printf 'z0d: pairing code z0v1:[fd00::1%%wlan0]:39771:%s:%s end\n' "$FAKE_FP" "$FAKE_ZONE_PAIR_SECRET"
+  printf 'z0d: proof pruning skipped: test Bearer %s (token=%s) end\n' "$FAKE_PRUNE_BEARER" "$FAKE_FP"
+  printf 'z0d: normal line ten\n'
+} > "$BASE/logs/z0d.log"
+curl -s -H "Cookie: $COOKIE" "$URL/api/logs?file=z0d&level=all&limit=50" -o "$BASE/logs_red.json"
+LR="$(cat "$BASE/logs_red.json")"
+if [[ "$LR" == *"$TOKEN"* ]]; then bad "logs redaction: device token in /api/logs" "device token leaked"; else ok "logs redaction: device token is not returned by /api/logs"; fi
+for sec in "$FAKE_COOKIE" "$FAKE_BEARER" "$FAKE_FP" "$FAKE_PAIR_SECRET" "$FAKE_IPV6_PAIR_SECRET" "$FAKE_ZONE_PAIR_SECRET" "$FAKE_PRUNE_BEARER"; do
+  if [[ "$LR" == *"$sec"* ]]; then bad "logs redaction: pattern secret in /api/logs" "pattern secret leaked"; else ok "logs redaction: a pattern secret is masked in /api/logs"; fi
+done
+contains "$LR" '[redacted]' "logs redaction: /api/logs returns [redacted]"
+contains "$LR" '"total_lines":10' "logs redaction: /api/logs reports the same total_lines (10)"
+contains "$LR" '"matched":10' "logs redaction: /api/logs reports the same matched count (10)"
+contains "$LR" '"n":1,"text":"z0d: log redaction test line one"' "logs redaction: line numbers start at 1 and normal lines are intact"
+contains "$LR" '"n":2,"text":"z0d: open with device token [redacted]"' "logs redaction: the device token is masked in line 2"
+contains "$LR" '"n":6,"text":"z0d: pairing code z0v1:[redacted] end"' "logs redaction: the pairing code is masked in line 6"
+contains "$LR" '"n":7,"text":"z0d: pairing code z0v1:[redacted] end"' "logs redaction: the bracketed IPv6 pairing code is masked in line 7 (F6/F10/F17)"
+contains "$LR" '"n":8,"text":"z0d: pairing code z0v1:[redacted] end"' "logs redaction: the bracketed IPv6 + zone-id pairing code is masked in line 8 (F6/F10/F17)"
+contains "$LR" "\"n\":9,\"text\":\"$PRUNE_REDACTED\"" "logs redaction: the prune-keyword line with a secret is masked in line 9 (F8/F11/F18)"
+contains "$LR" '"n":10,"text":"z0d: normal line ten"' "logs redaction: line numbers are preserved after masked lines"
+if [[ "$LR" == *"z0v1:[::1]"* ]] || [[ "$LR" == *"z0v1:[fd00"* ]] || [[ "$LR" == *"wlan0]:39771"* ]] || [[ "$LR" == *"]:39771:"* ]]; then bad "logs redaction: IPv6 pairing residue" "address/fingerprint residue after z0v1:[redacted]"; else ok "logs redaction: no IPv6 address/fingerprint residue survives the masked pairing codes"; fi
+curl -s -H "Cookie: $COOKIE" "$URL/api/logs?file=z0d&q=$TOKEN&level=all&limit=50" -o "$BASE/logs_search.json"
+contains "$(cat "$BASE/logs_search.json")" '"matched":0' "logs redaction: searching for the raw device token matches 0 lines (no oracle)"
+if [[ "$(cat "$BASE/logs_search.json")" == *'"text"'* ]]; then bad "logs redaction: search result lines" "a line was returned for the raw token search"; else ok "logs redaction: the raw token search returns no lines"; fi
+curl -s -H "Cookie: $COOKIE" "$URL/api/logs?file=z0d&q=$FAKE_IPV6_PAIR_SECRET&level=all&limit=50" -o "$BASE/logs_search6.json"
+contains "$(cat "$BASE/logs_search6.json")" '"matched":0' "logs redaction: searching for the IPv6 pairing secret matches 0 lines (no oracle)"
+if [[ "$(cat "$BASE/logs_search6.json")" == *'"text"'* ]]; then bad "logs redaction: IPv6 secret search result lines" "a line was returned for the IPv6 pairing-secret search"; else ok "logs redaction: the IPv6 pairing-secret search returns no lines"; fi
+curl -s -H "Cookie: $COOKIE" "$URL/api/logs?file=z0d&q=$FAKE_PRUNE_BEARER&level=all&limit=50" -o "$BASE/logs_searchp.json"
+contains "$(cat "$BASE/logs_searchp.json")" '"matched":0' "logs redaction: searching for the prune-line bearer secret matches 0 lines (no oracle)"
+if [[ "$(cat "$BASE/logs_searchp.json")" == *'"text"'* ]]; then bad "logs redaction: prune bearer search result lines" "a line was returned for the prune-line bearer search"; else ok "logs redaction: the prune-line bearer search returns no lines"; fi
+curl -s -H "Cookie: $COOKIE" "$URL/api/status" -o "$BASE/status_red.json"
+SR="$(cat "$BASE/status_red.json")"
+if [[ "$SR" == *"$TOKEN"* ]] || [[ "$SR" == *"$FAKE_COOKIE"* ]] || [[ "$SR" == *"$FAKE_BEARER"* ]] || [[ "$SR" == *"$FAKE_PAIR_SECRET"* ]] || [[ "$SR" == *"$FAKE_IPV6_PAIR_SECRET"* ]] || [[ "$SR" == *"$FAKE_ZONE_PAIR_SECRET"* ]] || [[ "$SR" == *"$FAKE_PRUNE_BEARER"* ]] || [[ "$SR" == *"$FAKE_FP"* ]]; then bad "logs redaction: /api/status log tail" "raw secret in status"; else ok "logs redaction: /api/status tails contain no raw token or pattern secret"; fi
+contains "$SR" '[redacted]' "logs redaction: /api/status log tail carries [redacted]"
+contains "$SR" 'z0d: log redaction test line one' "logs redaction: /api/status log_tail keeps the normal line"
+contains "$SR" "\"last_prune_event\":\"$PRUNE_REDACTED\"" "logs redaction: /api/status last_prune_event is masked (F8/F11/F18)"
+contains "$SR" "\"last_prune_error\":\"$PRUNE_REDACTED\"" "logs redaction: /api/status last_prune_error is masked (F8/F11/F18)"
+contains "$SR" '"storage_saver":{"state":' "logs redaction: /api/status storage_saver object is present"
+if [[ "$SR" == *"z0v1:[::1]"* ]] || [[ "$SR" == *"z0v1:[fd00"* ]] || [[ "$SR" == *"]:39771:"* ]]; then bad "logs redaction: /api/status IPv6 pairing residue" "address/fingerprint residue in status"; else ok "logs redaction: /api/status carries no IPv6 pairing address/fingerprint residue"; fi
+if [ ! -f "$BASE/run/storage-saver.json" ]; then bad "logs redaction: storage_saver detail sidecar exists" "run/storage-saver.json missing after /api/status"; elif grep -Eq "$FAKE_PRUNE_BEARER|$FAKE_IPV6_PAIR_SECRET|$FAKE_ZONE_PAIR_SECRET|$FAKE_PAIR_SECRET" "$BASE/run/storage-saver.json"; then bad "logs redaction: storage_saver detail/sidecar file" "raw secret in run/storage-saver.json"; else ok "logs redaction: run/storage-saver.json (storage_saver detail sidecar) carries no raw secret"; fi
+if grep -q "$TOKEN" "$BASE/logs/z0d.log"; then ok "logs redaction: the raw log file on disk is left untouched"; else bad "logs redaction: raw log file" "on-disk log was rewritten"; fi
 
 # 8. fresh-auth / consent / wallet-mode refusals (no wallet in this host base)
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"passphrase":"whatever123"}' "$URL/api/auth/fresh" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "fresh auth refused when locked"
@@ -234,6 +293,21 @@ curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start"}' "$URL
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"action":"start","consent":true}' "$URL/api/wallet/daemon" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "daemon start with consent requires unlock"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"passphrase":"whatever123"}' "$URL/api/auth/fresh" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "fresh auth still refused while locked"
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"method":"transfer","params":{}}' "$URL/api/wallet/rpc" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'wallet is locked' "wallet RPC refused while locked"
+
+# 8b. F094 (WP1): JSON nesting depth and request body caps.
+DEEP="{\"a\":$(printf '[%.0s' $(seq 1 200))1$(printf ']%.0s' $(seq 1 200))}"
+code=$(curl -s -H 'Content-Type: application/json' --data-binary "$DEEP" -o "$BASE/login_deep.out" -w '%{http_code}' "$URL/login"); check 400 "$code" "login: 200-level nested JSON body is 400 (not a 401 token attempt)"
+# 17 KB '{' + '[' body: pre-fix this overflows the JSON parser stack of the handler thread.
+{ printf '{'; printf '[%.0s' $(seq 1 17000); } | curl -s -H 'Content-Type: application/json' --data-binary @- -o "$BASE/login_big.out" -w '%{http_code}' "$URL/login" > "$BASE/login_big.code"
+check 413 "$(cat "$BASE/login_big.code")" "login: 17 KB '{'+'[' body is 413 Payload Too Large"
+code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$URL/api/status"); check 401 "$code" "the dashboard is still alive after the oversized /login body (GET /api/status is 401)"
+head -c 2202009 /dev/zero | tr '\0' 'x' | curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -H 'Content-Type: application/json' --data-binary @- -o "$BASE/fresh_big.out" -w '%{http_code}' "$URL/api/auth/fresh" > "$BASE/fresh_big.code"
+check 413 "$(cat "$BASE/fresh_big.code")" "2.1 MB body to /api/auth/fresh is 413 Payload Too Large"
+contains "$(cat "$BASE/fresh_big.out")" 'request body too large' "the 413 body explains that the request body is too large"
+code=$(curl -s -H 'Content-Type: application/json' --data-binary '{"token": broken' -o "$BASE/login_badjson.out" -w '%{http_code}' "$URL/login"); check 400 "$code" "login: malformed JSON object body is 400"
+code=$(curl -s -D "$BASE/hjson" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "{\"token\":\"$TOKEN\"}" "$URL/login"); check 303 "$code" "login: a normal JSON token body still logs in (303)"
+SIDJ=$(grep -i '^set-cookie: z0dash=' "$BASE/hjson" | sed 's/.*z0dash=\([^;]*\).*/\1/' | tr -d '\r')
+if [ -n "$SIDJ" ]; then curl -s -o /dev/null -H "Cookie: z0dash=$SIDJ" "$URL/logout"; fi  # keep the session count unchanged for section 13
 
 # 9. node proxy whitelist still enforced (no getblockinfo)
 curl -s -H "Cookie: $COOKIE" -H "X-Z0-CSRF: $CSRF" -d '{"method":"getblockinfo","params":{"height":1}}' "$URL/api/node/rpc" -o "$BASE/r.json"; contains "$(cat "$BASE/r.json")" 'not available through this proxy' "node proxy refuses getblockinfo"

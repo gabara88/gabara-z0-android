@@ -84,7 +84,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Voter process / pairing status | Voting → status rows and Voting readiness checklist |
 | Finality state (`getfinality`) | Voting → Finality card (mode, stake floor, finalised/justified); Overview voting chip |
 | Vote keys (`getvotekeys`) and registration schedule | Voting → Key registration table; Network → period keys / weekly schedule |
-| Pair local (`pairLocal`), pairing code (`pairCode` / `showVoterCode`), paste code (`voterImport`), offline request (`voterRequest`), unpair (`unpair`) | Voting → Pairing card (each confirm + fresh-auth where it changes pairing) |
+| Pair local (`pairLocal`), pairing code (`pairCode` / `showVoterCode`), paste code (`voterImport`), offline request (`voterRequest`), unpair (`unpair`) | Voting → Pairing card (each confirm + fresh-auth, including showing the voter pairing code — the code carries the pairing secret) |
 | Raw `getstakinginfo`/`getfinality`/`getvotekeys` | Staking & Voting → Advanced (JSON) and Network (tables) |
 
 ### Rewards (v6) → Rewards (v7)

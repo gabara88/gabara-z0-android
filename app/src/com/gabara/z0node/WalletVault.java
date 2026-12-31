@@ -24,8 +24,20 @@ import javax.crypto.spec.GCMParameterSpec;
  * The wallet passphrase is NEVER written in plaintext. It is encrypted with an AES-256-GCM key
  * that lives in the Android Keystore (hardware-backed where the device has a TEE / StrongBox) and
  * is never exportable; the ciphertext + nonce are stored in the app-private file
- * files/z0/run/wallet.sealed. Unsealing additionally requires the device screen lock (PIN,
- * pattern, password or enrolled biometric) to be confirmed through the system Keyguard prompt.
+ * files/z0/run/wallet.sealed.
+ *
+ * What the device lock does and does not do: the app requires a system device-credential
+ * confirmation (Keyguard: PIN, pattern, password or enrolled biometric) before unsealing —
+ * DashboardActivity.requestUnseal() opens the Keyguard prompt and, only on RESULT_OK, calls
+ * armUnseal() right before unseal(). The Keystore key is not itself tied to user authentication
+ * (setUserAuthenticationRequired(false)): Keystore provides encryption at rest only, and the
+ * device-lock check is enforced by the app. A rooted/compromised device or the
+ * debuggable test build (adb run-as) can therefore decrypt run/wallet.sealed without the prompt.
+ * Strict Keystore-level user-auth binding (a time-bound key unlocked by the Keyguard confirm, or
+ * a per-use BiometricPrompt/CryptoObject key) is a tracked, device-tested follow-up.
+ *
+ * unseal() is armed only by a verified Keyguard result and the authorization is single-use:
+ * armUnseal() is consumed before any decryption, and disarmUnseal() is called on every exit path.
  * The feature is offered only when the device has a secure lock screen; "Forget" deletes both the
  * file and the Keystore key.
  */
@@ -33,8 +45,20 @@ final class WalletVault {
     private static final String ALIAS = "z0-wallet-unlock-v1";
     private static final String PREFIX = "v1:";
     private static final String TRANSFORM = "AES/GCM/NoPadding";
+    /** Single-use unseal authorization (armed only after RESULT_OK of the Keyguard confirm). */
+    private static boolean unsealArmed = false;
 
     private WalletVault() {
+    }
+
+    /** Authorize exactly one unseal(); called by DashboardActivity after a verified Keyguard result. */
+    static synchronized void armUnseal() {
+        unsealArmed = true;
+    }
+
+    /** Clear any unseal authorization (after the attempt, on cancellation and on destroy). */
+    static synchronized void disarmUnseal() {
+        unsealArmed = false;
     }
 
     static File file(Context c) {
@@ -73,6 +97,12 @@ final class WalletVault {
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
                 .setRandomizedEncryptionRequired(true)
+                // Binding deferred (F067/F096): the Keystore key is NOT user-auth-bound; Keystore
+                // provides encryption at rest and the device-lock confirmation is enforced by
+                // DashboardActivity.requestUnseal/REQ_CRED before armUnseal(). Strict binding
+                // (setUserAuthenticationParameters(0, ...) + BiometricPrompt CryptoObject, or a
+                // time-bound validity key unlocked by the Keyguard confirm) is tracked as a
+                // device-tested follow-up; see the class comment.
                 .setUserAuthenticationRequired(false)
                 .build());
         return kg.generateKey();
@@ -107,6 +137,12 @@ final class WalletVault {
     }
 
     static String unseal(File f) throws Exception {
+        // F067/F096: unseal only after the verified device-credential confirmation path armed
+        // this single-use authorization; consume it before touching the ciphertext.
+        synchronized (WalletVault.class) {
+            if (!unsealArmed) throw new IllegalStateException("device lock confirmation required before unsealing");
+            unsealArmed = false;
+        }
         String s = read(f);
         if (!s.startsWith(PREFIX)) throw new IllegalStateException("unrecognised sealed passphrase file");
         String[] p = s.substring(PREFIX.length()).split(":", -1);

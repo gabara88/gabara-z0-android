@@ -87,9 +87,12 @@ idle 12 h / absolute 24 h). **Log out** in the sidebar/topbar ends it. Repeated 
 throttled.
 
 **Fresh authentication:** before a transfer, consolidation of small notes, stake/unstake/withdraw,
-reward claim, address registration, backup, phrase/view-key export, voter pairing change or
-daemon start, the panel asks you to re-enter the wallet passphrase (or use the device-lock unseal)
-— the confirmation lasts 2 minutes. This is in addition to the normal unlock. Dry-run previews
+reward claim, address registration, backup, phrase/view-key export, voter pairing change,
+showing the voter pairing code or daemon start, the panel asks you to re-enter the wallet
+passphrase (or use the device-lock unseal) — the confirmation lasts 2 minutes. Wrong
+confirmations are throttled: 5 free tries, then 1/2/4/8 s delays, and a 300 s lockout after 10
+failures (persisted across dashboard restarts in `run/wallet.authguard.json`); a correct
+confirmation or a full wallet unlock clears the counter. This is in addition to the normal unlock. Dry-run previews
 (send, stake, unstake, consolidate) submit nothing and write no wallet, staking-keystore or
 stake-queue file, so they need no extra confirmation; a preview cannot be requested for any
 command that has no dry-run mode (such a request is refused before anything runs). A wallet file
@@ -164,12 +167,24 @@ rc7):
   **Copy token**, **Regenerate token** (old token and every browser session stop working
   immediately; this device stays signed in; wallet keys/bonds/voter are untouched), **Forgot
   access token? Recover with device lock**, the **device-lock protection** switch ("Lock the
-  dashboard when the device locks", on by default), the security facts + Log out (moved here from
+  dashboard when the device locks or the app is left", on by default), the security facts + Log out (moved here from
   Advanced), and **Stop all services**. In the app, "Forgot access token?" on the sign-in page
   also recovers access with your device PIN/password/biometric (offline).
-- **Device lock.** When the screen turns off or the device locks, a native "Dashboard locked"
-  screen covers the dashboard and its rendering/polling pause; **Unlock with device lock** asks
-  for the system PIN/pattern/password/biometric. Node, staking, voting and mining keep running.
+- **Device lock.** When the screen turns off, the device locks, or the user leaves the app
+  (Home/Recents/another app) from the dashboard, the Node screen or the QR scanner, a native
+  "Dashboard locked" screen covers the dashboard and its rendering/polling pause; **Unlock with
+  device lock** asks for the system PIN/pattern/password/biometric. The app's own system
+  prompts (QR scanner, file picker, screen-lock confirmation, Node screen, permission dialog,
+  battery settings) do not trigger the lock. If you leave the app while one of those prompts is
+  on top, the dashboard is
+  re-locked on return only when the screen turned off or the device locked while the prompt was
+  open — return to the dashboard first before leaving the app. The locked state survives an activity relaunch (for example changing font or display size) or a process restart. Node,
+  staking, voting and mining keep running. Turning the "Lock the dashboard when the device locks
+  or the app is left" switch off disables all of this.
+- **Screen capture.** One-time secrets (recovery phrase, backup + recovery key, view key, voter
+  key setup, pairing code) set FLAG_SECURE while shown and are excluded from the Recents snapshot
+  (`setRecentsScreenshotEnabled(false)` on Android 13+); the ordinary dashboard remains
+  capturable by the owner (screenshots and recordings still work).
 - **First-time setup (5 steps).** On a fresh installation: Welcome & device compatibility →
   Permissions & background settings (notifications, battery exemption, screen lock, what the app
   handles automatically, your manufacturer's guide) → Wallet (create / import / skip to
@@ -277,9 +292,10 @@ Settings → **Wallet mode** (switching locks the wallet and stops the staking d
      phrase shown once) or **Import an existing wallet** (24-word phrase + birthday, or backup
      JSON + recovery key) — the official `z0-wallet` does the work;
    - wallet file exists and locked: passphrase field + **Unlock wallet**; after unlock you can
-     choose **Remember passphrase** (device test pending — seals it with the Android Keystore and
-     unlocks later with the device screen lock). **Unlock with device lock** / **Forget saved
-     passphrase** appear when a sealed passphrase exists;
+     choose **Remember passphrase** (device test pending — seals it with the Android Keystore;
+     unsealing later always requires confirming the device lock in the app first, and the
+     Keystore key itself is not tied to the screen lock). **Unlock with device lock** / **Forget
+     saved passphrase** appear when a sealed passphrase exists;
    - unlocked: balance breakdown, receive address (**My address** modal: **Copy full address**,
      **Copy short address**, **Show full QR code** → **Full QR code** view that closes back to
      My address when the QR code or the Hide button is clicked — rc6), **Show QR code**, **QR with amount / label**
@@ -353,7 +369,9 @@ click within 8 seconds, keeping the output dialog open.
 - **Voter & finality** card: voter process/uptime, key and journal presence, votes reported, last
   vote line, finality mode, finalized height, period keys, weekly key registration, offences.
 - **Pairing**: **Pair with local voter pairing file** (this device's `z0-voter` creates the
-  pairing file; the wallet consumes it), **Show voter pairing code** (from `z0-voter code`), paste
+  pairing file; the wallet consumes it), **Show voter pairing code** (from `z0-voter code`; the
+  button is enabled only while the spending wallet is unlocked and not busy, and showing the code
+  requires a fresh passphrase confirmation — the code contains the pairing secret), paste
   a pairing code, **Offline request / import answer**, **Unpair**. These call official
   `z0-voter`/`z0-wallet` commands; the app never edits `voter.key`/`votes` itself and the voter's
   journal conflict rules still apply.
@@ -389,7 +407,11 @@ click within 8 seconds, keeping the output dialog open.
 - **Keystore vault**: after a successful manual unlock the panel offers to remember the
   passphrase. It is encrypted with a non-exportable AES-256-GCM key in the Android Keystore and
   stored in `run/wallet.sealed`. **Unlock with device lock** requires the system screen-lock
-  prompt (PIN/pattern/password, or biometric where enrolled) before the passphrase is unsealed.
+  prompt (PIN/pattern/password, or biometric where enrolled) before the passphrase is unsealed:
+  unsealing always requires confirming the device lock in the app first (the app arms the
+  single-use unseal only after the Keyguard confirmation succeeds); the Keystore key itself is
+  not tied to the screen lock — Keystore provides encryption at rest and Keystore-level
+  user-auth binding is a tracked follow-up.
   **Forget** deletes the file and the Keystore key; creating/restoring a wallet clears it too.
   Settings shows whether the device has a screen lock and whether a passphrase is saved.
 - **QR scanner**: uses the camera preview + ZXing core 3.5.3. CAMERA permission is requested the
@@ -422,7 +444,8 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/wallet.lock_minutes` | auto-lock idle minutes (0 = never, max 240; default 15). |
 | `data/wallet/` | wallet files (official format): `z0-wallet.json`, optional `.voter` pairing file, `export/` (backup, recovery key, view key — created on export; delete after copying). **Never exists unless you create/import a wallet.** |
 | `run/wallet-rpc-token` | random token for the loopback hot-wallet RPC (0600, regenerated by the dashboard). |
-| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600). |
+| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600); unsealing requires confirming the device lock in the app first. |
+| `run/wallet.authguard.json` | failed passphrase-confirmation throttle counters (never a passphrase; 0600). |
 | `run/miner.json` / `run/miner.want` | optional miner config (address, pool_site, rig, cpu_workers, temp_limit_c, charging_only) and enable flag. `miner.want` absent = miner off. |
 | `run/onboarding.json` | `{"done":true,"profile":"…","at":…}` after the setup wizard. |
 | `run/voter-pairing-<time>.txt`, `run/voter-request-<time>.txt`, `run/voter-answer-<time>.txt`, `data/voter/new-voter-setup.txt` | temporary pairing files created by the pairing buttons (the `run/` ones are cleaned up by the dashboard). |

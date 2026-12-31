@@ -53,6 +53,19 @@ public class QrScanActivity extends Activity implements SurfaceHolder.Callback {
     private volatile Camera camera;
     private volatile int frameW = 0, frameH = 0;
     private volatile boolean finished = false;
+    /**
+     * True while this activity is waiting on its own system prompt (the CAMERA permission dialog).
+     * F038/F1: a self-launched prompt pauses this activity with isFinishing()==false, so onPause
+     * must not report the app as backgrounded while it is open (no double lock on return).
+     */
+    private boolean selfNav = false;
+    /**
+     * True while this activity is paused because of that self-launched prompt. The permission
+     * launch requested in onCreate is deferred until after the first onResume(), so onResume()
+     * must not clear selfNav unconditionally: only a pause taken while selfNav was set (this
+     * flag) ends the prompt window.
+     */
+    private boolean promptPaused = false;
     private final QRCodeReader reader = new QRCodeReader();
     private final Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
 
@@ -89,7 +102,18 @@ public class QrScanActivity extends Activity implements SurfaceHolder.Callback {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            // F038/F1: the system permission dialog pauses this activity — mark it as
+            // self-launched so the dashboard background lock does not fire while it is open.
+            selfNav = true;
+            try {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            } catch (RuntimeException e) {
+                selfNav = false;
+                throw e;
+            } catch (Error e) {
+                selfNav = false;
+                throw e;
+            }
         } else {
             preview.getHolder().addCallback(this);
         }
@@ -98,6 +122,8 @@ public class QrScanActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        selfNav = false;
+        promptPaused = false;
         if (requestCode != REQ_CAMERA) return;
         if (grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             preview.getHolder().addCallback(this);
@@ -124,9 +150,30 @@ public class QrScanActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // F038/F1: only a pause caused by the self-launched permission prompt ends the prompt
+        // window here. The first onResume after onCreate runs BEFORE that deferred prompt pauses
+        // us, so clearing selfNav unconditionally would make the prompt's pause look like the
+        // app being backgrounded.
+        if (promptPaused) {
+            promptPaused = false;
+            selfNav = false;
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         stopCamera();
+        if (selfNav) {
+            // F038/F1: the camera permission dialog (this activity's own prompt) paused us: the
+            // app was not backgrounded, so do not ask the dashboard to lock on return.
+            promptPaused = true;
+        } else if (!isFinishing() && !isChangingConfigurations()) {
+            // F038: the app was left while the QR scanner is on top: the dashboard locks on return.
+            DashboardActivity.noteAppBackgrounded();
+        }
     }
 
     @Override

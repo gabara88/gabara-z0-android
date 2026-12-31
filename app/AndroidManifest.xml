@@ -24,6 +24,10 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
+    <!-- Cleartext HTTP only to the loopback dashboard/RPC (127.0.0.1, localhost); every other host
+         requires TLS (app/res/xml/network_security_config.xml). targetSdk stays 28 because the
+         bundled ARM64 binaries execute from app storage (W^X applies from API 29) — migration
+         tracked separately. -->
     <application
         android:label="Gabara Z0 Node"
         android:icon="@mipmap/ic_launcher"
@@ -31,7 +35,7 @@
         android:theme="@style/AppTheme"
         android:debuggable="true"
         android:allowBackup="false"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config">
 
         <!-- The launcher opens the dashboard directly inside the app (in-app WebView, loopback
              only); the native node screen is the sidebar entry below "System" (and System → Services). -->

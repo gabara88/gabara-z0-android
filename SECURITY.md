@@ -38,8 +38,12 @@ source before relying on it for significant funds.
   keeps only the staking keystore key K_s ("hot keys: attest, not spend"); the bridge then stops
   `z0-wallet-rpc` and wipes the passphrase, so spending stays locked (`staking_locked: true`)
   while attestations continue. Auto-lock applies while the daemon runs (spending session only).
-- **Fresh authentication.** Moving value, exporting keys, changing voter pairing and starting
-  the daemon require the passphrase to be re-confirmed within 120 s (`POST /api/auth/fresh`).
+- **Fresh authentication.** Moving value, exporting keys, changing voter pairing, showing the
+  voter pairing code and starting the daemon require the passphrase to be re-confirmed within
+  120 s (`POST /api/auth/fresh`). Wrong in-memory confirmations are throttled: 5 free tries,
+  then 1/2/4/8 s delays, and a 300 s lockout after 10 failures (persisted across dashboard
+  restarts in `run/wallet.authguard.json`; a correct confirmation or a full Argon2id unlock
+  clears it).
 - **Dashboard access.** Loopback only (`127.0.0.1:8080`). Fresh installations get a unique
   256-bit device token (64 hex chars from `/dev/urandom`, atomic write, 0600); an existing valid
   token is preserved across restarts/updates. `POST /login` exchanges the token for a random
@@ -53,8 +57,17 @@ source before relying on it for significant funds.
   per-process `X-Z0-CSRF` token and a loopback `Origin`. The in-app WebView sets the device-token
   cookie in-process (never in a URL); navigation is restricted to loopback and the native bridge
   is exposed only to that page. Device-lock protection covers the dashboard with a native lock
-  screen when the screen turns off/device locks and pauses WebView rendering/timers; unlock uses
-  the system credential prompt. Token comparison and passphrase checks are constant-time.
+  screen when the screen turns off/device locks or the user leaves the app (from the dashboard,
+  the Node screen or the QR scanner), and pauses WebView rendering/timers; unlock uses the
+  system credential prompt. The app's own system prompts (QR scanner, file pickers, screen-lock
+  confirmations, the Node screen, permission dialogs, battery settings) do not trigger the lock,
+  and leaving the app while one of them is on top re-locks only if the screen turned off or the
+  device locked meanwhile; the locked state survives an activity relaunch or process restart.
+  FLAG_SECURE is scoped to the locked state and one-time secret overlays (the ordinary
+  dashboard stays capturable), Recents snapshots
+  are disabled on Android 13+, and cleartext HTTP is allowed only to 127.0.0.1/localhost. Token
+  comparison and passphrase checks are constant-time, and failed passphrase confirmations are
+  throttled and persisted across restarts.
 - **Storage Saver (v2.2.0).** The only automatic configuration change writes the three
   Storage Saver keys to `data/z0d.json` and requests a graceful restart through the existing
   control file — only after a sustained caught-up sync on a fresh installation, never while a
@@ -69,8 +82,9 @@ source before relying on it for significant funds.
   `getblockinfo`). PC access goes through `adb forward` (USB) or a browser on the device.
 - **Secrets in app-private storage.** `data/rpc-token`, `run/dashboard-token`,
   `run/wallet-rpc-token`, `data/p2p-identity` and the voter/wallet files are created with
-  restrictive permissions. Tokens are never written to logs, URLs or release files; the native
-  node screen does not print the token.
+  restrictive permissions. Tokens are never written to the dashboard's own logs, URLs or release
+  files and are redacted from any log text the UI or APIs return; the native node screen does
+  not print the token.
 - **Update pipeline.** `scripts/update_android.sh` verifies the APK signature and, when the
   `.sha256` sidecar is present, the APK's SHA-256 before installing (a mismatch refuses; a
   missing sidecar only prints the computed hash); it backs up the running APK, snapshots voter

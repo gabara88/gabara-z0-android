@@ -286,7 +286,12 @@ cannot be recovered — nobody, including this app, holds a copy of your passphr
 
 1. Keep the tablet on power; do not clear app data or uninstall.
 2. Copy out `files/z0/logs/service.log`, `z0d.log` and `files/z0/data/blocks.z0.prune` for
-   diagnosis.
+   diagnosis. These raw files are app-private and are **not** rewritten by the app: `z0d.log`
+   can contain the voter pairing code (`z0v1:...`, written once when the voter key was created)
+   and other device details. Redact tokens, cookies, pairing codes and personal addresses
+   before sharing a raw log; the in-app **System → Diagnostics & Logs** viewer and its
+   "Download log text" button only ever receive redacted text (tokens, cookies, Bearer
+   headers and `z0v1:` pairing codes are masked before display or search).
 3. Compare the voter key/journal hashes with your backup.
 4. If the node won't become healthy after stop/start, use section 4; the chain can always be
    re-synced, the voter key cannot be recreated.

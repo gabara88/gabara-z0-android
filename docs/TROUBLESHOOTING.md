@@ -36,7 +36,8 @@ adb shell run-as com.gabara.z0node cat files/z0/run/manager.state
 | Browser shows login page again / `/api/status` 401 | Token rotated, session expired (idle 12 h / absolute 24 h, or logged out), or cookie cleared. Enter the token from the app screen (`run/dashboard-token`). |
 | Login is slow after several wrong tokens | Login throttle: each wrong token costs 350 ms, and after 8 failures in 10 minutes each attempt waits 1.5 s. Wait and retry with the right token. |
 | Any action returns 403 `csrf` / "Security check failed — reload the page" | The page is stale (dashboard restarted → new CSRF token). Reload the page. Local scripts calling the API must send the `X-Z0-CSRF` token from `<meta name="csrf">` and a loopback Origin. |
-| Action asks to re-enter the passphrase ("Confirm it's you") | Fresh authentication (120 s) is required for transfers, stake/unstake/withdraw, claims, backup, phrase/view-key export, pairing changes and starting the staking daemon. Enter the passphrase (or use device lock). |
+| Action asks to re-enter the passphrase ("Confirm it's you") | Fresh authentication (120 s) is required for transfers, stake/unstake/withdraw, claims, backup, phrase/view-key export, pairing changes, showing the voter pairing code and starting the staking daemon. Enter the passphrase (or use device lock). |
+| `too many failed passphrase attempts; try again in N s` | Wrong in-memory passphrase confirmations are throttled: 5 free tries, then 1/2/4/8 s delays; 10 failures within 10 minutes lock confirmations for 300 s, and the counter persists across dashboard restarts in `run/wallet.authguard.json`. Wait out the countdown, or lock the wallet and unlock it with the correct passphrase (a full Argon2id unlock clears the counter). |
 | `connection lost` (classic page) or `Connection lost — wallet state unknown` (dashboard v7) | `z0-dashboard` restarted (watchdog brings it back in ~2 s); the page reconnects on the next tick. |
 | From the PC `http://127.0.0.1:18080/` does not open | Recreate the forward: `adb forward tcp:18080 tcp:8080` and keep the tablet connected. |
 | Load average `—` / no IP address | On Android 16 the app sandbox cannot read `/proc/loadavg` or run `ip`; this is expected. CPU %, battery, thermal and RAM are filled from the app's own telemetry. In dashboard v7 the Load average row reads "Not available on the Android app sandbox" and the IP address is omitted (the Network card shows Up/Reachable). |
@@ -98,4 +99,10 @@ adb shell run-as com.gabara.z0node tail -n 200 files/z0/logs/z0d.log
 adb shell run-as com.gabara.z0node tail -n 10 files/z0/logs/soak.jsonl
 ```
 
-Redact tokens (dashboard token, RPC token, pairing code) before sharing logs publicly.
+These raw files are app-private and are not rewritten by the app: `z0d.log` can contain the
+voter pairing code (`z0v1:...`, written once when the voter key was created). Redact tokens
+(dashboard token, RPC token, session cookies, Bearer headers), pairing codes and personal
+addresses before sharing logs publicly. The in-app **System → Diagnostics & Logs** viewer and
+its "Download log text" button only ever receive text that is already redacted (the exact
+current tokens plus `z0dash=`, `Bearer`, `token=` and `z0v1:` patterns, including bracketed
+IPv6 voter addresses) — raw files on disk are never exposed through the dashboard APIs.

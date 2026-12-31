@@ -13,8 +13,8 @@ describes the threat model, the key handling and the protections in the source.
 | Spending keys / wallet file | Official `z0-wallet` encryption (Argon2id + AES-256-GCM); passphrase never stored in plaintext, never logged, never returned by status; memory-only while the spending session is unlocked; zeroized on lock; fresh re-authentication (120 s) before signing, export or daemon start |
 | Staking hot key (restricted signer) | The official `staking-daemon` uses a restricted keystore key that can attest but not spend; starting it requires explicit consent and a fresh passphrase; the bridge then stops `z0-wallet-rpc` and wipes the passphrase |
 | Voter key and vote journal | App-private `data/voter/` (0600), file-locked against a second voter process; the journal is never rolled back by the app; vote-duty signing uses the voter key directly and never exposes it to the dashboard API. The journal header binds it to this installation's random host id (`run/machine-id`, passed as `Z0_MACHINE_ID`; only the SHA3 hash is written): a journal that carries a host is refused on another device; a journal written before this build has no host and is bound by whichever device opens it first — let the source device open the journal once before copying/exporting, and never copy `data/voter` to a second signer. `voter.json` carries a never-aged `ever_issued` marker once a key was issued; a legacy `voter.json` without the field is treated as used when its `issued`/`counted` lists are non-empty, and as unknown (accepted only with a floor-less single header line) when they are empty, so an aged-out identity never looks unused |
-| Dashboard/RPC/wallet-RPC tokens | Random tokens in app-private files (0600): 256-bit dashboard token, 192-bit node RPC token (upstream z0d), 128-bit wallet-RPC token; session cookies are hashed in memory/disk; tokens are never printed by the UI, logs or APIs |
-| Paired wallet / voter pairing secret | App-private files; pairing output is shown once during pairing and not re-exposed |
+| Dashboard/RPC/wallet-RPC tokens | Random tokens in app-private files (0600): 256-bit dashboard token, 192-bit node RPC token (upstream z0d), 128-bit wallet-RPC token; session cookies are hashed in memory/disk; tokens are never written to the dashboard's own logs and are redacted from any log text the UI or APIs return |
+| Paired wallet / voter pairing secret | App-private files; the pairing code is shown on demand only in an unlocked wallet with a fresh passphrase confirmation, under screen protection (FLAG_SECURE), and is redacted from log text |
 | Chain database | App-private storage; pruning is irreversible and only acts on old whole blocks as configured |
 
 **In scope:** a malicious web page or local network attacker reaching the dashboard (mitigated by
@@ -36,7 +36,12 @@ the source and test with an empty wallet before relying on it for significant fu
   device's own voter key. Wallet APIs are refused.
 - **Full local wallet:** official `z0-wallet` file in `data/wallet/`; create/import through the
   wizard or Settings. Lock/unlock with the passphrase; optional "remember passphrase" seals it
-  with an Android Keystore key unlocked by the device screen lock (ciphertext only at rest).
+  with an Android Keystore AES-256-GCM key (ciphertext only at rest); the app requires a system
+  device-credential confirmation (Keyguard) before unsealing, and unseal() is armed only after
+  the verified Keyguard result (single-use). The Keystore key is not itself tied to user
+  authentication, so a rooted/compromised device or the debuggable test build (adb run-as) can
+  decrypt run/wallet.sealed without the prompt; Keystore-level user-auth binding is a tracked
+  follow-up.
 - **External / watch-only:** import a view key from an externally signed wallet; balances and
   history are shown, every signing operation stays on the external wallet.
 - **Restricted signing for automatic attestations:** the staking daemon runs with only the
@@ -63,8 +68,15 @@ the source and test with an empty wallet before relying on it for significant fu
 - **CSRF and Origin.** Every non-GET `/api/*` request must carry the per-process `X-Z0-CSRF`
   token and a loopback `Origin`.
 - **Fresh authentication.** Sensitive operations (send/transfer/consolidate, stake/unstake/withdraw,
-  claim rewards, backup, show recovery phrase, export view key, voter pairing, starting the
-  staking daemon) require a passphrase confirmation within the last 120 s (`POST /api/auth/fresh`).
+  claim rewards, backup, show recovery phrase, export view key, voter pairing, showing the voter
+  pairing code, starting the staking daemon) require a passphrase confirmation within the last
+  120 s (`POST /api/auth/fresh`). Wrong in-memory confirmations (`/api/auth/fresh` and unlocking
+  an already-unlocked wallet) are throttled server-side: 5 free failures, then progressive
+  1/2/4/8 s delays, and a 300 s lockout after 10 failures within 10 minutes, persisted in
+  `run/wallet.authguard.json` so a dashboard restart cannot reset it; a correct confirmation or a
+  full Argon2id unlock clears it (delays sleep outside the wallet lock). Concurrent confirmations
+  are serialized and the throttle/lockout is re-evaluated after each delay before the passphrase
+  is compared, so parallel requests cannot bypass the delay or the lockout.
   The full-app backup export is gated too (D7): a 12-character passphrase minimum, the Android
   system screen-lock (Keyguard) prompt, and — when a full-mode signing wallet exists — the
   wallet unlocked with a fresh passphrase confirmation (a voting-only or external wallet file
@@ -86,9 +98,33 @@ the source and test with an empty wallet before relying on it for significant fu
   anyway (`--resume-existing`). Confirm stays disabled until a matching Preview succeeded.
 - **Read-only node RPC proxy.** The dashboard exposes a whitelist of read methods only (no
   explorer or signing methods such as `getblockinfo`).
-- **Device-lock screen.** When the screen turns off or the device locks, a native "Dashboard
-  locked" screen covers the WebView and pauses rendering/polling; unlock uses the system
-  PIN/pattern/password/biometric. Node, voter, staking and mining keep running.
+- **Device-lock screen.** When the screen turns off, the device locks, or the user leaves the app
+  (Home/Recents/another app) from the dashboard, the Node screen or the QR scanner, the native
+  "Dashboard locked" screen covers the WebView and pauses rendering/polling; unlock uses the
+  system PIN/pattern/password/biometric. The app's own system prompts (QR scanner, file pickers,
+  screen-lock confirmations, the Node screen, permission dialogs, battery settings) do not
+  trigger the background lock. Residual, documented precisely: Android gives the underlying
+  activity no callback when Home/Recents is pressed while a system prompt of the app is on top,
+  so if the user leaves the app while one of those system prompts is on top, the dashboard is
+  re-locked on return only when the screen turned off or the device locked while the prompt was
+  open — return to the dashboard first before leaving the app. The locked state is persisted
+  (SharedPreferences `z0node_lock` / `dashboard_locked`) and survives an activity relaunch (font
+  scale, display size or locale change) or process restart while the app was backgrounded; it is
+  cleared by the device-credential unlock, or when the switch is turned off / the screen lock is
+  removed. Node, voter, staking and mining keep running. The setting ("Lock the dashboard when
+  the device locks or the app is left", `run/app-lock.json` `lock_on_screen_off`, default on)
+  disables all of this when turned off.
+- **Screen capture.** FLAG_SECURE is scoped: it is set only while the dashboard is locked or
+  while a one-time secret overlay is on screen (recovery phrase, backup + recovery key, view
+  key, voter key setup, pairing code) and released when the overlay closes or the page reloads.
+  On Android 13+ the Recents snapshot is disabled (`setRecentsScreenshotEnabled(false)`), so
+  Recents shows the app icon instead of a live snapshot; the ordinary dashboard remains
+  capturable by the owner (screenshots/recordings).
+- **Cleartext traffic.** The app uses an Android network security config
+  (`res/xml/network_security_config.xml`) that permits plain HTTP only to 127.0.0.1 and
+  localhost (in-app dashboard/WebView, updater status check); every other host requires HTTPS.
+  targetSdk stays 28 so the bundled ARM64 binaries can keep executing from app storage (W^X
+  applies from API 29); the SDK migration is tracked separately.
 - **Native startup screen.** Shows status cards and a collapsed Advanced section (PIDs, device,
   RPC, loopback URL, log paths). It never prints the dashboard token.
 - **Constant-time comparisons** are used for tokens and passphrases.
@@ -108,7 +144,8 @@ the source and test with an empty wallet before relying on it for significant fu
 | Path (app-private `files/z0/`) | Content | Protection |
 |---|---|---|
 | `data/wallet/z0-wallet.json` (+ `.staking`, `.stakesign`, `.votes`, `.registrations`, pairing file) | official encrypted wallet state | created only when a full wallet is chosen; app-private |
-| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext) | 0600 |
+| `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext); app-level device-lock confirmation before unseal (the Keystore key is not user-auth-bound) | 0600 |
+| `run/wallet.authguard.json` | in-memory passphrase-confirmation throttle (failure counters + lockout time only, never a passphrase) | 0600 |
 | `data/voter/voter.key`, `data/voter/votes`, `voter.json` | voter key, vote journal, pairing | 0600, locked |
 | `run/dashboard-token`, `data/rpc-token`, `run/wallet-rpc-token` | random tokens | 0600 |
 | `run/dashboard-sessions.json` | SHA-256 hashes of sessions | 0600 |
@@ -119,7 +156,10 @@ the source and test with an empty wallet before relying on it for significant fu
 | `data/z0d.json` | optional node/storage profile | app-private |
 
 Never commit any of these to a repository, paste them into an issue or include them in a
-screenshot. Logs redact tokens; the dashboard does not write tokens to logs or URLs.
+screenshot. Logs redact tokens: the log viewer, status tails and wallet logs mask the current
+dashboard, node-RPC and wallet-RPC tokens, session cookies (z0dash=...), Bearer tokens and voter
+pairing codes (z0v1:...) before returning them; the dashboard does not write tokens to logs or
+URLs. Redaction happens at the API boundary; raw log files on disk are not rewritten.
 
 ## Update and backup security
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- F092: cleartext HTTP only to the loopback dashboard/RPC (127.0.0.1, localhost); every other
+     host requires TLS (honoured on API 24+ regardless of targetSdk, which stays 28 per D3). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
