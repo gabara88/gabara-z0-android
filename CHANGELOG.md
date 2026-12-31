@@ -598,6 +598,50 @@ history; dates are the year-month of the local build.
       applies in CI order and in build order; `run_native_tests.sh` 9-patch stack OK (the
       `--node-tests` path itself was not run end to end on the Windows host). No device was
       touched.
+  - WP2 cluster C4 — app updater version selection (audit F097, F098):
+    - F097/F098: `z0-updater --app` now selects the highest semantic version among all published
+      (non-draft) releases (previously the first entry in GitHub creation order), breaks
+      equal-version ties by the later `published_at`, and classifies a release as a pre-release
+      when GitHub marks it `prerelease` OR its tag carries a pre-release suffix (for example
+      `v4.0.0-rc1`; one flag drives stable-only selection, `prerelease_only` and
+      `release.prerelease`, so an unflagged rc tag is never offered to a stable install and a
+      stable tag mistakenly flagged on GitHub is withheld). Stable installs prefer stable
+      releases (a pre-release is never offered to a stable install; when only pre-releases are
+      published and the newest is newer it is reported with `prerelease_only: true` and an
+      explanatory `message`; an installed pre-release considers stable and pre-release
+      candidates). Accepts the project's `android-vX.Y.Z` tag pattern (optional `android-` in
+      any case, then optional `v`/`V`); a release tag needs at least a `major.minor` core and a
+      year-like first component (>= 1000) is rejected, so date/CalVer tags (`2026-12-31`,
+      `2026.12.31`, `android-2026-12-31`) are ignored instead of outranking semver, and
+      unparsable tags are listed in `ignored_tags`. A comparison it could not make — an
+      unreadable installed version (`run/app-version`), or no published release tag readable as
+      a version — is reported as `update_available: null` with `version_error` (unreadable tags
+      alongside valid ones are listed in `ignored_tags` and the valid release is reported;
+      additive fields `ignored_tags`, `candidates`, `prerelease_only`, `message`; existing
+      report keys and types unchanged), and `z0-updater --app` prints
+      `update_available=true|false|null` plus `version_error` on stderr. The Updates card shows
+      **Cannot compare versions** (warn header chip, warning banner naming the tag and the
+      installed version, status chip, never "Up to date"/"Configured", no download button), a
+      failed check shows a **Check failed** header chip, a pre-release-only newer version shows
+      **Pre-release only — not offered to stable installs**, and the **Check for Updates** toast
+      no longer claims "You already have the latest version" when no comparison happened.
+    - The published v2.2.0 compatibility test now builds and compiles frozen v2.2.0 source
+      snapshots under `tests/host/v220/` (byte-identical to git tag `v2.2.0`, pinned by SHA-256;
+      crate target directory under the git-ignored `logs/`) instead of pinning the working-tree
+      updater/AppUpdate sources. The UI fixture server gains `&update=available|uptodate|
+      cannot_compare|installed_unreadable|prerelease_only|failed` (a `/__state` query parameter;
+      default unchanged).
+    - Tests: updater Rust 4 → 12 (8 new unit tests, existing one unchanged; the C4 review fixes
+      add `prerelease_flag_or_tag_suffix_both_classify_a_candidate_as_prerelease` and
+      `date_like_tags_are_not_release_versions`); dashboard Rust 117, Java helper suites
+      unchanged (AppUpdate/AppUpdateManager untouched, no Android change); hardening 958; API
+      smoke 328; UI self-test 473 → 478 (+5 steps: uptodate, cannot_compare,
+      installed_unreadable, prerelease_only, failed; report wp2/C4-fix-selftest-report.json;
+      the checked-in report is the 478-step C4 report, installed by the lead in the C4 commit);
+      update simulation 45 → 88 (+43 checks in section 4b, including the tag-suffix/flag
+      pre-release classification and date-like tags); v2.2.0 compat 44; update-health 20;
+      Android aapt2/javac rc=0. Docs: README, CONTRIBUTING, USER_GUIDE, TROUBLESHOOTING,
+      ARCHITECTURE, INSTALLATION, SECURITY, BUILD_GUIDE and tests/ui/README.md.
 - **README main page screens (v2.2.0):** the README main page shows a small curated set of app
   screens — Storage Saver (active), the Staking Daemon card, System → Resources, System →
   Services, Staking & Voting → Voting, Settings → Appearance, System → Device (tablet portrait)

@@ -220,7 +220,13 @@ raw log files on disk are not rewritten.
   after an in-app confirmation and the system confirmation. Equal or lower versionCodes and
   differently signed packages are refused; installation is refused while a wallet operation is
   active. An in-place update preserves wallet, voter, chain, settings and Storage Saver data.
-  Future releases follow `2.2.1` → `2.2.2` → `2.3.0`.
+  Future releases follow `2.2.1` → `2.2.2` → `2.3.0`. The updater selects the highest semantic
+  version among published (non-draft) releases (`vX.Y.Z`, `X.Y.Z` or `android-vX.Y.Z` tags),
+  treats a release as a pre-release when GitHub flags it or its tag carries a pre-release
+  suffix, offers a stable installation stable releases only, and reports a comparison it could
+  not make (installed version unreadable, or no published release tag readable as a version) as
+  `update_available: null` with "Cannot compare versions" — never as up to date; unreadable
+  tags alongside valid ones are listed as ignored and the valid release is reported.
 - **Encrypted app backup:** PBKDF2-HMAC-SHA256 + AES-256-GCM archive of an allowlist (wallet,
   staking keystore, voter key/journal, settings; 64 MB cap; chain DB/logs excluded). Export
   requires a passphrase of at least 12 characters (older 8-character backups still restore), the

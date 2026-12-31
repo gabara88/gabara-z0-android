@@ -133,7 +133,14 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
   before handing it to Android's installer after your confirmation. It refuses downgrades and
   differently signed builds and stays blocked while a wallet operation is running. It defaults
   to the project repository `gabara88/gabara-z0-android`; enter another `owner/repo` or GitHub
-  URL to override it, or **Clear** to disable checks until a source is entered again.
+  URL to override it, or **Clear** to disable checks until a source is entered again. It
+  selects the highest semantic version among all published (non-draft) releases, not simply the
+  newest-created one, and offers a stable installation stable releases only (a release whose
+  tag carries a pre-release suffix counts as a pre-release, and a newer pre-release is shown but
+  not offered); when the installed version cannot be read as a version, or no published release
+  tag can be read as a version, it is reported as **Cannot compare versions**, never as up to
+  date (unreadable tags alongside valid ones are listed as ignored and the valid release is
+  reported).
 - **Upstream releases** (z0, z0-Miner, z0-Wallet) are shown separately; the dashboard does not
   replace upstream binaries automatically.
 - `scripts/update_android.sh --deploy [apk] [--graceful]` is a PC-side verified deployment flow

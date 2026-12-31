@@ -2174,6 +2174,56 @@
     click(btn(q("#view"), "Automatic checks: off"));
     await until(() => hasAction("appupdate:auto:on"), 3000);
     step("settings/updates: automatic update checks toggle back on", (await hasAction("appupdate:auto:on")) && S.appUpdate && S.appUpdate.auto === true);
+    // WP2 C4 (F097/F098): comparison failures and an unreadable installed version are never
+    // rendered as "Up to date"/"Configured"; a pre-release-only newer version keeps the
+    // Configured header chip with the neutral "Pre-release only" status; a failed check shows
+    // the "Check failed" header chip. The native bridge is stubbed with no-op
+    // downloadAppUpdate/installAppUpdate functions for these checks (restored afterwards, as in
+    // the install-block step above) so the "no download button" assertions can fail: with the
+    // bridge present an offered update would render the Download & verify update button.
+    const auChip = () => { const c = q("#view #appUpdateCard .card-h .chip"); return c ? { t: c.textContent.trim(), cls: c.className } : { t: "", cls: "" }; };
+    // Toast emitted by the check that just finished (toasts from earlier steps may still be fading).
+    const auToast = () => { const l = document.querySelectorAll("#toasts .toast"); return l.length ? l[l.length - 1].textContent.replace(/\s+/g, " ").trim() : ""; };
+    // No download/install control and no download-button label in the app-updates card.
+    const auNoDownload = () => !q('#view button[onclick^="downloadAppUpdate"]') && !q('#view button[onclick^="installAppUpdate"]') && !/Download & verify update/.test(txt("#appUpdateCard"));
+    {
+      const prevAuNative = window.Z0Native;
+      window.Z0Native = Object.assign({}, prevAuNative || {}, { downloadAppUpdate: function () {}, installAppUpdate: function () {} });
+      await fetch("/__state?update=uptodate"); await reset();
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => /Up to date/.test(txt("#appUpdateCard")), 4000);
+      { const a = txt("#appUpdateCard");
+        step("settings/updates (F097): an up-to-date report (update_available false) stays 'Up to date' with the Configured chip and no download button",
+          (await hasAction("appupdate:check")) && /Up to date/.test(a) && /3\.0\.3/.test(a) && !/Update available/.test(a) && !/Cannot compare versions/.test(a) && !/Download & verify update/.test(a) && auNoDownload() && /already have the latest version/i.test(auToast()) && auChip().t === "Configured", auChip().t + " | " + auToast().slice(0, 160)); }
+      await fetch("/__state?update=cannot_compare"); await reset();
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => /Cannot compare versions/.test(txt("#view")), 4000);
+      { const a = txt("#appUpdateCard"), c = auChip(), tt = auToast();
+        step("settings/updates (F098): an unparsable release tag shows 'Cannot compare versions', names the tag, never 'Up to date'/'Configured'",
+          (await hasAction("appupdate:check")) && /Cannot compare versions/.test(a) && /nightly-2026-12-31/.test(a) && /could not be read as a version/.test(a) && !/Up to date/.test(a) && !/Configured/.test(a)
+          && c.t === "Cannot compare versions" && /warn/.test(c.cls) && /Cannot compare versions/.test(tt) && /could not be read as a version/.test(tt) && !/already have the latest version/i.test(tt) && auNoDownload(), c.t + " | " + tt.slice(0, 160)); }
+      await fetch("/__state?update=installed_unreadable"); await reset();
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => /android-v3\.1\.0/.test(txt("#view")), 4000);
+      { const a = txt("#appUpdateCard");
+        step("settings/updates (F098): an unreadable installed version is a comparison warning naming the tag; no update is offered",
+          (await hasAction("appupdate:check")) && /Cannot compare versions/.test(a) && /android-v3\.1\.0/.test(a) && /installed version could not be read/i.test(a) && /Latest available version/.test(a) && /3\.1\.0/.test(a)
+          && !/Update available/.test(a) && !/Download & verify update/.test(a) && auNoDownload() && auChip().t === "Cannot compare versions" && /cannot compare versions/i.test(auToast()), auChip().t + " | " + auToast().slice(0, 160) + " | dl=" + !!q('#view button[onclick^="downloadAppUpdate"]')); }
+      await fetch("/__state?update=prerelease_only"); await reset();
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => /4\.0\.0-rc1/.test(txt("#view")), 4000);
+      { const a = txt("#appUpdateCard");
+        step("settings/updates (F097): a pre-release-only newer version is shown as pre-release and not offered to a stable installation",
+          (await hasAction("appupdate:check")) && /4\.0\.0-rc1/.test(a) && /pre-release/.test(a) && /Pre-release only/.test(a) && !/Update available/.test(a) && !/Download & verify update/.test(a) && auNoDownload() && /No stable update/.test(auToast()) && auChip().t === "Configured", auChip().t + " | " + auToast().slice(0, 160) + " | dl=" + !!q('#view button[onclick^="downloadAppUpdate"]')); }
+      await fetch("/__state?update=failed"); await reset();
+      click(btn(q("#view"), "Check for Updates"));
+      await until(() => /check failed/.test(txt("#view")), 4000);
+      { const badT = Array.from(document.querySelectorAll("#toasts .toast.bad")).map((t) => t.textContent).join(" | ");
+        step("settings/updates (F098): a failed check shows a 'Check failed' header chip, not Configured", (await hasAction("appupdate:check")) && auChip().t === "Check failed" && /bad/.test(auChip().cls) && /network error: fixture/.test(txt("#appUpdateCard")) && !!q("#toasts .toast.bad") && /network error: fixture/.test(badT) && /network error: fixture/.test(auToast()) && auNoDownload(), auChip().t + " | " + badT.slice(0, 160)); }
+      window.Z0Native = prevAuNative;
+      renderView(true);
+    }
+    await fetch("/__state?update=available");
     sub("Backup & recovery");
     await sleep(250);
     const bkv = txt("#view");

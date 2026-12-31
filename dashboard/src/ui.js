@@ -1047,6 +1047,17 @@ function refreshPermSoon() {
 window.z0PermRefresh = function () {
   refreshPermSoon();
 };
+/* WP2 C4 (F098): text for an update report whose versions could not be compared
+   (update_available === null). Strips the updater's "could not compare versions: " prefix so the
+   card and toast read as one sentence after "Cannot compare versions"; never "up to date". */
+function appUpdateCompareMessage(rep) {
+  const r = rep && typeof rep === "object" ? rep : {};
+  const ve = typeof r.version_error === "string" ? r.version_error.trim() : "";
+  const detail = ve.replace(/^could not compare versions:\s*/i, "").trim();
+  const s = detail || "The release tag or the installed version could not be read as a version.";
+  const cap = s.charAt(0).toUpperCase() + s.slice(1);
+  return /[.!?]$/.test(cap) ? cap : cap + ".";
+}
 async function checkAppUpdate() {
   if (S.appUpdateBusy) return;
   S.appUpdateBusy = true;
@@ -1056,6 +1067,8 @@ async function checkAppUpdate() {
     const rep = S.appUpdate && S.appUpdate.report;
     if (rep && rep.ok === false) toast(rep.error || "Update check failed", "bad", 3200);
     else if (rep && rep.update_available === true) toast("Update available: " + (rep.latest || rep.tag || ""), "ok");
+    else if (rep && rep.update_available === null) toast("Cannot compare versions: " + appUpdateCompareMessage(rep), "bad", 3600);
+    else if (rep && rep.prerelease_only === true) toast("No stable update — pre-release " + (rep.latest || rep.tag || "") + " is not offered to stable installations", "info", 3600);
     else if (rep) toast("You already have the latest version", "ok");
   } catch (e) {
     toast(e.message, "bad", 3200);
@@ -6848,6 +6861,16 @@ function appUpdateCard() {
   const busy = !!S.appUpdateBusy;
   const auto = au ? au.auto !== false : true;
   const current = (S.status && S.status.app_version) || "—";
+  // F098: a report that could not compare versions (update_available === null) is a warning,
+  // never "Up to date" / "Configured"; a failed check gets its own header chip.
+  const cmpNull = !!(rep && rep.ok !== false && rep.update_available === null);
+  let chip = `<span class="chip neutral">Update source not configured</span>`;
+  if (configured) {
+    if (rep && rep.ok === false) chip = `<span class="chip bad">Check failed</span>`;
+    else if (rep && rep.update_available === true) chip = `<span class="chip warn">Update available</span>`;
+    else if (cmpNull) chip = `<span class="chip warn">Cannot compare versions</span>`;
+    else chip = `<span class="chip ok">Configured</span>`;
+  }
   let body = "";
   if (!au) {
     body = `<div class="loading"><span class="spinner"></span>Loading update state…</div>`;
@@ -6860,10 +6883,21 @@ function appUpdateCard() {
     if (rep && rep.ok === false) {
       body += `<div class="banner bad mt8">${icon("alert")}<div class="bn-body">${esc(String(rep.error || "Update check failed"))}</div></div>`;
       body += `<div class="rows tight mt8">${rows.join("")}</div>`;
+    } else if (cmpNull) {
+      const rel = rep.release && typeof rep.release === "object" ? rep.release : null;
+      const tag = rep.tag != null && String(rep.tag) !== "" ? String(rep.tag)
+                : (Array.isArray(rep.ignored_tags) && rep.ignored_tags.length ? rep.ignored_tags.map(String).join(", ") : "");
+      const cur = rep.current != null && String(rep.current) !== "" ? String(rep.current) : "";
+      body += `<div class="banner warn mt8">${icon("alert")}<div class="bn-body"><b>Cannot compare versions.</b> ${esc(appUpdateCompareMessage(rep))} The update check did not confirm that this app is up to date.</div></div>`;
+      body += `<div class="rows tight mt8">${rows.join("")}${krow("Installed version (from run/app-version)", cur ? `<span class="mono">${esc(cur)}</span>` : `<span class="warn">could not be read</span>`)}${tag ? krow("Release tag", `<span class="mono">${esc(tag)}</span>`) : ""}${rep.latest ? krow("Latest available version", esc(String(rep.latest)) + (rel && rel.prerelease ? ` <span class="chip warn">pre-release</span>` : "")) : ""}${krow("Status", `<span class="chip warn">${icon("alert", "sm")}Cannot compare versions</span>`)}</div>`;
+      if (rel) {
+        const notes = String(rel.notes || "").trim();
+        body += `<div class="mt12"><div class="don-label">Release notes${rel.name ? " — " + esc(String(rel.name)) : ""}</div><pre class="code update-notes">${esc(notes || "No release notes were published with this release.")}</pre></div>`;
+      }
     } else if (rep && rep.latest) {
       const upd = rep.update_available === true;
       const rel = rep.release && typeof rep.release === "object" ? rep.release : null;
-      body += `<div class="rows tight mt8">${rows.join("")}${krow("Latest available version", esc(String(rep.latest)) + (rep.tag && String(rep.tag) !== String(rep.latest) ? ` <span class="mut">(${esc(String(rep.tag))})</span>` : "") + (rel && rel.prerelease ? ` <span class="chip warn">pre-release</span>` : ""))}${krow("Status", upd ? `<span class="chip warn">Update available</span>` : `<span class="chip ok">${icon("check", "sm")}Up to date</span>`)}</div>`;
+      body += `<div class="rows tight mt8">${rows.join("")}${krow("Latest available version", esc(String(rep.latest)) + (rep.tag && String(rep.tag) !== String(rep.latest) ? ` <span class="mut">(${esc(String(rep.tag))})</span>` : "") + (rel && rel.prerelease ? ` <span class="chip warn">pre-release</span>` : ""))}${krow("Status", upd ? `<span class="chip warn">Update available</span>` : rep.prerelease_only === true ? `<span class="chip neutral">Pre-release only — not offered to stable installs</span>` : `<span class="chip ok">${icon("check", "sm")}Up to date</span>`)}</div>`;
       if (rel) {
         const notes = String(rel.notes || "").trim();
         body += `<div class="mt12"><div class="don-label">Release notes${rel.name ? " — " + esc(String(rel.name)) : ""}</div><pre class="code update-notes">${esc(notes || "No release notes were published with this release.")}</pre></div>`;
@@ -6897,7 +6931,7 @@ function appUpdateCard() {
     body += `<div class="rowf mt12"><button class="btn btn-primary" onclick="checkAppUpdate()" ${busy ? "disabled" : ""}>${icon("refresh")}${busy ? "Checking…" : "Check for Updates"}</button><button class="btn btn-ghost" onclick="toggleAutoUpdate()">${icon(auto ? "check-circle" : "x")}Automatic checks: ${auto ? "on" : "off"}</button></div>`;
   }
   const srcInput = `<div class="field mt12"><label for="upd.src">Update repository (GitHub Releases) — <span class="mut">owner/repo or https://github.com/owner/repo</span></label><div class="rowf"><input id="upd.src" class="input mono" placeholder="https://github.com/OWNER/REPO" value="${esc(String(formOr("upd.src", (au && au.source) || "")))}" oninput="S.forms['upd.src']=this.value"><button class="btn btn-soft" onclick="saveUpdateSource()">${icon("check")}Save</button>${configured ? `<button class="btn btn-ghost" onclick="S.forms['upd.src']='';saveUpdateSource()">${icon("trash")}Clear</button>` : ""}</div></div>`;
-  return `<div class="card"><div class="card-h"><div class="card-ic blue">${icon("download")}</div><h2>Gabara App Updates</h2><span class="sp"></span>${configured ? `<span class="chip ${rep && rep.update_available === true ? "warn" : "ok"}">${rep && rep.update_available === true ? "Update available" : "Configured"}</span>` : `<span class="chip neutral">Update source not configured</span>`}</div>
+  return `<div class="card" id="appUpdateCard"><div class="card-h"><div class="card-ic blue">${icon("download")}</div><h2>Gabara App Updates</h2><span class="sp"></span>${chip}</div>
     ${body}
     ${srcInput}
     <div class="note mt8">Gabara app updates come only from the configured GitHub Releases repository (by default <span class="mono tiny">gabara88/gabara-z0-android</span>) and stay separate from official z0 upstream releases. The dashboard never updates itself: Android asks you to approve every install, and the APK is verified (SHA-256, package name, strictly newer versionCode, signing identity) first.</div>

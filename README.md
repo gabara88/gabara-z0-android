@@ -97,7 +97,7 @@ The official Z0 v3.0.0 release reclaims digest-record space on Linux, macOS and 
 
 ## Updates
 
-In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara App Updates** card checks the project's GitHub Releases repository (`gabara88/gabara-z0-android`) automatically every 12 hours while the node service runs, or when you tap **Check for Updates**. It shows the newest available version, its release notes, the download size and the update package. Before anything is installed the app verifies the APK's SHA-256 checksum, package name, a strictly newer versionCode and the signing identity, then asks you to confirm (and Android asks again). Your wallet, voter key and vote journal, chain data, settings and Storage Saver settings stay in place across an update. Downgrades and differently signed builds are refused, and installation is blocked while a wallet operation is in progress. Official z0 upstream releases are listed separately and are never installed as app updates.
+In **Settings → Updates** (also **Node & Storage → Updates**) the **Gabara App Updates** card checks the project's GitHub Releases repository (`gabara88/gabara-z0-android`) automatically every 12 hours while the node service runs, or when you tap **Check for Updates**. It shows the newest available version, its release notes, the download size and the update package. Before anything is installed the app verifies the APK's SHA-256 checksum, package name, a strictly newer versionCode and the signing identity, then asks you to confirm (and Android asks again). Your wallet, voter key and vote journal, chain data, settings and Storage Saver settings stay in place across an update. Downgrades and differently signed builds are refused, and installation is blocked while a wallet operation is in progress. The updater selects the highest version among all published (non-draft) releases, not simply the newest-created one; stable installations are offered stable releases only, and a release whose tag carries a pre-release suffix (for example `v4.0.0-rc1`) is treated as a pre-release too, even when GitHub does not mark it as one. Tags `vX.Y.Z`, `X.Y.Z` and `android-vX.Y.Z` are understood (at least a `major.minor` core; date-like tags such as `2026-12-31` or `2026.12.31` are not versions). If the installed version cannot be read as a version, or no published release tag can be read as a version, the card says 'Cannot compare versions' (naming the tag and installed version) instead of claiming the app is up to date; when some tags are not versions and others are valid, the valid releases are compared and reported and the unreadable tags are listed as ignored (`ignored_tags`). Official z0 upstream releases are listed separately and are never installed as app updates.
 
 ## Install and build from source
 
@@ -179,7 +179,7 @@ tests/host/          pure-Java helper tests (367) + StoragePolicy (63) + AssetSy
                      clean copy: z0-wallet lib + os_lock/stake_journal/stake_signer/stake_history/
                      vote_duty tests + z0-node z0d bin tests; --node-tests adds the z0-node
                      statements, pruning_staking and epoch_roots produce_final targets)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 473-step self-test,
+tests/ui/            UI harness: fixture server + fictitious fixtures, 478-step self-test,
                      API smoke test, local screenshot/layout capture scripts (captures are
                      git-ignored; only the small curated set on this page is published; see
                      tests/ui/README.md)
@@ -196,16 +196,16 @@ assets/              project icon
 
 ```bash
 (cd dashboard && cargo test --release --locked)          # 117 tests on Windows (122 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --release --locked)  # 4 tests
+(cd dashboard/updater && cargo test --release --locked)  # 12 tests
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 checks
 bash tests/host/test_android_hardening.sh                          # 958 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
-bash tests/host/test_v220_updater_compat.sh                        # 44 checks (published v2.2.0 updater)
+bash tests/host/test_v220_updater_compat.sh                        # 44 checks (frozen v2.2.0 snapshots)
 bash tests/host/run_native_tests.sh [--node-tests]                  # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy (--node-tests adds the z0-node statements/pruning/epoch-root suites; the ~66k-block bond-exit test is #[ignore]d)
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (473 steps), API smoke test (328 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 45 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (478 steps), API smoke test (328 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 88 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
 
 ## License and credits
 

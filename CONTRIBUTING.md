@@ -35,7 +35,7 @@ consensus rules, block format and network protocol live upstream in
 ```bash
 # 1. host-side tests (no device needed)
 (cd dashboard && cargo test --release --locked)            # 117 unit tests on Windows (122 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --release --locked)    # 4 tests
+(cd dashboard/updater && cargo test --release --locked)    # 12 tests
 Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 checks
 bash tests/host/test_android_hardening.sh                   # 958 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy

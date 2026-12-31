@@ -12,9 +12,17 @@
 //! Test control endpoints (not present in the real dashboard):
 //!   GET  /__state?set=full|locked|restricted|voting-only|external|nowallet|mining|wizard|syncerror|syncerrorlocked|checking|empty
 //!        &wrpc=fail|ok (wallet RPC answers with an error), &starting=1|0 (daemon_starting)
+//!        &history=empty toggles the history-empty state
+//!        &update=available|uptodate|cannot_compare|installed_unreadable|prerelease_only|failed
+//!        selects the app-update report variant returned by /api/app-update/check (WP2 C4
+//!        F097/F098; default "available" = the original 2.2.1 update-available fixture;
+//!        "uptodate" 3.0.3 current/latest; "cannot_compare" unparsable release tag;
+//!        "installed_unreadable" unreadable run/app-version with release android-v3.1.0;
+//!        "prerelease_only" newer v4.0.0-rc1 not offered to a stable install;
+//!        "failed" a network error report). Both &history= and &update= are query parameters
+//!        of GET /__state (there is no /__config route).
 //!   GET  /__log            -> {"actions":[...]}  what the page asked the backend to do
 //!   POST /__reset          -> clear the action log and jobs
-//!   GET  /__config?history=empty toggles the history-empty state
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -202,6 +210,10 @@ struct St {
     update_source: String,
     update_auto: bool,
     update_report: String,
+    /// WP2 C4 (F097/F098): app-update report variant for /api/app-update/check
+    /// ("available" | "uptodate" | "cannot_compare" | "installed_unreadable" |
+    /// "prerelease_only" | "failed"); set with /__state?update=..., reset by /__state?set=.
+    update_mode: String,
     actions: Vec<String>,
     next_job: u64,
     jobs: HashMap<u64, String>,
@@ -275,11 +287,34 @@ fn app_update_state_json(g: &St) -> String {
         rep
     )
 }
-fn fixture_update_report(source: &str) -> String {
-    format!(
-        "{{\"configured\":true,\"checked_at\":{},\"ok\":true,\"error\":null,\"source\":{},\"current\":\"2.2.0\",\"latest\":\"2.2.1\",\"tag\":\"v2.2.1\",\"update_available\":true,\"release\":{{\"name\":\"Gabara Z0 Android v2.2.1\",\"tag\":\"v2.2.1\",\"published_at\":\"2026-12-30T02:00:00Z\",\"html_url\":\"https://github.com/gabara88/gabara-z0-android/releases/tag/v2.2.1\",\"prerelease\":false,\"notes\":\"Security fixes, mining hashrate reporting fix and setup improvements.\\n\\nSHA-256 and signing identity are verified before installation.\"}},\"assets\":[{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk\",\"size\":57733000}},{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk.sha256\",\"size\":103}}],\"apk\":{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk\",\"size\":57733000}},\"checksum\":{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk.sha256\",\"size\":103}}}}",
-        now(), jstr(source)
-    )
+/// WP2 C4 (F097/F098): app-update report variants. `mode` = "available" (default, identical to
+/// the original fixture) | "uptodate" | "cannot_compare" | "installed_unreadable" |
+/// "prerelease_only" | "failed". Unknown modes fall back to "available".
+fn fixture_update_report(source: &str, mode: &str) -> String {
+    let src = jstr(source);
+    let ts = now();
+    match mode {
+        "uptodate" => format!(
+            "{{\"configured\":true,\"checked_at\":{ts},\"ok\":true,\"error\":null,\"source\":{src},\"current\":\"3.0.3\",\"latest\":\"3.0.3\",\"tag\":\"v3.0.3\",\"update_available\":false,\"release\":{{\"name\":\"Gabara Z0 Android v3.0.3\",\"tag\":\"v3.0.3\",\"published_at\":\"2026-12-30T21:40:20Z\",\"html_url\":\"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.0.3\",\"prerelease\":false,\"notes\":\"Current release.\"}},\"assets\":[{{\"name\":\"GabaraZ0Node-v3.0.3-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.3/GabaraZ0Node-v3.0.3-release.apk\",\"size\":48575105}},{{\"name\":\"GabaraZ0Node-v3.0.3-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.3/GabaraZ0Node-v3.0.3-release.apk.sha256\",\"size\":103}}],\"apk\":{{\"name\":\"GabaraZ0Node-v3.0.3-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.3/GabaraZ0Node-v3.0.3-release.apk\",\"size\":48575105}},\"checksum\":{{\"name\":\"GabaraZ0Node-v3.0.3-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.3/GabaraZ0Node-v3.0.3-release.apk.sha256\",\"size\":103}},\"version_error\":null,\"ignored_tags\":[],\"candidates\":1,\"prerelease_only\":false,\"message\":null}}"
+        ),
+        "cannot_compare" => format!(
+            "{{\"configured\":true,\"checked_at\":{ts},\"ok\":true,\"error\":null,\"source\":{src},\"current\":\"3.0.3\",\"latest\":null,\"tag\":null,\"update_available\":null,\"release\":null,\"assets\":[],\"apk\":null,\"checksum\":null,\"version_error\":\"could not compare versions: release tag 'nightly-2026-12-31' could not be read as a version\",\"ignored_tags\":[\"nightly-2026-12-31\"],\"candidates\":0,\"prerelease_only\":false,\"message\":\"could not compare versions: release tag 'nightly-2026-12-31' could not be read as a version\"}}"
+        ),
+        "installed_unreadable" => format!(
+            "{{\"configured\":true,\"checked_at\":{ts},\"ok\":true,\"error\":null,\"source\":{src},\"current\":\"\",\"latest\":\"3.1.0\",\"tag\":\"android-v3.1.0\",\"update_available\":null,\"release\":{{\"name\":\"Gabara Z0 Android v3.1.0\",\"tag\":\"android-v3.1.0\",\"published_at\":\"2026-12-31T00:00:00Z\",\"html_url\":\"https://github.com/gabara88/gabara-z0-android/releases/tag/android-v3.1.0\",\"prerelease\":false,\"notes\":\"Android-tagged release.\"}},\"assets\":[{{\"name\":\"GabaraZ0Node-v3.1.0-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/android-v3.1.0/GabaraZ0Node-v3.1.0-release.apk\",\"size\":58600000}},{{\"name\":\"GabaraZ0Node-v3.1.0-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/android-v3.1.0/GabaraZ0Node-v3.1.0-release.apk.sha256\",\"size\":103}}],\"apk\":{{\"name\":\"GabaraZ0Node-v3.1.0-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/android-v3.1.0/GabaraZ0Node-v3.1.0-release.apk\",\"size\":58600000}},\"checksum\":{{\"name\":\"GabaraZ0Node-v3.1.0-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/android-v3.1.0/GabaraZ0Node-v3.1.0-release.apk.sha256\",\"size\":103}},\"version_error\":\"could not compare versions: installed version could not be read (run/app-version is missing or empty)\",\"ignored_tags\":[],\"candidates\":1,\"prerelease_only\":false,\"message\":\"could not compare versions: installed version could not be read (run/app-version is missing or empty)\"}}"
+        ),
+        "prerelease_only" => format!(
+            "{{\"configured\":true,\"checked_at\":{ts},\"ok\":true,\"error\":null,\"source\":{src},\"current\":\"3.0.3\",\"latest\":\"4.0.0-rc1\",\"tag\":\"v4.0.0-rc1\",\"update_available\":false,\"release\":{{\"name\":\"Gabara Z0 Android v4.0.0-rc1\",\"tag\":\"v4.0.0-rc1\",\"published_at\":\"2026-12-31T02:00:00Z\",\"html_url\":\"https://github.com/gabara88/gabara-z0-android/releases/tag/v4.0.0-rc1\",\"prerelease\":true,\"notes\":\"Pre-release build.\"}},\"assets\":[{{\"name\":\"GabaraZ0Node-v4.0.0-rc1-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk\",\"size\":59000000}},{{\"name\":\"GabaraZ0Node-v4.0.0-rc1-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk.sha256\",\"size\":103}}],\"apk\":{{\"name\":\"GabaraZ0Node-v4.0.0-rc1-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk\",\"size\":59000000}},\"checksum\":{{\"name\":\"GabaraZ0Node-v4.0.0-rc1-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk.sha256\",\"size\":103}},\"version_error\":null,\"ignored_tags\":[],\"candidates\":1,\"prerelease_only\":true,\"message\":\"Only pre-release versions are newer (v4.0.0-rc1); pre-releases are not offered to a stable installation\"}}"
+        ),
+        "failed" => format!(
+            "{{\"configured\":true,\"checked_at\":{ts},\"ok\":false,\"error\":\"network error: fixture\",\"source\":{src},\"current\":\"3.0.3\"}}"
+        ),
+        // "available" and any unknown mode: the original fixture report (unchanged).
+        _ => format!(
+            "{{\"configured\":true,\"checked_at\":{},\"ok\":true,\"error\":null,\"source\":{},\"current\":\"2.2.0\",\"latest\":\"2.2.1\",\"tag\":\"v2.2.1\",\"update_available\":true,\"release\":{{\"name\":\"Gabara Z0 Android v2.2.1\",\"tag\":\"v2.2.1\",\"published_at\":\"2026-12-30T02:00:00Z\",\"html_url\":\"https://github.com/gabara88/gabara-z0-android/releases/tag/v2.2.1\",\"prerelease\":false,\"notes\":\"Security fixes, mining hashrate reporting fix and setup improvements.\\n\\nSHA-256 and signing identity are verified before installation.\"}},\"assets\":[{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk\",\"size\":57733000}},{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk.sha256\",\"size\":103}}],\"apk\":{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk\",\"size\":57733000}},\"checksum\":{{\"name\":\"GabaraZ0Node-v2.2.1-release.apk.sha256\",\"url\":\"https://github.com/gabara88/gabara-z0-android/releases/download/v2.2.1/GabaraZ0Node-v2.2.1-release.apk.sha256\",\"size\":103}}}}",
+            ts, src
+        ),
+    }
 }
 impl St {
     fn new() -> St {
@@ -302,6 +337,7 @@ impl St {
             update_source: String::new(),
             update_auto: true,
             update_report: String::new(),
+            update_mode: "available".into(),
             actions: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
@@ -362,6 +398,7 @@ impl St {
         self.update_source = String::new();
         self.update_auto = true;
         self.update_report = String::new();
+        self.update_mode = "available".into();
         match name {
             "full" => {
                 *w = Wallet { mode: "full".into(), exists: true, unlocked: true, rpc: true, daemon: true, staking_locked: false, pairing: true, watch: false, fresh: 92 };
@@ -1443,7 +1480,7 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
                 return;
             }
-            let rep = fixture_update_report(&g.update_source.clone());
+            let rep = fixture_update_report(&g.update_source.clone(), &g.update_mode.clone());
             g.update_report = rep;
             g.actions.push("appupdate:check".into());
             respond(&mut s, "200 OK", "application/json", &app_update_state_json(&g));
@@ -2069,6 +2106,9 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(v) = q.get("restorepending") {
                 g.restore_pending = v == "1";
+            }
+            if let Some(u) = q.get("update") {
+                g.update_mode = u.clone();
             }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";

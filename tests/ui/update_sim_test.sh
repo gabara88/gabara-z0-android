@@ -6,9 +6,16 @@
 # releases API (Z0_UPDATER_API_BASE, which the updater accepts only for http://127.0.0.1: /
 # http://localhost:). The simulated release is switched between checks: newest standard release
 # v2.2.1 -> update available; equal v2.2.0 and older v2.1.0 -> no update (no downgrade); next
-# releases v2.2.2 and v2.3.0 -> update available. The fake wallet, voter key, chain file and
-# Storage Saver settings in the isolated base must stay byte-identical. Nothing is downloaded or
-# installed and no real network is used.
+# releases v2.2.2 and v2.3.0 -> update available. WP2 C4 (F097/F098), section 4b: the highest
+# semantic version wins over list order, a stable installation is not offered a pre-release
+# (stable-only selection, prerelease_only flag), a release is classified pre-release when GitHub
+# marks it prerelease OR its tag carries a pre-release suffix (prerelease:false with tag
+# v4.0.0-rc1, and prerelease:true with stable tag v3.1.0), date-like tags (2026-12-31) are not
+# versions and never beat semver, an android-vX.Y.Z tag is understood and drafts are ignored, an
+# unparsable release tag gives update_available null + version_error (never a false "up to date"),
+# and a missing run/app-version gives update_available null with the release still reported. The
+# fake wallet, voter key, chain file and Storage Saver settings in the isolated base must stay
+# byte-identical. Nothing is downloaded or installed and no real network is used.
 # Usage: bash tests/ui/update_sim_test.sh   (needs cargo + rustc on PATH)
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -69,6 +76,9 @@ ok() { PASS=$((PASS+1)); echo "ok   - $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL - $1 :: $2"; }
 check() { if [ "$2" = "$1" ]; then ok "$3"; else bad "$3" "expected [$1] got [$2]"; fi; }
 contains() { if [[ "$1" == *"$2"* ]]; then ok "$3"; else bad "$3" "missing [$2]"; fi; }
+absent() { if [[ "$1" == *"$2"* ]]; then bad "$3" "unexpected [$2]"; else ok "$3"; fi; }
+set_version() { printf '%s\n' "$1" > "$BASE/run/app-version"; }
+write_releases() { cat > "$RELEASES"; }
 H="$BASE/h"
 code=$(curl -s -D "$H" -o /dev/null -w '%{http_code}' --data-urlencode "token=$TOKEN" "$URL/login")
 check 303 "$code" "login redirects 303"
@@ -131,6 +141,105 @@ contains "$S" '"latest":"2.3.0"' "v2.3.0 is offered"
 contains "$S" '"update_available":true' "update_available is true for v2.3.0"
 contains "$S" '"size":58000000' "v2.3.0 download size available"
 check "$BEFORE" "$(snap)" "isolated installation data unchanged after all checks"
+
+# 4b. WP2 C4 (F097/F098): highest version, stable-only offers, android- tags, comparison failures.
+write_releases <<'EOF'
+[{"tag_name":"v3.0.2","name":"Gabara Z0 Android v3.0.2","draft":false,"prerelease":false,"published_at":"2026-12-31T08:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.0.2","body":"v3.0.2 notes","assets":[{"name":"GabaraZ0Node-v3.0.2-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.2/GabaraZ0Node-v3.0.2-release.apk","size":48000000}]},
+ {"tag_name":"v3.0.3","name":"Gabara Z0 Android v3.0.3","draft":false,"prerelease":false,"published_at":"2026-12-30T21:40:20Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.0.3","body":"v3.0.3 notes","assets":[{"name":"GabaraZ0Node-v3.0.3-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.3/GabaraZ0Node-v3.0.3-release.apk","size":48575105}]}]
+EOF
+set_version '3.0.1 (31)'
+app_check "highest semantic version wins over list order (v3.0.2 listed first, v3.0.3 is higher)"
+contains "$S" '"latest":"3.0.3"' "highest version v3.0.3 selected, not the first-listed v3.0.2"
+contains "$S" '"tag":"v3.0.3"' "tag v3.0.3 reported"
+contains "$S" '"update_available":true' "update_available is true for installed 3.0.1"
+set_version '3.0.3 (33)'
+app_check "installed 3.0.3 with the same release list"
+contains "$S" '"update_available":false' "installed 3.0.3 is not offered an update"
+
+write_releases <<'EOF'
+[{"tag_name":"v4.0.0-rc1","name":"Gabara Z0 Android v4.0.0-rc1","draft":false,"prerelease":true,"published_at":"2026-12-31T09:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v4.0.0-rc1","body":"rc1 notes","assets":[{"name":"GabaraZ0Node-v4.0.0-rc1-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk","size":49000000}]},
+ {"tag_name":"v3.0.3","name":"Gabara Z0 Android v3.0.3","draft":false,"prerelease":false,"published_at":"2026-12-30T21:40:20Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.0.3","body":"v3.0.3 notes","assets":[{"name":"GabaraZ0Node-v3.0.3-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v3.0.3/GabaraZ0Node-v3.0.3-release.apk","size":48575105}]}]
+EOF
+set_version '3.0.3 (33)'
+app_check "stable installation with a newer pre-release and a stable release both published"
+contains "$S" '"latest":"3.0.3"' "stable installation selects stable v3.0.3, not pre-release v4.0.0-rc1"
+contains "$S" '"update_available":false' "no update offered from the stable-only selection"
+
+write_releases <<'EOF'
+[{"tag_name":"v4.0.0-rc1","name":"Gabara Z0 Android v4.0.0-rc1","draft":false,"prerelease":true,"published_at":"2026-12-31T09:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v4.0.0-rc1","body":"rc1 notes","assets":[{"name":"GabaraZ0Node-v4.0.0-rc1-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk","size":49000000}]}]
+EOF
+set_version '3.0.3 (33)'
+app_check "only a newer pre-release is published"
+contains "$S" '"latest":"4.0.0-rc1"' "pre-release 4.0.0-rc1 reported as latest"
+contains "$S" '"update_available":false' "pre-release is not offered as an update to a stable installation"
+contains "$S" '"prerelease_only":true' "report flags prerelease_only"
+
+write_releases <<'EOF'
+[{"tag_name":"android-v3.1.0","name":"Gabara Z0 Android v3.1.0","draft":false,"prerelease":false,"published_at":"2026-12-31T00:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/android-v3.1.0","body":"android tag notes","assets":[{"name":"GabaraZ0Node-v3.1.0-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/android-v3.1.0/GabaraZ0Node-v3.1.0-release.apk","size":48600000}]},
+ {"tag_name":"v9.0.0","name":"Gabara Z0 Android v9.0.0 (draft)","draft":true,"prerelease":false,"published_at":"2026-12-31T10:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v9.0.0","body":"draft","assets":[{"name":"GabaraZ0Node-v9.0.0-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v9.0.0/GabaraZ0Node-v9.0.0-release.apk","size":49000000}]}]
+EOF
+set_version '3.0.3 (33)'
+app_check "android-v prefixed release tag with a newer draft release"
+contains "$S" '"latest":"3.1.0"' "android-v3.1.0 tag understood as version 3.1.0"
+contains "$S" '"tag":"android-v3.1.0"' "original tag android-v3.1.0 reported"
+contains "$S" '"update_available":true' "update offered for android-v3.1.0"
+absent "$S" '9.0.0' "draft release v9.0.0 ignored"
+
+write_releases <<'EOF'
+[{"tag_name":"nightly-2026-12-31","name":"Nightly build","draft":false,"prerelease":false,"published_at":"2026-12-31T10:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/nightly-2026-12-31","body":"nightly","assets":[]}]
+EOF
+set_version '3.0.3 (33)'
+app_check "only an unparsable release tag is published"
+contains "$S" '"update_available":null' "unparsable release tag makes the comparison unknown (update_available null)"
+contains "$S" "release tag 'nightly-2026-12-31' could not be read as a version" "report explains that the release tag could not be read"
+contains "$S" '"ignored_tags":["nightly-2026-12-31"]' "unparsable tag listed in ignored_tags"
+contains "$S" '"candidates":0' "no parseable release candidates"
+contains "$(cat "$BASE/run/app-updates.json" 2>/dev/null)" '"update_available": null' "run/app-updates.json records update_available null"
+contains "$(cat "$BASE/run/app-updates.json" 2>/dev/null)" '"version_error": ' "run/app-updates.json records version_error"
+
+# 4b (C4 review fix 1): a pre-release tag is classified as pre-release even when GitHub's
+# prerelease flag is false; a stable tag flagged prerelease on GitHub is withheld as well.
+write_releases <<'EOF'
+[{"tag_name":"v4.0.0-rc1","name":"Gabara Z0 Android v4.0.0-rc1","draft":false,"prerelease":false,"published_at":"2026-12-31T09:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v4.0.0-rc1","body":"rc1 notes","assets":[{"name":"GabaraZ0Node-v4.0.0-rc1-release.apk","browser_download_url":"https://github.com/gabara88/gabara-z0-android/releases/download/v4.0.0-rc1/GabaraZ0Node-v4.0.0-rc1-release.apk","size":49000000}]}]
+EOF
+set_version '3.0.3 (33)'
+app_check "a pre-release tag whose GitHub prerelease flag is false"
+contains "$S" '"latest":"4.0.0-rc1"' "the tag suffix still reports v4.0.0-rc1 as latest"
+contains "$S" '"update_available":false' "pre-release tag is not offered to a stable installation even with GitHub prerelease false"
+contains "$S" '"prerelease":true' "release.prerelease is true from the tag suffix alone"
+contains "$S" '"prerelease_only":true' "report flags prerelease_only from the tag suffix alone"
+
+write_releases <<'EOF'
+[{"tag_name":"v3.1.0","name":"Gabara Z0 Android v3.1.0","draft":false,"prerelease":true,"published_at":"2026-12-31T09:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.1.0","body":"flagged notes","assets":[]}]
+EOF
+set_version '3.0.3 (33)'
+app_check "a plain stable tag whose GitHub prerelease flag is true"
+contains "$S" '"latest":"3.1.0"' "the stable-version tag is still reported as latest"
+contains "$S" '"update_available":false' "a release flagged prerelease is not offered to a stable installation"
+contains "$S" '"prerelease_only":true' "report flags prerelease_only for a flagged stable tag"
+
+# 4b (C4 review fix 2): date-like tags are not versions, are listed as ignored, and never beat
+# semver releases.
+write_releases <<'EOF'
+[{"tag_name":"2026-12-31","name":"Date tag build","draft":false,"prerelease":false,"published_at":"2026-12-31T12:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/2026-12-31","body":"date","assets":[]},
+ {"tag_name":"v3.0.3","name":"Gabara Z0 Android v3.0.3","draft":false,"prerelease":false,"published_at":"2026-12-30T21:40:20Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.0.3","body":"v3.0.3 notes","assets":[]}]
+EOF
+set_version '3.0.2 (31)'
+app_check "a date-like release tag alongside a valid semver release"
+contains "$S" '"latest":"3.0.3"' "date-like tag does not beat semver v3.0.3"
+contains "$S" '"update_available":true' "the valid release v3.0.3 is offered to installed 3.0.2"
+contains "$S" '"ignored_tags":["2026-12-31"]' "date-like tag listed in ignored_tags"
+contains "$S" '"candidates":1' "only the valid semver release is a candidate"
+
+write_releases <<'EOF'
+[{"tag_name":"v3.1.0","name":"Gabara Z0 Android v3.1.0","draft":false,"prerelease":false,"published_at":"2026-12-31T00:00:00Z","html_url":"https://github.com/gabara88/gabara-z0-android/releases/tag/v3.1.0","body":"notes","assets":[]}]
+EOF
+rm -f "$BASE/run/app-version"
+app_check "a valid release with a missing run/app-version"
+contains "$S" '"update_available":null' "missing installed version makes the comparison unknown (update_available null)"
+contains "$S" '"latest":"3.1.0"' "the release is still reported as latest"
+contains "$S" 'installed version could not be read' "report explains that the installed version could not be read"
+set_version '2.2.0 (29)'
 
 # 5. Custom repository override is honoured; clearing it disables checks without a request.
 write_release v2.2.1 "Gabara Z0 Android v2.2.1" false "Security fixes and setup improvements." 57733000

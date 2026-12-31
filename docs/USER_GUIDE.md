@@ -242,6 +242,20 @@ rc7):
   installer confirmation are required; equal/older versions and differently signed builds are
   refused; installation is blocked while a wallet operation is running; wallet, voter key and
   journal, chain data, settings and Storage Saver settings are preserved by the in-place update.
+  The updater selects the **highest version** among all published (non-draft) releases, not
+  simply the newest-created one (equal versions tie-break by later `published_at`), and
+  understands `vX.Y.Z`, `X.Y.Z` and `android-vX.Y.Z` tags (at least a `major.minor` core;
+  date-like tags such as `2026-12-31` are not versions). A stable installation is offered
+  stable releases only: a release whose tag carries a pre-release suffix (for example
+  `v4.0.0-rc1`) is treated as a pre-release even when GitHub does not mark it as one. When only
+  a newer pre-release exists it is shown with a **pre-release** chip and the status
+  **Pre-release only — not offered to stable installs** (no download button; an info toast
+  explains). Drafts are always ignored; tags that cannot be read as versions are listed in
+  `ignored_tags`, and when at least one other tag is valid the valid releases are compared and
+  reported. If the installed version (`run/app-version`) cannot be read as a version, or no
+  published release tag can be read as a version, the card shows **Cannot compare versions**
+  (header chip, warning banner naming the tag and the installed version, and no download
+  button) — it never claims the app is up to date.
 - **Settings → Backup & recovery → Full App Backup:** encrypted export/restore of the wallet,
   voter key and journals, staking keystore and settings (including update source and Storage
   Saver state) for moving devices or migrating to the release-signed build. The export needs a
@@ -549,7 +563,7 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `data/installed-releases.json` | pinned upstream versions the app was built against (shown in dashboard Updates and as "upstream z0"). |
 | `run/app-update-source.txt` | Gabara app update source. **Absent** = built-in default repository `gabara88/gabara-z0-android`; **empty** (written by **Clear**) = app update checks disabled ("Update source not configured."); non-empty = custom `OWNER/REPO`. |
 | `run/app-update-auto` | `1` or `0` — automatic app update check every 12 h while the node service runs (default on). |
-| `run/app-updates.json` | last Gabara app update check report from `z0-updater --app` (release metadata, APK and checksum asset names/URLs, release notes). |
+| `run/app-updates.json` | last Gabara app update check report from `z0-updater --app` (release metadata, APK and checksum asset names/URLs, release notes, selected `latest`/`tag`, `update_available` true/false/null). Additive diagnostic fields: `version_error` (why a comparison could not be made, null when it could), `ignored_tags` (non-draft release tags that were not a version), `candidates` (parseable non-draft releases considered), `prerelease_only` (only pre-releases are published and the newest is newer than the installed version, so nothing is offered to a stable installation; a release counts as pre-release when GitHub marks it prerelease or its tag carries a pre-release suffix), `message` (the human-readable status: `version_error`, the pre-release-only explanation, `No published releases yet`, or null). |
 | `run/wallet.mode` | `full`, `external` or absent/anything else = `voting-only` (default). Written by Settings → Wallet security → Wallet Mode. |
 | `run/wallet.lock_minutes` | auto-lock idle minutes (0 = never, max 240; default 15). |
 | `data/wallet/` | wallet files (official format): `z0-wallet.json`, optional `.voter` pairing file, `export/` (backup, recovery key, view key — created on export; delete after copying). **Never exists unless you create/import a wallet.** |

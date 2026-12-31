@@ -166,7 +166,7 @@ What the script does:
 ```bash
 # dashboard + updater unit tests (Rust, no device)
 (cd dashboard && cargo test --release --locked)           # 117 tests on Windows (122 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --release --locked)   # 4 tests
+(cd dashboard/updater && cargo test --release --locked)   # 12 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard)
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 checks
@@ -179,8 +179,8 @@ bash tests/host/test_update_health.sh                              # 20 checks
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
 bash tests/ui/api_smoke.sh               # 328 checks against the real host dashboard binary
-bash tests/ui/update_sim_test.sh         # 45 checks: isolated update flow + simulated newer releases
-# self-test (473 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+bash tests/ui/update_sim_test.sh         # 88 checks: isolated update flow + simulated newer releases (incl. 4b version selection)
+# self-test (478 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
 # capture_rc11.ps1 and capture_screens.ps1 (headless Chrome; default output screenshots\v2.2.0,
 # a git-ignored local folder — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -241,17 +241,17 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 
 ```bash
 (cd dashboard && cargo test --locked)                           # 117 tests on Windows (122 on unix expected; unix not run here)
-(cd dashboard/updater && cargo test --locked)                   # 4 tests
+(cd dashboard/updater && cargo test --locked)                   # 12 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 106 + 102 + 97 + 204 checks
 bash tests/host/test_android_hardening.sh                       # 958 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 9-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
 bash tests/host/test_update_health.sh                           # 20 checks
-bash tests/host/test_v220_updater_compat.sh                     # 44 checks (published 2.2.0 updater vs v3.0.0 metadata)
+bash tests/host/test_v220_updater_compat.sh                     # 44 checks (frozen v2.2.0 snapshots under tests/host/v220 vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 473 steps
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 478 steps
 bash tests/ui/api_smoke.sh                                      # 328 checks
-bash tests/ui/update_sim_test.sh                                # 45 checks
+bash tests/ui/update_sim_test.sh                                # 88 checks
 ```
 
 The one-command form is `bash tests/host/run_native_tests.sh`: it extracts a clean copy of

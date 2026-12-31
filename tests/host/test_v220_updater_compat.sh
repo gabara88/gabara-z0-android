@@ -2,13 +2,15 @@
 # Compatibility of the PUBLISHED v2.2.0 updater with the v3.0.0 release metadata.
 #
 # A tablet still running v2.2.0 discovers the new release with the updater and the AppUpdate
-# helpers that shipped in the v2.2.0 APK. This test builds that updater from the exact v2.2.0
-# sources (pinned by SHA-256; the working tree must still hold those same files) and feeds it
-# realistic v3.0.0 GitHub release metadata through the loopback mock API: version selection
-# (draft ignored, standard release accepted), asset selection (the one production APK and its
-# .sha256 sidecar among five assets), URLs and size. It then compiles the v2.2.0 AppUpdate.java
-# and checks the download-side rules the tablet applies: checksum sidecar/SHA256SUMS parsing,
-# allowed download hosts, the 250 MiB APK cap and the versionCode/signer guards.
+# helpers that shipped in the v2.2.0 APK. This test builds that updater from FROZEN copies of
+# the published v2.2.0 sources under tests/host/v220/ (byte-identical to git tag v2.2.0, pinned
+# by SHA-256; the working-tree dashboard/updater and AppUpdate sources may change and are not
+# pinned here) and feeds it realistic v3.0.0 GitHub release metadata through the loopback mock
+# API: version selection (draft ignored, standard release accepted), asset selection (the one
+# production APK and its .sha256 sidecar among five assets), URLs and size. It then compiles the
+# frozen v2.2.0 AppUpdate.java and checks the download-side rules the tablet applies: checksum
+# sidecar/SHA256SUMS parsing, allowed download hosts, the 250 MiB APK cap and the
+# versionCode/signer guards.
 #
 # Usage: bash tests/host/test_v220_updater_compat.sh   (needs cargo, rustc, curl, a JDK 17)
 set -uo pipefail
@@ -28,28 +30,32 @@ check() { if [ "$2" = "$1" ]; then ok "$3"; else bad "$3" "expected [$1] got [$2
 contains() { if [[ "$1" == *"$2"* ]]; then ok "$3"; else bad "$3" "missing [$2]"; fi; }
 absent() { if [[ "$1" == *"$2"* ]]; then bad "$3" "unexpected [$2]"; else ok "$3"; fi; }
 
-# --- 1. the updater and AppUpdate sources are byte-identical to the published v2.2.0 tag ------
+# --- 1. the frozen v2.2.0 snapshots are byte-identical to the published v2.2.0 tag --------------
+V220="$ROOT/tests/host/v220"
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 pin() { # file sha256 label
   local got; got="$(sha_of "$ROOT/$1")"
-  if [ "$got" = "$2" ]; then ok "published v2.2.0 source unchanged: $3"; else bad "published v2.2.0 source unchanged: $3" "sha256 $got != $2"; fi
+  if [ "$got" = "$2" ]; then ok "frozen v2.2.0 snapshot unchanged: $3"; else bad "frozen v2.2.0 snapshot unchanged: $3" "sha256 $got != $2"; fi
 }
-pin dashboard/updater/src/main.rs 1015f3a256f2e9fbf8ea7b1da4da608c44955598ae42819e43adc6d0e6be2a5f "z0-updater main.rs"
-pin dashboard/updater/Cargo.toml bee2579ae22d713b95fabaf6ebaf2f96d058c18b1da5977b3c3a89b4d13c8620 "z0-updater Cargo.toml"
-pin dashboard/updater/Cargo.lock fb10565f0ac4892377d6fb3ac990cdbd72ad0bcf8922d0ccdd5ba23cb8a4f0c7 "z0-updater Cargo.lock"
-pin app/src/com/gabara/z0node/AppUpdate.java d621bc97ca4beb9b83796877771a4ad355ec5da24bf93ee3175d9297c395a05c "AppUpdate.java"
-pin app/src/com/gabara/z0node/AppUpdateManager.java 744c0e8d0a35195cb09f07b263ebb2c643132c80fb7843eae8bdda644d8b18ea "AppUpdateManager.java"
+pin tests/host/v220/updater/src/main.rs 1015f3a256f2e9fbf8ea7b1da4da608c44955598ae42819e43adc6d0e6be2a5f "z0-updater main.rs (frozen v2.2.0 snapshot)"
+pin tests/host/v220/updater/Cargo.toml bee2579ae22d713b95fabaf6ebaf2f96d058c18b1da5977b3c3a89b4d13c8620 "z0-updater Cargo.toml (frozen v2.2.0 snapshot)"
+pin tests/host/v220/updater/Cargo.lock fb10565f0ac4892377d6fb3ac990cdbd72ad0bcf8922d0ccdd5ba23cb8a4f0c7 "z0-updater Cargo.lock (frozen v2.2.0 snapshot)"
+pin tests/host/v220/AppUpdate.java d621bc97ca4beb9b83796877771a4ad355ec5da24bf93ee3175d9297c395a05c "AppUpdate.java (frozen v2.2.0 snapshot)"
+pin tests/host/v220/AppUpdateManager.java 744c0e8d0a35195cb09f07b263ebb2c643132c80fb7843eae8bdda644d8b18ea "AppUpdateManager.java (frozen v2.2.0 snapshot)"
 if [ -f "$ROOT/dist/apk/z0node-release.apk" ]; then APK="$ROOT/dist/apk/z0node-release.apk"; elif [ -f "$ROOT/dist/apk/z0node.apk" ]; then APK="$ROOT/dist/apk/z0node.apk"; else APK=""; fi
 APK_SIZE=60300000
 if [ -n "$APK" ]; then APK_SIZE="$(stat -c %s "$APK" 2>/dev/null || wc -c < "$APK")"; fi
 
-# --- 2. build the v2.2.0 updater (its sources are the pinned v2.2.0 files) and the mock API ----
+# --- 2. build the v2.2.0 updater from the frozen snapshots and the mock API ---------------------
 if ! command -v cargo >/dev/null 2>&1 && [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; export PATH; fi
 UPD="$OUT/z0-updater-v220"
-( cd "$ROOT/dashboard/updater" && cargo build --quiet --locked --release 2>&1 | tail -3 )
-BUILT="$ROOT/dashboard/updater/target/release/z0-updater.exe"
-[ -f "$BUILT" ] || BUILT="$ROOT/dashboard/updater/target/release/z0-updater"
-if [ -f "$BUILT" ]; then cp "$BUILT" "$UPD"; ok "v2.2.0 updater built from the published sources"; else bad "v2.2.0 updater built" "no binary at $BUILT"; fi
+TARGET="$OUT/cargo-target"
+if ! ( cd "$V220/updater" && cargo build --quiet --locked --release --offline --target-dir "$(W "$TARGET")" 2>/dev/null ); then
+  ( cd "$V220/updater" && cargo build --quiet --locked --release --target-dir "$(W "$TARGET")" 2>&1 | tail -3 )
+fi
+BUILT="$TARGET/release/z0-updater.exe"
+[ -f "$BUILT" ] || BUILT="$TARGET/release/z0-updater"
+if [ -f "$BUILT" ]; then cp "$BUILT" "$UPD"; ok "v2.2.0 updater built from the frozen v2.2.0 snapshot sources"; else bad "v2.2.0 updater built" "no binary at $BUILT"; fi
 MOCK="$OUT/update_mock_server"
 rustc --edition 2021 -O "$ROOT/tests/ui/update_mock_server.rs" -o "$MOCK" 2>"$OUT/mock-build.log" && ok "mock releases API built" || bad "mock releases API built" "$(tail -1 "$OUT/mock-build.log")"
 
@@ -105,7 +111,7 @@ contains "$R" '"update_available":false' "v2.2.0 updater: no update offered to a
 JAVAC="$(fx "$JDK/javac")"; JAVA="$(fx "$JDK/java")"
 if [ -d "$JDK" ] && [ -x "$JAVAC" ]; then
   mkdir -p "$OUT/java/com/gabara/z0node"
-  cp "$ROOT/app/src/com/gabara/z0node/AppUpdate.java" "$OUT/java/com/gabara/z0node/AppUpdate.java"
+  cp "$V220/AppUpdate.java" "$OUT/java/com/gabara/z0node/AppUpdate.java"
   cat > "$OUT/java/com/gabara/z0node/V220CompatTest.java" <<'JAVA'
 package com.gabara.z0node;
 

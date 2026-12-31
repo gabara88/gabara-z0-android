@@ -16,12 +16,35 @@
 //!                          repository: run/app-update-source.txt = OWNER/REPO or a
 //!                          https://github.com/OWNER/REPO URL; when the file does not exist
 //!                          the default project repository (DEFAULT_APP_REPO,
-//!                          gabara88/gabara-z0-android) is used. Reads the repository's releases
-//!                          (the newest published, non-draft release — standard releases such as
-//!                          v2.2.1, v2.2.2 and v2.3.0, with pre-releases included if published),
-//!                          compares its tag with the installed version (run/app-version) and writes
-//!                          run/app-updates.json including the release notes and the APK +
-//!                          SHA-256 sidecar asset URLs. The dashboard downloads and verifies
+//!                          gabara88/gabara-z0-android) is used. Reads the repository's releases,
+//!                          ignores drafts and selects the HIGHEST semantic version among all
+//!                          published releases (cmp_ver; equal versions tie-break by the later
+//!                          published_at) — not simply the newest-created entry. Tags accept an
+//!                          optional `android-` prefix (any case) and an optional `v`/`V`
+//!                          (vX.Y.Z, X.Y.Z, android-vX.Y.Z, pre-releases like v4.0.0-rc1);
+//!                          a release tag needs at least a major.minor core, and a year-like
+//!                          first component (date/CalVer tags such as 2026-12-31 or 2026.12.31)
+//!                          is not a version; unparsable tags are excluded and listed in
+//!                          ignored_tags. A release is classified as a pre-release when GitHub
+//!                          marks it prerelease OR its tag carries a pre-release suffix (a
+//!                          release whose tag carries a pre-release suffix is treated as a
+//!                          pre-release too); that one classification decides whether a stable
+//!                          installation is offered it and is reported as release.prerelease.
+//!                          A stable installation is offered stable (non-prerelease) releases
+//!                          only when any exist (when only pre-releases are published and the
+//!                          newest is newer, it is reported as prerelease_only and never
+//!                          offered); an installed pre-release considers every candidate.
+//!                          The selected tag is compared with the installed version
+//!                          (run/app-version). When the installed version cannot be read as a
+//!                          version, or no published release tag can be read as a version,
+//!                          update_available is null and version_error explains why (never
+//!                          reported as up to date); when some tags parse and others do not,
+//!                          the parsed ones are compared and the others are listed in
+//!                          ignored_tags.
+//!                          Writes run/app-updates.json including the release notes and the
+//!                          APK + SHA-256 sidecar asset URLs (additive diagnostic fields:
+//!                          version_error, ignored_tags, candidates, prerelease_only, message).
+//!                          The dashboard downloads and verifies
 //!                          the APK (SHA-256, package name, signing identity) and Android asks
 //!                          the user to approve the install. Nothing is installed by this tool.
 //!                          With the source cleared (an existing but empty source file) it
@@ -193,9 +216,60 @@ fn cmp_ver(a: &Ver, b: &Ver) -> Ordering {
     }
 }
 
-/// Compare two version strings (semver-like, prereleases sort before the release).
+/// Strip the project's optional tag prefixes: `android-` (any case) then `v`/`V`.
+fn strip_tag_prefix(s: &str) -> &str {
+    let s = s.trim();
+    let rest = match s.get(..8) {
+        Some(p) if p.eq_ignore_ascii_case("android-") => &s[8..],
+        _ => s,
+    };
+    rest.trim_start_matches(['v', 'V'])
+}
+
+/// Release tag or installed version: v3.1.0, 3.1.0, android-v3.1.0, v4.0.0-rc1.
+///
+/// Stricter than the permissive `parse_ver` (which the upstream Atom comparison keeps using):
+/// a release version needs at least a `major.minor` core, and a year-like first component
+/// (>= 1000) is rejected so date/CalVer tags such as `2026-12-31`, `2026.12.31` or
+/// `android-2026-12-31` are ignored instead of outranking real semver releases.
+fn parse_tag_ver(tag: &str) -> Option<Ver> {
+    let s = strip_tag_prefix(tag);
+    if s.is_empty() {
+        return None;
+    }
+    let ver = parse_ver(s)?;
+    if ver.nums.len() < 2 || ver.nums[0] >= 1000 {
+        return None;
+    }
+    Some(ver)
+}
+
+/// One published (non-draft) release whose tag parsed as a version.
+struct ReleaseCand<'a> {
+    rel: &'a Value,
+    tag: String,
+    ver: Ver,
+    prerelease: bool,
+    published: String,
+}
+
+fn published_key(r: &Value) -> String {
+    r.get("published_at").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+}
+
+/// a preferred over b: higher version; equal versions -> later published_at; else keep b.
+fn cand_better(a: &ReleaseCand, b: &ReleaseCand) -> bool {
+    match cmp_ver(&a.ver, &b.ver) {
+        Greater => true,
+        Less => false,
+        Equal => a.published > b.published,
+    }
+}
+
+/// Compare two version strings (semver-like, prereleases sort before the release; both accept
+/// the optional tag prefixes handled by `parse_tag_ver`).
 fn version_cmp(latest: &str, current: &str) -> Option<Ordering> {
-    Some(cmp_ver(&parse_ver(latest)?, &parse_ver(current)?))
+    Some(cmp_ver(&parse_tag_ver(latest)?, &parse_tag_ver(current)?))
 }
 
 /// Installed app version from run/app-version ("2.2.0 (29)" -> "2.2.0").
@@ -264,58 +338,140 @@ fn app_report_from_releases(releases_json: &str, source: &str, current: &str) ->
                 "error": format!("invalid JSON from GitHub: {e}")});
         }
     };
-    // Newest published release; drafts are ignored, prereleases are accepted.
-    let rel = arr.iter().find(|r| r.get("draft").and_then(|v| v.as_bool()) != Some(true));
-    let Some(rel) = rel else {
-        return json!({"configured": true, "ok": true, "error": null, "source": source,
-            "current": current, "latest": null, "tag": null, "update_available": false,
-            "release": null, "assets": [], "apk": null, "checksum": null,
-            "message": "No published releases yet"});
-    };
-    let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let latest = tag.trim_start_matches(['v', 'V']).to_string();
-    let update_available = if latest.is_empty() || current.is_empty() {
-        Value::Null
-    } else {
-        match version_cmp(&latest, current) {
-            Some(Ordering::Greater) => Value::Bool(true),
-            Some(_) => Value::Bool(false),
-            None => Value::Null,
+    // Every published (non-draft) release whose tag parses as a version is a candidate; drafts
+    // are always ignored and unparsable tags are excluded and listed in ignored_tags.
+    let mut cands: Vec<ReleaseCand> = Vec::new();
+    let mut ignored: Vec<String> = Vec::new();
+    let mut non_draft = 0usize;
+    for r in &arr {
+        if r.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
         }
+        non_draft += 1;
+        let tag = r.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        match parse_tag_ver(&tag) {
+            Some(ver) => {
+                // One classification for every consumer (prefer_stable, prerelease_only,
+                // release.prerelease): GitHub's prerelease flag OR a pre-release tag suffix
+                // (v4.0.0-rc1). Conservative, so a stable tag mistakenly flagged prerelease on
+                // GitHub is withheld from stable installations, and an unflagged rc tag is too.
+                let tag_pre = !ver.pre.is_empty();
+                cands.push(ReleaseCand {
+                    rel: r,
+                    tag,
+                    ver,
+                    published: published_key(r),
+                    prerelease: r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false) || tag_pre,
+                });
+            }
+            None => ignored.push(if tag.is_empty() { "(empty tag)".into() } else { tag }),
+        }
+    }
+    if non_draft == 0 {
+        // Drafts only or [] -> unchanged meaning: nothing has been published yet.
+        return json!({"configured": true, "ok": true, "error": null, "source": source, "current": current,
+            "latest": null, "tag": null, "update_available": false, "release": null, "assets": [], "apk": null,
+            "checksum": null, "version_error": null, "ignored_tags": [], "candidates": 0,
+            "prerelease_only": false, "message": "No published releases yet"});
+    }
+    let cur_ver = parse_tag_ver(current);
+    let mut reasons: Vec<String> = Vec::new();
+    if cur_ver.is_none() {
+        reasons.push(if current.trim().is_empty() {
+            "installed version could not be read (run/app-version is missing or empty)".into()
+        } else {
+            format!("installed version '{current}' could not be read as a version")
+        });
+    }
+    if cands.is_empty() {
+        let list = ignored.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
+        reasons.push(format!(
+            "release tag{} {} could not be read as a version",
+            if ignored.len() == 1 { "" } else { "s" },
+            list
+        ));
+    }
+    // Highest semantic version wins (cmp_ver, then later published_at). A stable installation
+    // prefers non-prerelease candidates when any exist; an installed pre-release considers all.
+    // Candidate.prerelease is true when GitHub marks the release prerelease OR its tag carries a
+    // pre-release suffix, so prefer_stable, the prerelease_only branch and release.prerelease
+    // all use that single flag.
+    let inst_is_pre = cur_ver.as_ref().map(|v| !v.pre.is_empty()).unwrap_or(false);
+    let prefer_stable = !inst_is_pre && cands.iter().any(|c| !c.prerelease);
+    let mut best: Option<&ReleaseCand> = None;
+    for c in cands.iter().filter(|c| !prefer_stable || !c.prerelease) {
+        if best.map(|b| cand_better(c, b)).unwrap_or(true) {
+            best = Some(c);
+        }
+    }
+    let version_error: Option<String> =
+        if reasons.is_empty() { None } else { Some(format!("could not compare versions: {}", reasons.join("; "))) };
+    let mut update_available = Value::Null;
+    let mut prerelease_only = false;
+    let mut message: Option<String> = version_error.clone();
+    if let (Some(sel), Some(cur)) = (best, cur_ver.as_ref()) {
+        let newer = version_cmp(&sel.tag, current) == Some(Greater);
+        if newer && sel.prerelease && cur.pre.is_empty() {
+            // Only pre-releases exist and one is newer: not offered to a stable installation.
+            prerelease_only = true;
+            update_available = Value::Bool(false);
+            message = Some(format!(
+                "Only pre-release versions are newer ({}); pre-releases are not offered to a stable installation",
+                sel.tag
+            ));
+        } else {
+            update_available = Value::Bool(newer);
+        }
+    }
+    // best None -> latest/tag/release null, assets [], apk/checksum null (only unparsable tags).
+    let (latest_opt, tag_opt, release_val, assets, apk, checksum) = match best {
+        Some(c) => {
+            let rel = c.rel;
+            let latest = strip_tag_prefix(&c.tag).to_string();
+            let tag = c.tag.clone();
+            let assets_arr: Vec<Value> = rel.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let assets: Vec<Value> = assets_arr
+                .iter()
+                .map(|a| {
+                    json!({
+                        "name": a.get("name").cloned().unwrap_or(Value::Null),
+                        "url": a.get("browser_download_url").cloned().unwrap_or(Value::Null),
+                        "size": a.get("size").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            let (apk, checksum) = pick_assets(&assets_arr);
+            let notes = rel.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let release_val = json!({
+                "name": rel.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "tag": tag,
+                "published_at": rel.get("published_at").cloned().unwrap_or(Value::Null),
+                "html_url": rel.get("html_url").cloned().unwrap_or(Value::Null),
+                "prerelease": c.prerelease,
+                "notes": truncate_chars(notes, 20_000),
+            });
+            (json!(latest), json!(tag), release_val, assets, apk, checksum)
+        }
+        None => (Value::Null, Value::Null, Value::Null, Vec::new(), None, None),
     };
-    let assets_arr: Vec<Value> = rel.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let assets: Vec<Value> = assets_arr
-        .iter()
-        .map(|a| {
-            json!({
-                "name": a.get("name").cloned().unwrap_or(Value::Null),
-                "url": a.get("browser_download_url").cloned().unwrap_or(Value::Null),
-                "size": a.get("size").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-    let (apk, checksum) = pick_assets(&assets_arr);
-    let notes = rel.get("body").and_then(|v| v.as_str()).unwrap_or("");
     json!({
         "configured": true,
         "ok": true,
         "error": null,
         "source": source,
         "current": current,
-        "latest": if latest.is_empty() { Value::Null } else { json!(latest) },
-        "tag": if tag.is_empty() { Value::Null } else { json!(tag) },
+        "latest": latest_opt,
+        "tag": tag_opt,
         "update_available": update_available,
-        "release": {
-            "name": rel.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-            "tag": tag,
-            "published_at": rel.get("published_at").cloned().unwrap_or(Value::Null),
-            "html_url": rel.get("html_url").cloned().unwrap_or(Value::Null),
-            "prerelease": rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false),
-            "notes": truncate_chars(notes, 20_000),
-        },
+        "release": release_val,
         "assets": assets,
         "apk": apk,
         "checksum": checksum,
+        "version_error": version_error,
+        "ignored_tags": ignored,
+        "candidates": cands.len(),
+        "prerelease_only": prerelease_only,
+        "message": message,
     })
 }
 
@@ -419,12 +575,20 @@ fn app_mode(args: &AppArgs) -> i32 {
     write_report(&args.out, &report);
     let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let configured = report.get("configured").and_then(|v| v.as_bool()).unwrap_or(false);
-    let upd = report.get("update_available").and_then(|v| v.as_bool()).unwrap_or(false);
+    // true / false / null (null = the versions could not be compared, see version_error)
+    let upd = match report.get("update_available") {
+        Some(Value::Bool(true)) => "true",
+        Some(Value::Bool(false)) => "false",
+        _ => "null",
+    };
     println!(
         "z0-updater --app: configured={configured} ok={ok} current={current} latest={} update_available={upd}",
         report.get("latest").and_then(|v| v.as_str()).unwrap_or("-")
     );
     if let Some(e) = report.get("error").and_then(|x| x.as_str()) {
+        eprintln!("z0-updater --app: {e}");
+    }
+    if let Some(e) = report.get("version_error").and_then(|x| x.as_str()) {
         eprintln!("z0-updater --app: {e}");
     }
     0
@@ -695,5 +859,331 @@ mod tests {
         let o3 = app_report_from_releases(&official("v2.3.0", "Gabara Z0 Android v2.3.0", false, 58000000), "gabara88/gabara-z0-android", "2.2.2");
         assert_eq!(o3.get("update_available").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(o3.pointer("/apk/size").and_then(|v| v.as_f64()), Some(58000000.0));
+    }
+
+    // ---- WP2 C4 (F097/F098): release selection and comparison-failure reporting ----------------
+    fn rel_json(tag: &str, name: &str, draft: bool, prerelease: bool, published: &str, with_apk: bool) -> String {
+        let assets = if with_apk {
+            format!(
+                r#"[{{"name":"GabaraZ0Node-{tag}-release.apk","browser_download_url":"https://example.test/{tag}/GabaraZ0Node-{tag}-release.apk","size":57733000}},{{"name":"GabaraZ0Node-{tag}-release.apk.sha256","browser_download_url":"https://example.test/{tag}/GabaraZ0Node-{tag}-release.apk.sha256","size":103}}]"#
+            )
+        } else {
+            "[]".to_string()
+        };
+        format!(
+            r#"{{"tag_name":"{tag}","name":"{name}","draft":{draft},"prerelease":{prerelease},"published_at":"{published}","html_url":"https://github.com/o/r/releases/tag/{tag}","body":"Notes for {name}","assets":{assets}}}"#
+        )
+    }
+    fn rel_list(items: &[String]) -> String {
+        format!("[{}]", items.join(","))
+    }
+
+    #[test]
+    fn release_selection_uses_highest_version_not_list_order() {
+        // GitHub lists releases in creation order: v3.0.2 has the later published_at, but the
+        // highest semantic version (v3.0.3) must win regardless of list order.
+        let releases = rel_list(&[
+            rel_json("v3.0.2", "Gabara Z0 Android v3.0.2", false, false, "2026-12-31T09:00:00Z", true),
+            rel_json("v3.0.3", "Gabara Z0 Android v3.0.3", false, false, "2026-12-30T09:00:00Z", true),
+        ]);
+        let r = app_report_from_releases(&releases, "o/r", "3.0.1");
+        assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r.get("tag").and_then(|v| v.as_str()), Some("v3.0.3"));
+        assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("version_error").map(|v| v.is_null()), Some(true));
+        assert_eq!(r.pointer("/apk/name").and_then(|v| v.as_str()), Some("GabaraZ0Node-v3.0.3-release.apk"));
+        assert_eq!(r.pointer("/release/name").and_then(|v| v.as_str()), Some("Gabara Z0 Android v3.0.3"));
+        assert_eq!(r.get("candidates").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(r.get("prerelease_only").and_then(|v| v.as_bool()), Some(false));
+        // same version -> not an update; newer installed -> not an update (never a downgrade)
+        let r2 = app_report_from_releases(&releases, "o/r", "3.0.3");
+        assert_eq!(r2.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r2.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        let r3 = app_report_from_releases(&releases, "o/r", "3.1.0");
+        assert_eq!(r3.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r3.get("update_available").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn stable_installations_are_not_offered_pre_releases() {
+        // A newer pre-release is listed first, but a stable installation prefers stable releases.
+        let mixed = rel_list(&[
+            rel_json("v4.0.0-rc1", "rc1", false, true, "2026-12-31T10:00:00Z", true),
+            rel_json("v3.0.3", "stable", false, false, "2026-12-30T10:00:00Z", true),
+        ]);
+        let r = app_report_from_releases(&mixed, "o/r", "3.0.3");
+        assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r.get("tag").and_then(|v| v.as_str()), Some("v3.0.3"));
+        assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r.get("prerelease_only").and_then(|v| v.as_bool()), Some(false));
+        let r2 = app_report_from_releases(&mixed, "o/r", "3.0.2");
+        assert_eq!(r2.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r2.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        // Only pre-releases exist and one is newer: reported, but never offered to stable.
+        let pre_only = rel_list(&[rel_json("v4.0.0-rc1", "rc1", false, true, "2026-12-31T10:00:00Z", true)]);
+        let r3 = app_report_from_releases(&pre_only, "o/r", "3.0.3");
+        assert_eq!(r3.get("latest").and_then(|v| v.as_str()), Some("4.0.0-rc1"));
+        assert_eq!(r3.pointer("/release/prerelease").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r3.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r3.get("prerelease_only").and_then(|v| v.as_bool()), Some(true));
+        assert!(r3.get("message").and_then(|v| v.as_str()).unwrap_or("").contains("pre-releases are not offered"));
+        assert_eq!(r3.get("version_error").map(|v| v.is_null()), Some(true));
+        // An installed pre-release considers stable and pre-release candidates.
+        let mixed2 = rel_list(&[
+            rel_json("v4.0.0-rc2", "rc2", false, true, "2026-12-31T10:00:00Z", true),
+            rel_json("v3.9.0", "stable-older", false, false, "2026-12-29T10:00:00Z", true),
+        ]);
+        let r4 = app_report_from_releases(&mixed2, "o/r", "4.0.0-rc1");
+        assert_eq!(r4.get("latest").and_then(|v| v.as_str()), Some("4.0.0-rc2"));
+        assert_eq!(r4.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        let final_rel = rel_list(&[rel_json("v4.0.0", "final", false, false, "2026-12-31T12:00:00Z", true)]);
+        let r5 = app_report_from_releases(&final_rel, "o/r", "4.0.0-rc2");
+        assert_eq!(r5.get("latest").and_then(|v| v.as_str()), Some("4.0.0"));
+        assert_eq!(r5.get("update_available").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn equal_versions_tie_break_by_published_at() {
+        let older = rel_json("v3.1.0", "older", false, false, "2026-12-30T10:00:00Z", true);
+        let newer = rel_json("android-v3.1.0", "newer", false, false, "2026-12-31T10:00:00Z", true);
+        for order in [vec![older.clone(), newer.clone()], vec![newer.clone(), older.clone()]] {
+            let r = app_report_from_releases(&rel_list(&order), "o/r", "3.0.3");
+            assert_eq!(r.pointer("/release/name").and_then(|v| v.as_str()), Some("newer"));
+            assert_eq!(r.get("tag").and_then(|v| v.as_str()), Some("android-v3.1.0"));
+            assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("3.1.0"));
+            assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(r.get("candidates").and_then(|v| v.as_u64()), Some(2));
+        }
+        // A missing published_at sorts oldest.
+        let no_date = rel_json("v3.1.0", "no-date", false, false, "", true).replace(r#""published_at":"""#, r#""published_at":null"#);
+        let dated = rel_json("v3.1.0", "dated", false, false, "2026-12-30T10:00:00Z", true);
+        for order in [vec![no_date.clone(), dated.clone()], vec![dated.clone(), no_date.clone()]] {
+            let r = app_report_from_releases(&rel_list(&order), "o/r", "3.0.3");
+            assert_eq!(r.pointer("/release/name").and_then(|v| v.as_str()), Some("dated"));
+        }
+    }
+
+    #[test]
+    fn version_tags_accept_android_prefix_and_ignore_drafts() {
+        let releases = rel_list(&[
+            rel_json("android-v3.1.0", "android tag", false, false, "2026-12-31T10:00:00Z", true),
+            rel_json("v9.9.9", "draft", true, false, "2026-12-31T11:00:00Z", true),
+        ]);
+        let r = app_report_from_releases(&releases, "o/r", "3.0.3");
+        assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("3.1.0"));
+        assert_eq!(r.get("tag").and_then(|v| v.as_str()), Some("android-v3.1.0"));
+        assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("candidates").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(r.get("ignored_tags"), Some(&json!([])));
+        assert_eq!(r.get("version_error").map(|v| v.is_null()), Some(true));
+        // parser: optional "android-" (any case) then optional v/V, then a version.
+        assert_eq!(parse_tag_ver("android-v3.1.0"), parse_ver("3.1.0"));
+        assert_eq!(parse_tag_ver("ANDROID-V3.1.0-rc1"), parse_ver("3.1.0-rc1"));
+        assert_eq!(parse_tag_ver("android-3.1.0"), parse_ver("3.1.0"));
+        assert_eq!(parse_tag_ver("v3.1.0"), parse_ver("3.1.0"));
+        assert_eq!(parse_tag_ver("3.1.0"), parse_ver("3.1.0"));
+        for bad in ["release-3.1.0", "nightly-2026-12-31", "", "v", "android-v", "android-", "vv"] {
+            assert!(parse_tag_ver(bad).is_none(), "tag {bad:?} must not parse as a version");
+        }
+    }
+
+    #[test]
+    fn unparsable_tags_or_installed_version_report_comparison_failure() {
+        // Only an unparsable tag: no comparison; latest/tag/release are null, the tag is listed.
+        let nightly = rel_list(&[rel_json("nightly-2026-12-31", "nightly", false, false, "2026-12-31T10:00:00Z", true)]);
+        let r = app_report_from_releases(&nightly, "o/r", "3.0.3");
+        assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("update_available").map(|v| v.is_null()), Some(true));
+        assert_eq!(r.get("latest").map(|v| v.is_null()), Some(true));
+        assert_eq!(r.get("tag").map(|v| v.is_null()), Some(true));
+        assert_eq!(r.get("release").map(|v| v.is_null()), Some(true));
+        let ve = r.get("version_error").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(ve.contains("nightly-2026-12-31"), "version_error names the tag: {ve}");
+        assert!(ve.contains("could not be read as a version"), "version_error explains: {ve}");
+        assert_eq!(r.get("ignored_tags"), Some(&json!(["nightly-2026-12-31"])));
+        assert_eq!(r.get("candidates").and_then(|v| v.as_u64()), Some(0));
+        assert_eq!(r.get("prerelease_only").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r.get("message").and_then(|v| v.as_str()), Some(ve));
+        // One valid tag + one unparsable tag: the valid release is selected, the other is listed.
+        let mixed = rel_list(&[
+            rel_json("nightly-2026-12-31", "nightly", false, false, "2026-12-31T10:00:00Z", true),
+            rel_json("android-v3.1.0", "android tag", false, false, "2026-12-31T09:00:00Z", true),
+        ]);
+        let r2 = app_report_from_releases(&mixed, "o/r", "3.0.3");
+        assert_eq!(r2.get("latest").and_then(|v| v.as_str()), Some("3.1.0"));
+        assert_eq!(r2.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r2.get("version_error").map(|v| v.is_null()), Some(true));
+        assert_eq!(r2.get("ignored_tags"), Some(&json!(["nightly-2026-12-31"])));
+        assert_eq!(r2.get("candidates").and_then(|v| v.as_u64()), Some(1));
+        // Unreadable installed version: the release is still reported, no comparison is made.
+        let stable = rel_list(&[rel_json("v3.1.0", "stable", false, false, "2026-12-31T09:00:00Z", true)]);
+        for cur in ["", "?", "not-a-version"] {
+            let r3 = app_report_from_releases(&stable, "o/r", cur);
+            assert_eq!(r3.get("update_available").map(|v| v.is_null()), Some(true), "current {cur:?}");
+            assert_eq!(r3.get("latest").and_then(|v| v.as_str()), Some("3.1.0"), "current {cur:?}");
+            assert_eq!(r3.get("tag").and_then(|v| v.as_str()), Some("v3.1.0"), "current {cur:?}");
+            let ve3 = r3.get("version_error").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(ve3.contains("installed version"), "current {cur:?}: {ve3}");
+            assert_eq!(r3.get("message").and_then(|v| v.as_str()), Some(ve3));
+        }
+        // Both unreadable: both reasons are joined.
+        let r4 = app_report_from_releases(&nightly, "o/r", "");
+        let ve4 = r4.get("version_error").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(ve4.contains("installed version") && ve4.contains("nightly-2026-12-31"), "{ve4}");
+        assert_eq!(r4.get("update_available").map(|v| v.is_null()), Some(true));
+        // Drafts only: nothing published yet (unchanged meaning, no error).
+        let drafts = rel_list(&[rel_json("v9.9.9", "draft", true, false, "2026-12-31T11:00:00Z", true)]);
+        let r5 = app_report_from_releases(&drafts, "o/r", "3.0.3");
+        assert_eq!(r5.get("latest").map(|v| v.is_null()), Some(true));
+        assert_eq!(r5.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r5.get("version_error").map(|v| v.is_null()), Some(true));
+        assert_eq!(r5.get("message").and_then(|v| v.as_str()), Some("No published releases yet"));
+        assert_eq!(r5.get("ignored_tags"), Some(&json!([])));
+        assert_eq!(r5.get("candidates").and_then(|v| v.as_u64()), Some(0));
+    }
+
+    #[test]
+    fn prerelease_flag_or_tag_suffix_both_classify_a_candidate_as_prerelease() {
+        // GitHub's prerelease flag is false, but the tag carries a pre-release suffix: the
+        // candidate is still a pre-release (a release whose tag carries a pre-release suffix
+        // is treated as a pre-release too) and is never offered to a stable installation.
+        let unflagged_rc = rel_list(&[rel_json("v4.0.0-rc1", "rc1 unflagged", false, false, "2026-12-31T10:00:00Z", true)]);
+        let r = app_report_from_releases(&unflagged_rc, "o/r", "3.0.3");
+        assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("4.0.0-rc1"));
+        assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r.get("prerelease_only").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.pointer("/release/prerelease").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("version_error").map(|v| v.is_null()), Some(true));
+        assert!(r.get("message").and_then(|v| v.as_str()).unwrap_or("").contains("Only pre-release versions are newer (v4.0.0-rc1)"));
+        // Mixed list: the unflagged rc must not beat the stable release for a stable install.
+        let mixed = rel_list(&[
+            rel_json("v4.0.0-rc1", "rc1 unflagged", false, false, "2026-12-31T10:00:00Z", true),
+            rel_json("v3.0.3", "stable", false, false, "2026-12-30T10:00:00Z", true),
+        ]);
+        let r2 = app_report_from_releases(&mixed, "o/r", "3.0.2");
+        assert_eq!(r2.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r2.get("tag").and_then(|v| v.as_str()), Some("v3.0.3"));
+        assert_eq!(r2.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r2.get("prerelease_only").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r2.pointer("/release/prerelease").and_then(|v| v.as_bool()), Some(false));
+        // An installed pre-release still considers the unflagged rc candidate.
+        let r3 = app_report_from_releases(&mixed, "o/r", "4.0.0-rc0");
+        assert_eq!(r3.get("latest").and_then(|v| v.as_str()), Some("4.0.0-rc1"));
+        assert_eq!(r3.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r3.pointer("/release/prerelease").and_then(|v| v.as_bool()), Some(true));
+        // GitHub's prerelease flag is true, but the tag is a plain stable version: it is treated
+        // as a pre-release too (withheld from a stable installation).
+        let flagged_stable = rel_list(&[rel_json("v3.1.0", "flagged", false, true, "2026-12-31T10:00:00Z", true)]);
+        let r4 = app_report_from_releases(&flagged_stable, "o/r", "3.0.3");
+        assert_eq!(r4.get("latest").and_then(|v| v.as_str()), Some("3.1.0"));
+        assert_eq!(r4.get("tag").and_then(|v| v.as_str()), Some("v3.1.0"));
+        assert_eq!(r4.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r4.get("prerelease_only").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r4.pointer("/release/prerelease").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r4.get("version_error").map(|v| v.is_null()), Some(true));
+        assert!(r4.get("message").and_then(|v| v.as_str()).unwrap_or("").contains("Only pre-release versions are newer (v3.1.0)"));
+        // A flagged stable tag alongside a real stable release: the stable release is chosen.
+        let flagged_mixed = rel_list(&[
+            rel_json("v3.1.0", "flagged", false, true, "2026-12-31T10:00:00Z", true),
+            rel_json("v3.0.4", "stable", false, false, "2026-12-30T10:00:00Z", true),
+        ]);
+        let r5 = app_report_from_releases(&flagged_mixed, "o/r", "3.0.3");
+        assert_eq!(r5.get("latest").and_then(|v| v.as_str()), Some("3.0.4"));
+        assert_eq!(r5.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r5.get("prerelease_only").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn date_like_tags_are_not_release_versions() {
+        // Date / CalVer tags must not parse as release versions and must not beat semver tags.
+        for bad in ["2026-12-31", "2026.12.31", "android-2026-12-31", "android-2026.12.31", "v2026-12-31", "v2026.12.31", "2026.12.31-rc1"] {
+            assert!(parse_tag_ver(bad).is_none(), "tag {bad:?} must not parse as a release version");
+        }
+        // A release version needs at least a major.minor core.
+        assert_eq!(parse_tag_ver("3"), None);
+        assert_eq!(parse_tag_ver("v3"), None);
+        assert_eq!(parse_tag_ver("android-v3"), None);
+        // The permissive parse_ver (upstream Atom mode) is unchanged, and normal majors still parse.
+        assert_eq!(parse_ver("2026.12.31").map(|v| v.nums), Some(vec![2026, 12, 31]));
+        assert_eq!(parse_tag_ver("v3.1").map(|v| v.nums), Some(vec![3, 1]));
+        assert_eq!(parse_tag_ver("android-v3.1.0").map(|v| v.nums), Some(vec![3, 1, 0]));
+        assert_eq!(parse_tag_ver("v4.0.0-rc1").map(|v| v.pre.len()), Some(2));
+        // A date tag alongside a valid release is ignored (listed) and does not win the max.
+        let releases = rel_list(&[
+            rel_json("2026-12-31", "date tag", false, false, "2026-12-31T12:00:00Z", true),
+            rel_json("v3.0.3", "Gabara Z0 Android v3.0.3", false, false, "2026-12-30T21:40:20Z", true),
+        ]);
+        let r = app_report_from_releases(&releases, "o/r", "3.0.3");
+        assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r.get("tag").and_then(|v| v.as_str()), Some("v3.0.3"));
+        assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r.get("ignored_tags"), Some(&json!(["2026-12-31"])));
+        assert_eq!(r.get("candidates").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(r.get("version_error").map(|v| v.is_null()), Some(true));
+        // The same holds for a dotted date and the android- date tag, in any list order, and a
+        // lower installed version is offered the valid semver release (never the date tag).
+        let mixed = rel_list(&[
+            rel_json("2026.12.31", "dotted date", false, false, "2026-12-31T13:00:00Z", true),
+            rel_json("android-2026-12-31", "android date", false, false, "2026-12-31T12:00:00Z", true),
+            rel_json("v3.1.0", "Gabara Z0 Android v3.1.0", false, false, "2026-12-31T09:00:00Z", true),
+        ]);
+        let r2 = app_report_from_releases(&mixed, "o/r", "3.0.3");
+        assert_eq!(r2.get("latest").and_then(|v| v.as_str()), Some("3.1.0"));
+        assert_eq!(r2.get("tag").and_then(|v| v.as_str()), Some("v3.1.0"));
+        assert_eq!(r2.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r2.get("ignored_tags"), Some(&json!(["2026.12.31", "android-2026-12-31"])));
+        assert_eq!(r2.get("candidates").and_then(|v| v.as_u64()), Some(1));
+        // Only a date tag published: no comparison, update_available null (never offered as 2026).
+        let only_date = rel_list(&[
+            rel_json("2026-12-31", "date tag", false, false, "2026-12-31T12:00:00Z", true),
+            rel_json("android-2026.12.31", "android dotted date", false, false, "2026-12-31T11:00:00Z", true),
+        ]);
+        let r3 = app_report_from_releases(&only_date, "o/r", "3.0.3");
+        assert_eq!(r3.get("latest").map(|v| v.is_null()), Some(true));
+        assert_eq!(r3.get("tag").map(|v| v.is_null()), Some(true));
+        assert_eq!(r3.get("update_available").map(|v| v.is_null()), Some(true));
+        assert_eq!(r3.get("ignored_tags"), Some(&json!(["2026-12-31", "android-2026.12.31"])));
+        assert_eq!(r3.get("candidates").and_then(|v| v.as_u64()), Some(0));
+        let ve = r3.get("version_error").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(ve.contains("2026-12-31") && ve.contains("android-2026.12.31"), "version_error names the tags: {ve}");
+    }
+
+    #[test]
+    fn report_keeps_v220_fields_and_adds_diagnostic_fields() {
+        let releases = rel_list(&[rel_json("v3.1.0", "Gabara Z0 Android v3.1.0", false, false, "2026-12-31T09:00:00Z", true)]);
+        let r = app_report_from_releases(&releases, "o/r", "3.0.3");
+        // every v2.2.0 report key and type is still present
+        assert_eq!(r.get("configured").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(r.get("error").map(|v| v.is_null()), Some(true));
+        assert_eq!(r.get("source").and_then(|v| v.as_str()), Some("o/r"));
+        assert_eq!(r.get("current").and_then(|v| v.as_str()), Some("3.0.3"));
+        assert_eq!(r.get("latest").and_then(|v| v.as_str()), Some("3.1.0"));
+        assert_eq!(r.get("tag").and_then(|v| v.as_str()), Some("v3.1.0"));
+        assert_eq!(r.get("update_available").and_then(|v| v.as_bool()), Some(true));
+        for k in ["name", "tag", "published_at", "html_url", "prerelease", "notes"] {
+            assert!(r.pointer(&format!("/release/{k}")).is_some(), "release.{k} missing");
+        }
+        assert_eq!(r.pointer("/release/tag").and_then(|v| v.as_str()), Some("v3.1.0"));
+        assert_eq!(r.pointer("/release/published_at").and_then(|v| v.as_str()), Some("2026-12-31T09:00:00Z"));
+        assert_eq!(r.pointer("/release/html_url").and_then(|v| v.as_str()), Some("https://github.com/o/r/releases/tag/v3.1.0"));
+        assert_eq!(r.pointer("/release/notes").and_then(|v| v.as_str()), Some("Notes for Gabara Z0 Android v3.1.0"));
+        assert_eq!(r.get("assets").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+        assert_eq!(r.pointer("/apk/name").and_then(|v| v.as_str()), Some("GabaraZ0Node-v3.1.0-release.apk"));
+        assert_eq!(r.pointer("/checksum/name").and_then(|v| v.as_str()), Some("GabaraZ0Node-v3.1.0-release.apk.sha256"));
+        // additive diagnostic keys
+        assert_eq!(r.get("version_error").map(|v| v.is_null()), Some(true));
+        assert_eq!(r.get("ignored_tags"), Some(&json!([])));
+        assert_eq!(r.get("candidates").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(r.get("prerelease_only").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r.get("message").map(|v| v.is_null()), Some(true));
+        let keys: Vec<&str> = r.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        for k in [
+            "configured", "ok", "error", "source", "current", "latest", "tag", "update_available", "release", "assets", "apk",
+            "checksum", "version_error", "ignored_tags", "candidates", "prerelease_only", "message",
+        ] {
+            assert!(keys.contains(&k), "report key {k} missing");
+        }
     }
 }
