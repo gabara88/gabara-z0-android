@@ -208,7 +208,7 @@ What the script does:
   APK or binaries directory. A keystore or password file left in a git-ignored location must
   still be removed by hand before sharing the folder.
 
-## Reproducible build (v3.1.0 release candidate)
+## Reproducible build (v3.1.0)
 
 v3.1.0 (versionCode 34) keeps the embedded Z0 core at v3.0.1 (`gdb20455`) and adds client-side
 patches only — no consensus change. A build is reproducible when it is made from the recorded
@@ -216,7 +216,7 @@ commit, patch stack and toolchain. Record all of these with the output hashes.
 
 **Inputs to record**
 
-- Commit: the `fix/wp1-safety` HEAD being built (v3.1.0 remediation; `git rev-parse HEAD`).
+- Commit: the `v3.1.0` release tag commit being built (v3.1.0 remediation; `git rev-parse HEAD`).
 - `Z0_BUILD_VERSION=3.1.0` (embedded as the dashboard's `run/app-version` fallback; also the
   default in `scripts/build_android.sh` since v3.1.0).
 - `Z0D_GIT_DESCRIBE=gdb20455` (the upstream z0 v3.0.1 commit `z0d version` / `getinfo` report;
@@ -268,7 +268,7 @@ Check them with `wc -l patches/*.patch` and `sha256sum patches/*.patch`. The com
 `upstream-wallet-rpc-owner-binder.md`, `miner-parent-watch.md`) carry the same figures where
 present.
 
-**Build commands (test-signed release candidate — no production signing)**
+**Build commands (test-signed build — no production signing)**
 
 ```bash
 # in a clean checkout (or copy) of the branch; native/z0 is pristine at HEAD
@@ -288,9 +288,11 @@ bash scripts/build_apk.sh          # default TEST-SIGNED -> dist/apk/z0node.apk 
 copy or restore `native/z0` afterwards (`git checkout -- native/z0`; the patched tree is not
 committed). `scripts/build_apk.sh` without `Z0_RELEASE` is the test-signed build
 (`app/debug.keystore`, `android:debuggable="true"`). **Production signing** (`Z0_RELEASE=1` with
-the owner-supplied release keystore and passwords) is a separate step that requires the owner's
-explicit approval; it is not part of test builds, and no keystore or password file is ever read,
-printed or committed by the test-signed build.
+the release keystore and passwords) is a separate, owner-authorised step: the owner authorised
+production signing for v3.1.0 on 2027-01-01 with the original production key (certificate
+SHA-256 `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02`, the same key as
+v3.0.3); it is not part of test builds, and no keystore or password file is ever read, printed
+or committed by the test-signed build.
 
 **Verify the outputs**
 
@@ -327,13 +329,16 @@ binaries free of checkout-path strings). There is **no run-to-run randomness**: 
 builds at the **same** absolute directory are byte-identical for all nine binaries. To reproduce
 the provers byte-for-byte, build from the same canonical checkout path and clean the target
 directories between runs; `-C codegen-units=1` and `-C lto=fat` do not remove the path
-dependence. An APK signed with a test keystore regenerated per checkout differs by the signing
-key; pass the same `Z0_KEYSTORE` to compare the APK bytes. Record the SHA-256 of
+dependence. The **APK file** is not byte-reproducible across build times: in a clean rebuild
+with the same keystore all 139 entries (including `META-INF`) are identical, but `classes.dex`
+and the `META-INF/*` entries carry the build/sign-time ZIP timestamp, so the APK bytes and the
+v1/v2/v3 signatures differ; compare entry hashes and the signer certificate, and treat the
+recorded APK SHA-256 as identifying the recorded build artifact. Record the SHA-256 of
 `dist/android-arm64/*`, `dist/apk/z0node.apk(.sha256)` and the per-binary lines of
 `app/assets/bin/SHA256SUMS` for every build; compare the badging output, `core-version.txt`,
-`bin/SHA256SUMS` and the build logs when rebuilding. The release-candidate build record (commit,
-patch hashes, toolchain, commands, output hashes) is kept with the local deliverables, not in
-the repository.
+`bin/SHA256SUMS` and the build logs when rebuilding. The v3.1.0 build record (commit,
+patch hashes, toolchain, commands, output hashes; test-signed and production-signed) is kept
+with the local deliverables, not in the repository.
 
 ## Tests
 

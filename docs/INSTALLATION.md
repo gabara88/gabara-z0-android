@@ -1,6 +1,6 @@
 # Installation Guide
 
-> **v3.1.0 note (release candidate, not yet published):** app **3.1.0** (versionCode 34) is the v3.1.0 remediation release candidate on the local `fix/wp1-safety` branch, awaiting the owner's approval. It is **not yet published** and the locally built release candidate is **test-signed** (not production-signed); the latest published official release remains **v3.0.3** (versionCode 33). The embedded Z0 core is unchanged at **Z0 v3.0.1** (commit `db20455`) with the ten client-side patches plus the `miner-parent-watch` patch on z0-Miner v1.0.0 — no consensus change. The production v3.1.0 upgrade is signed with the official production key (the same key as v3.0.3) and installs in place from **Settings → Updates** or with `adb install -r`; see [Upgrade from v3.0.3 to v3.1.0](#upgrade-from-v303-to-v310) below, [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
+> **v3.1.0 note (versionCode 34, published 2027-01-01):** app **3.1.0** is the v3.1.0 remediation release, production-signed with the official production key (the same key as v3.0.3) and published as the latest GitHub release. It installs in place from **Settings → Updates** or with `adb install -r`; the embedded Z0 core is unchanged at **Z0 v3.0.1** (commit `db20455`) with the ten client-side patches plus the `miner-parent-watch` patch on z0-Miner v1.0.0 — no consensus change. See [Upgrade from v3.0.3 to v3.1.0](#upgrade-from-v303-to-v310) below, [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
 >
 > **v3.0.3 note:** the current release is app 3.0.3 (versionCode 33; Z0 core v3.0.1 — no consensus change, faster sync). Install over 3.0.2 in place from **Settings → Updates** (Android's confirmation dialog), or over 2.2.0/3.0.x with the APK (same production signing key). Back up first. The first start after a core update migrates the bundled files and reopens the stored chain from the last usable checkpoint (or the whole store when none is usable; proofs already verified are not re-checked), shown as **First replay after the core update N%** once after a core update and **Replaying saved blocks N%** after an unclean stop; a restart checkpoint is bound to the build that wrote it. Existing wallets, voter key/journal, chain data and storage settings are preserved. See [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
 
@@ -28,9 +28,9 @@ on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and secur
 
 The official release is the signed APK on the
 [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases)
-(`GabaraZ0Node-v<version>-release.apk` — the latest published release v3.0.3 is
-`GabaraZ0Node-v3.0.3-release.apk`, versionCode 33; the v3.1.0 release candidate's expected
-asset name is `GabaraZ0Node-v3.1.0-release.apk`, versionCode 34, once approved and published)
+(`GabaraZ0Node-v<version>-release.apk` — the latest published release v3.1.0 is
+`GabaraZ0Node-v3.1.0-release.apk`, versionCode 34; the previous release v3.0.3 is
+`GabaraZ0Node-v3.0.3-release.apk`, versionCode 33)
 or an in-app update (Settings → Updates). A
 build from source produces the debuggable `dist/apk/z0node.apk`; install it on the device with:
 
@@ -139,8 +139,8 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
 
 ### Upgrade from v3.0.3 to v3.1.0
 
-The v3.1.0 release candidate on `fix/wp1-safety` is not yet published; this section describes the
-production upgrade once the owner approves and publishes a production-signed v3.1.0 APK.
+v3.1.0 is published (production-signed with the same production key as v3.0.3) on 2027-01-01;
+this section describes the production upgrade from v3.0.3.
 
 - **In-app update (production-signed release).** Settings → Updates → **Check for Updates** →
   **Download & verify update** → **Install update**, then confirm in the app and in Android's
@@ -162,7 +162,7 @@ production upgrade once the owner approves and publishes a production-signed v3.
   ```
 
   Same production signing key as v3.0.3, so the install succeeds and data is kept.
-- **Signing identities do not mix.** The test-signed release candidate built from this branch
+- **Signing identities do not mix.** A test-signed release candidate
   (debug/test key) **cannot** install over the production-signed app and vice versa
   (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); the in-app updater also refuses a differently signed
   APK. Moving between a test-signed build and the production release requires

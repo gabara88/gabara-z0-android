@@ -1,15 +1,20 @@
 # Changelog
 
 All notable changes to Gabara Z0 Android. The released line follows the version progression
-`2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` (each release increments `versionCode`); the
-next release is **v3.1.0** (versionCode 34), the remediation release candidate on the local
-branch `fix/wp1-safety` listed under `[3.1.0]` (not yet published on GitHub or signed for
-production — production signing and publishing require the owner's separate approval; the
-latest published release remains v3.0.3). Earlier `v2.x.0-rcN` entries are pre-release history;
-dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0` progression
-mentioned in older entries below was superseded by the v3.0.0 release.
+`2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` → `3.1.0` (each release increments `versionCode`);
+**v3.1.0** (versionCode 34) is the remediation release published 2027-01-01, production-signed
+with the same production key as v3.0.3, listed under `[3.1.0]`. Earlier `v2.x.0-rcN` entries are
+pre-release history; dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0`
+progression mentioned in older entries below was superseded by the v3.0.0 release.
 
-## [Unreleased]
+## [3.1.0] — 2027-01-01 (published)
+
+- **v3.1.0 published (2027-01-01):** production-signed `GabaraZ0Node-v3.1.0-release.apk`
+  (versionCode 34, same production key as v3.0.3, certificate SHA-256
+  `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02`), published as the GitHub
+  `v3.1.0` release (Latest) with `.sha256` sidecar, `GabaraZ0Node-v3.1.0-source.zip` and
+  `SHA256SUMS`; the v3.0.3 in-app updater selects it; README, release notes and this changelog
+  updated to the published wording.
 
 - **F024 re-assessment and Linux runtime verification of F119–F126 (evidence, tests and wording;
   no behaviour change):**
@@ -46,7 +51,9 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     `sa2-prover` are checkout-path dependent, not run-to-run random — the standalone `pqzk`
     workspaces use path dependencies outside the workspace directory, which Cargo hashes by
     absolute path into the crate disambiguator (`-C metadata`), perturbing symbol hashes and
-    code layout; same-path clean rebuilds are byte-identical. The `docs/BUILD_GUIDE.md`
+    code layout; same-path clean rebuilds produce byte-identical binaries (the APK file differs
+    only in build-time ZIP timestamps of `classes.dex`/`META-INF/*`; all entries are identical).
+    The `docs/BUILD_GUIDE.md`
     reproducible-build note records the measured behaviour and the canonical-path rule.
 
 - **Eclipse wallet eye (visual refinement; replacement of the circular wallet eye only):**
@@ -76,10 +83,11 @@ mentioned in older entries below was superseded by the v3.0.0 release.
 
 - **GitHub presentation refresh (README, banner, screenshots):**
   - **README.md** merged with the supplied front-page redesign: banner
-    `docs/images/gabara/gabara-android.png`, the latest published release (v3.0.3) as the
-    download and the accurate unpublished **v3.1.0 · Release candidate** block (versionCode 34,
-    branch `fix/wp1-safety`, test-signed, embedded core Z0 v3.0.1 `db20455` + ten client-side
-    patches + `miner-parent-watch`, expected asset `GabaraZ0Node-v3.1.0-release.apk`), sections
+    `docs/images/gabara/gabara-android.png`, the then-latest published release (v3.0.3) as the
+    download and an accurate **v3.1.0 · Release candidate** block at that time, later replaced
+    by the published v3.1.0 block (see the publication entry above; versionCode 34, embedded
+    core Z0 v3.0.1 `db20455` + ten client-side patches + `miner-parent-watch`, asset
+    `GabaraZ0Node-v3.1.0-release.apk`), sections
     for the full node, wallet management, staking and automatic attestations, voting and
     rewards, restricted signing while spending is locked, CPU pool mining, Gabara Storage Saver
     (projected 96–97 % labelled as a projection plus the measured note, anchor
@@ -118,9 +126,7 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     against the files and GitHub heading slugs; current run: 22 files, 200 relative
     targets, 14 anchors, **0 broken**.
 
-## [3.1.0] — 2027-01-01
-
-- **v3.1.0 remediation (branch `fix/wp1-safety`; release candidate, not yet published or signed for production):**
+- **v3.1.0 remediation (published 2027-01-01; production-signed with the same production key as v3.0.3):**
   - **Phase 1 remediation (2027-01-01, audit follow-up): F090 miner parent-process watch.**
     New `patches/miner-parent-watch.patch` (763 lines, sha256
     `61663f19dd98ddd4d9b2951dca737bab2bdaa82347aef856b8608b3c44def80f`; companion
@@ -141,7 +147,7 @@ mentioned in older entries below was superseded by the v3.0.0 release.
     on this Windows host); the patched copy builds for the host and cross-compiles for
     `aarch64-linux-android` (CPU-only, locked, privacy remaps). NOTICE, BUILD_GUIDE,
     ARCHITECTURE, TROUBLESHOOTING, USER_GUIDE, COMPATIBILITY_MATRIX and MIGRATION_V3 updated.
-  - **Phase 1 extension / Phase 1B reconciliation remediation (2027-01-01, uncommitted):**
+  - **Phase 1 extension / Phase 1B reconciliation remediation (2027-01-01):**
     F073/F128: new cross-platform dashboard test
     `daemon_start_window_refuses_rpc_cmd_and_unlock_without_a_child` (RPC, CLI commands and
     unlock are refused with "staking daemon is starting" while the start-window flag is set;

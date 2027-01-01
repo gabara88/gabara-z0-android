@@ -1,18 +1,18 @@
 # Roadmap
 
-> **v3.1.0 note:** the release candidate is app **3.1.0** (versionCode 34) with Z0 core v3.0.1 (commit `db20455`, unchanged from 3.0.3; no consensus change; ten client-side patches on Z0 v3.0.1 plus the `miner-parent-watch` patch on z0-Miner v1.0.0). It is developed on the local branch `fix/wp1-safety`, is **not yet published**, and the test-signed release candidate is not production-signed — production signing and publishing require the owner's separate approval on return (see [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md)). The latest published release remains **v3.0.3** (versionCode 33). Open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage) and in the v3.1.0 release notes.
+> **v3.1.0 note:** the current release is app **3.1.0** (versionCode 34, published 2027-01-01, production-signed with the same key as v3.0.3) with Z0 core v3.0.1 (commit `db20455`, unchanged from 3.0.3; no consensus change; ten client-side patches on Z0 v3.0.1 plus the `miner-parent-watch` patch on z0-Miner v1.0.0). Open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage) and in the v3.1.0 release notes.
 
-Status: **v3.1.0** (versionCode 34, embedded Z0 core v3.0.1) is the release candidate on the
-`fix/wp1-safety` branch awaiting owner approval — not yet published or production-signed. The
-latest published official release remains **v3.0.3** (versionCode 33, embedded Z0 core v3.0.1)
-(experimental — see the README disclaimer). The app runs on ARM64 Android 9+; the reference
-environment is a Samsung Galaxy Tab A11+ (Android 16). The released line so far is `2.2.0` →
-`3.0.0` → `3.0.1` → `3.0.2` → `3.0.3`; **v3.1.0** (versionCode 34) is the remediation line
-(the v3.1.0 work packages WP1–WP5 are committed locally on `fix/wp1-safety`; device acceptance
+Status: **v3.1.0** (versionCode 34, embedded Z0 core v3.0.1) is the current release, production-signed
+and published 2027-01-01 (same production key as v3.0.3). The previous official release was
+**v3.0.3** (versionCode 33, embedded Z0 core v3.0.1) (experimental — see the README disclaimer).
+The app runs on ARM64 Android 9+; the reference
+environment is a Samsung Galaxy Tab A11+ (Android 16). The released line is `2.2.0` →
+`3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` → `3.1.0`; **v3.1.0** (versionCode 34) is the remediation line
+(the v3.1.0 work packages WP1–WP5 are in `main`; physical-device acceptance on a spare device
 is pending). `2.2.1` / `2.2.2` / `2.3.0` are not planned; the v2.2.x line was superseded by
 v3.0.0.
 
-## Done in v3.1.0 (release candidate, not yet published)
+## Done in v3.1.0 (published 2027-01-01)
 
 - Ten client-side patches on the embedded Z0 v3.0.1 core (no consensus change), `Z0D_GIT_DESCRIBE=gdb20455`.
 - WP1 + follow-up safety: storage-key ownership in Storage Saver, user-action-only wallet

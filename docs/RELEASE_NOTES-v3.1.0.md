@@ -1,15 +1,27 @@
 # Gabara Z0 Android v3.1.0
 
-**Remediation release. App 3.1.0 (versionCode 34). Embedded Z0 core unchanged at v3.0.1 (commit `db20455`) with ten client-side patches on Z0 v3.0.1 plus the `miner-parent-watch` patch on z0-Miner v1.0.0 (eleven patch files) — no consensus change.**
+**Remediation release — app 3.1.0 (versionCode 34), published 2027-01-01.** Embedded Z0 core
+unchanged at **v3.0.1** (commit `db20455`) with ten client-side patches on Z0 v3.0.1 plus the
+`miner-parent-watch` patch on z0-Miner v1.0.0 — **no consensus change**. Same production signing key
+as v2.2.0 and v3.0.0–v3.0.3 (certificate SHA-256
+`12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02`); installs in place over v3.0.3
+from **Settings → Updates** or with `adb install -r`.
 
-> **Status: release candidate — not yet published.** This branch (`fix/wp1-safety`) prepares the
-> v3.1.0 release candidate and awaits the owner's approval. It has **not** been published on
-> GitHub (the latest published release remains **v3.0.3**, versionCode 33). The release candidate
-> built locally is **test-signed**; the production-signed v3.1.0 release is prepared separately
-> and requires the owner's separate approval. When published, the production upgrade is signed
-> with the same official key as v3.0.3 and installs in place. The expected release asset name is
-> `GabaraZ0Node-v3.1.0-release.apk` (production-signed, non-debuggable, versionCode 34, ARM64,
-> Android 9+) with its `.sha256` sidecar; no such asset is published yet.
+## Release assets
+
+- `GabaraZ0Node-v3.1.0-release.apk` — production-signed, non-debuggable, versionCode 34, versionName 3.1.0, ARM64 (Android 9+); SHA-256 `216d1ae1e35d99ad78719b9f2e4411ffe15f01ab02b8dbd9a7279e4a2bea43bc`; `48685778` bytes.
+- `GabaraZ0Node-v3.1.0-release.apk.sha256` — SHA-256 of the APK.
+- `GabaraZ0Node-v3.1.0-source.zip` — sanitised source at tag `v3.1.0`; its checksum is in `GabaraZ0Node-v3.1.0-source.zip.sha256` and `SHA256SUMS`.
+- `GabaraZ0Node-v3.1.0-source.zip.sha256` — SHA-256 of the source archive.
+- `SHA256SUMS` — the checksums of both files.
+
+## Upgrade from v3.0.3
+
+Back up first (Settings → Backup & recovery). The production upgrade is signed with the same key
+and installs in place; the wallet, voter key and voting journal, staking keystore, chain database,
+settings, Storage Saver state and dashboard token are kept. The embedded Z0 core is unchanged
+(v3.0.1, `db20455`), so no first replay is required by a core change. See
+`docs/INSTALLATION.md` (section “Upgrade from v3.0.3 to v3.1.0”) and the sections below.
 
 ## What v3.1.0 is
 
@@ -21,7 +33,7 @@ validation, checkpoints for peers, staking/finality/voting rules or wire formats
 is **no consensus change**, and v3.1.0 follows the same chain as 3.0.x.
 
 What did **not** change: the production signing identity across official releases (v2.2.0,
-v3.0.0–v3.0.3 and, when approved, v3.1.0), the official mainnet network bundle (114 files,
+v3.0.0–v3.1.0), the official mainnet network bundle (114 files,
 byte-identical), `z0-miner`'s command line and flags (upstream z0-Miner v1.0.0 plus the client-side `patches/miner-parent-watch.patch` described below; the miner is unchanged without `Z0_MINER_PARENT_WATCH=1`), the `minSdkVersion 28` /
 `targetSdkVersion 28` choice (decision D3; compiled against android-36 with build-tools 37.0.0),
 and your existing data — an in-place upgrade from v3.0.3 keeps the wallet, voter key and voting
@@ -228,6 +240,10 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
   ROADMAP, BUILD_GUIDE, FEATURE_INVENTORY, COMPATIBILITY_MATRIX and the READMEs reconciled with
   the code; native pins, ten-patch stack (plus the miner parent-watch patch) and v3 state files
   documented.
+- **Screenshots and eye demonstration.** The published demo screens were refreshed from the
+  v3.1.0 UI (Eclipse eye in the Verified Holdings and Wallet cards), and
+  `docs/images/gabara/wallet-eye.gif` shows the real component opening and closing (17 frames
+  captured from the shipped dashboard JavaScript over the closed → open → closed states).
 - **CI.** `.github/workflows/ci.yml` adds JDK 17 setup, the update tooling tests, API smoke,
   update simulation, v2.2.0 compatibility, an extended shell syntax check and a UI self-test job
   (on `windows-latest` with Git Bash); `android-build.yml` runs `scripts/secret_scan.sh` over the
@@ -236,7 +252,7 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
 
 ## Upgrading from v3.0.3
 
-- **Production-signed release (after owner approval and publication):** Settings → Updates →
+- **Production-signed release (published 2027-01-01):** Settings → Updates →
   **Check for Updates** → **Download & verify update** → **Install update**, then confirm in the
   app and in Android's dialog; or `adb install -r GabaraZ0Node-v3.1.0-release.apk` over the
   official v3.0.3. Same production signing key as v3.0.3 (and 3.0.2, 3.0.1, 3.0.0, 2.2.0),
@@ -246,7 +262,7 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
   new core and triggers no new first-replay; the v3 migration is already complete on 3.0.3.
 - **Automatic attestations:** a running staking daemon does not block the install, but the
   install stops it; after the update unlock the wallet and start the staking daemon again.
-- **Signing identities do not mix:** the test-signed release candidate built from this branch
+- **Signing identities do not mix:** a test-signed build
   cannot install over the production-signed app and vice versa
   (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), and the in-app updater refuses differently signed APKs.
   Moving between a test-signed build and the production release requires
@@ -272,24 +288,23 @@ journal, staking keystore, chain database, settings, Storage Saver state and das
 
 ## Release status and deliverables
 
-- **Release candidate:** app 3.1.0 (versionCode 34), built locally as a **test-signed**,
-  debuggable APK (`dist/apk/z0node.apk`) on the `fix/wp1-safety` branch. Test-signed builds are
-  authorised for testing only and are **not for publication**.
-- **Production release:** a non-debuggable APK signed with the official production key
-  (`Z0_RELEASE=1` with the owner-supplied keystore) is **not built here** — production signing
-  and publishing require the owner's separate approval on return. Expected release assets once
-  approved: `GabaraZ0Node-v3.1.0-release.apk` and `GabaraZ0Node-v3.1.0-release.apk.sha256` (plus
-  the sanitised source archive, as for earlier releases).
-- **Build record:** see the "Reproducible build" section of [BUILD_GUIDE.md](BUILD_GUIDE.md) for
+- **Published release:** app 3.1.0 (versionCode 34), production-signed with the official production
+  key (the same key as v3.0.3; certificate SHA-256
+  `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02`), non-debuggable, published
+  2027-01-01 as GitHub release `v3.1.0` (Latest) with `GabaraZ0Node-v3.1.0-release.apk`,
+  `GabaraZ0Node-v3.1.0-release.apk.sha256`, `GabaraZ0Node-v3.1.0-source.zip`,
+  `GabaraZ0Node-v3.1.0-source.zip.sha256` and `SHA256SUMS`.
+- **Test-signed candidate:** a separate build with an isolated test key (the same test key as the
+  v3.0.3 upgrade baseline) is kept with the local deliverables for testing only — never publish
+  it or install it over a production build; it cannot update a production installation.
+- **Build record:** see the “Reproducible build” section of [BUILD_GUIDE.md](BUILD_GUIDE.md) for
   the exact commands, toolchain versions and the ten-patch list (plus the miner patch) with line
-  counts and SHA-256.
-  The build record for the local release candidate is kept with the local deliverables, not in
-  the repository.
-
+  counts and SHA-256. The per-build record (commit, toolchain, commands, output SHA-256s, badging
+  and signer output) is kept with the local deliverables, not in the repository.
 ## Validation status
 
-Executed on the Windows build host and, for the Unix-only tests, on Linux (Docker `rust:1.96`,
-x86_64; fictitious fixtures, synthetic wallets, no device):
+Executed on the Windows build host and, for the Unix-only tests, on Linux (WSL2 Ubuntu 26.04,
+Docker `rust:1.96`, x86_64; fictitious fixtures, synthetic wallets, no device):
 
 - Dashboard Rust tests 131 passed on Windows; 135 passed on Linux (Docker `rust:1.96`, x86_64,
   2027-01-01) — the 4 `cfg(unix)` wallet tests (the shell-stub daemon cancellation and CLI argv
@@ -319,18 +334,27 @@ x86_64; fictitious fixtures, synthetic wallets, no device):
   3.0.x hit-install files and the later-3.0.x/restore nuances (dashboard Rust 131 Windows / 135
   Linux; `AssetSyncTest` 126 checks).
 - Privacy scan: default scan 93 checks / 0 hits; full scan with the private terms file, binaries
-  and APK 108 checks / 1 known git-ignored local build-artefact hit (debug-symbol paths in the
-  local `fixture_server.exe`/`.pdb`), 0 hits on tracked files, history, binaries or APK; the
-  clean-tree scan (no built `fixture_server.exe`/`.pdb`) reports 108 checks / 0 hits, as the
-  WP5 verification report records.
+  and APK in a clean clone reports 108 checks / 0 hits. (Run over a working tree that still holds
+  git-ignored local build outputs — `dashboard/target`, `native/z0/target`, build logs — the
+  terms scan matches the private terms in those debug paths: 108 checks / 1 working-tree hit;
+  0 hits on tracked files, history, binaries or APK.)
 
-**Release-candidate build.** The test-signed release-candidate APK is built from this tree with
-`scripts/build_android.sh` and the default (test-signed) `scripts/build_apk.sh`; the build
-record (commit, patch hashes, toolchain, commands, output SHA-256s, `aapt2 dump badging` and
+**Signed builds.** The **production-signed release APK** `GabaraZ0Node-v3.1.0-release.apk`
+(non-debuggable, versionCode 34, signed with the production key, certificate SHA-256
+`12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02`, SHA-256 `216d1ae1e35d99ad78719b9f2e4411ffe15f01ab02b8dbd9a7279e4a2bea43bc`,
+`48685778` bytes) was built at the canonical checkout path from the final code state (the
+release commit changes only markdown documentation, which is not packaged in the APK). A
+**test-signed release-candidate APK** was built with the isolated test key of the v3.0.3
+upgrade baseline for staging and device-testing only (never to be published or installed over a
+production build). Two clean rebuilds of the final source at the same canonical path produced
+9/9 byte-identical ARM64 binaries (including `pa2-prover` and `sa2-prover`) and 139/139
+identical APK entries (including `META-INF`); the APK file bytes differ only in the ZIP entry
+timestamps of `classes.dex` and `META-INF/*` (set at build/sign time) and the resulting
+signatures, so the recorded APK SHA-256 identifies the recorded build artifact. The build
+record (commit, toolchain, commands, binary and APK SHA-256s, `aapt2 dump badging` and
 `apksigner verify --print-certs` output) is kept with the local deliverables, not in the
-repository. The APK built from this manifest is expected to report package `com.gabara.z0node`,
-versionCode 34, versionName 3.1.0, minSdkVersion 28, targetSdkVersion 28 and
-`application-debuggable` (test-signed default build only).
+repository. The release APK reports package `com.gabara.z0node`, versionCode 34, versionName 3.1.0,
+minSdkVersion 28, targetSdkVersion 28 and no `application-debuggable`.
 
 **Not executed here (recorded honestly):**
 
@@ -340,12 +364,9 @@ versionCode 34, versionName 3.1.0, minSdkVersion 28, targetSdkVersion 28 and
   9–16, FLAG_SECURE/Recents behaviour, SAF backup/restore pickers, the real in-app update
   install flow, real sync/network interruption, mining controls, storage/CPU measurements) are
   covered by compile checks, host tests, the stubbed-bridge UI self-test and static contracts
-  only. Device acceptance remains for the owner after approval ([COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).
-- **Unix-only suites** — the `cfg(unix)` Rust tests (dashboard 133 expected, `os_lock` flock
-  tests, native CLI side-effect tests) were not run on this Windows host.
+  only. Device acceptance remains for the owner after publication ([COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).
 - **GitHub Actions** — the v3.1.0 `ci.yml` steps/jobs and `android-build.yml` have not been
   executed on a GitHub runner (YAML checked by inspection only).
-- **Production signing and publication** — not performed; require the owner's separate approval.
 
 ## Known limitations and residual risks
 
