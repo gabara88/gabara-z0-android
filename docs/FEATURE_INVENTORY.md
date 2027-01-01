@@ -4,7 +4,7 @@
 >
 > **v3.0.x notes:** v3.0.0 added the Z0 v3.0.0 core (suite 5 `PA2-MAIN-D2W` at block 60,480, free short-address registration, weekly voting keys, seven-epoch claim window, participation-weighted claims at 63,360, emission reset at 72,000), the safe asset/config migration, **Replaying saved blocks N%**, separate app/embedded-core/running-core versions, the Storage retention profiles card (seven days, one day, stock) and the read-only proxy methods `getparticipation`, `getfreeregistration`, `getstakepool` (see [MIGRATION_V3.md](MIGRATION_V3.md)). v3.0.1 (app 3.0.1, versionCode 31) added the **Node screen** entry directly in the dashboard sidebar below **System** (calling `Z0Native.openNodeScreen`; on phones also **System → Services → Open node screen**) and the portal **Reload** control; v3.0.2 (code 32) fixed the in-app update confirmation; v3.0.3 (code 33) embeds Z0 core v3.0.1 (faster multi-peer sync, checkpoints to block 53,000, no consensus change). The v3.1.0 remediation is recorded in CHANGELOG `[3.1.0]`; WP4 also updated the Updates card (download retry after failure, install-outcome banner, verified-download recovery after reload, automatic-attestations warning for a running staking daemon) and the Settings → Storage profile row (rendered from the active profile).
 >
-> **v3.2.0 note (local candidate on `feat/v3.2.0`, not published):** app 3.2.0 (versionCode 36) with embedded core Z0 v3.0.2 keeps the v3.2.0 draft features listed in the rows below (guided vote-journal recovery, truthful Storage Saver retention phase and forecast, five themes) and adds the release-checks scope in **§3d**: Automatic Staking (owner-approval mode only), live locked-wallet balances (read-only full view key; Phase 1 adds the Android `WatchMonitor` scanner, `Z0Native.watchEnrol`/`watchRevoke`, `POST /api/watch/enroll`, honest bond provenance and live transaction history — emulator-validated in Phase 4, physical device not accessed), private wallet alerts (Phase 2 wires the alert engine/outbox/ack routes, the Android `z0-alerts` delivery poller, `WalletAlertsPolicy` delivery policy, ten notification categories and the notification-tap route — emulator-validated in Phase 4, physical device not accessed) and the Storage Saver forecast contract view. All three new opt-in switches default to off.
+> **v3.2.0 note (production-signed release candidate on `feat/v3.2.0`, awaiting publication approval):** app 3.2.0 (versionCode 36) with embedded core Z0 v3.0.2 keeps the v3.2.0 features listed in the rows below (guided vote-journal recovery, truthful Storage Saver retention phase and forecast, five themes) and adds the release-checks scope in **§3d**: Automatic Staking (owner-approval mode only), live locked-wallet balances (read-only full view key; Phase 1 adds the Android `WatchMonitor` scanner, `Z0Native.watchEnrol`/`watchRevoke`, `POST /api/watch/enroll`, honest bond provenance and live transaction history — emulator-validated in Phase 4, physical device not accessed), private wallet alerts (Phase 2 wires the alert engine/outbox/ack routes, the Android `z0-alerts` delivery poller, `WalletAlertsPolicy` delivery policy, ten notification categories and the notification-tap route — emulator-validated in Phase 4, physical device not accessed) and the Storage Saver forecast contract view. All three new opt-in switches default to off.
 
 > **WP3 (v3.1.0) note:** application functionality fixes — one-shot mining (Stop miner clears
 > `run/miner.want`; enabled → paused state), saved-vs-active miner configuration
@@ -208,7 +208,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Update safety: SHA-256 checksum, package name, strictly newer versionCode and signing identity verified; in-app + Android confirmation; downgrades/incompatible builds refused; blocked while a wallet operation is active; in-place update keeps wallet, voter, chain, settings and Storage Saver data | `AppUpdateManager.java`, `AppUpdate.java`, `ui.js` (`updateInstallBlockReason`, `confirmDlg`) |
 | 60 GB or more free internal storage recommended for an unpruned node — requirements grow as the blockchain grows | README, docs, Device page, first-run wizard, backup/resync notes |
 
-## 3d. v3.2.0 additional scope (local candidate — release-checks work)
+## 3d. v3.2.0 additional scope (production-signed release candidate — release-checks work)
 
 | Feature | Where / routes |
 |---|---|
@@ -224,7 +224,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 - Mining remains **off by default**; solo mining unsupported on Android.
 - External storage relocation remains **not implemented in the app**.
 - No automatic claiming outside the explicitly opted-in staking daemon (it attests and claims for
-  active bonds while it runs); no automatic voter pairing. In the v3.2.0 draft, Automatic Staking
+  active bonds while it runs); no automatic voter pairing. In v3.2.0, Automatic Staking
   queues a 100 Z0 bond proposal when confirmed spendable reaches 110 Z0, but it **never signs or
   submits while spending is locked**: every bond needs per-bond owner fresh authentication and
   confirmation (approval mode; `background_permission` and `locked_capability` are always false).

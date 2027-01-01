@@ -416,7 +416,7 @@ local deliverables, not in the repository.
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 candidate
+(cd dashboard && cargo test --release --locked)           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 release candidate
 (cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive, VoteJournalRecovery, WalletAlertsPolicy)
@@ -540,7 +540,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.1.0)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 candidate
+(cd dashboard && cargo test --locked)                           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 release candidate
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 3142 checks = 367 JavaHelpers + 88 StoragePolicy + 126 AssetSync + 102 SyncPolicy + 97 NodeRpcJson + 204 C2Helpers + 30 WP3 + 41 WP4 + 276 VoteJournalRecovery + 453 WalletAlertsPolicy + 433 WalletAlertsDelivery + 565 WatchHelpers + 315 WatchScanner + 45 WP4InstallGuard
 bash tests/host/test_android_hardening.sh                       # 2026 Android source-contract checks

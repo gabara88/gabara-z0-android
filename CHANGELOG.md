@@ -7,11 +7,13 @@ with the same production key as v3.0.3, listed under `[3.1.0]`. Earlier `v2.x.0-
 pre-release history; dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0`
 progression mentioned in older entries below was superseded by the v3.0.0 release.
 
-## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
+## [3.2.0] — production-signed release candidate, awaiting publication approval (branch `feat/v3.2.0`)
 
-- **v3.2.0 pre-signing remediation phase (2027-01-02) — final local candidate.** Local commits
-  `087cba72`, `a32e9959`, `0715b36` and `e459b25` on `feat/v3.2.0`; nothing pushed, merged, tagged, published,
-  production-signed or installed, and the owner's tablet, live wallet and funds were not touched.
+- **v3.2.0 production signing and final release-candidate verification (2027-01-02) — awaiting GitHub publication approval.** Clean LF clone of documentation HEAD `8355da5430e7600eb241a70a9370a76a3a0b9740` (verified markdown-only over approved source `e459b254cba0bad7b0a36a3ab239171920699a83`: CHANGELOG, README, release notes only) built the nine ARM64 binaries with all 11 patches; `Z0_RELEASE=1 scripts/build_apk.sh` with the original production signing key produced `GabaraZ0Node-v3.2.0-release.apk`: **49,414,667 bytes, SHA-256 `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`**, non-debuggable, versionCode 36, versionName 3.2.0, embedded core `3.0.2 (g634501b)`, APK Signature Scheme v3 only, one signer, certificate SHA-256 `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02` (identical to the production v3.1.0 and the private v3.1.1 hotfix). A second build with the same clean tree, binaries and key was byte-identical. Production binaries: z0d `f349c0c4…`, z0-voter `b3cd4d27…`, z0-wallet `993d8508…`, z0-wallet-rpc `a56b97f8…`, z0-miner `49e94371…`, z0-dashboard `d8ed761f…`, z0-updater `75afd107…`, sa2-prover `7d4d9ac2…`, pa2-prover `25a55cb7…` (the seven non-prover binaries match the test-signed candidate; the two upstream provers are rebuilt fresh and are not bit-for-bit reproducible). Verified on the actual production-signed APK on the isolated x86_64 Android 16 emulator with a synthetic wallet and fresh one-day devnet only (physical tablet, live wallet and funds not accessed): installed APK bytes equal the release APK and the app is non-debuggable (`run-as` refused); synthetic wallet unlock and balance; live-balances enrolment and Live/Green full-view snapshot at height 81; automatic-staking bond `f0c2e413…57bb` created with the bundled `sa2-prover` present (`prover_sa2_ready:true`) on a `verifier:"dev-native"` node and reconciled confirmed at height 81; actual Android notifications on channel `z0-wallet-alerts` (`VISIBILITY_SECRET`, generic public version) for `mining_reward` (id 23006, height 82), `mining_mature` (id 23001, heights 2881 and 2962), `staking_reward` (id 23007, height 2940) and `staking_mature` (id 23002, height 5820), outbox-acked, with no spurious mature alert before maturity; production-signed private v3.1.1 (35) → v3.2.0 (36) in-place upgrade `PROD_UPGRADE_OK` with marker/settings hashes preserved; acceptance harness 62/62 with the owner comparator exit 0 on the production-signed APK; in-app updater recognises the prepared release metadata in an isolated loopback test; privacy/secret scan of the clean source, production APK and production binaries 0 hits. Nothing pushed, merged, tagged, published or installed on a personal device; release stopped pending the owner's separate GitHub publication approval.
+- **v3.2.0 pre-signing remediation phase (2027-01-02) — pre-production test-signed candidate.** Local commits
+  `087cba72`, `a32e9959`, `0715b36` and `e459b25` on `feat/v3.2.0`; at that phase nothing was
+  pushed, merged, tagged, published or installed, and the owner's tablet, live wallet and funds
+  were not touched (production signing followed in the entry above).
   **(1) Stale staking queue after a confirmed pre-submission failure.** Patch 11
   (`patches/upstream-wallet-stake-json.patch`, 5,414 lines, sha256 `122905c7…c2c6`) adds
   `StakeRunReport.submission_attempted`, `restore_stake_queue_after_clean_failure` and the
@@ -94,10 +96,10 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   allowed) clean; acceptance 62/62 with the owner comparator exit 0 at `e459b25`; direct
   in-place upgrades v3.0.3/v3.1.0/v3.1.1 → final APK; screenshots re-captured from the final UI
   (72 numbered shots + 5 banner clips, 9 new published PNGs, identity-gated, synthetic only).
-  Final candidate APK from `e459b25` + clean-build binaries: **49,414,667 B, SHA-256
-  `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6`** (test-signed throwaway
-  `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT production; independent
-  `build_apk.sh` rebuild byte-identical). Evidence: `v321/evidence/phase4-final-remediation/`.
+  Pre-production test-signed candidate APK from `e459b25` + clean-build binaries: **49,414,667 B,
+  SHA-256 `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6`** (test-signed
+  throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT production; independent
+  `build_apk.sh` rebuild byte-identical; superseded by the production-signed release APK above). Evidence: `v321/evidence/phase4-final-remediation/`.
   Remaining limitations: physical tablet not accessed; host-test-only devnet profile patches;
   the tip-move race above; emulator reward-notification and prover-precedence runs used the
   interim pre-review remediation build (`46d42d48…19d7`; the final candidate differs in the
@@ -105,7 +107,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   and the chain-scoped native prover gate covered by native unit tests; acceptance and direct
   upgrades ran on the final APK); on-device F2FS reclamation unverified; upstream SA2/PA2
   prover binaries are not bit-for-bit reproducible.
-- **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build.**
+- **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build (superseded by the production-signed release candidate above).**
   Local isolated x86_64 Android 16 (API 36) emulator + local synthetic devnet, actual ARM64 APK
   through NDK translation: watch enrolment/Keystore-sealed view material and Live snapshots while
   spending is locked; block-driven (114→117), screen-off (117→118) and forced-Doze deep-idle
@@ -123,7 +125,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   alert tick baseline ordering, ledger fail-closed when `bonds_known:false`, matured-fallback
   removal and per-kind immature attribution, NodeService SharedPreferences commit checks,
   notification-tap extra consumption, stale stake-queue/retry limitation documented, docs/counts
-  reconciled. Candidate at that phase (superseded by the 2027-01-02 remediation final candidate
+  reconciled. Candidate at that phase (superseded by the 2027-01-02 production-signed release candidate
   above): commit `a1915f9fc079a190b8b312c4a8b548f43507b734`; APK
   49,410,571 B SHA-256 `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5`
   (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable; NOT production);
