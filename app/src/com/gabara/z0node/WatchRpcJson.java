@@ -106,6 +106,19 @@ final class WatchRpcJson {
         return n;
     }
 
+    /**
+     * {@code getstakinginfo.reward_maturity}: the chain's emission reward maturity in blocks,
+     * the same maturity the wallet applies to reward notes. 0 when missing/invalid (never
+     * guessed). Deliberately NOT getinfo.reward_accounts.maturity_blocks: that is the
+     * reward-account credit maturity, which a dev network may set differently.
+     */
+    static long parseStakingRewardMaturity(String body) {
+        Map<String, Object> r = result(body);
+        if (r == null) return 0;
+        long m = u64(r.get("reward_maturity"));
+        return (m > 0 && m <= WatchPolicy.MAX_U32) ? m : 0;
+    }
+
     /** z0d getheaders {from:h,count:1}: canonical best-chain block id at height h. */
     static final class HeadersAt {
         /** True when the reply carried a header whose height is the requested height. */

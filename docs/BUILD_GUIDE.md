@@ -268,7 +268,7 @@ last `upstream-wallet-stake-json`):
 | 8 | `android-journal-safety.patch` | 3723 | `c70318c2b30a6aa35315c0df6a06fab2927b086cbbe2da6214ffcd813f1d515c` |
 | 9 | `android-log-privacy.patch` | 190 | `e1fe69c247ba7236b08c7c1330b9b7173e664c409d2f526f07ad21019de7eb93` |
 | 10 | `upstream-wallet-claim-binding-pairing.patch` | 233 | `417e7d090c765bd8db2918ada3e08617e687e04bc75de5fc98f24101cbf2be67` |
-| 11 | `upstream-wallet-stake-json.patch` | 4772 | `a00d5b251df1f573a6ec71176ca008c263ec57225e93164dcdeb332387110ba0` |
+| 11 | `upstream-wallet-stake-json.patch` | 5187 | `2f46e257bf6183f247e5956c14c84e1c4c8f4386df95f6a8c95f8cfdd6d7a00c` |
 
 **Miner patch** (applied to `native/z0-Miner`, not to `native/z0`; the eleven-patch stack above is
 unchanged):
@@ -281,8 +281,8 @@ Check them with `wc -l patches/*.patch` and `sha256sum patches/*.patch`. The com
 (`patches/android-statements-cache.md`, `android-journal-safety.md`, `android-log-privacy.md`,
 `upstream-wallet-dry-run-safety.md`, `upstream-wallet-rpc-flush-save.md`,
 `upstream-wallet-rpc-owner-binder.md`, `upstream-wallet-stake-json.md`, `miner-parent-watch.md`)
-carry the same figures where present. Patch 11 (`upstream-wallet-stake-json`, 4772 lines, sha256
-`a00d5b251df1f573a6ec71176ca008c263ec57225e93164dcdeb332387110ba0`; companion
+carry the same figures where present. Patch 11 (`upstream-wallet-stake-json`, 5187 lines, sha256
+`2f46e257bf6183f247e5956c14c84e1c4c8f4386df95f6a8c95f8cfdd6d7a00c`; companion
 `patches/upstream-wallet-stake-json.md`) adds `stake --plan-json PATH --result-json PATH
 --max-fee-atoms ATOMS`, the shared planner/executor (`next_queue_step`), exact-note/prep/merge
 fee preview, runtime fee cap before every proof and lost-`submitbond` expected stake id; no

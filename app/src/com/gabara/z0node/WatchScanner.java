@@ -52,6 +52,9 @@ final class WatchScanner {
 
         /** getheaders {from:height,count:1} canonical block id at height; "" when unavailable/pruned. */
         String headerIdAt(long height);
+
+        /** getstakinginfo.reward_maturity in blocks; 0 when unavailable/not reported. */
+        long rewardMaturityBlocks();
     }
 
     /** watch-only z0-wallet-rpc read surface (127.0.0.1:9941, run/watch-rpc-token). */
@@ -86,6 +89,9 @@ final class WatchScanner {
         String readScanState();
 
         String readBondCache();
+
+        /** run/wallet.staking.json (public claim metadata cache; "" when absent). */
+        String readStakingCache();
 
         void writeScanState(String json);
 
@@ -613,13 +619,15 @@ final class WatchScanner {
             }
             long now = clock.nowSec();
             WatchBonds.Bonds bonds = WatchBonds.parse(safe(store.readBondCache()));
+            WatchBonds.Staking staking = WatchBonds.parseStaking(safe(store.readStakingCache()));
             // Truthfulness (review fix): a cache older than 30 minutes or more than 256 blocks
             // from the node tip is stale and withheld as Unavailable, like an absent/unparseable
             // cache; the doc promise is "absent or stale -> Unavailable (never zero)".
             boolean bondStale = !WatchBonds.staleReason(bonds, now, n2.height).isEmpty();
             boolean bondsKnown = bonds.known() && !bondStale;
             logBondStaleness(bonds, now, n2.height);
-            WatchLedgerBuilder.Ledger ledger = WatchLedgerBuilder.build(b, t, bonds, bondsKnown);
+            long nodeMaturity = node.rewardMaturityBlocks();
+            WatchLedgerBuilder.Ledger ledger = WatchLedgerBuilder.build(b, t, bonds, bondsKnown, staking, nodeMaturity);
             if (!ledger.ok()) {
                 lastReason = "ledger cross-check failed: " + ledger.error;
                 continue;

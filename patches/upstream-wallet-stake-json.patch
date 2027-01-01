@@ -1,8 +1,8 @@
 diff --git a/crates/z0-wallet/src/bin/z0-wallet.rs b/crates/z0-wallet/src/bin/z0-wallet.rs
-index ac713ff..7a798f1 100644
+index ac713ff..2486a74 100644
 --- a/crates/z0-wallet/src/bin/z0-wallet.rs
 +++ b/crates/z0-wallet/src/bin/z0-wallet.rs
-@@ -403,6 +403,185 @@ fn check_or_reconcile_existing(
+@@ -403,6 +403,216 @@ fn check_or_reconcile_existing(
      }
  }
  
@@ -129,6 +129,11 @@ index ac713ff..7a798f1 100644
 +/// unconfirmed submission (`phase:"in_progress"`, `complete:false`) and at completion, then
 +/// prints the same line as before.
 +#[allow(clippy::too_many_arguments)]
++/// `queue_before`: the stake queue before this invocation added the bonds of a `--amount`
++/// run (`None` for a plain `--resume`, which adds no entries). A run that fails before any
++/// submission (and never had a submission accepted or a lost submission answer) restores that
++/// queue and saves the wallet, so a confirmed pre-submission failure leaves no stale queue
++/// entry. A run that may have submitted something keeps the queue untouched.
 +fn run_stake_real(
 +    cli: &Cli,
 +    w: &mut Wallet,
@@ -140,6 +145,7 @@ index ac713ff..7a798f1 100644
 +    fee: u64,
 +    send_fee: u64,
 +    out: &mut StakeJsonOut,
++    queue_before: Option<&[u64]>,
 +) -> Result<(), WalletError> {
 +    let sp = prover.config();
 +    let pay_cfg = prover_config(&pay.with(prover));
@@ -178,7 +184,32 @@ index ac713ff..7a798f1 100644
 +            Ok(())
 +        }
 +        Err(e) => {
-+            let phase = if report.is_empty() { "error_before_submit" } else { "partial" };
++            // Confirmed pre-submission failure: the run recorded no bond, preparing payment or
++            // merge and never had a submission accepted or with a lost answer. Restore the
++            // queue snapshot from before this invocation queued its bonds (and persist it), so
++            // a clean failure such as a prover error does not leave a stale entry that blocks
++            // the next attempt. Any uncertain/pending outcome keeps the queue untouched and is
++            // written with phase "partial" (the dashboard classifies it Unknown and reconciles
++            // before permitting another attempt).
++            let phase = if report.is_empty() && !report.submission_attempted {
++                match queue_before {
++                    Some(before) => {
++                        if stake::restore_stake_queue_after_clean_failure(w, &path, before, &mut report).is_ok() {
++                            "error_before_submit"
++                        } else {
++                            // The rollback could not be saved: the wallet file may still hold
++                            // the queued entry. Report conservatively (never claim it was
++                            // cleared) so the caller reconciles instead of retrying blindly.
++                            "partial"
++                        }
++                    }
++                    // Resuming an existing queue: a clean failure keeps those entries (only
++                    // this invocation's newly queued bonds are rolled back by a clean failure).
++                    None => "error_before_submit",
++                }
++            } else {
++                "partial"
++            };
 +            let _ = out.write_result(&report, false, Some(&e.to_string()), phase, true);
 +            Err(e)
 +        }
@@ -188,7 +219,7 @@ index ac713ff..7a798f1 100644
  #[allow(clippy::too_many_arguments)]
  fn stake_amount(
      cli: &Cli,
-@@ -421,20 +600,34 @@ fn stake_amount(
+@@ -421,20 +631,34 @@ fn stake_amount(
      term: u64,
      fee: u64,
      send_fee: u64,
@@ -226,7 +257,7 @@ index ac713ff..7a798f1 100644
          let amount = parse_amount(a)?;
          let (menu, _) = stake::menu_for(info.open_bonds);
          let plan = stake::plan_stake(amount, &menu, max_bonds)?;
-@@ -454,23 +647,46 @@ fn stake_amount(
+@@ -454,23 +678,47 @@ fn stake_amount(
          if !pending.is_empty() {
              println!("pending stake queue: {} bond(s) will be created first: {}", pending.len(), stake::denominations_text(&pending));
          }
@@ -244,9 +275,10 @@ index ac713ff..7a798f1 100644
 +        if out.wanted() {
 +            plan_and_check(out, w, rpc, &effective, &pending, fee, send_fee, max_bonds, term)?;
 +        }
++        let queue_before = w.staking().stake_queue.clone();
          stake::queue_stake(w, &plan.split.bonds);
          w.save(&cli.wallet)?;
-+        run_stake_real(cli, w, keys, rpc, prover, pay, term, fee, send_fee, out)
++        run_stake_real(cli, w, keys, rpc, prover, pay, term, fee, send_fee, out, Some(&queue_before))
      } else if pending.is_empty() {
          if reconciled > 0 {
              println!("nothing left in the stake queue: {reconciled} queued bond(s) were already submitted and recovered from the registry");
@@ -275,7 +307,7 @@ index ac713ff..7a798f1 100644
          if remaining.len() < pending.len() {
              // --reconcile-existing dropped the stale entries (a dry run only reported them).
              if dry_run {
-@@ -480,6 +696,9 @@ fn stake_amount(
+@@ -480,6 +728,9 @@ fn stake_amount(
                      println!("resuming the remaining stake queue: {} bond(s) left", remaining.len());
                      println!("{} in {} bond(s): {}", format_amount(remaining.iter().copied().sum::<u64>()), remaining.len(), stake::denominations_text(&remaining));
                  }
@@ -285,7 +317,7 @@ index ac713ff..7a798f1 100644
                  println!("dry run: nothing created");
                  return Ok(());
              }
-@@ -492,6 +711,9 @@ fn stake_amount(
+@@ -492,6 +743,9 @@ fn stake_amount(
                      pending.len() - remaining.len(),
                      existing.iter().map(|(i, d)| format!("bond #{i} ({})", format_amount(*d))).collect::<Vec<_>>().join(", ")
                  );
@@ -295,7 +327,7 @@ index ac713ff..7a798f1 100644
                  return Ok(());
              }
              println!("resuming the remaining stake queue: {} bond(s) left", remaining.len());
-@@ -500,37 +722,18 @@ fn stake_amount(
+@@ -500,37 +754,18 @@ fn stake_amount(
          }
          println!("{} in {} bond(s): {}", format_amount(remaining.iter().copied().sum::<u64>()), remaining.len(), stake::denominations_text(&remaining));
          if dry_run {
@@ -309,7 +341,7 @@ index ac713ff..7a798f1 100644
 +        if out.wanted() {
 +            plan_and_check(out, w, rpc, &remaining, &pending, fee, send_fee, max_bonds, term)?;
 +        }
-+        run_stake_real(cli, w, keys, rpc, prover, pay, term, fee, send_fee, out)
++        run_stake_real(cli, w, keys, rpc, prover, pay, term, fee, send_fee, out, None)
      }
 -    let sp = prover.config();
 -    let pay_cfg = prover_config(&pay.with(prover));
@@ -341,7 +373,7 @@ index ac713ff..7a798f1 100644
  }
  
  fn print_stake_progress(p: &z0_wallet::ProveProgress) {
-@@ -812,6 +1015,21 @@ enum Command {
+@@ -812,11 +1047,31 @@ enum Command {
          /// Fee of each preparing payment to this wallet (`--amount`).
          #[arg(long, default_value = "zero")]
          send_fee: String,
@@ -363,7 +395,17 @@ index ac713ff..7a798f1 100644
      },
      /// List this wallet's bonds with their status, claims and missed epochs.
      Bonds {
-@@ -1738,7 +1956,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+         #[command(flatten)]
+         node: NodeOpts,
++        /// Also write the public staking-claim metadata cache (JSON: version, height,
++        /// reward_maturity, claims[{bond,epoch,height,amount_atoms}]) atomically to this path,
++        /// for the read-only watch scanner. No keys, openings or addresses are written.
++        #[arg(long, value_name = "PATH")]
++        staking_json: Option<PathBuf>,
+     },
+     /// Unstake. Open-ended bonds (stake statement v3): an unbond request for `--bond N`,
+     /// `--all` or `--amount` (whole bonds, smallest first); the bond earns until the end of this
+@@ -1738,7 +1993,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                  std::thread::sleep(std::time::Duration::from_secs((*every).max(10)));
              }
          }
@@ -372,7 +414,7 @@ index ac713ff..7a798f1 100644
              eprintln!("note: {PROOF_NOTICE}");
              let pass = passphrase(cli)?;
              let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
-@@ -1760,6 +1978,14 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -1760,6 +2015,14 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                  w.save(&cli.wallet)?;
                  dropped
              };
@@ -387,7 +429,7 @@ index ac713ff..7a798f1 100644
              let Some(denomination) = denomination else {
                  return stake_amount(
                      cli,
-@@ -1778,6 +2004,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -1778,6 +2041,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                      *term,
                      fee,
                      parse_fee(send_fee)?,
@@ -395,7 +437,7 @@ index ac713ff..7a798f1 100644
                  );
              };
              // A single-denomination stake cannot be combined with resuming the queue (clap
-@@ -1785,13 +2012,36 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -1785,13 +2049,36 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
              // unfinished stake queue is not empty: resume the queue first (preview and real).
              if !w.staking().stake_queue.is_empty() {
                  let pending = w.staking().stake_queue.clone();
@@ -434,7 +476,7 @@ index ac713ff..7a798f1 100644
              if *dry_run {
                  // `--denomination --dry-run` must never create, prove or submit a bond: check the
                  // menu/term and that the wallet has the one exact note, print the plan and stop.
-@@ -1807,8 +2057,19 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -1807,8 +2094,19 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                  return Ok(());
              }
              let sp = prover.config();
@@ -456,7 +498,7 @@ index ac713ff..7a798f1 100644
              w.save(&cli.wallet)?;
              let eb = stake::staking_info(&mut rpc).map(|i| i.epoch_blocks).unwrap_or(1440);
              if created.unlock_epoch == u64::MAX {
-@@ -1822,21 +2083,24 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+@@ -1822,23 +2120,26 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                      created.activation_epoch * eb + z0_ledger::stake::ATTESTATION_START_OFFSET
                  );
                  println!("run `z0-wallet staking-daemon` (or turn on auto-attest in the GUI) to attest and claim automatically");
@@ -493,8 +535,24 @@ index ac713ff..7a798f1 100644
 -            );
 -            println!("run `z0-wallet staking-daemon` (or turn on auto-attest in the GUI) to attest and claim automatically");
          }
-         Command::Bonds { node } => {
+-        Command::Bonds { node } => {
++        Command::Bonds { node, staking_json } => {
              let mut w = open(cli)?;
+             let mut rpc = node.connect()?;
+             sync(&mut w, &mut rpc)?;
+@@ -1901,6 +2202,12 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                     format_amount(v.estimate_per_epoch)
+                 );
+             }
++            if let Some(path) = staking_json {
++                // Public claim metadata for the read-only watch scanner (written atomically,
++                // mode 0600): no key, opening, address or commitment is included.
++                let cache = stake::staking_claims_cache(&w, info.height);
++                stake::write_stake_json(path, &cache)?;
++            }
+         }
+         Command::Unstake { node, prover, bond, all, amount, dry_run, fee } => {
+             let pass = passphrase(cli)?;
 diff --git a/crates/z0-wallet/src/consolidate.rs b/crates/z0-wallet/src/consolidate.rs
 index 02c84a5..1f21a78 100644
 --- a/crates/z0-wallet/src/consolidate.rs
@@ -629,7 +687,7 @@ index 3638800..21698fc 100644
      loop {
          let need = base.saturating_add(fee_floor(wallet, info, notes.len())?);
 diff --git a/crates/z0-wallet/src/stake.rs b/crates/z0-wallet/src/stake.rs
-index b123a90..526f135 100644
+index b123a90..449eb3a 100644
 --- a/crates/z0-wallet/src/stake.rs
 +++ b/crates/z0-wallet/src/stake.rs
 @@ -68,7 +68,7 @@ use z0_stake::{
@@ -681,7 +739,37 @@ index b123a90..526f135 100644
  }
  
  fn check_menu(open: bool, denomination: u64, term: u64) -> Result<(), WalletError> {
-@@ -1134,7 +1163,7 @@ pub fn create_bond_timed(
+@@ -1081,6 +1110,29 @@ pub fn create_bond_timed(
+     timing: &StakeTiming,
+     progress: &mut dyn FnMut(&crate::prover::ProveProgress),
+     notice: &mut dyn FnMut(&str),
++) -> Result<CreatedBond, WalletError> {
++    let mut submission_accepted = false;
++    create_bond_timed_tracked(wallet, keys, rpc, path, denomination, term, fee, prover, timing, progress, notice, &mut submission_accepted)
++}
++
++/// [`create_bond_timed`] with an out-flag: `submission_accepted` is set to true once a
++/// `submitbond` request was accepted by the node or its answer was lost (the node may have
++/// accepted it). An error raised afterwards can therefore leave a submitted bond even though
++/// no `CreatedBond` was returned; callers must not treat it as a clean pre-submission failure.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn create_bond_timed_tracked(
++    wallet: &mut Wallet,
++    keys: &WalletKeys,
++    rpc: &mut dyn NodeRpc,
++    path: &Path,
++    denomination: u64,
++    term: u64,
++    fee: u64,
++    prover: Option<&crate::stake_prover::StakeProver>,
++    timing: &StakeTiming,
++    progress: &mut dyn FnMut(&crate::prover::ProveProgress),
++    notice: &mut dyn FnMut(&str),
++    submission_accepted: &mut bool,
+ ) -> Result<CreatedBond, WalletError> {
+     let chain = wallet.chain_id();
+     let info = node_info(rpc)?;
+@@ -1134,7 +1186,7 @@ pub fn create_bond_timed(
  
      let mut attempt = 0u32;
      let params = relation_params(wallet, eb, info.note_version);
@@ -690,7 +778,7 @@ index b123a90..526f135 100644
          let (spent, pending) = spent_or_pending(rpc, &[nullifier])?[0];
          if spent || pending {
              return Err(WalletError::Node("the selected note is already spent or pending; sync and try again".into()));
-@@ -1237,10 +1266,26 @@ pub fn create_bond_timed(
+@@ -1237,10 +1289,30 @@ pub fn create_bond_timed(
                  }
                  let statement_bytes = statement.canonical_bytes().map_err(|e| err(format!("{e}")))?;
                  let request = json!({"statement_hex": hex::encode(&statement_bytes), "proof_hex": hex::encode(&proof), "reference_height": context.parent_height});
@@ -702,7 +790,10 @@ index b123a90..526f135 100644
 +                // node may have admitted the creation is recorded as unconfirmed under the id the
 +                // node computes for this exact transaction, never treated as a plain failure.
 +                match rpc.request("submitbond", with_suite(request, suite)) {
-+                    Ok(r) => break (statement, SubmitBondAnswer::Accepted(r), context.parent_height, creation_epoch, activation, unlock),
++                    Ok(r) => {
++                        *submission_accepted = true;
++                        break (statement, SubmitBondAnswer::Accepted(r), context.parent_height, creation_epoch, activation, unlock);
++                    }
 +                    Err(CallFailure::Answer(WalletError::Node(m))) if is_late(&m) => format!("the node refused the creation as late ({m})"),
 +                    Err(CallFailure::Answer(e)) => return Err(e),
 +                    Err(CallFailure::Unreachable(m)) => return Err(WalletError::Node(m)),
@@ -716,12 +807,13 @@ index b123a90..526f135 100644
 +                        };
 +                        let expected_id = hex::encode(z0_node::staking::stake_id(&tx));
 +                        notice(&format!("the node did not answer submitbond ({why}); recording the bond under its expected id {expected_id} (it may still be mined)"));
++                        *submission_accepted = true;
 +                        break (statement, SubmitBondAnswer::Lost { expected_id }, context.parent_height, creation_epoch, activation, unlock);
 +                    }
                  }
              }
              Err(why) => why,
-@@ -1251,7 +1296,16 @@ pub fn create_bond_timed(
+@@ -1251,7 +1323,16 @@ pub fn create_bond_timed(
          }
          notice(&format!("{why}: building a new witness and proving again"));
      };
@@ -739,7 +831,7 @@ index b123a90..526f135 100644
  
      // Record: the bond, the locked input, the keystore entry and the claim watch list.
      let commitment_hex = hex::encode(statement.bond_commitment);
-@@ -1298,7 +1352,23 @@ pub fn create_bond_timed(
+@@ -1298,7 +1379,23 @@ pub fn create_bond_timed(
      // Fresh keys, made here: the staking daemon's first journal need not skip this bond's first
      // epochs (see `crate::stake_daemon`, restore barrier).
      write_keystore_bond(wallet, path, &root, keys, &entry, true)?;
@@ -764,7 +856,7 @@ index b123a90..526f135 100644
  }
  
  /// Whether a node refusal means the transaction reached it after its epoch (rebuild for the
-@@ -1911,6 +1981,152 @@ pub fn reconcile_queue_with_existing(wallet: &mut Wallet, existing: &[(u32, u64)
+@@ -1911,6 +2008,152 @@ pub fn reconcile_queue_with_existing(wallet: &mut Wallet, existing: &[(u32, u64)
  /// payment-air key package). Smaller notes are merged first.
  pub const BOND_NOTE_INPUTS: usize = 4;
  
@@ -917,7 +1009,7 @@ index b123a90..526f135 100644
  /// Run the stake queue to the end: for each queued bond, a self-payment of exactly
  /// `denomination + fee` when no such note exists (proven by `prove_send`, as a merge; all of
  /// them at once when other notes cover them, so their waits overlap; from up to `max_inputs`
-@@ -1938,100 +2154,193 @@ pub fn run_stake_queue(
+@@ -1938,100 +2181,220 @@ pub fn run_stake_queue(
      notice: &mut dyn FnMut(&str),
      save: &mut dyn FnMut(&Wallet) -> Result<(), WalletError>,
  ) -> Result<Vec<CreatedBond>, WalletError> {
@@ -978,6 +1070,7 @@ index b123a90..526f135 100644
      let slot = prover.map(|p| p.slot.clone()).unwrap_or_default();
 +    let mut budget = FeeBudget::new(max_fee_atoms, fee, wallet.staking().stake_queue.len());
 +    report.queue_left = wallet.staking().stake_queue.clone();
++    report.submission_attempted = false;
      loop {
          crate::node::sync(wallet, rpc)?;
          crate::receive::receive(wallet, keys, rpc)?;
@@ -1014,26 +1107,34 @@ index b123a90..526f135 100644
 +            QueueStep::Empty => {
 +                report.queue_left.clear();
 +                return Ok(());
-+            }
+             }
+-            if i == 0 && merge_needed(wallet, rpc, n, send_fee, &reserved, max_inputs)? {
+-                let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, max_inputs)?;
+-                notice(&format!("bond {} of {total}: merging small notes first", made.len() + 1));
+-                crate::consolidate::consolidate_for_payment(
 +            QueueStep::Bond { denomination: d, .. } => {
 +                notice(&format!("bond {} of {total}: {}", report.bonds.len() + 1, format_amount(d)));
 +                budget.check_bond()?;
-+                let created = create_bond_timed(wallet, keys, rpc, path, d, term, fee, prover, timing, progress, notice)?;
++                let mut bond_accepted = false;
++                let created = create_bond_timed_tracked(wallet, keys, rpc, path, d, term, fee, prover, timing, progress, notice, &mut bond_accepted);
++                if bond_accepted {
++                    report.submission_attempted = true;
++                }
++                let created = created?;
 +                wallet.staking_mut().stake_queue.remove(0);
 +                budget.commit_bond(fee);
 +                save(wallet)?;
 +                report.bonds.push(created);
 +                report.queue_left = wallet.staking().stake_queue.clone();
 +                on_submit(report)?;
-             }
--            if i == 0 && merge_needed(wallet, rpc, n, send_fee, &reserved, max_inputs)? {
--                let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, max_inputs)?;
--                notice(&format!("bond {} of {total}: merging small notes first", made.len() + 1));
--                crate::consolidate::consolidate_for_payment(
++            }
 +            QueueStep::Merge { cover, .. } => {
 +                notice(&format!("bond {} of {total}: merging small notes first", report.bonds.len() + 1));
 +                let ql = wallet.staking().stake_queue.clone();
 +                let mut on_record = |rec: PaymentRecord| -> Result<(), WalletError> {
++                    // The merge payment was accepted or its answer was lost: from here on an
++                    // error is not proof that nothing was submitted.
++                    report.submission_attempted = true;
 +                    report.merges.push(rec);
 +                    report.queue_left = ql.clone();
 +                    on_submit(report)
@@ -1072,6 +1173,7 @@ index b123a90..526f135 100644
 +                let (proof, suite) = prove_send(&prepared)?;
 +                drop(guard);
 +                let outcome = crate::send::submit_and_record(wallet, rpc, &prepared, &proof, suite, now_unix())?;
++                report.submission_attempted = true;
 +                budget.commit_payment(prepared.fee);
 +                report.preps.push(payment_record(PREP_PAYMENT_KIND, &prepared, &outcome));
 +                save(wallet)?;
@@ -1110,6 +1212,23 @@ index b123a90..526f135 100644
      }
  }
  
++/// Restore the stake queue to `queue_before` after a confirmed pre-submission failure (the run
++/// recorded nothing and never had a submission accepted or a lost answer) and save the wallet.
++/// The result report's `queue_left` is updated only after the save succeeds, so the result JSON
++/// never claims a rollback that was not persisted. An error leaves the queue untouched in the
++/// report (the caller treats the outcome conservatively).
++pub fn restore_stake_queue_after_clean_failure(
++    wallet: &mut Wallet,
++    path: &Path,
++    queue_before: &[u64],
++    report: &mut StakeRunReport,
++) -> Result<(), WalletError> {
++    wallet.staking_mut().stake_queue = queue_before.to_vec();
++    wallet.save(path)?;
++    report.queue_left = queue_before.to_vec();
++    Ok(())
++}
++
  /// Whether the note of exactly `need` must wait for merges: no single spendable note outside
 -/// `reserved` covers it, and neither do `max_inputs` notes together.
 -fn merge_needed(wallet: &Wallet, rpc: &mut dyn NodeRpc, need: u64, send_fee: u64, reserved: &[u64], max_inputs: usize) -> Result<bool, WalletError> {
@@ -1165,7 +1284,7 @@ index b123a90..526f135 100644
  /// The self-payment that makes one note of exactly `need` for a bond, from the smallest
  /// spendable note that covers it and whose amount is not in `reserved` (with `max_inputs`
  /// above 0, from up to that many notes when no single one does). It can pay only this wallet: the recipient is the
-@@ -2045,12 +2354,1091 @@ pub fn prepare_bond_note(
+@@ -2045,12 +2408,1138 @@ pub fn prepare_bond_note(
      reserved: &[u64],
      max_inputs: usize,
  ) -> Result<Option<crate::send::PreparedSend>, WalletError> {
@@ -1252,6 +1371,10 @@ index b123a90..526f135 100644
 +    pub merges: Vec<PaymentRecord>,
 +    /// The stake queue left (empty when the run finished it or refused before submitting).
 +    pub queue_left: Vec<u64>,
++    /// True once a bond `submitbond` request in this run was accepted or its answer was lost,
++    /// or a preparing/merge payment was accepted/unconfirmed. An error after this flag is set
++    /// is not proof that nothing was submitted; it is never serialized into the result JSON.
++    pub submission_attempted: bool,
 +}
 +
 +impl StakeRunReport {
@@ -1262,7 +1385,7 @@ index b123a90..526f135 100644
 +        let preps = self.preps.iter().map(|p| p.fee_atoms).fold(0u64, u64::saturating_add);
 +        let merges = self.merges.iter().map(|m| m.fee_atoms).fold(0u64, u64::saturating_add);
 +        bonds.saturating_add(preps).saturating_add(merges)
-     }
++    }
 +
 +    /// No bond, preparing payment or merge was submitted or created.
 +    pub fn is_empty(&self) -> bool {
@@ -1626,7 +1749,7 @@ index b123a90..526f135 100644
 +    let sinfo = staking_info(rpc)?;
 +    if !sinfo.enabled {
 +        return Err(WalletError::Node("this node does not accept stake transactions (no stake verifier)".into()));
-+    }
+     }
 +    if info.chain_id != wallet.chain_id() || info.protocol_version != wallet.protocol_version() {
 +        return Err(WalletError::WrongChain { wallet: wallet.network().into(), node: info.network });
 +    }
@@ -2251,6 +2374,49 @@ index b123a90..526f135 100644
 +    }
 +}
 +
++/// Schema version of the public staking-claim metadata cache written by
++/// `z0-wallet bonds --staking-json <path>` for the read-only watch scanner (the full view key
++/// cannot see staking claim notes, so their heights and amounts come from this signing-wallet
++/// cache; it contains no keys, openings or addresses).
++pub const STAKING_CACHE_SCHEMA_VERSION: u32 = 1;
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
++pub struct StakingClaimCacheEntry {
++    pub bond: u32,
++    pub epoch: u64,
++    pub height: u64,
++    pub amount_atoms: u64,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
++pub struct StakingClaimsCacheJson {
++    pub version: u32,
++    /// Node height (`getstakinginfo.height`) of the same `bonds` run as the text cache.
++    pub height: u64,
++    /// Reward maturity the wallet applies to reward notes (`Wallet::reward_maturity`).
++    pub reward_maturity: u64,
++    /// Unspent staking claim notes found by this wallet, sorted for deterministic output.
++    pub claims: Vec<StakingClaimCacheEntry>,
++}
++
++/// Public claim metadata for the read-only scanner: every unspent staking claim note found by
++/// the signing wallet, with the bond and epoch from its derived claim key. No secret material
++/// (no key, opening, address or commitment) is included.
++pub fn staking_claims_cache(wallet: &Wallet, height: u64) -> StakingClaimsCacheJson {
++    let mut claims: Vec<StakingClaimCacheEntry> = wallet
++        .scan()
++        .notes
++        .iter()
++        .filter(|n| n.spent_height.is_none())
++        .filter_map(|n| {
++            let (bond, epoch) = n.key.as_deref().and_then(parse_claim_note_key)?;
++            Some(StakingClaimCacheEntry { bond, epoch, height: n.height, amount_atoms: n.amount })
++        })
++        .collect();
++    claims.sort_by_key(|c| (c.height, c.bond, c.epoch, c.amount_atoms));
++    StakingClaimsCacheJson { version: STAKING_CACHE_SCHEMA_VERSION, height, reward_maturity: wallet.reward_maturity(), claims }
++}
++
 +/// Write a stake plan or result JSON document atomically (temporary file, fsync, rename; mode
 +/// 0600 on unix) through [`crate::store::write_private`], pretty-printed with a final newline.
 +/// The error names the path.
@@ -2261,8 +2427,175 @@ index b123a90..526f135 100644
  }
  
  /// Blocks until every bond of `bonds` (each `amount + fee`) has a spendable note of its exact
+@@ -3624,4 +5113,66 @@ mod tests {
+         assert_eq!(reconcile_queue_with_existing(&mut w, &[]), 0);
+         assert_eq!(w.staking().stake_queue, vec![d100, d1000]);
+     }
++
++    #[test]
++    fn staking_claims_cache_lists_only_unspent_claim_notes_publicly() {
++        let pass = b"correct horse battery";
++        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
++        let note = |height: u64, index: u32, amount: u64, key: Option<&str>, spent: Option<u64>| Note {
++            height,
++            block_id: String::new(),
++            index,
++            role: if key.is_some() { crate::NoteRole::Staking } else { crate::NoteRole::Payment },
++            amount,
++            commitment: format!("commitment{height}{index}"),
++            serial: String::new(),
++            blinding: String::new(),
++            opening: Some("secret-opening".into()),
++            spent_height: spent,
++            key: key.map(str::to_string),
++        };
++        w.scan_mut().reward_maturity = 20_160;
++        w.scan_mut().notes = vec![
++            note(300, 2, 700, Some("claim:1:2"), None),
++            note(300, 1, 500, Some("claim:0:2"), None),
++            note(290, 0, 400, Some("claim:0:1"), None),
++            note(280, 0, 900, Some("claim:0:0"), Some(310)), // spent: not immature
++            note(300, 3, 600, None, None),                    // own payment note
++        ];
++        let c = staking_claims_cache(&w, 305);
++        assert_eq!(c.version, STAKING_CACHE_SCHEMA_VERSION);
++        assert_eq!(c.height, 305);
++        assert_eq!(c.reward_maturity, 20_160);
++        assert_eq!(
++            c.claims,
++            vec![
++                StakingClaimCacheEntry { bond: 0, epoch: 1, height: 290, amount_atoms: 400 },
++                StakingClaimCacheEntry { bond: 0, epoch: 2, height: 300, amount_atoms: 500 },
++                StakingClaimCacheEntry { bond: 1, epoch: 2, height: 300, amount_atoms: 700 },
++            ]
++        );
++        let json = serde_json::to_string(&c).unwrap();
++        assert!(!json.contains("secret-opening") && !json.contains("commitment"));
++        assert!(!json.contains("z0dev") && !json.contains("key"));
++    }
++
++    #[test]
++    fn clean_failure_restores_and_persists_the_stake_queue() {
++        let pass = b"correct horse battery";
++        let d = std::env::temp_dir().join(format!("z0-queue-restore-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        let path = d.join("w.json");
++        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
++        w.staking_mut().stake_queue = vec![100, 1000];
++        w.save(&path).unwrap();
++        let mut report = StakeRunReport { queue_left: vec![100, 1000, 1000], ..Default::default() };
++        assert!(report.is_empty() && !report.submission_attempted);
++        restore_stake_queue_after_clean_failure(&mut w, &path, &[100], &mut report).unwrap();
++        assert_eq!(w.staking().stake_queue, vec![100]);
++        assert_eq!(report.queue_left, vec![100]);
++        let reopened = Wallet::open(&path, pass).unwrap();
++        assert_eq!(reopened.staking().stake_queue, vec![100], "the rollback was persisted");
++        let _ = std::fs::remove_dir_all(&d);
++    }
+ }
+diff --git a/crates/z0-wallet/src/stake_prover.rs b/crates/z0-wallet/src/stake_prover.rs
+index 1edabf5..028c8e7 100644
+--- a/crates/z0-wallet/src/stake_prover.rs
++++ b/crates/z0-wallet/src/stake_prover.rs
+@@ -107,20 +107,23 @@ pub fn needs_prover(info: &StakingInfo) -> bool {
+ }
+ 
+ /// Refuse early (before any signing) when the node needs OpenVM proofs and none is configured.
+-/// An sa2 prover is always checked (its suite is the wallet's choice, checked against the node
++/// A node that reports the dev-native verifier needs no proof: a configured prover (OpenVM or
++/// sa2) is ignored for it and the checked transport itself is submitted. On a proof-requiring
++/// node an sa2 prover is checked (its suite is the wallet's choice, checked against the node
+ /// with [`crate::sa2_prover::check_stake_suite`]).
+ pub fn require_prover(info: &StakingInfo, prover: Option<&StakeProver>) -> Result<(), WalletError> {
++    if !needs_prover(info) {
++        return Ok(());
++    }
+     if let Some(p) = prover.filter(|p| p.sa2.is_some()) {
+         return p.check();
+     }
+-    if needs_prover(info) {
+-        match prover {
+-            Some(p) => p.check()?,
+-            None => {
+-                return Err(WalletError::Format(
+-                    "the node verifies OpenVM stake proofs: configure the stake prover (--prover, --openvm-toml, --bond-vmexe, --stake-vmexe or Z0_PROVER, Z0_OPENVM_TOML, Z0_BOND_VMEXE, Z0_STAKE_VMEXE)".into(),
+-                ))
+-            }
++    match prover {
++        Some(p) => p.check()?,
++        None => {
++            return Err(WalletError::Format(
++                "the node verifies OpenVM stake proofs: configure the stake prover (--prover, --openvm-toml, --bond-vmexe, --stake-vmexe or Z0_PROVER, Z0_OPENVM_TOML, Z0_BOND_VMEXE, Z0_STAKE_VMEXE)".into(),
++            ))
+         }
+     }
+     Ok(())
+@@ -149,10 +152,13 @@ pub fn stake_proof(
+ }
+ 
+ /// As [`stake_proof`], returning the proof and the stake proof suite it is for (the transaction's
+-/// `proof_suite`). With an sa2 prover the proof is a stake-air proof of `sa2.suite`; `duty` is the
+-/// attestation duty the ledger expects (a session-key registration: `session_key_duty_id(q)`;
+-/// `None`: the checkpoint duty, or a bond transaction). The OpenVM guests and the dev-native
+-/// transport are suite 1 (their duty is carried by the statement).
++/// `proof_suite`). A node that reports the dev-native verifier gets the checked transport itself
++/// with suite 1, even when a prover (OpenVM or sa2) is configured: such a node verifies the
++/// revealed dev-native witness, not a proof, so running a prover would be both unnecessary and
++/// wrong for its verifier. On a proof-requiring node an sa2 prover makes a stake-air proof of
++/// `sa2.suite`; `duty` is the attestation duty the ledger expects (a session-key registration:
++/// `session_key_duty_id(q)`; `None`: the checkpoint duty, or a bond transaction). The OpenVM
++/// guests and the dev-native transport are suite 1 (their duty is carried by the statement).
+ pub fn stake_proof_suite(
+     info: &StakingInfo,
+     prover: Option<&StakeProver>,
+@@ -162,14 +168,14 @@ pub fn stake_proof_suite(
+     progress: &mut dyn FnMut(&ProveProgress),
+     cancel: &AtomicBool,
+ ) -> Result<(Vec<u8>, u16), WalletError> {
+-    if let Some(s) = prover.and_then(|p| p.sa2.as_ref()) {
+-        let proof = crate::sa2_prover::prove_sa2(s, transport, duty, progress, cancel)?;
+-        return Ok((proof, s.suite));
+-    }
+     let suite = z0_ledger::DEFAULT_STAKE_PROOF_SUITE;
+     if !needs_prover(info) {
+         return Ok((transport.to_vec(), suite));
+     }
++    if let Some(s) = prover.and_then(|p| p.sa2.as_ref()) {
++        let proof = crate::sa2_prover::prove_sa2(s, transport, duty, progress, cancel)?;
++        return Ok((proof, s.suite));
++    }
+     require_prover(info, prover)?;
+     let cfg = prover.expect("checked").config(program);
+     Ok((prove(cfg, &prover_input(transport), progress, cancel)?.proof, suite))
+@@ -190,6 +196,25 @@ mod tests {
+         let missing = StakeProver::new("/nonexistent/p".into(), "/nonexistent/t".into(), "/nonexistent/b".into(), "/nonexistent/s".into());
+         assert!(require_prover(&openvm, Some(&missing)).is_err());
+         assert!(require_prover(&dev_net, None).is_ok());
++        // A configured sa2 prover is never used for a dev-native node: its witness is verified
++        // directly and a stake-air proof would be wrong for that verifier. The same (broken)
++        // sa2 configuration is still checked/refused on an OpenVM node.
++        let unused_sa2 = StakeProver::sa2(crate::sa2_prover::Sa2Config {
++            exe: "/nonexistent/sa2-prover".into(),
++            suite: 2,
++            keys: "/nonexistent/sa2-keys".into(),
++            manifest_sha3_512: "00".repeat(64),
++            cache: "/nonexistent/sa2-cache".into(),
++            nice: None,
++            work_dir: None,
++        });
++        assert!(require_prover(&dev_net, Some(&unused_sa2)).is_ok());
++        assert_eq!(
++            stake_proof_suite(&dev_net, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no).unwrap(),
++            (b"t".to_vec(), z0_ledger::DEFAULT_STAKE_PROOF_SUITE)
++        );
++        assert!(require_prover(&openvm, Some(&unused_sa2)).is_err());
++        assert!(stake_proof_suite(&openvm, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no).is_err());
+         assert_eq!(&*prover_input(&[0xAB, 0x01]), b"{\"input\":[\"0x01ab01\"]}");
+     }
+ 
 diff --git a/crates/z0-wallet/tests/stake_dry_run.rs b/crates/z0-wallet/tests/stake_dry_run.rs
-index faf7754..ee8e6dd 100644
+index faf7754..fea0a7b 100644
 --- a/crates/z0-wallet/tests/stake_dry_run.rs
 +++ b/crates/z0-wallet/tests/stake_dry_run.rs
 @@ -4,6 +4,12 @@
@@ -2288,7 +2621,67 @@ index faf7754..ee8e6dd 100644
                  }}),
                  "getstakinginfo" => json!({"result": {
                      "enabled": true, "height": 2, "epoch": 1, "epoch_blocks": 1440,
-@@ -812,3 +821,609 @@ fn stake_resume_reconcile_existing_keeps_the_unmatched_queue_entries() {
+@@ -675,6 +684,59 @@ fn bonds_reports_the_pending_stake_queue() {
+     let _ = std::fs::remove_dir_all(&d);
+ }
+ 
++/// `bonds --staking-json PATH` writes the public claim metadata cache atomically (0600) with
++/// only unspent claim notes: bond, epoch, height and amount; no key, opening or commitment.
++#[test]
++fn bonds_writes_public_staking_claim_cache() {
++    let d = dir("bonds-staking-json");
++    let coin = 100_000_000u64;
++    let (wallet, _) = wallet_with_notes(&d, &[], PASS);
++    {
++        let mut w = Wallet::open(&wallet, PASS.as_bytes()).unwrap();
++        let claim = |height: u64, index: u32, amount: u64, key: &str, spent: Option<u64>| Note {
++            height,
++            block_id: hex::encode(id(height)),
++            index,
++            role: NoteRole::Staking,
++            amount,
++            commitment: hex::encode([index as u8 + 0x55; 64]),
++            serial: String::new(),
++            blinding: String::new(),
++            opening: Some("private-opening".into()),
++            spent_height: spent,
++            key: Some(key.to_string()),
++        };
++        w.scan_mut().notes = vec![
++            claim(2, 0, 7 * coin / 10, "claim:0:1", None),
++            claim(2, 1, 3 * coin / 10, "claim:1:1", None),
++            claim(1, 2, 9 * coin, "claim:0:0", Some(2)),
++        ];
++        w.save(&wallet).unwrap();
++    }
++    let methods = Arc::new(Mutex::new(Vec::new()));
++    let url = fake_node(methods.clone(), Vec::new(), true);
++    let cache = d.join("wallet.staking.json");
++    let out = run(&d, &wallet, &url, "bonds", &["--staking-json", cache.to_str().unwrap()]);
++    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    assert!(out.status.success(), "stdout {stdout}\nstderr {stderr}");
++    let raw = std::fs::read_to_string(&cache).unwrap();
++    assert!(!raw.contains("private-opening") && !raw.contains("commitment") && !raw.contains("claim:"), "{raw}");
++    let v: Value = serde_json::from_str(&raw).unwrap();
++    assert_eq!(v["version"], json!(1));
++    assert_eq!(v["height"], json!(2));
++    assert_eq!(v["reward_maturity"], json!(10_080));
++    assert_eq!(v["claims"].as_array().unwrap().len(), 2, "spent claim notes are not immature: {v}");
++    assert_eq!(v["claims"][0], json!({"bond": 0, "epoch": 1, "height": 2, "amount_atoms": 70_000_000}));
++    assert_eq!(v["claims"][1], json!({"bond": 1, "epoch": 1, "height": 2, "amount_atoms": 30_000_000}));
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode, 0o600, "the cache is private to the app user");
++    }
++    let _ = std::fs::remove_dir_all(&d);
++}
++
+ /// `unstake --bond N --dry-run` with a real staking keystore present: the preview prints the
+ /// exit plan and leaves both the wallet file and the `.staking` keystore byte-identical.
+ #[test]
+@@ -812,3 +874,609 @@ fn stake_resume_reconcile_existing_keeps_the_unmatched_queue_entries() {
      assert_eq!(reopened.staking().stake_queue, vec![1000 * coin], "the stale entry was dropped and saved, the rest kept for the next resume");
      let _ = std::fs::remove_dir_all(&d);
  }
@@ -3932,10 +4325,10 @@ index 4392696..9136f0a 100644
 +}
 diff --git a/crates/z0-wallet/tests/stake_run.rs b/crates/z0-wallet/tests/stake_run.rs
 new file mode 100644
-index 0000000..0d2d3d2
+index 0000000..5dac575
 --- /dev/null
 +++ b/crates/z0-wallet/tests/stake_run.rs
-@@ -0,0 +1,744 @@
+@@ -0,0 +1,746 @@
 +//! Patch 11 (`upstream-wallet-stake-json`) end to end against an embedded dev z0d
 +//! (dev-native stake transports, context-bound test payment proofs, open-ended bonds, the
 +//! chain fee floor):
@@ -4461,6 +4854,7 @@ index 0000000..0d2d3d2
 +    tap_state.lock().unwrap().mine_per_getinfo = false;
 +    assert_eq!(prove_calls, 0, "the payment was refused before proving (and before preparing)");
 +    assert!(report.is_empty(), "nothing was submitted: {report:?}");
++    assert!(!report.submission_attempted, "a refusal before any submit is not an uncertain submission");
 +    assert_eq!(report.queue_left, vec![D100]);
 +    assert_eq!(tap_state.lock().unwrap().payment_ids.len(), submits_before, "no submitpayment reached the node");
 +    assert_eq!(unspent_unlocked(w.scan()), before_notes, "no note was spent or added");
@@ -4567,6 +4961,7 @@ index 0000000..0d2d3d2
 +    }
 +    assert_eq!(snapshots, plan.merges.len() + 2, "on_submit fires after every merge, the prep and the unconfirmed bond");
 +    assert_eq!((report.merges.len(), report.preps.len(), report.bonds.len()), (plan.merges.len(), 1, 1));
++    assert!(report.submission_attempted, "a lost submitbond answer is an uncertain submission");
 +    let bond = &report.bonds[0];
 +    let (node_id, submitbond_calls) = {
 +        let s = tap_state.lock().unwrap();
@@ -4681,10 +5076,10 @@ index 0000000..0d2d3d2
 +    let _ = std::fs::remove_dir_all(&d);
 +}
 diff --git a/docs/wallet.md b/docs/wallet.md
-index cb031c6..6f92804 100644
+index cb031c6..7b724b2 100644
 --- a/docs/wallet.md
 +++ b/docs/wallet.md
-@@ -587,6 +587,85 @@ z0-wallet recover-bonds                    # after a restore
+@@ -587,6 +587,105 @@ z0-wallet recover-bonds                    # after a restore
    other. A voter that is online (`z0-voter`, or a wallet left open) casts the finality votes the
    full reward asks for.
  
@@ -4743,7 +5138,15 @@ index cb031c6..6f92804 100644
 +  (fees committed by the run; the plan's total when nothing was submitted), `fees_paid_atoms`,
 +  `planned_total_fee_atoms`, `remaining_after_atoms`, `notes_after_atoms[]`, `queue_left[]`
 +  (the stake queue to resume after the run; nothing submitted, a dry run or a refusal: the
-+  wallet's queue unchanged, `queue_before`), `plan_digest`.
++  wallet's queue unchanged, `queue_before`), `plan_digest`. A confirmed pre-submission failure
++  of a run that queued its bonds in this invocation (`error_before_submit`: no bond, preparing
++  payment or merge recorded and no submission accepted or with a lost answer) restores the
++  queue from before the invocation and saves the wallet, so a clean failure does not leave a
++  stale entry that blocks the next attempt; if that save fails the phase is `partial` instead.
++  Once any submission was accepted or its answer was lost (`submitbond`, preparing payment or
++  merge), the queue is never discarded: the phase is `partial` and the caller must reconcile
++  the transaction state before another attempt. A plain `--resume` keeps its existing queue
++  after a clean failure.
 +* `--max-fee-atoms ATOMS` refuses a plan whose `total_fee_atoms` is above the cap before
 +  anything is signed, proven or submitted: the dry run exits non-zero (the plan is written
 +  with `fee_cap_ok:false`), a real run exits non-zero with `phase:"error_before_submit"` and
@@ -4766,6 +5169,18 @@ index cb031c6..6f92804 100644
 +  immature exact note) is waited for, not paid again: the bond's `prep` has
 +  `required:false`, `in_flight:true` and `in_flight_fee_atoms` (its fee was paid before this
 +  run), and it is not part of `total_fee_atoms`.
++
++### Public staking-claim metadata cache (`bonds --staking-json`)
++
++`bonds --staking-json PATH` writes, in addition to the human-readable bond list, a small JSON
++document atomically (0600 on unix) with the wallet's unspent staking claim notes as public
++metadata: `{"version":1,"height":<getstakinginfo height>,"reward_maturity":<blocks>,
++"claims":[{"bond":i,"epoch":e,"height":h,"amount_atoms":a}, ...]}` (sorted by height, bond,
++epoch). A watch-only wallet holds only the full view key and cannot see staking claim notes,
++so the read-only balance scanner derives the immature staking-reward bucket (claims whose
++`height + reward_maturity` is above the scanned tip) from this cache and cross-checks its
++height and reward maturity against the bond cache and the node. The document contains no key,
++opening, address or commitment; without the flag `bonds` behaves exactly as before.
 +
  ### Fixed-term bonds (note version 2 dev networks)
  

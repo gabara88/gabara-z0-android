@@ -357,6 +357,12 @@ public class WatchHelpersTest {
         check("getinfo uppercase tip -> not ok", bad != null && !bad.ok() && "".equals(bad.tip));
         check("getinfo error envelope -> null", WatchRpcJson.parseNodeInfo("{\"error\":\"node is syncing\"}") == null);
         check("getinfo malformed -> null", WatchRpcJson.parseNodeInfo("{") == null);
+        eq("getstakinginfo reward_maturity parses", 20160L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":20160,\"height\":5}}"));
+        eq("getstakinginfo negative reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":-1}}"));
+        eq("getstakinginfo fractional reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":1.5}}"));
+        eq("getstakinginfo missing reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{}}"));
+        eq("getstakinginfo error / malformed -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"error\":\"x\"}"));
+        eq("getstakinginfo huge reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":9007199254740992}}"));
         eq("errorOf returns the server error", "node is syncing", WatchRpcJson.errorOf("{\"error\":\"node is syncing\"}"));
         check("errorOf caps and cleans", WatchRpcJson.errorOf("{\"error\":\"" + repeat('x', 500) + "\"}").length() == 200);
         check("errorOf replaces control chars", "a b".equals(WatchRpcJson.errorOf("{\"error\":\"a\\u0007b\"}")));
@@ -530,6 +536,35 @@ public class WatchHelpersTest {
         check("staleReason: header 257 blocks behind the node is stale", WatchBonds.staleReason(b, 1800000060L, 757).contains("differs from node height"));
         check("staleReason: header within 256 blocks is not stale", "".equals(WatchBonds.staleReason(b, 1800000060L, 756)));
         check("staleReason: at=0 is stale", WatchBonds.staleReason(WatchBonds.parse("{\"at\":0,\"out\":\"height 500 epoch 16; no bonds\"}"), 100, 500).contains("no timestamp"));
+
+        // Public staking-claim metadata cache (z0-wallet bonds --staking-json).
+        WatchBonds.Staking absent = WatchBonds.parseStaking(null);
+        check("staking cache absent -> present=false, valid=false", absent != null && !absent.present && !absent.valid && absent.claims.isEmpty());
+        WatchBonds.Staking st = WatchBonds.parseStaking("{\"version\":1,\"height\":61234,\"reward_maturity\":20160,"
+                + "\"claims\":[{\"bond\":0,\"epoch\":10,\"height\":61150,\"amount_atoms\":50000000},"
+                + "{\"bond\":1,\"epoch\":11,\"height\":61200,\"amount_atoms\":125000000}]}");
+        check("staking cache parses a v1 document", st.present && st.valid && st.height == 61234 && st.rewardMaturity == 20160 && st.claims.size() == 2);
+        eq("staking cache claim bond", 0L, st.claims.get(0).bond);
+        eq("staking cache claim epoch", 10L, st.claims.get(0).epoch);
+        eq("staking cache claim height", 61150L, st.claims.get(0).height);
+        eq("staking cache claim amount", 50000000L, st.claims.get(0).amountAtoms);
+        WatchBonds.Staking emptyClaims = WatchBonds.parseStaking("{\"version\":1,\"height\":61234,\"reward_maturity\":20160,\"claims\":[]}");
+        check("staking cache with no claims is valid", emptyClaims.present && emptyClaims.valid && emptyClaims.claims.isEmpty());
+        for (String badJson : new String[]{
+                "{x",
+                "[]",
+                "{\"version\":2,\"height\":61234,\"reward_maturity\":20160,\"claims\":[]}",
+                "{\"version\":1,\"height\":0,\"reward_maturity\":20160,\"claims\":[]}",
+                "{\"version\":1,\"height\":61234,\"reward_maturity\":0,\"claims\":[]}",
+                "{\"version\":1,\"height\":61234,\"reward_maturity\":20160,\"claims\":{}}",
+                "{\"version\":1,\"height\":61234,\"reward_maturity\":20160,\"claims\":[{\"bond\":0,\"epoch\":1,\"height\":61235,\"amount_atoms\":1}]}",
+                "{\"version\":1,\"height\":61234,\"reward_maturity\":20160,\"claims\":[{\"bond\":0,\"epoch\":1,\"height\":10,\"amount_atoms\":-1}]}",
+                "{\"version\":1,\"height\":61234,\"reward_maturity\":20160,\"claims\":[{\"bond\":-1,\"epoch\":1,\"height\":10,\"amount_atoms\":1}]}",
+                "{\"version\":1,\"height\":61234,\"reward_maturity\":20160,\"claims\":[{\"bond\":0,\"epoch\":1,\"height\":10,\"amount_atoms\":1.5}]}",
+        }) {
+            WatchBonds.Staking sb = WatchBonds.parseStaking(badJson);
+            check("staking cache malformed is not trusted: " + badJson, sb.present && !sb.valid && sb.claims.isEmpty());
+        }
     }
 
     // ------------------------------------------------------------------ WatchLedgerBuilder
@@ -618,6 +653,63 @@ public class WatchHelpersTest {
         check("ledger rejects missing by_role", "balance has no by_role totals".equals(WatchLedgerBuilder.build(
                 WatchRpcJson.parseBalance("{\"result\":{\"balance\":5,\"confirming\":0,\"height\":1,\"immature\":0,\"pending_out\":0,\"unlocked\":5,\"watch_only\":true}}"),
                 WatchRpcJson.parseTransfers(transfersJson(1, trIn(5, 1, false, "payment"))), null, false).error));
+    }
+
+    /** Exact per-kind immature reward buckets from the node maturity and the public claim cache. */
+    static void testRewardMaturityBuckets() {
+        String bondsText = "height 61200 epoch 1912; window 1912..1925 (open); eligible weight 0 Z0\n"
+                + "#0 100.00000000 Z0 open from epoch 1900 active claims 1 (0.50000000 Z0) missed 0\n";
+        WatchBonds.Bonds bonds = WatchBonds.parse("{\"at\":1800000000,\"out\":" + WatchSnapshotBuilder.jstr(bondsText) + "}");
+        String validStaking = "{\"version\":1,\"height\":61200,\"reward_maturity\":20160,"
+                + "\"claims\":[{\"bond\":0,\"epoch\":1912,\"height\":61150,\"amount_atoms\":50000000}]}";
+        WatchRpcJson.Balance b = WatchRpcJson.parseBalance(balanceJson(5500000000L, 5000000000L, 500000000L, 0, 0, 61234, 500000000L, 0, 0, 0, 0, 5000000000L));
+        WatchRpcJson.TransfersPage t = WatchRpcJson.parseTransfers(transfersJson(61234,
+                trIn(5000000000L, 61200, false, "payment"),
+                trIn(500000000L, 61100, false, "miner"),
+                trIn(400000000L, 60000, true, "miner")));
+        WatchBonds.Staking st = WatchBonds.parseStaking(validStaking);
+        WatchLedgerBuilder.Ledger l = WatchLedgerBuilder.build(b, t, bonds, true, st, 20160);
+        check("maturity ledger: valid", l.ok());
+        eq("maturity ledger: mining immature exact (miner at 61100 + 20160 > 61234)", 500000000L, l.miningRewardsImmatureAtoms);
+        eq("maturity ledger: staking immature from claim cache (61150 + 20160 > 61234)", 50000000L, l.stakingRewardsImmatureAtoms);
+        eq("maturity ledger: staking cumulative claims kept", 50000000L, l.stakingRewardsAtoms);
+        check("maturity ledger: within bounds", WatchLedgerBuilder.ledgerWithinBounds(l));
+
+        // Past maturity: both buckets drop to 0 at the same scan height while the cumulative
+        // counters stay (the alert detector emits mining_mature + staking_mature).
+        WatchRpcJson.Balance b2 = WatchRpcJson.parseBalance(balanceJson(5500000000L, 5000000000L, 500000000L, 0, 0, 81310, 500000000L, 0, 0, 0, 0, 5000000000L));
+        WatchRpcJson.TransfersPage t2 = WatchRpcJson.parseTransfers(transfersJson(81310,
+                trIn(5000000000L, 61200, false, "payment"),
+                trIn(500000000L, 61100, false, "miner")));
+        WatchLedgerBuilder.Ledger mature = WatchLedgerBuilder.build(b2, t2, bonds, true, st, 20160);
+        check("maturity ledger: mature valid", mature.ok());
+        eq("maturity ledger: mining immature drops to 0 at 61100 + 20160 = 81260 <= 81310", 0L, mature.miningRewardsImmatureAtoms);
+        eq("maturity ledger: staking immature drops to 0 at 61150 + 20160 = 81310 <= 81310", 0L, mature.stakingRewardsImmatureAtoms);
+        eq("maturity ledger: cumulative counters unchanged", 50000000L, mature.stakingRewardsAtoms);
+
+        // Without a claim cache (old/absent sidecar) the staking immature bucket is 0, never guessed.
+        WatchLedgerBuilder.Ledger noCache = WatchLedgerBuilder.build(b, t, bonds, true, WatchBonds.parseStaking(null), 20160);
+        check("maturity ledger: absent claim cache keeps mining exact and staking 0", noCache.ok() && noCache.miningRewardsImmatureAtoms == 500000000L && noCache.stakingRewardsImmatureAtoms == 0);
+
+        // Cross-checks fail closed on a malformed/mismatched claim cache.
+        check("maturity ledger rejects malformed claim cache", "staking claim cache malformed".equals(
+                WatchLedgerBuilder.build(b, t, bonds, true, WatchBonds.parseStaking("{x"), 20160).error));
+        String wrongHeight = validStaking.replace("\"height\":61200", "\"height\":61201");
+        check("maturity ledger rejects a claim cache from another height", "staking claim cache does not match the bond cache height".equals(
+                WatchLedgerBuilder.build(b, t, bonds, true, WatchBonds.parseStaking(wrongHeight), 20160).error));
+        check("maturity ledger rejects another chain's reward maturity", "staking claim cache reward maturity does not match the node".equals(
+                WatchLedgerBuilder.build(b, t, bonds, true, st, 10080).error));
+        String overClaimed = validStaking.replace("50000000", "50000001");
+        check("maturity ledger rejects staking immature above claimed", "staking immature rewards exceed claimed rewards".equals(
+                WatchLedgerBuilder.build(b, t, bonds, true, WatchBonds.parseStaking(overClaimed), 20160).error));
+
+        // Legacy fallback when the node reports no maturity: single-kind heuristic only.
+        WatchRpcJson.TransfersPage legacyT = WatchRpcJson.parseTransfers(transfersJson(61234, trIn(5000000000L, 61200, false, "payment"), trIn(500000000L, 61100, false, "miner")));
+        String noClaimsBondsText = "height 61200 epoch 1912; window 1912..1925 (open); eligible weight 0 Z0\n"
+                + "#0 100.00000000 Z0 open from epoch 1900 active claims 0 (0 Z0) missed 0\n";
+        WatchBonds.Bonds noClaimsBonds = WatchBonds.parse("{\"at\":1800000000,\"out\":" + WatchSnapshotBuilder.jstr(noClaimsBondsText) + "}");
+        WatchLedgerBuilder.Ledger legacy = WatchLedgerBuilder.build(b, legacyT, noClaimsBonds, true, null, 0);
+        check("maturity ledger: unknown node maturity uses the single-kind heuristic", legacy.ok() && legacy.miningRewardsImmatureAtoms == 500000000L && legacy.stakingRewardsImmatureAtoms == 0);
     }
 
     // ------------------------------------------------------------------ WatchSnapshotBuilder + golden fixture
@@ -976,6 +1068,7 @@ public class WatchHelpersTest {
         testRpcJson();
         testBonds();
         testLedgerBuilder();
+        testRewardMaturityBuckets();
         testSnapshotBuilder();
         testRpcClient();
         System.out.println();

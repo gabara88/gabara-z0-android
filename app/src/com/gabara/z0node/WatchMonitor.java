@@ -59,6 +59,7 @@ final class WatchMonitor {
     private static final int MAX_SETTINGS_BYTES = 64 * 1024;
     private static final int MAX_SCAN_BYTES = 256 * 1024;
     private static final int MAX_BONDS_BYTES = 1024 * 1024;
+    private static final int MAX_STAKING_BYTES = 1024 * 1024;
     private static final int HEADER_PREFIX_BYTES = 4096;
 
     private static final String[] ENV_SCRUB = {"Z0_WALLET_PASSPHRASE", "Z0_RESTORE_PHRASE", "Z0_WALLET_FILE", "Z0_PROVER", "Z0_PA2_PROVER", "Z0_SA2_PROVER", "Z0_WATCH_WALLET_PASSPHRASE"};
@@ -957,6 +958,18 @@ final class WatchMonitor {
                 return "";
             }
         }
+
+        public long rewardMaturityBlocks() {
+            try {
+                String token = WatchRpcClient.readToken(new File(data, "rpc-token"));
+                if (token.isEmpty()) return 0;
+                String body = WatchRpcClient.post(WatchRpcClient.Z0D_PORT, token, "getstakinginfo", "{}",
+                        WatchRpcClient.CONNECT_TIMEOUT_MS, WatchRpcClient.RPC_TIMEOUT_MS);
+                return body == null ? 0 : WatchRpcJson.parseStakingRewardMaturity(body);
+            } catch (Throwable t) {
+                return 0;
+            }
+        }
     }
 
     private final class LiveWallet implements WatchScanner.Wallet {
@@ -1021,6 +1034,10 @@ final class WatchMonitor {
 
         public String readBondCache() {
             return readTextCapped(new File(run, "wallet.bonds.json"), MAX_BONDS_BYTES);
+        }
+
+        public String readStakingCache() {
+            return readTextCapped(new File(run, "wallet.staking.json"), MAX_STAKING_BYTES);
         }
 
         public void writeScanState(String json) {

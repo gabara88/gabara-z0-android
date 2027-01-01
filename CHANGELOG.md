@@ -44,7 +44,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   matrix `v321/phase4/TEST_MATRIX.md`, report `v321/V321_COMPLETION_REPORT.md`.
 - **v3.2.0 final completion — Phase 3 automatic staking: same-wallet preparation, accurate fee
   preview and enforced fee cap, result-JSON reconciliation and recovery.** Native patch 11
-  `patches/upstream-wallet-stake-json.patch` (4772 lines, sha256 `a00d5b25…0ba0`, eleventh/last in
+  `patches/upstream-wallet-stake-json.patch` (5187 lines, sha256 `2f46e257…a00c`, eleventh/last in
   the stack; wallet-only, no consensus change) adds `stake --plan-json PATH --result-json PATH
   --max-fee-atoms ATOMS`, a shared planner/executor (`next_queue_step`), exact-note/prep/merge fee
   preview, runtime fee-cap refusal before every proof, lost-`submitbond` recording under the
@@ -70,8 +70,8 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   proposals with **Reconcile** and fresh-auth-confirmed **Dismiss** (never auto-retry/replace).
   Tests: Rust dashboard **359 passed**, including 22 new Phase 3 tests (plan parser, argv/paths,
   prepare/commit with prep, fee cap, result outcomes, reconcile/conflict, prep-paid, dismiss,
-  late bond); native patch 11 tests (`stake_preview` 20, `stake_dry_run` 24, `stake_run` 2, lib
-  222 + integration suites) and clippy no-deps pass in `patches/upstream-wallet-stake-json.md`.
+  late bond); native patch 11 tests (`stake_preview` 20, `stake_dry_run` 25, `stake_run` 2, lib
+  224 + integration suites) and clippy no-deps pass in `patches/upstream-wallet-stake-json.md`.
 - **Independent Phase 1 security review fixes.** Primary-wallet-header identity for the watch
   material (watch-only wallet has its own random salt), enrolment hold across enrol→seal→enable,
   material-generation guard cancelling in-flight snapshot/checkpoint writes on revoke/enrol,

@@ -1,5 +1,7 @@
 package com.gabara.z0node;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -23,6 +25,10 @@ final class WatchBonds {
     /** Log-warning thresholds only: the cache is flagged as old/behind the node in the scanner log. */
     static final long MAX_CACHE_AGE_SECS = 30L * 60L;
     static final long MAX_CACHE_LAG_BLOCKS = 256L;
+    /** Version of the signing-wallet staking-claim metadata cache (z0-wallet bonds --staking-json). */
+    static final int STAKING_CACHE_VERSION = 1;
+    /** Bound on claim rows in the metadata cache (a bound, not a silent truncation). */
+    static final int MAX_CLAIMS = 8192;
 
     /** Parsed bond cache. Defaults are the "cache absent/unusable" state. */
     static final class Bonds {
@@ -56,6 +62,80 @@ final class WatchBonds {
         public boolean usable() {
             return cacheValid && parsedAll && (hasHeader || noBondsSeen || count > 0);
         }
+    }
+
+    /**
+     * Public staking-claim metadata cache written by the signing wallet
+     * ({@code z0-wallet bonds --staking-json run/wallet.staking.json}):
+     * {@code {"version":1,"height":H,"reward_maturity":M,"claims":[{"bond":i,"epoch":e,
+     * "height":h,"amount_atoms":a}]}}. The full view key cannot see staking claim notes, so the
+     * immature staking-reward bucket is derived from these public heights and amounts. No key,
+     * opening, address or commitment is present. {@link #present} is false when the file is
+     * absent/empty; {@link #valid} is true only for a complete, consistent v1 document.
+     */
+    static final class Staking {
+        public boolean present;
+        public boolean valid;
+        public long height;
+        public long rewardMaturity;
+        public final List<Claim> claims = new ArrayList<Claim>();
+
+        static final class Claim {
+            public long bond;
+            public long epoch;
+            public long height;
+            public long amountAtoms;
+        }
+    }
+
+    /** Parse run/wallet.staking.json. Never returns null; absent/empty yields present=false. */
+    static Staking parseStaking(String json) {
+        Staking s = new Staking();
+        if (json == null || json.isEmpty()) return s;
+        s.present = true;
+        Object parsed;
+        try {
+            parsed = NodeRpcJson.parseWith(json, 1024 * 1024, 32, 200000);
+        } catch (Throwable t) {
+            return s;
+        }
+        if (!(parsed instanceof Map)) return s;
+        Map<?, ?> m = (Map<?, ?>) parsed;
+        long version = WatchRpcJson.u64(m.get("version"));
+        long height = WatchRpcJson.u64(m.get("height"));
+        long rewardMaturity = WatchRpcJson.u64(m.get("reward_maturity"));
+        if (version != STAKING_CACHE_VERSION || height <= 0 || height >= WatchPolicy.MAX_ATOMS
+                || rewardMaturity <= 0 || rewardMaturity > WatchPolicy.MAX_U32) {
+            return s;
+        }
+        Object co = m.get("claims");
+        if (!(co instanceof List)) return s;
+        List<?> rows = (List<?>) co;
+        if (rows.size() > MAX_CLAIMS) return s;
+        long total = 0;
+        for (Object o : rows) {
+            if (!(o instanceof Map)) return s;
+            Map<?, ?> r = (Map<?, ?>) o;
+            long bond = WatchRpcJson.u64(r.get("bond"));
+            long epoch = WatchRpcJson.u64(r.get("epoch"));
+            long claimHeight = WatchRpcJson.u64(r.get("height"));
+            long amount = WatchRpcJson.u64(r.get("amount_atoms"));
+            if (bond < 0 || bond > WatchPolicy.MAX_U32 || epoch < 0 || epoch >= WatchPolicy.MAX_ATOMS) return s;
+            if (claimHeight <= 0 || claimHeight > height) return s;
+            if (amount < 0 || amount >= WatchPolicy.MAX_ATOMS) return s;
+            if (total > WatchPolicy.MAX_ATOMS - 1 - amount) return s;
+            total += amount;
+            Staking.Claim c = new Staking.Claim();
+            c.bond = bond;
+            c.epoch = epoch;
+            c.height = claimHeight;
+            c.amountAtoms = amount;
+            s.claims.add(c);
+        }
+        s.height = height;
+        s.rewardMaturity = rewardMaturity;
+        s.valid = true;
+        return s;
     }
 
     /**

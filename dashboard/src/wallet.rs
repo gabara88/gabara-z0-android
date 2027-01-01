@@ -3688,7 +3688,17 @@ impl WalletMon {
                     args.push("--reconcile-existing".into());
                 }
             }
-            "bonds" | "rewards" | "claim-rewards" => {
+            "bonds" => {
+                // v3.2.0 remediation: the bonds job also writes the public staking-claim
+                // metadata cache (claim heights and amounts only) to a server-fixed private
+                // path for the read-only watch scanner; the full view key cannot see staking
+                // claim notes, so this is what makes staking-reward maturity observable.
+                args.push("bonds".into());
+                args.extend(node_args.iter().cloned());
+                args.push("--staking-json".into());
+                args.push(self.root.join("run/wallet.staking.json").to_string_lossy().into_owned());
+            }
+            "rewards" | "claim-rewards" => {
                 args.push(cmd.clone());
                 args.extend(node_args.iter().cloned());
             }
@@ -6830,6 +6840,22 @@ mod tests {
         assert_eq!(job_field(&w, id, "dry"), J::Bool(true));
         let out = job_field(&w, id, "out").s().unwrap_or_default().to_string();
         assert!(out.contains("dry run: nothing proven or submitted"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// v3.2.0 remediation: the `bonds` job also writes the public staking-claim metadata cache
+    /// to the server-fixed private path run/wallet.staking.json (never a client path).
+    #[cfg(unix)]
+    #[test]
+    fn bonds_job_passes_private_staking_cache_path() {
+        let (w, dir) = unlocked_wallet_fixture("bonds-staking-argv");
+        write_sh_stub(&dir, &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}/run/argv.txt\"\necho \"no bonds\"\n", dir.display()));
+        let id = cmd_job_id(&w.cmd(&crate::parse_json(r#"{"cmd":"bonds","args":{}}"#).unwrap()).unwrap());
+        assert!(wait_job(&w, id), "the bonds stub job finishes");
+        let argv: Vec<String> = fs::read_to_string(dir.join("run/argv.txt")).unwrap().lines().map(str::to_string).collect();
+        let pos = argv.iter().position(|a| a == "--staking-json").unwrap_or_else(|| panic!("missing --staking-json: {argv:?}"));
+        assert_eq!(argv.get(pos + 1).map(String::as_str), Some(dir.join("run/wallet.staking.json").to_string_lossy().as_ref()), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "bonds"), "{argv:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

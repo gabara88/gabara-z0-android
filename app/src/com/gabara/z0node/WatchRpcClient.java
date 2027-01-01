@@ -17,7 +17,7 @@ import java.security.SecureRandom;
  * v3.2.0 Phase 1: minimal loopback HTTP JSON client for the isolated watch-only scanner.
  *
  * <ul>
- *   <li>z0d local RPC on 127.0.0.1:9930 (data/rpc-token) — getinfo, getheaders;</li>
+ *   <li>z0d local RPC on 127.0.0.1:9930 (data/rpc-token) — getinfo, getheaders, getstakinginfo;</li>
  *   <li>z0-wallet-rpc watch-only on 127.0.0.1:9941 (run/watch-rpc-token) — refresh, get_height,
  *       get_balance, get_transfers, get_reward_account.</li>
  * </ul>

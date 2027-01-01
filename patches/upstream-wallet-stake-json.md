@@ -1,7 +1,7 @@
 # Upstream-compatible patch: machine-readable stake plans and results (`stake --plan-json`, `--result-json`, `--max-fee-atoms`)
 
-Patch: [`upstream-wallet-stake-json.patch`](upstream-wallet-stake-json.patch) (4772 lines, 253696
-bytes, sha256 `a00d5b251df1f573a6ec71176ca008c263ec57225e93164dcdeb332387110ba0`; applies with
+Patch: [`upstream-wallet-stake-json.patch`](upstream-wallet-stake-json.patch) (5187 lines, 276030
+bytes, sha256 `2f46e257bf6183f247e5956c14c84e1c4c8f4386df95f6a8c95f8cfdd6d7a00c`; applies with
 `git apply -p1` at the root of the z0 source tree). It is the **11th** patch of the stack, applied
 after `upstream-wallet-claim-binding-pairing` (CI order); `git apply --check` was verified on a
 fresh ten-patch tree and on a pristine archive with all eleven patches applied in CI order
@@ -13,16 +13,17 @@ changes. Integrated in the v3.2.0 completion candidate (11th patch, applied last
 
 | File | + / - |
 |---|---|
-| `crates/z0-wallet/src/stake.rs` | +1454 / -66 |
-| `crates/z0-wallet/src/bin/z0-wallet.rs` | +315 / -51 |
+| `crates/z0-wallet/src/stake.rs` | +1617 / -66 |
+| `crates/z0-wallet/src/bin/z0-wallet.rs` | +359 / -52 |
+| `crates/z0-wallet/src/stake_prover.rs` | +42 / -17 |
 | `crates/z0-wallet/src/consolidate.rs` | +63 / -3 |
 | `crates/z0-wallet/src/send.rs` | +11 / -2 |
 | `crates/z0-wallet/tests/stake_preview.rs` | +963 / -13 |
-| `crates/z0-wallet/tests/stake_dry_run.rs` | +615 / -0 |
-| `crates/z0-wallet/tests/stake_run.rs` (new) | +744 / -0 |
-| `docs/wallet.md` | +79 / -0 |
+| `crates/z0-wallet/tests/stake_dry_run.rs` | +668 / -0 |
+| `crates/z0-wallet/tests/stake_run.rs` (new) | +746 / -0 |
+| `docs/wallet.md` | +99 / -0 |
 
-(`git diff --stat` in `logs/patch-stat.txt`: 8 files changed, 4244 insertions(+), 135
+(`git diff --stat` in `logs/patch-stat.txt`: 9 files changed, 4568 insertions(+), 153
 deletions(-).)
 
 ## Purpose
@@ -73,6 +74,36 @@ one (BondEntry, pending spend, keystore, claim watch) under the locally computed
 names the lost answer and the expected id. The registry (`getbonds` by commitment) confirms it
 later, as the tests show.
 
+**Confirmed pre-submission failure and the stale stake queue (v3.2.0 remediation):**
+`StakeRunReport.submission_attempted` is set only once a `submitbond` was accepted or its
+answer lost, or a preparing/merge payment was accepted or unconfirmed (never serialized).
+`run_stake_real` snapshots the queue before a `--amount` run queues its bonds; on an error
+with an empty report and `submission_attempted == false` it restores that queue and saves the
+wallet (`stake::restore_stake_queue_after_clean_failure`), then writes `phase:"error_before_submit"`.
+A clean failure therefore no longer leaves a stale queue entry that blocks the next automatic
+prepare. Any accepted or lost submission keeps the queue untouched, reports `phase:"partial"`
+and the caller must reconcile before another attempt; a plain `--resume` keeps its existing
+queue after a clean failure; if the rollback save itself fails the phase is `partial` (never a
+false clean/cleared claim). `submitbond` uses `rpc.request` so `CallFailure::Lost` is recorded
+unconfirmed under the expected stake id as before; `Answer`/`Unreachable` remain confirmed
+non-submissions for the rollback decision.
+
+**Dev-native proof precedence (v3.2.0 remediation):** `stake_prover.rs` now returns the
+dev-native raw transport and suite 1 before consulting any configured SA2/OpenVM prover when
+the node reports the dev-native verifier (`!needs_prover(info)`), and `require_prover` accepts
+dev-native nodes even when a `--sa2-prover` is configured. A devnet node therefore works with
+the dashboard's bundled `--sa2-prover` flags without renaming or removing the prover. OpenVM
+nodes still require and use the configured SA2/OpenVM prover; mainnet consensus, statement
+checks and proof verification are unchanged. The unit test passes an invalid SA2 config on a
+dev-native node and asserts it is ignored, while an OpenVM node refuses missing prover config.
+
+**Public staking-claim metadata cache (v3.2.0 remediation):** `bonds --staking-json PATH`
+writes `{"version":1,"height":<getstakinginfo height>,"reward_maturity":<blocks>,
+"claims":[{"bond":i,"epoch":e,"height":h,"amount_atoms":a}, ...]}` (unspent claim notes sorted,
+atomic 0600, no key/opening/address/commitment) so the read-only watch scanner can derive the
+immature staking-reward bucket the full view key cannot see. Without the flag `bonds` is
+unchanged; the cache never affects planning or signing.
+
 ## CLI semantics
 
 * Without any of the three flags, planning is skipped and the code behaves as before (the human
@@ -105,7 +136,11 @@ later, as the tests show.
   payment and bond; `on_submit` writes the result JSON through after each accepted/unconfirmed
   submission (`phase:"in_progress"`, `complete:false`, `ok:false`); the final write has
   `complete:true`, `ok:true, phase:"done"` on success, or `ok:false` with `phase:"partial"` if
-  something was submitted/created before the error, else `phase:"error_before_submit"`.
+  something was submitted/created before the error, else `phase:"error_before_submit"`. A
+  confirmed pre-submission failure of a `--amount` run restores and saves the pre-invocation
+  queue (`queue_left` = that queue, or `partial` if the rollback save failed); a run that may
+  have submitted something (accepted or lost answer) keeps the queue and is `partial`. A plain
+  `--resume` keeps its existing queue on a clean failure.
 * `--max-fee-atoms M` (both dry-run and real run): `fee_cap_ok = total_fee_atoms <= M`. The
   refusal message is `fee cap exceeded: the plan's total fee is N atoms, above --max-fee-atoms M`
   (plan) or `fee cap exceeded: C atoms already committed + R atoms for the remaining queued
@@ -259,7 +294,7 @@ cargo clippy -p z0-wallet --all-targets --no-deps -- -D warnings
 
 Results (final source state, `logs/final-tests.log`, `logs/integration-tests.log`):
 
-* `z0-wallet --lib`: **222 passed**, 0 failed (183 s).
+* `z0-wallet --lib`: **224 passed**, 0 failed (147 s).
 * `tests/stake_preview.rs`: **20 passed** (2 existing + 18 new: exact-note plan, same-wallet prep
   from 110 Z0 / 80+50 Z0, nonzero send-fee cover fix, bond fee, one merge (6 x 25 Z0), several
   merge rounds (30 x 5 Z0), multi-bond change reuse, two identical bonds prepared in one pass,
@@ -267,10 +302,14 @@ Results (final source state, `logs/final-tests.log`, `logs/integration-tests.log
   unmined prep, immature exact note, `next_queue_step` + `FeeBudget`, `plan_single_bond` +
   `refused_plan`, result JSON serialization (prep/bond ids, fees, notes, no secrets), dry-run /
   refusal / partial / unconfirmed results).
-* `tests/stake_dry_run.rs`: **24 passed** (19 existing unchanged + 5 new CLI tests: exact-note
+* `tests/stake_dry_run.rs`: **25 passed** (19 existing unchanged + 6 new CLI tests: exact-note
   plan + dry-run result + 0600 modes + byte-identical stdout; missing-note prep plan, `--fee` /
   `--send-fee` with cap; resume/denomination/refusals; real-run `--max-fee-atoms` and
-  unexecutable-plan refusals before queueing/signing; malformed paths).
+  unexecutable-plan refusals before queueing/signing; malformed paths; `bonds --staking-json`
+  public claim cache with only unspent claims, 0600 mode, no secrets). New lib tests cover the
+  claims cache, the queue restore helper, and dev-native prover precedence; `stake_run` also
+  asserts `submission_attempted` is false for a clean pre-submit refusal and true for a lost
+  `submitbond` answer.
 * `tests/stake_run.rs` (new, embedded dev z0d with context-bound payment proofs and dev-native
   stake): **2 passed** — (a) 12 reward notes of 9.6 Z0 per wallet: plan predicts 3 merges
   (4 -> 1) + a 3-input preparing payment; execution does exactly that, captures the

@@ -17,13 +17,19 @@ package com.gabara.z0node;
  *   mining_rewards_atoms = sum of incoming "miner" transfers (history counter)
  *   staking_rewards_atoms = sum of claimed atoms in the bond cache (the full view key cannot
  *                       see staking claim notes; 0 with bondsKnown=false)
- *   mining_rewards_immature_atoms = 0, staking_rewards_immature_atoms = 0 (not derivable)
+ *   mining_rewards_immature_atoms = sum of unspent incoming "miner" notes whose
+ *                       height + reward maturity > scan height (exact when the node reports the
+ *                       reward maturity; legacy single-kind heuristic only when it does not)
+ *   staking_rewards_immature_atoms = sum of unspent staking claim notes in the verified
+ *                       claim cache whose height + reward maturity > scan height (0 when that
+ *                       cache is absent, stale or does not match the bond cache / node maturity)
  *   note_count        = incoming transfers with spent == false
  *
  * Cross-checks (any failure -> Ledger.error, no snapshot is written): watch_only == true,
  * unlocked + immature + confirming <= balance, by_role sum == balance, sum of unspent incoming
- * notes == balance, pending_out <= balance, every value an exact integer below 2^53, counts fit
- * a u32, heights > 0 and identical across the replies.
+ * notes == balance, pending_out <= balance, a present claim cache is well-formed and matches
+ * the bond cache height and the node reward maturity, staking immature <= claimed, every value
+ * an exact integer below 2^53, counts fit a u32, heights > 0 and identical across the replies.
  */
 final class WatchLedgerBuilder {
     private WatchLedgerBuilder() {
@@ -63,6 +69,11 @@ final class WatchLedgerBuilder {
     }
 
     static Ledger build(WatchRpcJson.Balance b, WatchRpcJson.TransfersPage t, WatchBonds.Bonds bonds, boolean bondsKnown) {
+        return build(b, t, bonds, bondsKnown, null, 0);
+    }
+
+    static Ledger build(WatchRpcJson.Balance b, WatchRpcJson.TransfersPage t, WatchBonds.Bonds bonds, boolean bondsKnown,
+                        WatchBonds.Staking staking, long nodeRewardMaturity) {
         if (b == null) return err("no balance reply");
         if (t == null) return err("no transfers reply");
         if (!b.watchOnly) return err("balance is not a watch-only wallet");
@@ -93,8 +104,10 @@ final class WatchLedgerBuilder {
 
         long deposits = 0;
         long mining = 0;
+        long miningImmatureExact = 0;
         long unspentSum = 0;
         long noteCount = 0;
+        long maturity = (nodeRewardMaturity > 0 && nodeRewardMaturity <= WatchPolicy.MAX_U32) ? nodeRewardMaturity : 0;
         for (WatchRpcJson.Transfer x : t.transfers) {
             if (!x.incoming()) return err("unexpected outgoing transfer in a watch-only wallet");
             if (x.height <= 0) return err("incoming transfer without a height");
@@ -113,6 +126,13 @@ final class WatchLedgerBuilder {
                 unspentSum += x.amount;
                 noteCount++;
                 if (noteCount > WatchPolicy.MAX_U32) return err("note count out of range");
+                if ("miner".equals(x.kind) && maturity > 0) {
+                    boolean mature = x.height <= b.height && maturity <= b.height - x.height;
+                    if (!mature) {
+                        if (!addFits(miningImmatureExact, x.amount)) return err("mining immature rewards overflow");
+                        miningImmatureExact += x.amount;
+                    }
+                }
             }
         }
         if (unspentSum != b.balance) return err("unspent incoming notes do not equal the balance");
@@ -120,10 +140,12 @@ final class WatchLedgerBuilder {
         long bonded = 0;
         long bondCount = 0;
         long stakingRewards = 0;
-        // Reward-maturity bucket only (confirming deposits are in b.confirming, not b.immature).
-        // The wallet-rpc balance has no per-kind immature split, so it can only be attributed
-        // safely when exactly one reward kind has ever been received; with both kinds the
-        // per-kind buckets stay 0 (unknown) and the alert engine never guesses (review fix).
+        long stakingImmature = 0;
+        // Reward-maturity buckets. The watch-only balance has no per-kind split, so mining
+        // immature is computed from the unspent miner transfer heights and the node's reward
+        // maturity; staking claims are invisible to the full view key and come from the
+        // signing-wallet claim cache. Only when the node reports no maturity does the legacy
+        // single-kind heuristic apply (never both kinds).
         long rewardImmature = b.immature;
         if (bondsKnown) {
             if (bonds == null || !bonds.usable()) return err("bond cache marked known but not usable");
@@ -133,7 +155,29 @@ final class WatchLedgerBuilder {
             bonded = bonds.sumAtoms;
             bondCount = bonds.count;
             stakingRewards = bonds.claimedAtoms;
+            if (staking != null && staking.present) {
+                if (!staking.valid) return err("staking claim cache malformed");
+                if (!bonds.hasHeader || staking.height != bonds.headerHeight) {
+                    return err("staking claim cache does not match the bond cache height");
+                }
+                if (maturity > 0 && staking.rewardMaturity != maturity) {
+                    return err("staking claim cache reward maturity does not match the node");
+                }
+                if (maturity > 0) {
+                    for (WatchBonds.Staking.Claim c : staking.claims) {
+                        boolean mature = c.height <= b.height && maturity <= b.height - c.height;
+                        if (!mature) {
+                            if (!addFits(stakingImmature, c.amountAtoms)) return err("staking immature rewards overflow");
+                            stakingImmature += c.amountAtoms;
+                        }
+                    }
+                    if (stakingImmature > stakingRewards) return err("staking immature rewards exceed claimed rewards");
+                }
+            }
         }
+        long miningImmature = maturity > 0
+                ? miningImmatureExact
+                : ((rewardImmature > 0 && mining > 0 && stakingRewards == 0) ? rewardImmature : 0);
 
         Ledger l = new Ledger();
         l.spendableAtoms = b.unlocked;
@@ -145,8 +189,8 @@ final class WatchLedgerBuilder {
         l.depositsAtoms = deposits;
         l.miningRewardsAtoms = mining;
         l.stakingRewardsAtoms = stakingRewards;
-        l.miningRewardsImmatureAtoms = (rewardImmature > 0 && mining > 0 && stakingRewards == 0) ? rewardImmature : 0;
-        l.stakingRewardsImmatureAtoms = (rewardImmature > 0 && stakingRewards > 0 && mining == 0) ? rewardImmature : 0;
+        l.miningRewardsImmatureAtoms = miningImmature;
+        l.stakingRewardsImmatureAtoms = stakingImmature;
         l.noteCount = noteCount;
         if (!ledgerWithinBounds(l)) return err("ledger value out of range");
         return l;

@@ -129,6 +129,7 @@ public class WatchScannerTest {
         final ArrayDeque<WatchRpcJson.NodeInfo> queue = new ArrayDeque<WatchRpcJson.NodeInfo>();
         final Map<Long, String> headers = new HashMap<Long, String>();
         final Set<Long> unavailable = new HashSet<Long>();
+        long rewardMaturity = 0;
         int infoCalls = 0;
         int headerCalls = 0;
 
@@ -143,6 +144,10 @@ public class WatchScannerTest {
             if (unavailable.contains(height)) return "";
             String h = headers.get(Long.valueOf(height));
             return h == null ? "" : h;
+        }
+
+        public long rewardMaturityBlocks() {
+            return rewardMaturity;
         }
 
         void setTip(long height, String tip) {
@@ -210,6 +215,7 @@ public class WatchScannerTest {
         String materialIdentity;
         String scanState;
         String bondCache;
+        String stakingCache;
         String snapshot;
         final List<String> logs = new ArrayList<String>();
         int scanWrites = 0, snapshotWrites = 0;
@@ -228,6 +234,10 @@ public class WatchScannerTest {
 
         public String readBondCache() {
             return bondCache;
+        }
+
+        public String readStakingCache() {
+            return stakingCache;
         }
 
         public void writeScanState(String json) {
@@ -1110,6 +1120,44 @@ public class WatchScannerTest {
         eq("coalesce: next due only at the fallback (60 s after the follow-up)", true, c.scanner.dueNow(tc + 2500 + 60000));
     }
 
+    static void testRewardMaturityFromStakingCache() {
+        Harness h = new Harness();
+        // A 10-block reward maturity keeps the test at small heights: the miner note (height
+        // 95) and the staking claim (height 95) are both immature at tip 100 and mature at 105.
+        h.node.rewardMaturity = 10;
+        h.store.stakingCache = "{\"version\":1,\"height\":100,\"reward_maturity\":10,"
+                + "\"claims\":[{\"bond\":0,\"epoch\":1,\"height\":95,\"amount_atoms\":250000000}]}";
+        WatchScanner.CycleResult r = h.run();
+        eq("maturity: first cycle live", WatchScanner.CycleResult.LIVE, r.kind);
+        Map<String, Object> l = ledgerOf(snapMap(h.store.snapshot));
+        eq("maturity: mining immature before maturity", 500000000L, L(l, "mining_rewards_immature_atoms"));
+        eq("maturity: staking immature before maturity", 250000000L, L(l, "staking_rewards_immature_atoms"));
+        eq("maturity: cumulative staking rewards kept", 250000000L, L(l, "staking_rewards_atoms"));
+        // Advance the tip past 95 + 10 = 105: both immature buckets drop to 0 and the
+        // dashboard's ledger detector sees mining_mature + staking_mature.
+        h.setNode(105);
+        h.wallet.setScanHeight(105);
+        h.clock.advanceMs(1000);
+        r = h.run();
+        eq("maturity: second cycle live at 105", WatchScanner.CycleResult.LIVE, r.kind);
+        l = ledgerOf(snapMap(h.store.snapshot));
+        eq("maturity: mining immature drops to 0", 0L, L(l, "mining_rewards_immature_atoms"));
+        eq("maturity: staking immature drops to 0", 0L, L(l, "staking_rewards_immature_atoms"));
+        eq("maturity: cumulative staking rewards unchanged", 250000000L, L(l, "staking_rewards_atoms"));
+
+        // A malformed claim cache fails the ledger cross-check: no new snapshot is written and
+        // the previous committed snapshot stays.
+        String previous = h.store.snapshot;
+        h.store.stakingCache = "{x";
+        h.setNode(106);
+        h.wallet.setScanHeight(106);
+        h.clock.advanceMs(1000);
+        WatchScanner.CycleResult bad = h.run();
+        eq("maturity: malformed claim cache KEEPS_PREVIOUS", WatchScanner.CycleResult.KEEP_PREVIOUS, bad.kind);
+        check("maturity: malformed claim cache does not commit a snapshot", previous.equals(h.store.snapshot));
+        check("maturity: malformed cache reason reported", bad.reason.contains("staking claim cache malformed"));
+    }
+
     // ------------------------------------------------------------------ main
 
     public static void main(String[] args) {
@@ -1130,6 +1178,7 @@ public class WatchScannerTest {
         testWalletFailureAndSyncError();
         testLedgerCrossCheckFailureKeepsPrevious();
         testBondsProvenance();
+        testRewardMaturityFromStakingCache();
         testDisabledAndIdentity();
         testScanStateHandling();
         testSchedulerSamples();
