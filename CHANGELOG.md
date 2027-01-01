@@ -10,7 +10,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
 ## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
 
 - **v3.2.0 pre-signing remediation phase (2027-01-02) — final local candidate.** Local commits
-  `84aea34` and `09cdc2a` on `feat/v3.2.0`; nothing pushed, merged, tagged, published,
+  `087cba72` and `a32e9959` on `feat/v3.2.0`; nothing pushed, merged, tagged, published,
   production-signed or installed, and the owner's tablet, live wallet and funds were not touched.
   **(1) Stale staking queue after a confirmed pre-submission failure.** Patch 11
   (`patches/upstream-wallet-stake-json.patch`, 5,414 lines, sha256 `122905c7…c2c6`) adds
@@ -58,7 +58,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   proof-verification change; native tests cover dev-native on a dev chain, main/test refusal,
   the main/test refusal including a node reporting staking disabled, and `chain_allows_dev_native` for main/test/dev/unknown). Verified
   on an unmodified candidate emulator install with the bundled `sa2-prover` present
-  (`prover_sa2_ready:true`, interim remediation build `46d42d48…19d7` from `84aea34`): automatic
+  (`prover_sa2_ready:true`, interim pre-review remediation build `46d42d48…19d7`): automatic
   bond `44cb8699…5745` created at reference height 80 and confirmed at height 81 against
   `verifier:"dev-native"`; the chain-scoped hardening added after the security review is covered
   by the native unit tests.
@@ -81,9 +81,9 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   Windows and 377/0 Linux (Docker, incl. unix-only tests); Java 3142/0 (WatchHelpers 565,
   WatchScanner 315); hardening 2026/0; API smoke 392/0; UI self-test 666/666/0; update
   simulation 97/0, update_android 220/0, update-health 20/0, v2.2.0 compatibility 44/0;
-  deterministic APK 20/0; acceptance 62/62 with the owner comparator exit 0 at `09cdc2a`;
+  deterministic APK 20/0; acceptance 62/62 with the owner comparator exit 0 at `a32e9959`;
   screenshots re-captured from the final UI (72 numbered shots + 5 banner clips, 9 new published
-  PNGs, identity-gated, synthetic only). Final candidate APK from `09cdc2a` + clean-build
+  PNGs, identity-gated, synthetic only). Final candidate APK from `a32e9959` + clean-build
   binaries: **49,414,667 B, SHA-256 `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add`**
   (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT
   production; byte-identical from two independent builds). Evidence:
@@ -109,7 +109,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   removal and per-kind immature attribution, NodeService SharedPreferences commit checks,
   notification-tap extra consumption, stale stake-queue/retry limitation documented, docs/counts
   reconciled. Candidate at that phase (superseded by the 2027-01-02 remediation final candidate
-  above): commit `e105a6024225378f7c4b16668731a1a9c0e7f33a`; APK
+  above): commit `a1915f9fc079a190b8b312c4a8b548f43507b734`; APK
   49,410,571 B SHA-256 `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5`
   (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable; NOT production);
   Rust 359/0, Java 3080/0, hardening 2015/0, API smoke 392/0, UI selftest 666/666/0, update

@@ -8,7 +8,7 @@
 > approves publication; production signing is performed only after the acceptance review.
 >
 > **Final local candidate after the 2027-01-02 pre-signing remediation phase:** commit
-> `09cdc2a59e239a2c7c42491790fe0a63eb341c94` (on top of remediation commit `84aea34`),
+> `a32e9959e96025a705a9ab4ea5d1a48618f8ed22` (on top of remediation commit `087cba72`),
 > test-signed with the throwaway upgrade key only (not production), APK **49,414,667 B**, SHA-256
 > `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add`. This phase resolved the
 > stale staking queue after a clean pre-submission failure, added the dev-native prover precedence
@@ -543,7 +543,7 @@ authentication and confirmation, never by a locked background signer.
   hardening contract **2026/0**; update simulation **97/0**; `update_android.sh` **220/0**;
   update-health **20/0**; v2.2.0 updater compatibility **44/0**; deterministic APK check **20/0**
   (two builds in different timezones byte-identical); the final APK was independently rebuilt
-  from `git archive 09cdc2a` + the same clean-build binaries and was byte-identical
+  from `git archive a32e9959` + the same clean-build binaries and was byte-identical
   (`e7156e68…6add`). The five-theme screenshots and the additional-scope cards (settings
   staking automation, live balances, alerts enabled/blocked, automatic-staking overview,
   approval dialog, unresolved state, locked live snapshot, storage forecast) were re-captured
@@ -555,7 +555,7 @@ authentication and confirmation, never by a locked background signer.
   through the production UI (`tests/acceptance/run_acceptance.sh` / `acceptance.js`, test-only
   `ACC_MODE=1` fixture server) against the final candidate APK
   `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add` at commit
-  `09cdc2a59e239a2c7c42491790fe0a63eb341c94`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
+  `a32e9959e96025a705a9ab4ea5d1a48618f8ed22`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
   and the owner's comparator `check.py --mode approval check` exited 0 ("62 supplied scenarios
   agree with the contract"). Evidence: `v321/evidence/phase4-final-remediation/acceptance/`.
 - Phase 4 emulator verification (local isolated x86_64 Android 16 API 36 emulator, actual ARM64
