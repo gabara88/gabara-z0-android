@@ -352,7 +352,7 @@ with the local deliverables, not in the repository.
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive)
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                          # 1472 Android source-contract checks
+bash tests/host/test_android_hardening.sh                          # 1553 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
@@ -364,9 +364,13 @@ rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.ex
 tests/ui/fixture_server.exe &            # 127.0.0.1:18120, fictitious fixtures only
 bash tests/ui/api_smoke.sh               # 392 checks against the real host dashboard binary
 bash tests/ui/update_sim_test.sh         # 97 checks: isolated update flow + simulated newer releases (incl. 4b version selection and 6 concurrent runs / source change)
-# self-test (547 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
-# capture_v310.ps1 (screenshots\v3.1.0; -PublishDir docs\images\gabara refreshes the curated
-# README set), capture_eye_gif.ps1 (the animated Eclipse-eye README demonstration,
+# self-test (666 steps) and local screenshot/layout captures: tests/ui/run_selftest.ps1,
+# capture_v320.ps1 (screenshots\v3.2.0; fixture port 18144, DevTools port 9344; identity-gated
+# against the v3.2.0 fixture app 3.2.0 (36) / core 3.0.2 (g634501b) / Z0 v3.0.2;
+# -PublishDir docs\images\gabara refreshes the curated README set, including the five-theme,
+# guided-recovery and truthful Storage Saver screenshots, and composes banner-v3.2.0.png),
+# capture_v310.ps1 (screenshots\v3.1.0; kept working for the v3.1.0 line),
+# capture_eye_gif.ps1 (the animated Eclipse-eye README demonstration,
 # docs\images\gabara\wallet-eye.gif), capture_rc11.ps1 and capture_screens.ps1 (headless Chrome;
 # git-ignored local folders — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
@@ -429,14 +433,14 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 (cd dashboard && cargo test --locked)                           # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                       # 1472 Android source-contract checks
+bash tests/host/test_android_hardening.sh                       # 1553 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
 bash tests/host/test_update_health.sh                           # 20 checks
 bash tests/host/test_update_android.sh                          # 217 checks
 bash tests/host/test_v220_updater_compat.sh                     # 44 checks (frozen v2.2.0 snapshots under tests/host/v220 vs v3.0.0 metadata)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
-tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 547 steps
+tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 666 steps
 bash tests/ui/api_smoke.sh                                      # 392 checks
 bash tests/ui/update_sim_test.sh                                # 97 checks
 ```

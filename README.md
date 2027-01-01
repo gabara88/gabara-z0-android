@@ -1,15 +1,20 @@
 # Gabara Z0 Android
 
-![Gabara Z0 running on Android. The phone shows Storage Saver and the tablet shows system resources.](docs/images/gabara/gabara-android.png)
+![Gabara Z0 Android v3.2.0 banner: the Eclipse overview hero with the large eye, Nineveh and Kyoto theme previews, and the line Guided recovery · Truthful Storage Saver · Five themes · Z0 v3.0.2 — Made by Gabara](docs/images/gabara/banner-v3.2.0.png)
 
-**[Get the latest APK](https://github.com/gabara88/gabara-z0-android/releases/latest)** · [Installation](docs/INSTALLATION.md) · [User guide](docs/USER_GUIDE.md) · [Recovery](docs/RECOVERY.md) · [Release history](CHANGELOG.md)
+**[Get the latest published APK](https://github.com/gabara88/gabara-z0-android/releases/latest)** · [Installation](docs/INSTALLATION.md) · [User guide](docs/USER_GUIDE.md) · [Recovery](docs/RECOVERY.md) · [Release history](CHANGELOG.md)
 
 Run a full Z0 node on an Android phone or tablet without leaving a PC on. Start in **Voting-only** mode or choose **Full local wallet** to manage payments, bonds and rewards. You can check sync, storage and background services from the same dashboard. No root required.
+
+> [!NOTE]
+> **The latest published stable release is v3.1.0.** The download and update instructions on this page point to the published [v3.1.0 release](https://github.com/gabara88/gabara-z0-android/releases/tag/v3.1.0) until v3.2.0 is published. **v3.2.0 is a local candidate — not yet released, tagged or downloadable.** Its upcoming features are shown below with synthetic fixture screenshots: guided recovery for a voting history from another device, a truthful Storage Saver retention phase and forecast, five themes (Original Dark, Original Light, Eclipse, Nineveh and Kyoto) and embedded core Z0 v3.0.2. Draft release notes: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md).
 
 > [!WARNING]
 > **Experimental community software — use with caution.** Gabara Z0 is an independently developed Android application created by a Z0 enthusiast. It is unaffiliated with the official Z0 development team and is not an official Z0 release. It has been tested on the developer's own devices; compatibility, stability and security cannot be guaranteed across all devices. Start with an empty test wallet. Keep your recovery words offline and verify your backup before updating. Never run two voters with the same identity. Use at your own risk. Feedback, improvements, contributions and forks are welcome.
 
 ## Which version should I install?
+
+The latest published stable release is **v3.1.0**, and the download and update steps in this section install it. **v3.2.0 is not published yet** — the link below still points to the v3.1.0 APK, and the [v3.2.0 draft release notes](docs/RELEASE_NOTES-v3.2.0.md) are for review only until the release is published.
 
 **[v3.1.0](https://github.com/gabara88/gabara-z0-android/releases/tag/v3.1.0)** is the latest published release (`GabaraZ0Node-v3.1.0-release.apk`, versionCode 34, published 2027-01-01). It is the v3.1.0 remediation release: it keeps the embedded Z0 core at **v3.0.1** (commit `db20455`; no consensus change) and fixes security, reliability, storage, update and mining issues across the app, dashboard, updater and build tooling. Already using v3.0.3 or an earlier release? Open **Settings → Updates → Check for Updates**. Android will ask you to confirm installation; wallet, voter key and vote journal, chain data, settings and Storage Saver state stay in place. Release notes: [v3.1.0](docs/RELEASE_NOTES-v3.1.0.md) · [v3.0.3](docs/RELEASE_NOTES-v3.0.3.md) · [v3.0.2](docs/RELEASE_NOTES-v3.0.2.md) · [v3.0.1](docs/RELEASE_NOTES-v3.0.1.md) · [v3.0.0](docs/RELEASE_NOTES-v3.0.0.md) · [CHANGELOG](CHANGELOG.md).
 
@@ -31,6 +36,59 @@ The release assets are `GabaraZ0Node-v3.1.0-release.apk`, its checksum sidecar `
 See [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md) for the full notes, upgrade steps and known limitations.
 
 </details>
+
+## What's new in v3.2.0 (draft)
+
+> **Draft — not published or downloadable.** These are the features of the local v3.2.0 candidate on branch `feat/v3.2.0`: app **3.2.0 (versionCode 36)** with embedded core **Z0 v3.0.2**. Every image on this page is a synthetic fixture capture with fictional demo data — no real wallet, address, key, balance, token or device identifier. Draft notes: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md).
+
+### Five themes: Original Dark, Original Light, Eclipse, Nineveh and Kyoto
+
+**Settings → Appearance → Theme** offers five themes: the two original designs — **Original Dark** (the default) and **Original Light** — unchanged, plus three illustrated themes drawn locally in the page: **Eclipse** (dark nebula with the large eye in the overview hero), **Nineveh** (sunset walls and palms) and **Kyoto** (paper, red sun and pines). Each illustrated card paints a preview; the classic Dark and Light toggles stay underneath. Choosing a theme applies it immediately, re-renders the current screen and returns keyboard focus to the chosen button; the picker is a labelled Theme fieldset of toggle buttons with `aria-pressed` on the selected choice. The choice is saved on this device in the dashboard's existing `z0ui` preferences cookie and survives restarts and app updates. Existing Light/Dark choices keep working, an unknown stored value falls back to Dark, the sidebar and alert toggles are independent of the theme, and the top-bar sun/moon button still alternates only the original Dark and Light base designs. Older builds ignore the three new theme names and fall back to Dark. The `?theme=<name>` page parameter accepts any of the five names in memory only (for captures and testing) and never rewrites the saved preference.
+
+**Eyes, motion and contrast.** Every theme follows the same wallet status rule: the eye is decorative and opens only after the dashboard confirms an unlocked spending session; it stays closed for a spending lock (restricted attestation), locked, unknown, disconnected and backgrounded states, waits for fresh status on return and runs no idle animation. **Eclipse shows the large high-resolution eye** in the hero (on phones it is centred above the text); Original Dark, Original Light, Nineveh and Kyoto keep the **small classic status eye** in the wallet badge slot (104 px in Dark/Light, a round 55 px accent badge in Nineveh and Kyoto). Reduced motion and Performance → Reduce animations make the eye snap without animation. Theme artwork is procedural canvas drawing only — no image files, external fonts, network requests or new browser storage — and switching themes sends no request and changes no balance, lock, staking or preview state. Key text, chips, status labels, pickers and buttons meet WCAG AA contrast in all five themes. Details: [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+
+| Original Dark — default | Original Light |
+| :---: | :---: |
+| [![Overview in the Original Dark theme: verified holdings, node sync, staking daemon, voting readiness and storage health](docs/images/gabara/overview.png)](docs/images/gabara/overview.png) | [![Overview in the Original Light theme: verified holdings, node sync, staking daemon, voting readiness and storage health](docs/images/gabara/theme-light-overview.png)](docs/images/gabara/theme-light-overview.png) |
+
+| Eclipse — dark nebula with the large eye in the hero | Nineveh — sunset walls and palms | Kyoto — paper, red sun and pines |
+| :---: | :---: | :---: |
+| [![Overview in the Eclipse theme: dark nebula hero with the large realistic eye beside the verified holdings](docs/images/gabara/theme-eclipse-overview.png)](docs/images/gabara/theme-eclipse-overview.png) | [![Overview in the Nineveh theme: sunset city walls and palms behind the verified holdings, with a round accent status badge](docs/images/gabara/theme-nineveh-overview.png)](docs/images/gabara/theme-nineveh-overview.png) | [![Overview in the Kyoto theme: paper background, red sun, pines and pagoda behind the verified holdings](docs/images/gabara/theme-kyoto-overview.png)](docs/images/gabara/theme-kyoto-overview.png) |
+
+| Eclipse on a phone — large eye centred above the text | Nineveh on a tablet landscape — round 55 px status badge | Kyoto on a phone |
+| :---: | :---: | :---: |
+| [![Eclipse theme on a phone portrait viewport: the large eye above the verified holdings and balance tiles](docs/images/gabara/theme-eclipse-phone.png)](docs/images/gabara/theme-eclipse-phone.png) | [![Nineveh theme on a tablet landscape viewport: sunset hero, round status badge and overview tiles](docs/images/gabara/theme-nineveh-tablet.png)](docs/images/gabara/theme-nineveh-tablet.png) | [![Kyoto theme on a phone portrait viewport: paper and red-sun hero above the verified holdings](docs/images/gabara/theme-kyoto-phone.png)](docs/images/gabara/theme-kyoto-phone.png) |
+
+| Settings → Appearance — five-theme picker with previews (Original Dark selected) | Wallet in Eclipse — large eye in the hero |
+| :---: | :---: |
+| [![Settings Appearance screen: the Theme fieldset with painted Eclipse, Nineveh and Kyoto preview cards, classic Dark and Light toggles, and Dark selected](docs/images/gabara/settings-appearance.png)](docs/images/gabara/settings-appearance.png) | [![Wallet screen in the Eclipse theme: large eye in the hero, total holdings, prover readiness and transaction list](docs/images/gabara/theme-eclipse-wallet.png)](docs/images/gabara/theme-eclipse-wallet.png) |
+
+### Guided recovery for a voting history from another device
+
+Since v3.1.0 each vote journal (the wallet staking daemon's `z0-wallet.votes` and the finality voter's `votes`) carries the hash of the device that wrote it. A journal copied from another device — for example a desktop `z0-wallet.votes` placed in the Android data directory — is refused (correctly) with *"was made on another machine; a copy must not vote"*, and the staking daemon or voter stops. v3.2.0 replaces that dead end with a guided, history-preserving recovery.
+
+| Wallet — Automatic attestations stopped banner | Review recovery — gates, preconditions and preflight |
+| :---: | :---: |
+| [![Wallet screen showing the Automatic attestations stopped banner with Review recovery, View redacted details and Cancel buttons above the cached holdings](docs/images/gabara/recovery-banner.png)](docs/images/gabara/recovery-banner.png) | [![Review recovery dialog: owner confirmation checkbox, what will change and what does not change, precondition rows, preflight passed and current health rows](docs/images/gabara/recovery-review.png)](docs/images/gabara/recovery-review.png) |
+
+- **The banner comes from a read-only typed probe** of the journal — never from log or error text — and appears on **Wallet** (wallet journal) and **Staking & Voting** (voter journal) with **Review recovery**, **View redacted details** (whitelisted facts only; no paths, digests, keys or logs) and **Cancel** (dismisses for the session only and changes nothing).
+- **Safety gates checked before anything is written:** device credential (screen lock); the wallet unlocked with a fresh passphrase for the wallet journal; the owner's confirmation that the previous signer has stopped **and** automatic restart mechanisms are retired (closing a window is not enough); a verified current app backup (exports made with v3.2.0 write `run/backup.last.json`, a SHA-256 manifest of every exported file); a synced node on the right chain; no restore, update or wallet operation running; all writers stopped (the helper also holds the journal's own lock).
+- **What recovery does:** it re-reads the journal and requires the exact bytes the owner reviewed, keeps the original journal **byte-for-byte** as `<journal>.old` (exclusive create — never overwriting a different archive), writes a new journal with a fresh random installation id bound to this device, the same chain, the same floor and every record in order, validates it, renames it atomically and reads it back. A crash resumes from the recorded phase, and repeated taps are idempotent (*already migrated*).
+- **What it refuses:** damaged, double/surround-voting, below-floor, wrong-format/chain, unconfirmed, untagged (legacy), wrong wallet/voter, stale (behind the chain) or pre-existing-archive histories are refused with a short code and a safe next step. Never rename, delete or copy a journal by hand, and never copy `run/machine-id`.
+- **What it never does:** it signs nothing, holds no spending keys, never moves funds, never edits the host binding, copies a machine id, bypasses registration or starts an empty journal. After recovery the new installation uses new voting session keys and registers them in the next registration window — the current period may be missed, and no reward is promised for epochs without an attestation or vote. Use **Start automatic attestations** in Staking & Voting when ready (fresh passphrase required).
+- **Advanced/desktop use:** `z0-wallet vote-journal-status` (read-only probe) and `z0-wallet vote-journal-migrate` (same helper, JSON output). Full procedure, preconditions, refusal codes and post-recovery behaviour: **[docs/RECOVERY.md §5c](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320)**; security model: [docs/SECURITY.md](docs/SECURITY.md); troubleshooting: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+### Truthful Storage Saver: retention phase and forecast
+
+The Storage screen now derives a **retention phase** from the running node policy, the stored full-proof records, the local height, the reorganisation base, the compiled checkpoint and measured telemetry: *Saver enabled*, *Filling retention window*, *Eligible for pruning*, *Reclaiming space*, *Steady growth measured*, *Paused or blocked* and *Insufficient data*; network finality is shown separately. **A 0 B prune report is normal while the retention window is still filling.** Each Storage Saver surface shows one readable summary with expandable details — the duplicated retention explanations are gone and the irreversible pruning warnings stay visible. The forecast shows measured allocated growth with its window, logical growth, free space now and at fill end, estimated additional fill, eligibility height and time, the post-fill projection (measured only once a real post-fill window exists, otherwise labelled as a projection) and the **estimated time to the configured stop reserve** — the old linear "estimated lifespan" headline is gone, and the constant-rate figure appears only as a clearly labelled scenario, not a forecast or an expiry date. App-wide and chain-only figures, allocation difference, prune-reported bytes and one-time cache compaction are separate figures and are never added together. Retention profiles, the cache limit and the stop reserve are unchanged, and nothing is changed automatically.
+
+[![Node & Storage → Storage in the filling phase: truthful summary, retention phase chip, time to the stop reserve headline, forecast tiles and expandable details](docs/images/gabara/storage-saver.png)](docs/images/gabara/storage-saver.png)
+
+*Synthetic filling-phase fixture in the screenshot: tip 57,793, depth 20,160, first full-proof record 53,001, free 75.0 GB, reserve 5.37 GB, 6.63 GB/day measured over 355 min and 0 B prune-reported → eligible at tip 73,161 (15,368 blocks ≈ 5.34 days); the fill adds ≈ 35.4 GB leaving ≈ 39.6 GB free; the post-fill rate is not yet measurable and the constant-rate figure is labelled as a scenario only.* See **[docs/PRUNING.md](docs/PRUNING.md)**.
+
+### Embedded core Z0 v3.0.2
+
+The v3.2.0 draft moves the embedded core from v3.0.1 (`db20455`) to official **Z0 v3.0.2** (tag `v3.0.2`, commit `634501b`); the compiled assume-valid checkpoint is extended to block **56,400** and no consensus rule changes. Checkpoints are a superset of v3.0.1's, so existing restart data is reused **without a first replay**; peers, sync and wallet behaviour follow upstream v3.0.2, and the app keeps its own local proof verification (no public-node fallback, snapshot auto-download or desktop file replacement). All ten Android patches and `miner-parent-watch` apply unchanged. Upgrading in place keeps the wallet, transaction history, voter key, voting journals, staking state, settings and Storage Saver state — export an app backup first (**Settings → Backup & recovery → Export app backup**). See the [v3.2.0 draft release notes](docs/RELEASE_NOTES-v3.2.0.md).
 
 ## Get started
 
@@ -55,7 +113,9 @@ The app package is `com.gabara.z0node` (launcher label **Gabara Z0**). The first
 
 ## App screens
 
-These examples and the banner use published demo screens of the v3.1.0 UI captured from the fixture server with fictional data. Labels and layout can vary by version.
+Every screenshot on this page is a synthetic demo captured from the fixture server with fictional data — fictional wallets, addresses, balances, tokens and a fictional demo device; there is no real wallet, key, recovery phrase, token or device identifier in any image. The v3.2.0 draft images come from the branch UI and device acceptance is still pending; labels and layout can vary by version.
+
+![Gabara Z0 running on Android. The phone shows Storage Saver and the tablet shows system resources (v3.1.0 demo screens).](docs/images/gabara/gabara-android.png)
 
 | Overview — holdings, sync, staking, voting and storage health | Wallet — balance, address, backup controls and transactions |
 | :---: | :---: |
@@ -70,23 +130,23 @@ These examples and the banner use published demo screens of the v3.1.0 UI captur
 | [![Mining: miner process, hashrate, shares, thermal protection and pool configuration](docs/images/gabara/mining.png)](docs/images/gabara/mining.png) | [![Node and Storage: synchronisation state, peers, node controls and watchdog status](docs/images/gabara/node-storage.png)](docs/images/gabara/node-storage.png) |
 
 <details>
-<summary><strong>More screens: System, Storage Saver, Settings, security controls, updates, phone and tablet layouts, light and dark themes</strong></summary>
+<summary><strong>More screens: System, Storage Saver, Settings, security controls, updates, phone and tablet layouts</strong></summary>
 
 | System → Resources — CPU, memory, battery and available storage over time | System → Services — service controls and running processes |
 | :---: | :---: |
 | [![System Resources: CPU, memory, battery and free storage charts with reliability readings](docs/images/gabara/system-resources.png)](docs/images/gabara/system-resources.png) | [![System Services: service controls and process list](docs/images/gabara/system-services.png)](docs/images/gabara/system-services.png) |
 
-| Node & Storage → Storage — Gabara Storage Saver active (dark theme) | Node & Storage → Storage on a phone — Storage Saver controls |
+| Node & Storage → Storage — Storage Saver filling the retention window (truthful forecast) | Node & Storage → Storage on a phone — Storage Saver controls |
 | :---: | :---: |
-| [![Gabara Storage Saver active with measured physical figures, retention profiles and projections](docs/images/gabara/storage-saver.png)](docs/images/gabara/storage-saver.png) | [![Storage Saver controls on a phone](docs/images/gabara/phone-storage.png)](docs/images/gabara/phone-storage.png) |
+| [![Gabara Storage Saver in the filling phase: retention phase chip, time to the stop reserve, forecast tiles and expandable retention details](docs/images/gabara/storage-saver.png)](docs/images/gabara/storage-saver.png) | [![Storage Saver controls on a phone: switch, summary and retention phase card](docs/images/gabara/phone-storage.png)](docs/images/gabara/phone-storage.png) |
 
 | Settings → Access & security — dashboard token and device-lock protection | Settings → Updates — Gabara App Updates and official upstream releases |
 | :---: | :---: |
 | [![Settings Access and security: masked dashboard access token, device lock protection and security facts](docs/images/gabara/security.png)](docs/images/gabara/security.png) | [![Settings Updates: Gabara App Updates card and official z0 upstream releases](docs/images/gabara/updates.png)](docs/images/gabara/updates.png) |
 
-| Settings → Appearance — light theme | System → Device on a tablet — device detection and feature compatibility |
+| Settings → Appearance — five-theme picker with previews (Original Dark selected) | System → Device on a tablet — device detection and feature compatibility |
 | :---: | :---: |
-| [![Settings Appearance screen in the light theme](docs/images/gabara/settings-appearance.png)](docs/images/gabara/settings-appearance.png) | [![System Device screen on a tablet portrait viewport: device detection and feature compatibility](docs/images/gabara/tablet-device.png)](docs/images/gabara/tablet-device.png) |
+| [![Settings Appearance screen: the Theme fieldset with painted Eclipse, Nineveh and Kyoto preview cards, classic Dark and Light toggles, and Dark selected](docs/images/gabara/settings-appearance.png)](docs/images/gabara/settings-appearance.png) | [![System Device screen on a tablet portrait viewport: device detection and feature compatibility](docs/images/gabara/tablet-device.png)](docs/images/gabara/tablet-device.png) |
 
 </details>
 
@@ -105,7 +165,7 @@ These examples and the banner use published demo screens of the v3.1.0 UI captur
 
 ### Full node
 
-The app runs the full Z0 node (`z0d`) on the device and connects directly to Z0 mainnet peers — no PC is needed. **Node & Storage → Node** shows the synchronisation state, current and network height, finalised height, connected peers, last block age, epoch, eligible stake weight, node and voter version, uptime, watchdog restarts and the node/voter controls (Start, Restart, Stop). The embedded Z0 core is **Z0 v3.0.1** (commit `db20455`) in the published v3.0.3 — multi-peer sync, checkpoints to block 53,000, no consensus change — and unchanged in v3.1.0 (plus ten client-side patches, no consensus change).
+The app runs the full Z0 node (`z0d`) on the device and connects directly to Z0 mainnet peers — no PC is needed. **Node & Storage → Node** shows the synchronisation state, current and network height, finalised height, connected peers, last block age, epoch, eligible stake weight, node and voter version, uptime, watchdog restarts and the node/voter controls (Start, Restart, Stop). The embedded Z0 core in the published v3.1.0 is **Z0 v3.0.1** (commit `db20455`) — multi-peer sync, checkpoints to block 53,000, no consensus change — unchanged from v3.0.3, plus the ten client-side patches (no consensus change). The v3.2.0 draft updates the embedded core to official **Z0 v3.0.2** (commit `634501b`, compiled checkpoint extended to **56,400**, no consensus change); v3.0.1 restart data is reused without a first replay — see [Embedded core Z0 v3.0.2](#embedded-core-z0-v302).
 
 On v3.0.1 and newer the native **Node screen** is reachable directly from the dashboard sidebar below **System** (and from **System → Services → Open node screen**): node, sync, storage, battery and background cards, Advanced details, and Open control panel / Start / Stop all / Reload.
 
@@ -123,6 +183,8 @@ After a core update the first start migrates the bundled files and reopens the s
 **Staking & Voting** has four sub-tabs: **Overview** (composition donut for active, pending, unbonding and exited bonds, epoch and attestation window, the staking daemon card, voting-readiness checklist), **My Bonds** (bond cards with id, amount, activation epoch, status, claims, missed and estimated reward; unbond, withdraw and recover), **Voting** and **Network** (stake, finality, period keys and weekly schedule). Stakes are previewed and confirmed; an unbond exit takes 8 epochs on mainnet.
 
 **Start automatic attestations** launches the official `z0-wallet staking-daemon` with restricted signing. It attests and claims for every active bond in each epoch window and registers weekly/per-period voting keys, while only the staking keystore key stays in memory — see [Can I lock my wallet and keep staking?](#can-i-lock-my-wallet-and-keep-staking).
+
+In the v3.2.0 draft, if the wallet or voter voting history was written on another device, the daemon stops and **Wallet** / **Staking & Voting** show **Automatic attestations stopped** with a guided **Review recovery** path that keeps the original journal byte-for-byte — see [Guided recovery](#guided-recovery-for-a-voting-history-from-another-device) and [docs/RECOVERY.md §5c](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320).
 
 ### Voting and rewards
 
@@ -157,12 +219,15 @@ v3.1.0 tightens update selection and reporting: the updater selects the highest 
 
 v3.1.0 tightens these controls further: wallet auto-lock tied to user actions, Keystore auth-bound saved-passphrase vault v2 (v1 saves still open and upgrade on the next device-lock unseal or save), re-lock after system prompts, nested export/restore gates, voting-journal `.old` carry-over, kernel `flock(2)` file-lock fallback, pairing-code log privacy (the code is no longer written to `z0d.log`), Recents/`FLAG_SECURE` protection for locked and one-time secret screens, and the storage-key ownership check that stops Storage Saver rewriting a hand-edited `data/z0d.json`. See [docs/SECURITY.md](docs/SECURITY.md) and [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md).
 
+The v3.2.0 draft adds guided vote-journal recovery without adding a network listener or privilege: the probe (`vote-journal-status`) is read-only and emits no host hash, installation id, chain id or path; the three new dashboard routes (`POST /api/wallet/vote-journal/{status,prepare,recover}`) sit behind the same loopback session cookie and CSRF token as every other wallet route; recovery requires the device credential, a fresh wallet passphrase for the wallet journal, the owner's confirmation that the previous signer is stopped with automatic restart mechanisms retired, a current verified backup (`run/backup.last.json` — relative paths and digests only, no secrets), stopped writers (the helper also holds the journal's `flock`) and a digest match with the exact bytes the owner reviewed. The helper never edits a host binding, copies a machine id, bypasses registration, drops a record, lowers a floor, overwrites `.old`, rewrites a wallet file or holds spending keys; it signs nothing. The five themes are local procedural artwork with no fetch, storage or timer access, and the Eclipse eye stays decorative and opens only for a confirmed unlocked spending session. See [docs/SECURITY.md](docs/SECURITY.md) and [docs/RECOVERY.md §5c](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320).
+
 ### Backup and recovery
 
 - **Back up before updating.** Export an app backup in **Settings → Backup & recovery** and make sure your 24 recovery words are offline. Follow the [recovery guide](docs/RECOVERY.md) for wallet backups, the voter key and signing history. Never delete, reset or roll back a signing journal to get past a refusal.
 - **Verify your backup** before clearing data or [uninstalling](https://developer.android.com/training/data-storage/app-specific) — both remove local app files.
 - Backups export an encrypted file plus a 32-byte recovery key; both are shown once and deleted from the dashboard. Store them offline and separately.
 - **Restore** from the Wallet (recovery phrase, or backup file plus recovery key) or restore a full app backup on a new device or after a reinstall (**Settings → Backup & recovery**). v3.1.0 validates the archive before anything is stopped, quarantines restored journals/keys under `run/previous-device/`, and keeps the installation signing-locked until you confirm activation with the device credential. A test-signed APK cannot update a production-signed installation — use the encrypted backup to move between signing identities.
+- **v3.2.0 draft — verified-current-backup record and guided recovery.** App exports made with v3.2.0 also write `run/backup.last.json`, a SHA-256 manifest of the exported files (relative paths and digests only, no secrets). Guided vote-journal recovery uses it to confirm the backup is current before anything is changed; backups exported by older versions have no record, so export once with v3.2.0 first. See [Guided recovery](#guided-recovery-for-a-voting-history-from-another-device) and [docs/RECOVERY.md §5c](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320).
 - For an interrupted prune or an unusable chain store, see [Database recovery](docs/DATABASE_RECOVERY.md) and the [recovery guide](docs/RECOVERY.md) before deleting anything.
 
 ## Can I lock my wallet and keep staking?
@@ -171,7 +236,7 @@ v3.1.0 tightens these controls further: wallet auto-lock tied to user actions, K
 
 ![The wallet eye closes when spending locks and opens when spending unlocks](docs/images/gabara/wallet-eye.gif)
 
-*An open eye means spending is unlocked. Staking can continue with the eye closed.*
+*An open eye means spending is unlocked. Staking can continue with the eye closed. In the v3.2.0 draft the same rule applies in all five themes: Eclipse shows the large eye in the hero and the other four themes keep the classic status eye.*
 
 The eye shows the **spending lock**. Check **Staking & Voting** separately for the staking service and voter status, especially after installing an update or restarting the app. Keep the node synced and [allow background operation](docs/MANUFACTURER_GUIDES.md).
 
@@ -200,7 +265,7 @@ Open **Node & Storage → Storage** and look at **Physical blockchain size**. Th
 
 **Fresh installations arm the one-day profile automatically.** In v3.0.0 a new installation starts with **Storage Saver** in **Waiting for initial sync**. Once the node is genuinely caught up — running, answering, with peers and new blocks arriving — and stays that way, the app saves the **one-day profile** (`prune_depth 2880`, the upstream z0 3.0.0 default depth, with the 256 MiB statements cache) and performs **one controlled graceful restart** when no wallet operation or voting duty is active. The status becomes **Active** once the node runs with those settings. Network finality (a separate network-wide state shown next to the status) is not required. The one-day profile keeps only about one day of full proofs, so a reorganisation deeper than 2,880 blocks is not followed.
 
-**Your ON/OFF choice is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending** (saved and waiting for the node restart), **Disabled** and **Error**. ON selects the seven-day Storage Saver profile (20,160 blocks + 256 MiB cache). OFF selects the **stock retention profile** (40,320 blocks, proofs pruned only below the assume-valid checkpoint, unbounded statements cache — the z0 2.2.0 stock rule), not the more aggressive one-day default: on z0 3.0.0 a node without prune settings keeps only one day. A **Storage retention profiles** card offers the three explicit choices — **Seven days** (20,160), **One day** (2,880, upstream default) and **Stock** (40,320, checkpoint only) — each confirmed before it is saved. Turning Storage Saver off is permanent — automatic mode never turns it back on. Existing installations keep their storage settings through the v3.0.0 migration (Storage Saver ON stays 20,160; archive and custom depths are kept; an opt-out keeps the 2.2.0 stock retention), and custom `z0d.json` settings are never overwritten. In v3.1.0 Storage Saver also records a fingerprint of the storage keys it wrote and never rewrites a `data/z0d.json` edited outside it.
+**Your ON/OFF choice is permanent.** Turn Storage Saver on or off in **Settings → Storage**, **Node & Storage → Storage** or **Node & Storage → Pruning**. The five statuses are **Active**, **Waiting for initial sync**, **Activation pending** (saved and waiting for the node restart), **Disabled** and **Error**. ON selects the seven-day Storage Saver profile (20,160 blocks + 256 MiB cache). OFF selects the **stock retention profile** (40,320 blocks, proofs pruned only below the assume-valid checkpoint, unbounded statements cache — the z0 2.2.0 stock rule), not the more aggressive one-day default: on z0 3.0.0 a node without prune settings keeps only one day. A **Storage retention profiles** card offers the three explicit choices — **Seven days** (20,160), **One day** (2,880, upstream default) and **Stock** (40,320, checkpoint only) — each confirmed before it is saved. Turning Storage Saver off is permanent — automatic mode never turns it back on. Existing installations keep their storage settings through the v3.0.0 migration (Storage Saver ON stays 20,160; archive and custom depths are kept; an opt-out keeps the 2.2.0 stock retention), and custom `z0d.json` settings are never overwritten. In v3.1.0 Storage Saver also records a fingerprint of the storage keys it wrote and never rewrites a `data/z0d.json` edited outside it. The v3.2.0 draft adds a separate **retention phase** chip and truthful forecast beside these five switch states (see [Truthful Storage Saver](#truthful-storage-saver-retention-phase-and-forecast)); a 0 B prune report is normal while the retention window is still filling, and the old linear "estimated lifespan" headline is replaced by the estimated time to the configured stop reserve, with the constant-rate figure shown only as a labelled scenario.
 
 When active, **Storage Saver** keeps the latest **20,160 blocks** in full (the one-day profile keeps 2,880). It can replace eligible older blocks with summaries and free space on supported devices. It limits the statements cache (a rebuildable lookup index of block statements) to **256 MiB** and rebuilds older entries as needed.
 
@@ -217,7 +282,7 @@ When active, **Storage Saver** keeps the latest **20,160 blocks** in full (the o
 <details>
 <summary><strong>Tablet results and Windows comparison</strong></summary>
 
-On the test tablet (measured when Storage Saver first activated), pruning and the one-time cache reduction freed **2.70 GiB** of disk space. Over the next hour the block file grew by **311 MiB** in file length but used only **158 MiB** of additional disk space. One hour can’t establish a daily savings rate. Longer-term figures are labelled: the **Optimised growth** projection and, until enough measured samples exist, the lifespan estimate are projections or estimates — not multi-day measurements; **Measured daily growth** comes from measured physical (allocated) samples (3 stable samples over at least 20 min). [docs/PRUNING.md](docs/PRUNING.md) lists the measured results separately from the model projections; the statements-cache cap moves the projected daily saving to about 98.4 % once it binds, and the conservative **96–97 %** headline is kept.
+On the test tablet (measured when Storage Saver first activated), pruning and the one-time cache reduction freed **2.70 GiB** of disk space. Over the next hour the block file grew by **311 MiB** in file length but used only **158 MiB** of additional disk space. One hour can’t establish a daily savings rate. Longer-term figures are labelled: the **Optimised growth** projection and, until enough measured samples exist, the post-fill growth projection are projections or estimates — not multi-day measurements; **Measured daily growth** comes from measured physical (allocated) samples (3 stable samples over at least 20 min). The v3.2.0 draft replaces the linear lifespan headline with the estimated time to the configured stop reserve, accounting for post-fill growth once a real post-fill window exists; until then the constant-rate figure appears only as a clearly labelled scenario (not a forecast or an expiry date), and a 0 B prune report is normal while the retention window is still filling. [docs/PRUNING.md](docs/PRUNING.md) lists the measured results separately from the model projections; the statements-cache cap moves the projected daily saving to about 98.4 % once it binds, and the conservative **96–97 %** headline is kept.
 
 The official Z0 v3.0.0 release reclaims digest-record space on Linux, macOS and Windows; Gabara's Android build uses `fallocate` hole punching on whole file-system blocks (ext4/F2FS), skipped automatically on a file system where punching releases nothing. No Windows benchmark was run.
 
@@ -225,6 +290,7 @@ The official Z0 v3.0.0 release reclaims digest-record space on Linux, macOS and 
 
 ## Known limitations
 
+- **v3.2.0 is a draft.** The v3.2.0 candidate on branch `feat/v3.2.0` (app 3.2.0, versionCode 36, embedded core Z0 v3.0.2) is not published, tagged or downloadable, and the v3.2.0 screenshots on this page are synthetic fixture captures of the draft UI. Android WebView rendering of the three illustrated themes and the guided-recovery flow on a real device remain device acceptance; the published stable release is v3.1.0.
 - **Device coverage.** Compatibility beyond the reference device (a Samsung Galaxy Tab A11+, ARM64, Android 16) is untested; 32-bit ARM devices and x86 emulators are not supported. Help fill in [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) with your results.
 - **Storage.** Proof pruning is irreversible; old proofs cannot be restored by disabling Storage Saver. The chain database must stay in app-private internal storage — moving it to microSD or USB is not implemented. Storage estimates are model projections when not measured and are labelled as such.
 - **Mining.** The optional miner is off by default, pool-only, and pauses on thermal or battery limits; solo mining is not supported on Android.
@@ -240,7 +306,8 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 | --- | --- |
 | Set up a phone or tablet | [Installation](docs/INSTALLATION.md) · [Compatibility](docs/COMPATIBILITY_MATRIX.md) · [Background settings by manufacturer](docs/MANUFACTURER_GUIDES.md) |
 | Learn the controls | [User guide](docs/USER_GUIDE.md) · [Feature list](docs/FEATURE_INVENTORY.md) |
-| Diagnose a problem | [Troubleshooting](docs/TROUBLESHOOTING.md) · [Wallet and voter recovery](docs/RECOVERY.md) · [Database recovery](docs/DATABASE_RECOVERY.md) |
+| Diagnose a problem | [Troubleshooting](docs/TROUBLESHOOTING.md) · [Wallet and voter recovery](docs/RECOVERY.md) · [Guided vote-journal recovery (§5c)](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320) · [Database recovery](docs/DATABASE_RECOVERY.md) |
+| Review the upcoming v3.2.0 draft | [v3.2.0 draft release notes](docs/RELEASE_NOTES-v3.2.0.md) · [Five themes](docs/USER_GUIDE.md) · [Truthful Storage Saver](docs/PRUNING.md) · [Security model](docs/SECURITY.md) |
 | Understand the design | [Architecture](docs/ARCHITECTURE.md) · [Security model](docs/SECURITY.md) · [Storage rules](docs/PRUNING.md) |
 | Follow development | [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/gabara88/gabara-z0-android/releases) |
 
@@ -251,9 +318,10 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 |---|---|
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | requirements, install, first run, 24/7 operation, backups, updates (incl. upgrade from v3.0.3 to v3.1.0) |
 | [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) | toolchain, build steps, patches, signing (incl. release builds), reproducible build, tests, privacy scan |
-| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | dashboard sections, native startup screen, wallet/staking/voting/rewards/mining, Storage Saver, configuration files |
-| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — retention profiles, eligibility, hole-punch backend, statements cache, automatic activation, measured results and projections, the one-way caveat |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | dashboard sections, native startup screen, five themes (v3.2.0 draft), wallet/staking/voting/rewards/mining, Storage Saver, configuration files |
+| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — retention profiles, eligibility, hole-punch backend, statements cache, automatic activation, retention phase and forecast (v3.2.0 draft), measured results and projections, the one-way caveat |
 | [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) | v3.0.0 upgrade: upstream pins, safe asset/config migration, first replay, legacy storage settings, tablet steps, known limitations and coverage |
+| [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md) | v3.2.0 draft release notes (local candidate on `feat/v3.2.0` — not published, linked or downloadable yet) |
 | [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md) | v3.1.0 release notes (remediation; also the GitHub release text) |
 | [docs/RELEASE_NOTES-v3.0.3.md](docs/RELEASE_NOTES-v3.0.3.md) | v3.0.3 release notes (Z0 core v3.0.1: faster sync; also the GitHub release text) |
 | [docs/RELEASE_NOTES-v3.0.2.md](docs/RELEASE_NOTES-v3.0.2.md) | v3.0.2 release notes (in-app update fix on Android 12+; also the GitHub release text) |
@@ -262,7 +330,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 | [docs/SECURITY.md](docs/SECURITY.md) | threat model, key handling, dashboard/API security, permissions, secrets layout, privacy and release hygiene |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, supervision, data layout, wallet bridge, Storage Saver backend, telemetry |
 | [docs/API.md](docs/API.md) | dashboard HTTP routes and native bridge reference |
-| [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety |
+| [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety, guided vote-journal recovery (§5c, v3.2.0 draft) |
 | [docs/DATABASE_RECOVERY.md](docs/DATABASE_RECOVERY.md) | safe copies, replay/recovery, prune journal |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | common problems and fixes |
 | [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) | honest device compatibility status |
@@ -304,11 +372,13 @@ app/                 Android app: manifest, res/ (adaptive launcher icon, AppThe
                      libs/ (ZXing core 3.5.3 + licenses, checksums), assets/network/ (official
                      mainnet network bundle: genesis.json, payment-suites, stake-suites, epoch-roots)
 dashboard/           z0-dashboard (Rust std + qrcodegen): main.rs (HTTP API, status, Storage Saver
-                     backend), wallet.rs, insights.rs, sha256.rs, ui.html, ui.css, ui.js,
+                     backend), wallet.rs, insights.rs, forecast.rs (v3.2.0 retention forecast),
+                     vote_journal.rs (v3.2.0 guided recovery), sha256.rs, ui.html, ui.css, ui.js,
                      ui_icons.svg, gabara-wallet-eye.js, ui_logo.jpg
 dashboard/updater/   z0-updater: upstream release checker + --app app-update check
-native/              pristine upstream snapshots: z0 v3.0.1 (commit db20455), z0-Miner v1.0.0,
-                     z0-Wallet v3.0.1 (desktop reference), z0-Voter (docs-only)
+native/              pristine upstream snapshots: z0 v3.0.2 (commit 634501b; v3.1.0 shipped
+                     v3.0.1 db20455), z0-Miner v1.0.0, z0-Wallet v3.0.1 (desktop reference),
+                     z0-Voter (docs-only)
                      (z0 is MIT; z0-Miner is Apache-2.0 — see NOTICE)
 patches/             Android patches: lock fallbacks, v3 storage (hole punch, probe gate, legacy
                      config keys) + storage tests, statements cache; upstream wallet patches
@@ -326,17 +396,18 @@ config/              example configuration (z0d pruning/archive, voter.addr, sto
                      installed-releases.json)
 tests/host/          pure-Java helper tests (367) + StoragePolicy (63) + AssetSync/ReplayLog (126)
                      + SyncPolicy (102) + NodeRpcJson (97) + C2Helpers (204: KeeperHeartbeat, WatchdogPolicy, MinerGuard) + WP3Helpers (30: MinerActive) + WP4Helpers (41: AppUpdate busy/outcome/verified helpers) + WP4InstallGuard (45: AppUpdateManager.install() against Android stubs and a loopback mock);
-                     Android hardening source contract (1472); update-health (20); update_android.sh
+                     Android hardening source contract (1553); update-health (20); update_android.sh
                      host tests (217: replay, stopped node, wallet-busy guard, offline check); published v2.2.0
                      updater compatibility (44); run_native_tests.sh (the 10-patch native stack on a
                      clean copy: z0-wallet lib + os_lock/stake_journal/stake_signer/stake_history/
                      vote_duty tests + z0-node z0d bin tests; --node-tests adds the z0-node
                      statements, pruning_staking and epoch_roots produce_final targets);
                      check_docs_links.sh (README/docs relative link, image and anchor check)
-tests/ui/            UI harness: fixture server + fictitious fixtures, 547-step self-test,
-                     API smoke test, local screenshot/layout capture scripts (capture_v310.ps1,
-                     capture_rc11.ps1, capture_screens.ps1; captures are git-ignored; only the
-                     small curated set on this page is published; see tests/ui/README.md)
+tests/ui/            UI harness: fixture server + fictitious fixtures, 666-step self-test,
+                     API smoke test, local screenshot/layout capture scripts (capture_v320.ps1,
+                     capture_v310.ps1, capture_rc11.ps1, capture_screens.ps1, capture_eye_gif.ps1;
+                     captures are git-ignored; only the small curated set on this page is
+                     published; see tests/ui/README.md)
 tests/punchtest/     standalone hole-punch filesystem test tool (Rust + libc)
 tests/locktest/      Rust file-lock probe (historical)
 docs/                installation, build, user, architecture, API, pruning, security, recovery,
@@ -357,7 +428,7 @@ assets/              project icon
 (cd dashboard && cargo test --release --locked)          # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)  # 13 tests
 Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks (= 1075)
-bash tests/host/test_android_hardening.sh                          # 1472 Android source-contract checks
+bash tests/host/test_android_hardening.sh                          # 1553 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests)
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (frozen v2.2.0 snapshots)
@@ -366,9 +437,9 @@ bash tests/host/check_docs_links.sh                                 # README/doc
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (547 steps, checked-in [selftest-report.json](tests/ui/selftest-report.json): 547 passed, 0 failed), API smoke test (392 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 97 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The miner parent-watch patch on `native/z0-Miner` carries its own `parent_watch` unit tests and integration tests on Windows (including a forced-kill supervisor runtime test) in the patched crate — see [CHANGELOG.md](CHANGELOG.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not.
+The UI self-test (666 steps, checked-in [selftest-report.json](tests/ui/selftest-report.json): 666 passed, 0 failed), API smoke test (392 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 97 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The miner parent-watch patch on `native/z0-Miner` carries its own `parent_watch` unit tests and integration tests on Windows (including a forced-kill supervisor runtime test) in the patched crate — see [CHANGELOG.md](CHANGELOG.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not. The curated v3.2.0 set (five themes, guided recovery, truthful Storage Saver) is regenerated with `tests/ui/capture_v320.ps1` against the v3.2.0 fixture server after checking the fixture's app/core identity; the README banner is composed locally from those synthetic captures.
 
-Privacy scan status at the v3.1.0 release: the default clean-tree scan reports **93 checks / 0 hits**; the terms-list scan with the freshly built ARM64 binaries and the release APK reports **108 checks / 0 hits**. The published images under [docs/images/gabara/](docs/images/gabara/) are fixture captures with synthetic demo data; their PNG/WebP files carry no descriptive metadata (the supplied banner's Inkscape tEXt chunk is stripped).
+Privacy scan status at the v3.1.0 release: the default clean-tree scan reports **93 checks / 0 hits**; the terms-list scan with the freshly built ARM64 binaries and the release APK reports **108 checks / 0 hits**. The published images under [docs/images/gabara/](docs/images/gabara/) are fixture captures with synthetic demo data — fictional wallets, addresses, balances, tokens and a fictional demo device only; their PNG/WebP files carry no descriptive metadata (including the locally composed v3.2.0 banner and the theme, recovery and Storage Saver screenshots).
 
 ## License and credits
 
