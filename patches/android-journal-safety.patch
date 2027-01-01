@@ -1,3 +1,141 @@
+diff --git a/crates/z0-wallet/src/bin/z0-wallet.rs b/crates/z0-wallet/src/bin/z0-wallet.rs
+index 6d5fa17..ac713ff 100644
+--- a/crates/z0-wallet/src/bin/z0-wallet.rs
++++ b/crates/z0-wallet/src/bin/z0-wallet.rs
+@@ -882,6 +882,57 @@ enum Command {
+         #[arg(long)]
+         once: bool,
+     },
++    /// Classify a wallet or voter vote journal, read-only, for guided recovery. Prints one JSON
++    /// object per journal on stdout. No host hash, installation id, chain id or path is printed.
++    VoteJournalStatus {
++        /// The wallet's vote journal (data/wallet/z0-wallet.votes).
++        #[arg(long)]
++        wallet_journal: Option<PathBuf>,
++        /// The voter's vote journal (data/voter/votes).
++        #[arg(long)]
++        voter_journal: Option<PathBuf>,
++        /// Expected chain id, 64 hex characters (omit when it cannot be determined).
++        #[arg(long)]
++        chain: Option<String>,
++    },
++    /// Guided recovery of a vote journal made on another device (docs/RECOVERY.md): validates
++    /// the history and the wallet/voter identity, keeps the original bytes as `<journal>.old`,
++    /// and writes a new journal bound to this device with the same records and floor. Prints one
++    /// JSON document on stdout; exit 0 only on success, 1 on refusal, 2 on usage error.
++    VoteJournalMigrate {
++        /// Journal kind: wallet or voter.
++        #[arg(long)]
++        kind: String,
++        /// The journal file to migrate.
++        #[arg(long)]
++        journal: PathBuf,
++        /// Expected chain id, 64 hex characters.
++        #[arg(long)]
++        chain: String,
++        /// SHA3-256 (64 hex) of the journal bytes that were reviewed.
++        #[arg(long)]
++        expect_digest: String,
++        /// Directory for the recovery state and result records.
++        #[arg(long)]
++        state_dir: PathBuf,
++        /// Confirm that the previous signer has stopped and cannot restart automatically.
++        #[arg(long)]
++        confirm_previous_stopped: bool,
++        /// Check everything except writing the journal or its archive.
++        #[arg(long)]
++        prepare_only: bool,
++        /// The voter's directory (voter kind): holds voter.key and voter.json.
++        #[arg(long)]
++        voter_dir: Option<PathBuf>,
++        /// Staking epoch length in blocks (voter kind, when the node is not reachable).
++        #[arg(long)]
++        epoch_blocks: Option<u64>,
++        /// Voting key period in blocks (voter kind, when the node is not reachable).
++        #[arg(long)]
++        key_period_blocks: Option<u64>,
++        #[command(flatten)]
++        node: NodeOpts,
++    },
+     /// Payments submitted by this wallet that are not final yet.
+     Pending,
+     /// Balance at the last synced tip.
+@@ -2013,6 +2064,63 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
+                 daemon.run(&mut rpc, &stop, print);
+             }
+         }
++        Command::VoteJournalStatus { wallet_journal, voter_journal, chain } => {
++            let chain_id = match chain {
++                Some(c) => match z0_wallet::vote_recovery::parse_chain_hex(c) {
++                    Some(v) => Some(v),
++                    None => return Err(WalletError::Format("--chain expects 64 hex characters".into())),
++                },
++                None => None,
++            };
++            if wallet_journal.is_none() && voter_journal.is_none() {
++                return Err(WalletError::Format("give --wallet-journal and/or --voter-journal".into()));
++            }
++            let now = now_unix();
++            let host = z0_wallet::vote_duty::machine_id();
++            if let Some(p) = wallet_journal {
++                println!("{}", z0_wallet::vote_recovery::inspect_with(p, "wallet", chain_id.as_ref(), host, now));
++            }
++            if let Some(p) = voter_journal {
++                println!("{}", z0_wallet::vote_recovery::inspect_with(p, "voter", chain_id.as_ref(), host, now));
++            }
++        }
++        Command::VoteJournalMigrate { kind, journal, chain, expect_digest, state_dir, confirm_previous_stopped, prepare_only, voter_dir, epoch_blocks, key_period_blocks, node } => {
++            let Some(chain_id) = z0_wallet::vote_recovery::parse_chain_hex(chain) else {
++                return Err(WalletError::Format("--chain expects 64 hex characters".into()));
++            };
++            // The wallet passphrase is read (from the environment or file) only for the wallet
++            // kind and is zeroized as soon as the helper has verified the identity.
++            let passphrase = match kind.as_str() {
++                "wallet" => Some(Zeroizing::new(passphrase(cli)?.as_bytes().to_vec())),
++                _ => None,
++            };
++            let wallet_path = (kind == "wallet").then(|| cli.wallet.clone());
++            let mut client = node.connect().ok();
++            let rpc = client.as_mut().map(|c| c as &mut dyn z0_wallet::NodeRpc);
++            let req = z0_wallet::vote_recovery::MigrateRequest {
++                kind: kind.clone(),
++                journal: journal.clone(),
++                chain: chain_id,
++                expect_digest: expect_digest.clone(),
++                state_dir: state_dir.clone(),
++                confirm_previous_stopped: *confirm_previous_stopped,
++                prepare_only: *prepare_only,
++                voter_dir: voter_dir.clone(),
++                wallet_path,
++                passphrase,
++                epoch_blocks: *epoch_blocks,
++                key_period_blocks: *key_period_blocks,
++                now: now_unix(),
++                host: None,
++            };
++            let out = z0_wallet::vote_recovery::migrate(&req, rpc);
++            println!("{}", out.json);
++            if !out.ok() {
++                use std::io::Write as _;
++                let _ = std::io::stdout().flush();
++                std::process::exit(i32::from(out.exit));
++            }
++        }
+         Command::Pending => {
+             let w = open(cli)?;
+             let tip = w.balance().tip;
+diff --git a/crates/z0-wallet/src/lib.rs b/crates/z0-wallet/src/lib.rs
+index 4f47042..b56b71b 100644
+--- a/crates/z0-wallet/src/lib.rs
++++ b/crates/z0-wallet/src/lib.rs
+@@ -55,6 +55,7 @@ pub mod send;
+ pub mod stake;
+ pub mod stake_daemon;
+ pub mod vote_duty;
++pub mod vote_recovery;
+ pub mod voter;
+ pub mod stake_history;
+ pub mod stake_ledger;
 diff --git a/crates/z0-wallet/src/stake_daemon.rs b/crates/z0-wallet/src/stake_daemon.rs
 index 6de78e1..3ec3f0b 100644
 --- a/crates/z0-wallet/src/stake_daemon.rs
@@ -133,7 +271,7 @@ index 0317af1..c399adb 100644
      /// complete record is checked and kept, damage is refused exactly as in [`open`](Self::open),
      /// but a rollback to an older complete copy of the file cannot be detected here. The wallet
 diff --git a/crates/z0-wallet/src/vote_duty.rs b/crates/z0-wallet/src/vote_duty.rs
-index 09ccd00..377a45e 100644
+index 09ccd00..16422dd 100644
 --- a/crates/z0-wallet/src/vote_duty.rs
 +++ b/crates/z0-wallet/src/vote_duty.rs
 @@ -63,6 +63,7 @@
@@ -144,12 +282,22 @@ index 09ccd00..377a45e 100644
  use std::path::{Path, PathBuf};
  
  use serde::{Deserialize, Serialize};
-@@ -82,14 +83,22 @@ const JOURNAL_VERSION: u32 = 1;
- const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
- const BOND_DOMAIN: &[u8] = b"z0.wallet.vote-journal-bond.v1";
+@@ -77,19 +78,27 @@ use crate::WalletError;
  
+ const SESSION_DOMAIN: &[u8] = b"z0.wallet.finality-session.v1";
+ const WEEK_SESSION_DOMAIN: &[u8] = b"z0.wallet.finality-week-session.v1";
+-const JOURNAL_FORMAT: &str = "z0-vote-journal";
+-const JOURNAL_VERSION: u32 = 1;
+-const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
+-const BOND_DOMAIN: &[u8] = b"z0.wallet.vote-journal-bond.v1";
+-
 -/// This machine's id, hashed: `/etc/machine-id` (or the D-Bus copy), else the computer name.
 -/// None when there is neither; the journal is then not bound.
++pub(crate) const JOURNAL_FORMAT: &str = "z0-vote-journal";
++pub(crate) const JOURNAL_VERSION: u32 = 1;
++pub(crate) const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
++pub(crate) const BOND_DOMAIN: &[u8] = b"z0.wallet.vote-journal-bond.v1";
++
 +/// This machine's id, hashed: `Z0_MACHINE_ID` when the environment sets a non-empty value (the
 +/// per-install id the Android app keeps in `run/machine-id` and passes to its processes), else
 +/// `/etc/machine-id` (or the D-Bus copy), else the computer name. None when there is neither;
@@ -173,49 +321,94 @@ index 09ccd00..377a45e 100644
          .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))?;
      let mut h = Sha3_256::new();
      h.update(HOST_DOMAIN);
-@@ -220,6 +229,81 @@ fn lock_path(path: &Path) -> PathBuf {
+@@ -151,16 +160,16 @@ impl std::fmt::Display for KeyTerm {
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+-struct Header {
+-    format: String,
+-    version: u32,
+-    chain: String,
+-    installation: String,
++pub(crate) struct Header {
++    pub(crate) format: String,
++    pub(crate) version: u32,
++    pub(crate) chain: String,
++    pub(crate) installation: String,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    host: Option<String>,
++    pub(crate) host: Option<String>,
+     /// Records with a target at or below this slot were dropped.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+-    floor: Option<u64>,
++    pub(crate) floor: Option<u64>,
+ }
+ 
+ /// The journal's local name of a bond: one value for all its session keys.
+@@ -214,12 +223,139 @@ fn jerr(m: impl std::fmt::Display) -> WalletError {
+ /// Attempts to take the journal's lock, 50 ms apart.
+ const LOCK_TRIES: u32 = 5;
+ 
+-fn lock_path(path: &Path) -> PathBuf {
++pub(crate) fn lock_path(path: &Path) -> PathBuf {
+     let mut name = path.file_name().unwrap_or_default().to_os_string();
+     name.push(".lock");
      path.with_file_name(name)
  }
  
 +/// The most a moved-aside journal (`<path>.old`) may hold; a larger file is refused unread.
-+const ASIDE_MAX_BYTES: u64 = 8 * 1024 * 1024;
++pub(crate) const ASIDE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 +
 +/// `<path>.old`: the journal moved aside when a new installation starts on another device
 +/// (`mv votes votes.old`, `mv z0-wallet.votes z0-wallet.votes.old`).
-+fn aside_path(path: &Path) -> PathBuf {
++pub(crate) fn aside_path(path: &Path) -> PathBuf {
 +    let mut name = path.file_name().unwrap_or_default().to_os_string();
 +    name.push(".old");
 +    path.with_file_name(name)
 +}
 +
 +/// Why [`parse_journal`] refused a journal file.
-+enum JournalError {
++#[derive(Debug)]
++pub(crate) enum JournalError {
 +    /// Not UTF-8, no trailing newline, or an unreadable header or record.
 +    Damaged(String),
-+    /// A header of another format, version or chain.
++    /// A header of another format or version.
 +    WrongFormat,
++    /// A header of another chain.
++    WrongChain,
 +    /// A header whose installation id is not 32 bytes of hex.
 +    Installation,
 +}
 +
 +/// A parsed journal: its header, installation id, floor and records.
-+struct ParsedJournal {
-+    header: Header,
-+    installation: [u8; 32],
-+    floor: Option<u64>,
-+    records: Vec<VoteRecord>,
++pub(crate) struct ParsedJournal {
++    pub(crate) header: Header,
++    pub(crate) installation: [u8; 32],
++    pub(crate) floor: Option<u64>,
++    pub(crate) records: Vec<VoteRecord>,
 +}
 +
 +/// Parse journal bytes with the rules shared by the live journal and a moved-aside `<path>.old`:
 +/// valid UTF-8 ending in a newline, a header of this format, version and chain with a valid
 +/// installation id, then one record per line.
-+fn parse_journal(bytes: &[u8], chain: &ChainId) -> Result<ParsedJournal, JournalError> {
++pub(crate) fn parse_journal(bytes: &[u8], chain: &ChainId) -> Result<ParsedJournal, JournalError> {
++    parse_journal_opt(bytes, Some(chain))
++}
++
++/// As [`parse_journal`], with the expected chain optional: without one the header chain is not
++/// compared (`WrongChain` is never returned and the caller reads `header.chain`).
++pub(crate) fn parse_journal_opt(bytes: &[u8], expected: Option<&ChainId>) -> Result<ParsedJournal, JournalError> {
 +    let text = std::str::from_utf8(bytes).map_err(|_| JournalError::Damaged("not text".into()))?;
 +    let body = text.strip_suffix('\n').ok_or_else(|| JournalError::Damaged("empty or incomplete last line".into()))?;
 +    let mut lines = body.split('\n');
 +    let header: Header = serde_json::from_str(lines.next().unwrap_or_default()).map_err(|e| JournalError::Damaged(format!("header: {e}")))?;
-+    if header.format != JOURNAL_FORMAT || header.version != JOURNAL_VERSION || header.chain != hex::encode(chain) {
++    if header.format != JOURNAL_FORMAT || header.version != JOURNAL_VERSION {
 +        return Err(JournalError::WrongFormat);
++    }
++    if let Some(chain) = expected {
++        if header.chain != hex::encode(chain) {
++            return Err(JournalError::WrongChain);
++        }
 +    }
 +    let installation = hex::decode(&header.installation).ok().and_then(|b| b.try_into().ok()).ok_or(JournalError::Installation)?;
 +    let floor = header.floor;
@@ -231,7 +424,7 @@ index 09ccd00..377a45e 100644
 +/// than [`ASIDE_MAX_BYTES`], damaged, or of another format, version or chain is refused (fail
 +/// closed), so a new installation never silently starts without the history of an unreadable
 +/// journal. The file is only opened for reading: it is never modified, renamed or deleted.
-+fn read_aside(old: &Path, chain: &ChainId) -> Result<Option<ParsedJournal>, WalletError> {
++pub(crate) fn read_aside(old: &Path, chain: &ChainId) -> Result<Option<ParsedJournal>, WalletError> {
 +    let refuse = |why: &str| jerr(format!("{} {why}; refusing to start a new installation from an unreadable journal", old.display()));
 +    let file = match File::open(old) {
 +        Ok(f) => f,
@@ -247,15 +440,53 @@ index 09ccd00..377a45e 100644
 +    }
 +    parse_journal(&bytes, chain).map(Some).map_err(|e| match e {
 +        JournalError::Damaged(why) => refuse(&format!("is damaged ({why})")),
-+        JournalError::WrongFormat => refuse("is of wrong format, version or chain"),
++        JournalError::WrongFormat | JournalError::WrongChain => refuse("is of wrong format, version or chain"),
 +        JournalError::Installation => refuse("is damaged (installation id)"),
 +    })
++}
++
++/// The exact bytes of a journal: the header line, then one JSON line per record (shared by
++/// `VoteJournal::write` and the guided recovery helper so both serialize identically).
++pub(crate) fn journal_bytes(header: &Header, records: &[VoteRecord]) -> Vec<u8> {
++    let mut out = serde_json::to_string(header).expect("header serializes");
++    out.push('\n');
++    for r in records {
++        out.push_str(&serde_json::to_string(r).expect("record serializes"));
++        out.push('\n');
++    }
++    out.into_bytes()
++}
++
++/// A new installation's journal: a fresh random installation id (never the old one), this
++/// machine's `host`, and the old journal's floor and records carried over unchanged (the same
++/// rule `start_new_installation` has always applied to a moved-aside `<journal>.old`).
++pub(crate) fn new_installation_from_aside(chain: &ChainId, host: Option<[u8; 32]>, old: Option<&ParsedJournal>) -> Result<([u8; 32], Vec<u8>), WalletError> {
++    let mut installation = [0u8; 32];
++    for _ in 0..8 {
++        getrandom::fill(&mut installation).map_err(|e| jerr(format!("entropy: {e}")))?;
++        if old.is_none_or(|p| p.installation != installation) {
++            break;
++        }
++    }
++    if old.is_some_and(|p| p.installation == installation) {
++        return Err(jerr("entropy: could not draw a new installation id"));
++    }
++    let (floor, records) = old.map_or((None, &[][..]), |p| (p.floor, p.records.as_slice()));
++    let header = Header {
++        format: JOURNAL_FORMAT.into(),
++        version: JOURNAL_VERSION,
++        chain: hex::encode(chain),
++        installation: hex::encode(installation),
++        host: host.map(hex::encode),
++        floor,
++    };
++    Ok((installation, journal_bytes(&header, records)))
 +}
 +
  impl VoteJournal {
      /// Open `path`, or create it with a fresh random installation id. A damaged journal, or one
      /// made on another machine, is refused.
-@@ -229,6 +313,13 @@ impl VoteJournal {
+@@ -229,6 +365,13 @@ impl VoteJournal {
  
      /// As [`Self::open_or_create`] on the machine `host` ([`machine_id`]). A journal without a
      /// host (older, or made where there is no machine id) is bound to `host` on open.
@@ -269,7 +500,7 @@ index 09ccd00..377a45e 100644
      pub fn open_on(path: &Path, chain: ChainId, host: Option<[u8; 32]>) -> Result<Self, WalletError> {
          let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(path))?;
          // A program this process has just started holds a copy of an open lock for a moment,
-@@ -246,27 +337,19 @@ impl VoteJournal {
+@@ -246,27 +389,19 @@ impl VoteJournal {
          let mut j = Self { path: path.to_path_buf(), _lock: lock, chain, installation: [0; 32], host, floor: None, records: vec![] };
          let bytes = match std::fs::read(path) {
              Ok(b) => b,
@@ -297,7 +528,7 @@ index 09ccd00..377a45e 100644
 -        match (header.host, host) {
 +        let p = parse_journal(&bytes, &chain).map_err(|e| match e {
 +            JournalError::Damaged(why) => damaged(why),
-+            JournalError::WrongFormat => jerr("wrong format, version or chain"),
++            JournalError::WrongFormat | JournalError::WrongChain => jerr("wrong format, version or chain"),
 +            JournalError::Installation => jerr("installation id"),
 +        })?;
 +        j.installation = p.installation;
@@ -307,7 +538,7 @@ index 09ccd00..377a45e 100644
              (Some(made), Some(here)) if made != hex::encode(here) => {
                  return Err(jerr(format!(
                      "{} was made on another machine; a copy must not vote (move it aside to start a new installation)",
-@@ -279,6 +362,20 @@ impl VoteJournal {
+@@ -279,6 +414,22 @@ impl VoteJournal {
          Ok(j)
      }
  
@@ -316,19 +547,36 @@ index 09ccd00..377a45e 100644
 +    /// records and floor are carried over. The new journal is written once, atomically, with
 +    /// the header (new installation id, host, floor) and the carried-over records.
 +    fn start_new_installation(mut self) -> Result<Self, WalletError> {
-+        if let Some(p) = read_aside(&aside_path(&self.path), &self.chain)? {
++        let old = read_aside(&aside_path(&self.path), &self.chain)?;
++        let (installation, bytes) = new_installation_from_aside(&self.chain, self.host, old.as_ref())?;
++        self.installation = installation;
++        if let Some(p) = old {
 +            self.floor = p.floor;
 +            self.records = p.records;
 +        }
-+        getrandom::fill(&mut self.installation).map_err(|e| jerr(format!("entropy: {e}")))?;
-+        self.write(&self.records)?;
++        crate::store::write_private(&self.path, &bytes)?;
 +        Ok(self)
 +    }
 +
      /// Atomically replace the file with the header and `records`.
      fn write(&self, records: &[VoteRecord]) -> Result<(), WalletError> {
          let h = Header {
-@@ -1098,4 +1195,249 @@ mod tests {
+@@ -289,13 +440,7 @@ impl VoteJournal {
+             host: self.host.map(hex::encode),
+             floor: self.floor,
+         };
+-        let mut out = serde_json::to_string(&h).expect("header serializes");
+-        out.push('\n');
+-        for r in records {
+-            out.push_str(&serde_json::to_string(r).expect("record serializes"));
+-            out.push('\n');
+-        }
+-        crate::store::write_private(&self.path, out.as_bytes())
++        crate::store::write_private(&self.path, &journal_bytes(&h, records))
+     }
+ 
+     pub fn installation(&self) -> [u8; 32] {
+@@ -1098,4 +1243,249 @@ mod tests {
          assert_eq!(state(&q).iter().filter(|(_, s)| *s == Some(100)).count(), 4);
          std::fs::remove_dir_all(&d).ok();
      }
@@ -578,6 +826,2173 @@ index 09ccd00..377a45e 100644
 +        std::fs::remove_dir_all(&d).ok();
 +    }
  }
+diff --git a/crates/z0-wallet/src/vote_recovery.rs b/crates/z0-wallet/src/vote_recovery.rs
+new file mode 100644
+index 0000000..f13b576
+--- /dev/null
++++ b/crates/z0-wallet/src/vote_recovery.rs
+@@ -0,0 +1,2161 @@
++//! Guided recovery for a vote journal made on another device (`docs/RECOVERY.md`).
++//!
++//! A vote journal (`<wallet>.votes` of the staking daemon, `votes` of a `z0-voter`) is bound to
++//! the machine that made it (`vote_duty::machine_id`, hashed into the header as `host`). A copy
++//! carried to another machine is refused: it must not vote there, because its installation's
++//! session keys may still be in use on the old machine and two signers with different history
++//! can double-sign. Moving it aside (`<journal>.old`) starts a new installation that carries the
++//! old records and floor over (`VoteJournal::open_on`).
++//!
++//! This module adds the two things the app needs to get out of that refusal safely:
++//!
++//! * [`inspect`] (`z0-wallet vote-journal-status`): a strictly read-only probe that classifies a
++//!   journal with a typed status. Only a clean journal whose header names another host (and whose
++//!   chain was confirmed) is a *confirmed device-binding mismatch*. Damaged, inconsistent,
++//!   wrong-chain, unbound or unverifiable journals are never reported as one, so corruption,
++//!   double/surround votes or a floor violation can never unlock the recovery flow.
++//! * [`migrate`] (`z0-wallet vote-journal-migrate`): a history-preserving migration that
++//!   * validates the journal, the wallet/voter identity (the bond tags and key ids must derive
++//!     from this wallet's keystore or this voter's key and the journal's old installation id)
++//!     and the chain's counted links (a journal behind the chain is refused as stale);
++//!   * keeps the original bytes byte-for-byte as `<journal>.old` (never overwriting a different
++//!     archive) and writes a new journal with a fresh random installation id bound to this
++//!     machine, carrying every record and the floor unchanged, through the same serializer the
++//!     writer uses (`vote_duty::journal_bytes`);
++//!   * is atomic and resumable: the archive is written first, the new journal is staged and
++//!     re-validated, renamed over the live file, read back, and only then marked completed; a
++//!     crash at any step resumes from the recorded phase without losing evidence;
++//!   * never edits a host, copies a machine id, bypasses registration, drops a record, lowers a
++//!     floor, or starts a fresh empty journal.
++//!
++//! The helper holds the journal's own lock (`<journal>.lock`, the lock the staking daemon and
++//! the voter hold for their lifetime) and a recovery lock in its state directory, so it cannot
++//! race a writer or a second attempt. It signs nothing and holds no spending keys: the wallet is
++//! opened read-only (`Wallet::open`), never rewritten and never saved.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::fs::{File, OpenOptions};
++use std::io::{Read, Write};
++use std::path::{Path, PathBuf};
++
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use sha3::{Digest, Sha3_256};
++use z0_ledger::finality::{key_id, VoteSigner};
++use z0_relation::ChainId;
++use zeroize::Zeroizing;
++
++use crate::node::NodeRpc;
++use crate::stake::HotBond;
++use crate::store::Wallet;
++use crate::vote_duty::{
++    aside_path, bond_id, lock_path, machine_id, new_installation_from_aside, parse_journal_opt, session_seed, week_session_seed, JournalError, ParsedJournal,
++    VoterBond, ASIDE_MAX_BYTES,
++};
++use crate::voter::VoterKey;
++use crate::WalletError;
++
++/// Version of the probe and helper JSON documents.
++pub const PROBE_VERSION: u32 = 1;
++
++/// BLAKE-agnostic content digest used to bind a reviewed journal to the bytes migrated: SHA3-256
++/// hex (the same hash family the crate uses everywhere else). Never shown to the owner.
++pub fn digest_hex(bytes: &[u8]) -> String {
++    hex::encode(Sha3_256::digest(bytes))
++}
++
++/// A chain id from its 64-character hex form (for `--chain`).
++pub fn parse_chain_hex(s: &str) -> Option<ChainId> {
++    let b = hex::decode(s.trim()).ok()?;
++    let a: [u8; 32] = b.try_into().ok()?;
++    Some(a)
++}
++
++/// 64 lowercase hex characters: the canonical form of every 32-byte id and digest.
++fn is_lower_hex(s: &str, bytes: usize) -> bool {
++    s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++fn now_secs() -> u64 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
++}
++
++// ---------------------------------------------------------------------------------------------
++// Read-only classification
++// ---------------------------------------------------------------------------------------------
++
++enum FileRead {
++    Missing,
++    Unreadable,
++    TooLarge(u64),
++    Bytes(Vec<u8>),
++}
++
++/// Read at most [`ASIDE_MAX_BYTES`]; a larger file is reported, never read. Opens for reading
++/// only and never creates anything.
++fn read_capped(path: &Path) -> FileRead {
++    let f = match File::open(path) {
++        Ok(f) => f,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileRead::Missing,
++        Err(_) => return FileRead::Unreadable,
++    };
++    let len = match f.metadata() {
++        Ok(m) => m.len(),
++        Err(_) => return FileRead::Unreadable,
++    };
++    if len > ASIDE_MAX_BYTES {
++        return FileRead::TooLarge(len);
++    }
++    let mut bytes = Vec::with_capacity(len as usize);
++    match f.take(ASIDE_MAX_BYTES + 1).read_to_end(&mut bytes) {
++        Ok(_) if bytes.len() as u64 > ASIDE_MAX_BYTES => FileRead::TooLarge(bytes.len() as u64),
++        Ok(_) => FileRead::Bytes(bytes),
++        Err(_) => FileRead::Unreadable,
++    }
++}
++
++/// Whether another open file description holds the journal's lock (`<journal>.lock`). Only
++/// probes: a lock file that does not exist means no writer can hold it and is not created.
++/// A lock error is reported as held (fail safe).
++fn writer_locked(path: &Path) -> bool {
++    let lp = lock_path(path);
++    let mut opts = OpenOptions::new();
++    opts.read(true).write(true);
++    let f = match opts.open(&lp) {
++        Ok(f) => f,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
++        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => match OpenOptions::new().read(true).open(&lp) {
++            Ok(f) => f,
++            Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return false,
++            Err(_) => return true,
++        },
++        Err(_) => return true,
++    };
++    match crate::os_lock::try_lock(&f) {
++        Ok(true) => {
++            let _ = crate::os_lock::unlock(&f);
++            false
++        }
++        Ok(false) => true,
++        Err(_) => true,
++    }
++}
++
++/// Structural validation shared by the probe and the helper: header host form, record field
++/// forms, the floor, and internal double/surround conflicts (the same rules as
++/// `VoteJournal::reserve_link`). Identical duplicate records are tolerated; the live writer never
++/// makes conflicting ones, so a conflict means the history is damaged or inconsistent and must
++/// never be treated as a mere device-binding mismatch.
++fn validate_structure(p: &ParsedJournal) -> Result<(), &'static str> {
++    if let Some(h) = &p.header.host {
++        if !is_lower_hex(h, 32) {
++            return Err("bad_host");
++        }
++    }
++    let floor = p.floor;
++    for r in &p.records {
++        if !is_lower_hex(&r.key_id, 64) || !is_lower_hex(&r.message, 64) {
++            return Err("bad_record_fields");
++        }
++        if let Some(b) = &r.bond {
++            if !is_lower_hex(b, 32) {
++                return Err("bad_record_fields");
++            }
++        }
++        if r.source_slot >= r.target_slot {
++            return Err("bad_record_fields");
++        }
++        if floor.is_some_and(|f| r.target_slot <= f) {
++            return Err("target_below_floor");
++        }
++    }
++    for i in 0..p.records.len() {
++        for j in (i + 1)..p.records.len() {
++            let (a, b) = (&p.records[i], &p.records[j]);
++            let same = (a.key_id == b.key_id && a.period == b.period) || (a.bond.is_some() && a.bond == b.bond);
++            if !same || a.message == b.message {
++                continue;
++            }
++            if a.target_slot == b.target_slot {
++                return Err("double_vote");
++            }
++            let (s1, t1, s2, t2) = (a.source_slot, a.target_slot, b.source_slot, b.target_slot);
++            if (s1 < s2 && t2 < t1) || (s2 < s1 && t1 < t2) {
++                return Err("surround_vote");
++            }
++        }
++    }
++    Ok(())
++}
++
++struct Class {
++    status: &'static str,
++    confirmed: bool,
++    reason: &'static str,
++    host_state: Option<&'static str>,
++    chain_matches: Option<bool>,
++    parsed: Option<ParsedJournal>,
++}
++
++impl Class {
++    fn plain(status: &'static str, reason: &'static str) -> Self {
++        Self { status, confirmed: false, reason, host_state: None, chain_matches: None, parsed: None }
++    }
++}
++
++fn reason_of(why: &str) -> &'static str {
++    if why == "not text" {
++        "not_utf8"
++    } else if why == "empty or incomplete last line" {
++        "trailing_newline"
++    } else if why.starts_with("header:") {
++        "header_json"
++    } else if why.starts_with("record ") {
++        "record_json"
++    } else {
++        "bad_record_fields"
++    }
++}
++
++/// Classify journal bytes. Precedence: damaged (parse, structure, conflicts, floor) →
++/// wrong_format → wrong_chain → unbound / host_unverifiable / ok / host_mismatch. A journal
++/// written `as_aside` (a preserved `<journal>.old`) reports `ok` for a valid journal whatever its
++/// host; its `host_state` still says whether the host matches, differs or is unbound.
++fn classify_bytes(bytes: &[u8], expected: Option<&ChainId>, host: Option<[u8; 32]>, as_aside: bool) -> Class {
++    let p = match parse_journal_opt(bytes, None) {
++        Ok(p) => p,
++        Err(JournalError::Damaged(why)) => return Class::plain("damaged", reason_of(&why)),
++        Err(JournalError::WrongFormat | JournalError::WrongChain) => return Class::plain("wrong_format", ""),
++        Err(JournalError::Installation) => return Class::plain("damaged", "bad_installation"),
++    };
++    if let Err(reason) = validate_structure(&p) {
++        return Class::plain("damaged", reason);
++    }
++    let chain_matches = expected.map(|c| p.header.chain == hex::encode(c));
++    if chain_matches == Some(false) {
++        return Class { status: "wrong_chain", confirmed: false, reason: "", host_state: None, chain_matches, parsed: Some(p) };
++    }
++    let (host_state, status, confirmed) = match (&p.header.host, host) {
++        (None, _) => ("unbound", if as_aside { "ok" } else { "unbound" }, false),
++        (Some(_), None) => ("here_unavailable", if as_aside { "ok" } else { "host_unverifiable" }, false),
++        (Some(m), Some(h)) if *m == hex::encode(h) => ("matches", "ok", false),
++        (Some(_), Some(_)) => ("differs", if as_aside { "ok" } else { "host_mismatch" }, chain_matches == Some(true)),
++    };
++    Class { status, confirmed, reason: "", host_state: Some(host_state), chain_matches, parsed: Some(p) }
++}
++
++/// The outcome of probing one journal file.
++struct Probe {
++    status: &'static str,
++    confirmed: bool,
++    reason: &'static str,
++    parsed: Option<ParsedJournal>,
++    digest: Option<String>,
++    host_state: Option<&'static str>,
++    chain_matches: Option<bool>,
++    size: Option<u64>,
++    writer_locked: bool,
++}
++
++fn probe_path(path: &Path, expected: Option<&ChainId>, host: Option<[u8; 32]>, as_aside: bool, check_lock: bool) -> Probe {
++    let locked = if check_lock { writer_locked(path) } else { false };
++    let base = |status, reason| Probe { status, confirmed: false, reason, parsed: None, digest: None, host_state: None, chain_matches: None, size: None, writer_locked: locked };
++    match read_capped(path) {
++        FileRead::Missing => base("missing", ""),
++        FileRead::Unreadable => base("unreadable", ""),
++        FileRead::TooLarge(n) => Probe { size: Some(n), ..base("too_large", "") },
++        FileRead::Bytes(bytes) => {
++            let c = classify_bytes(&bytes, expected, host, as_aside);
++            Probe {
++                status: c.status,
++                confirmed: c.confirmed,
++                reason: c.reason,
++                parsed: c.parsed,
++                digest: Some(digest_hex(&bytes)),
++                host_state: c.host_state,
++                chain_matches: c.chain_matches,
++                size: Some(bytes.len() as u64),
++                writer_locked: locked,
++            }
++        }
++    }
++}
++
++fn aside_json(live_digest: Option<&str>, aside: &Probe) -> Value {
++    let present = aside.status != "missing";
++    let status = if present { aside.status } else { "absent" };
++    let identical = match (live_digest, aside.digest.as_deref()) {
++        (Some(a), Some(b)) if present => Some(a == b),
++        _ => None,
++    };
++    let records = aside.parsed.as_ref().map(|p| p.records.len() as u64);
++    let floor = aside.parsed.as_ref().and_then(|p| p.floor);
++    json!({
++        "present": present,
++        "status": status,
++        "identical_to_live": identical,
++        "host_state": aside.host_state,
++        "records": records,
++        "floor": floor,
++        "digest": aside.digest,
++    })
++}
++
++/// The probe object for one journal (Appendix A of the recovery design). No host hash, old
++/// installation id, chain id or path is emitted: only counts, enums, the content digest the
++/// helper binds to and a timestamp.
++fn report_json(kind: &str, live: &Probe, aside: &Probe, now: u64) -> Value {
++    let (records, floor, tagged, untagged) = match &live.parsed {
++        Some(p) => {
++            let tagged = p.records.iter().filter(|r| r.bond.is_some()).count() as u64;
++            (p.records.len() as u64, p.floor, tagged, p.records.len() as u64 - tagged)
++        }
++        None => (0, None, 0, 0),
++    };
++    json!({
++        "v": PROBE_VERSION,
++        "kind": kind,
++        "status": live.status,
++        "confirmed": live.confirmed,
++        "reason": live.reason,
++        "size": live.size,
++        "records": records,
++        "floor": floor,
++        "bond_tagged": tagged,
++        "untagged": untagged,
++        "chain_matches": live.chain_matches,
++        "host_state": live.host_state,
++        "writer_locked": live.writer_locked,
++        "digest": live.digest,
++        "aside": aside_json(live.digest.as_deref(), aside),
++        "checked_at": now,
++    })
++}
++
++/// Probe `path` (a wallet or voter vote journal) against the expected `chain` and this machine's
++/// `host` (`vote_duty::machine_id()`). Strictly read-only.
++pub fn inspect_with(path: &Path, kind: &str, chain: Option<&ChainId>, host: Option<[u8; 32]>, now: u64) -> Value {
++    let live = probe_path(path, chain, host, false, true);
++    let aside = probe_path(&aside_path(path), chain, host, true, false);
++    report_json(kind, &live, &aside, now)
++}
++
++/// [`inspect_with`] using this process's machine id and the current time.
++pub fn inspect(path: &Path, kind: &str, chain: Option<&ChainId>) -> Value {
++    inspect_with(path, kind, chain, machine_id(), now_secs())
++}
++
++// ---------------------------------------------------------------------------------------------
++// Migration
++// ---------------------------------------------------------------------------------------------
++
++/// State file under `--state-dir` (`state-<kind>.json`), written atomically. Holds counts,
++/// digests, phase names and timestamps only: never keys, host hashes or installation ids of the
++/// old device.
++#[derive(Clone, Debug, Default, Serialize, Deserialize)]
++#[serde(default)]
++struct State {
++    v: u32,
++    kind: String,
++    phase: String,
++    chain: String,
++    expect_digest: String,
++    old_digest: Option<String>,
++    old_records: Option<u64>,
++    old_floor: Option<u64>,
++    aside_digest: Option<String>,
++    new_digest: Option<String>,
++    new_installation: Option<String>,
++    continuity: Option<String>,
++    started_at: u64,
++    updated_at: u64,
++    completed_at: Option<u64>,
++}
++
++fn load_state(path: &Path) -> Option<State> {
++    let bytes = std::fs::read(path).ok()?;
++    let st: State = serde_json::from_slice(&bytes).ok()?;
++    (st.v == PROBE_VERSION).then_some(st)
++}
++
++fn save_state(path: &Path, st: &mut State) -> std::io::Result<()> {
++    st.v = PROBE_VERSION;
++    let bytes = serde_json::to_vec(st).expect("state serializes");
++    crate::store::write_private(path, &bytes).map_err(|e| match e {
++        WalletError::Io(e) => e,
++        other => std::io::Error::other(other.to_string()),
++    })
++}
++
++fn ensure_dir(dir: &Path) -> std::io::Result<()> {
++    std::fs::create_dir_all(dir)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
++    }
++    Ok(())
++}
++
++enum LockTry {
++    Acquired(File),
++    Busy,
++    Error,
++}
++
++/// Non-blocking exclusive lock on `path` (created 0600 if absent). The returned `File` holds the
++/// lock until dropped; the kernel releases it on process death.
++fn try_lock_file(path: &Path) -> LockTry {
++    let mut opts = OpenOptions::new();
++    opts.read(true).write(true).create(true).truncate(false);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        opts.mode(0o600);
++    }
++    let f = match opts.open(path) {
++        Ok(f) => f,
++        Err(_) => return LockTry::Error,
++    };
++    match crate::os_lock::try_lock(&f) {
++        Ok(true) => LockTry::Acquired(f),
++        Ok(false) => LockTry::Busy,
++        Err(_) => LockTry::Error,
++    }
++}
++
++fn sync_parent(path: &Path) {
++    #[cfg(unix)]
++    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
++        let _ = File::open(dir).and_then(|d| d.sync_all());
++    }
++}
++
++/// Create `path` exclusively (`create_new`, 0600), write `bytes`, fsync it and its directory.
++/// An existing file is never replaced or truncated. A failed write removes only the file this
++/// call created.
++fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
++    let mut opts = OpenOptions::new();
++    opts.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        opts.mode(0o600);
++    }
++    let mut f = opts.open(path)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
++    }
++    let r = f.write_all(bytes).and_then(|_| f.sync_all());
++    drop(f);
++    if let Err(e) = r {
++        let _ = std::fs::remove_file(path);
++        return Err(e);
++    }
++    sync_parent(path);
++    Ok(())
++}
++
++fn staged_tmp_path(journal: &Path) -> Option<PathBuf> {
++    let name = journal.file_name()?;
++    let mut r = [0u8; 6];
++    getrandom::fill(&mut r).ok()?;
++    let mut n = name.to_os_string();
++    n.push(format!(".recovery.{}.{}.tmp", std::process::id(), hex::encode(r)));
++    Some(journal.with_file_name(n))
++}
++
++/// Everything the helper needs. The CLI fills it from its arguments; the wallet passphrase is
++/// taken from the environment by the CLI and zeroized after the call.
++#[derive(Clone)]
++pub struct MigrateRequest {
++    pub kind: String,
++    pub journal: PathBuf,
++    pub chain: ChainId,
++    /// SHA3-256 of the journal bytes the owner reviewed: the live journal, or `<journal>.old` in
++    /// the resume variant where the live file is already gone.
++    pub expect_digest: String,
++    pub state_dir: PathBuf,
++    pub confirm_previous_stopped: bool,
++    pub prepare_only: bool,
++    pub voter_dir: Option<PathBuf>,
++    pub wallet_path: Option<PathBuf>,
++    pub passphrase: Option<Zeroizing<Vec<u8>>>,
++    pub epoch_blocks: Option<u64>,
++    pub key_period_blocks: Option<u64>,
++    pub now: u64,
++    /// `None` uses this process's machine id (`vote_duty::machine_id()`). The CLI always leaves
++    /// it `None`; tests pin a synthetic host.
++    pub host: Option<[u8; 32]>,
++}
++
++/// One JSON document and the process exit code for it (0 success, 1 refusal, 2 usage/internal).
++pub struct MigrateOutcome {
++    pub exit: u8,
++    pub json: Value,
++}
++
++impl MigrateOutcome {
++    pub fn ok(&self) -> bool {
++        self.json.get("ok").and_then(Value::as_bool) == Some(true)
++    }
++}
++
++struct Block {
++    code: &'static str,
++    message: &'static str,
++}
++
++impl Block {
++    fn new(code: &'static str, message: &'static str) -> Self {
++        Self { code, message }
++    }
++}
++
++fn blocked(kind: &str, b: &Block, records: Option<u64>, floor: Option<u64>, phase: Option<&str>) -> MigrateOutcome {
++    MigrateOutcome {
++        exit: 1,
++        json: json!({
++            "v": PROBE_VERSION,
++            "ok": false,
++            "kind": kind,
++            "status": "blocked",
++            "error": {"code": b.code, "message": b.message},
++            "details": {"records": records, "floor": floor, "phase": phase},
++        }),
++    }
++}
++
++fn usage_error(message: &str) -> MigrateOutcome {
++    MigrateOutcome { exit: 2, json: json!({"v": PROBE_VERSION, "ok": false, "status": "error", "error": {"code": "usage", "message": message}}) }
++}
++
++fn node_unavailable() -> Block {
++    Block::new("node_unavailable", "The node could not be reached or did not answer; nothing was changed.")
++}
++
++fn chain_mismatch() -> Block {
++    Block::new("chain_mismatch", "The wallet, voter or journal belongs to another chain; nothing was changed.")
++}
++
++fn identity_mismatch() -> Block {
++    Block::new("identity_mismatch", "A voting record does not belong to this wallet or voter; nothing was changed.")
++}
++
++fn stale_history() -> Block {
++    Block::new("stale_history", "The chain has counted votes that this history does not hold; it is an older copy, so it cannot be migrated.")
++}
++
++fn continuity_json(v: &Verified) -> Value {
++    json!({"mode": v.continuity, "checked_periods": v.checked_periods, "unchecked_periods": v.unchecked_periods, "links_checked": v.links_checked})
++}
++
++struct Verified {
++    /// `"node"`: checked against the node in this run; `"preflight"`: checked in a recorded
++    /// preflight with the same digest (voter path after the node was stopped).
++    continuity: &'static str,
++    checked_periods: usize,
++    unchecked_periods: usize,
++    links_checked: usize,
++}
++
++fn kid_hex(seed: &Zeroizing<[u8; 32]>) -> String {
++    hex::encode(key_id(&VoteSigner::from_seed(seed).public_key()))
++}
++
++fn week_candidates(rpc_week: Option<u64>, period: u64, key_period_blocks: Option<u64>, epoch_blocks: Option<u64>) -> Vec<u64> {
++    let mut out = Vec::new();
++    if let Some(w) = rpc_week {
++        out.push(w);
++    }
++    if let (Some(kp), Some(eb)) = (key_period_blocks, epoch_blocks) {
++        let den = 7u64.saturating_mul(eb);
++        if kp > 0 && den > 0 {
++            if let Some(w) = period.checked_mul(kp).map(|n| n / den) {
++                if !out.contains(&w) {
++                    out.push(w);
++                }
++            }
++        }
++    }
++    out
++}
++
++fn voter_bond_of(hb: &HotBond) -> Result<VoterBond, ()> {
++    let k: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or(())?;
++    let v: [u8; 32] = hex::decode(&hb.voting_seed).ok().and_then(|b| b.try_into().ok()).ok_or(())?;
++    Ok(VoterBond { label: hb.index, voting_seed: Zeroizing::new(v), stake_secret: Zeroizing::new(k) })
++}
++
++struct ChainCtx {
++    periods: BTreeMap<u64, Value>,
++}
++
++impl ChainCtx {
++    fn new() -> Self {
++        Self { periods: BTreeMap::new() }
++    }
++
++    fn keys(&mut self, rpc: &mut dyn NodeRpc, period: u64) -> Result<&Value, ()> {
++        if !self.periods.contains_key(&period) {
++            let v = rpc.call("getvotekeys", json!({"period": period})).map_err(|_| ())?;
++            self.periods.insert(period, v);
++        }
++        Ok(self.periods.get(&period).expect("inserted above"))
++    }
++}
++
++fn check_node(rpc: &mut dyn NodeRpc, chain: &ChainId) -> Result<Value, Block> {
++    let info = rpc.call("getinfo", json!({})).map_err(|_| node_unavailable())?;
++    let chain_hex = hex::encode(chain);
++    if info.get("chain_id").and_then(Value::as_str) != Some(chain_hex.as_str()) {
++        return Err(chain_mismatch());
++    }
++    if info.get("height").and_then(Value::as_u64).unwrap_or(0) == 0 {
++        return Err(Block::new("node_not_synced", "The node has not synced yet; try again once it is synced."));
++    }
++    Ok(info)
++}
++
++fn finality_of(rpc: &mut dyn NodeRpc) -> Option<Value> {
++    rpc.call("getfinality", json!({})).ok().filter(|f| f.get("enabled").and_then(Value::as_bool) == Some(true))
++}
++
++fn current_period(fin: Option<&Value>, height: u64, key_period_blocks: Option<u64>) -> Option<u64> {
++    if let Some(p) = fin.and_then(|f| f.get("period").and_then(Value::as_u64)) {
++        return Some(p);
++    }
++    let k = key_period_blocks.filter(|k| *k > 0)?;
++    Some(height.saturating_add(1) / k)
++}
++
++/// Check the chain's counted links against the journal for `periods`. Every listed key that is a
++/// record's key or a key the old installation could have derived for this wallet's bonds (or this
++/// voter's bonds) must have every counted link (target above the floor) in the journal; otherwise
++/// the history is behind the chain (an older copy). Record keys the node does not list cannot be
++/// checked and make their period count as unchecked.
++fn continuity_check(
++    rpc: &mut dyn NodeRpc,
++    ctx: &mut ChainCtx,
++    old: &ParsedJournal,
++    periods: &BTreeSet<u64>,
++    candidate: &dyn Fn(u64, Option<u64>) -> Vec<String>,
++) -> Result<Verified, Block> {
++    let floor = old.floor.unwrap_or(0);
++    let mut checked_periods = 0usize;
++    let mut unchecked_periods = 0usize;
++    let mut links_checked = 0usize;
++    for &p in periods {
++        let res = ctx.keys(rpc, p).map_err(|_| node_unavailable())?.clone();
++        checked_periods += 1;
++        let week = res.get("week").and_then(Value::as_u64);
++        let mut targets: BTreeSet<String> = BTreeSet::new();
++        for r in old.records.iter().filter(|r| r.period == p) {
++            targets.insert(r.key_id.clone());
++        }
++        for k in candidate(p, week) {
++            targets.insert(k);
++        }
++        let mut listed: BTreeSet<String> = BTreeSet::new();
++        let keys = res.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
++        for k in &keys {
++            let Some(kid) = k.get("key_id").and_then(Value::as_str) else { continue };
++            listed.insert(kid.to_string());
++            if !targets.contains(kid) {
++                continue;
++            }
++            let links = k.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
++            for l in &links {
++                let (Some(s), Some(t)) = (l.get(0).and_then(Value::as_u64), l.get(1).and_then(Value::as_u64)) else {
++                    return Err(node_unavailable());
++                };
++                if t <= floor {
++                    continue;
++                }
++                links_checked += 1;
++                let held = old.records.iter().any(|r| r.key_id == kid && r.period == p && r.source_slot == s && r.target_slot == t);
++                if !held {
++                    return Err(stale_history());
++                }
++            }
++        }
++        let record_keys: BTreeSet<&String> = old.records.iter().filter(|r| r.period == p).map(|r| &r.key_id).collect();
++        if record_keys.iter().any(|k| !listed.contains(k.as_str())) {
++            unchecked_periods += 1;
++        }
++    }
++    Ok(Verified { continuity: "node", checked_periods, unchecked_periods, links_checked })
++}
++
++fn verify_wallet(req: &MigrateRequest, old: &ParsedJournal, rpc: &mut dyn NodeRpc) -> Result<Verified, Block> {
++    let info = check_node(rpc, &req.chain)?;
++    let fin = finality_of(rpc);
++    let wp = req.wallet_path.as_ref().ok_or_else(|| Block::new("identity_unavailable", "The wallet file is needed to verify the voting records."))?;
++    let wbytes = std::fs::read(wp).map_err(|_| Block::new("identity_unavailable", "The wallet file could not be read."))?;
++    let version = crate::store::probe_version(&wbytes, "z0-wallet", "wallet file").map_err(|_| Block::new("identity_unavailable", "The wallet file could not be read."))?;
++    drop(wbytes);
++    if version != 2 {
++        return Err(Block::new("wallet_upgrade_required", "Open the wallet once in this version so it is upgraded before recovering voting history."));
++    }
++    let pass = req.passphrase.as_deref().ok_or_else(|| Block::new("identity_unavailable", "The wallet passphrase is needed to verify the voting records."))?;
++    let w = Wallet::open(wp, pass).map_err(|e| match e {
++        WalletError::WrongPassphrase => Block::new("identity_unavailable", "The wallet passphrase did not open the wallet."),
++        _ => Block::new("identity_unavailable", "The wallet could not be opened."),
++    })?;
++    if w.chain_id() != req.chain {
++        return Err(chain_mismatch());
++    }
++    let ks_key = crate::stake::stored_keystore_key(&w).map_err(|_| Block::new("identity_unavailable", "The staking keystore key could not be read."))?;
++    let mut bonds: Vec<VoterBond> = Vec::new();
++    if let Some(k) = &ks_key {
++        match crate::stake::read_keystore(wp, k, &req.chain) {
++            Ok(ks) => {
++                for hb in &ks.bonds {
++                    bonds.push(voter_bond_of(hb).map_err(|_| Block::new("identity_unavailable", "The staking keystore could not be read."))?);
++                }
++            }
++            Err(_) if old.records.is_empty() => {}
++            Err(_) => return Err(Block::new("identity_unavailable", "The staking keystore could not be read. Run Recover bonds, then try again.")),
++        }
++    } else if !old.records.is_empty() {
++        return Err(Block::new("identity_unavailable", "This wallet has no staking keystore yet. Run Recover bonds, then try again."));
++    }
++    let epoch_blocks = rpc
++        .call("getstakinginfo", json!({}))
++        .ok()
++        .and_then(|v| v.get("epoch_blocks").and_then(Value::as_u64))
++        .filter(|e| *e > 0)
++        .unwrap_or_else(|| w.chain_timing().epoch_blocks);
++    let key_period_blocks = fin
++        .as_ref()
++        .and_then(|f| f.get("params"))
++        .and_then(|p| p.get("key_period_blocks"))
++        .and_then(Value::as_u64)
++        .or(req.key_period_blocks)
++        .filter(|k| *k > 0);
++    drop(w);
++    drop(ks_key);
++
++    let mut by_bond: BTreeMap<String, usize> = BTreeMap::new();
++    for (i, b) in bonds.iter().enumerate() {
++        by_bond.insert(hex::encode(bond_id(b, &req.chain)), i);
++    }
++    let mut ctx = ChainCtx::new();
++    for r in &old.records {
++        let Some(tag) = r.bond.as_deref() else {
++            return Err(Block::new("untagged_history", "This voting history predates bond labels."));
++        };
++        let Some(&bi) = by_bond.get(tag) else { return Err(identity_mismatch()) };
++        let vb = &bonds[bi];
++        let res = ctx.keys(rpc, r.period).map_err(|_| node_unavailable())?;
++        let week = res.get("week").and_then(Value::as_u64);
++        let weeks = week_candidates(week, r.period, key_period_blocks, Some(epoch_blocks));
++        let mut ok = kid_hex(&session_seed(vb, &req.chain, r.period, &old.installation)) == r.key_id;
++        if !ok {
++            for wk in &weeks {
++                if kid_hex(&week_session_seed(vb, &req.chain, *wk, &old.installation)) == r.key_id {
++                    ok = true;
++                    break;
++                }
++            }
++        }
++        if !ok {
++            return Err(identity_mismatch());
++        }
++    }
++    let mut periods: BTreeSet<u64> = old.records.iter().map(|r| r.period).collect();
++    let height = info.get("height").and_then(Value::as_u64).unwrap_or(0);
++    if let Some(cur) = current_period(fin.as_ref(), height, key_period_blocks) {
++        for d in 0..3u64 {
++            if cur >= d {
++                periods.insert(cur - d);
++            }
++        }
++    }
++    let chain = req.chain;
++    let cand = |p: u64, rpc_week: Option<u64>| -> Vec<String> {
++        let weeks = week_candidates(rpc_week, p, key_period_blocks, Some(epoch_blocks));
++        let mut v = Vec::new();
++        for vb in &bonds {
++            v.push(kid_hex(&session_seed(vb, &chain, p, &old.installation)));
++            for wk in &weeks {
++                v.push(kid_hex(&week_session_seed(vb, &chain, *wk, &old.installation)));
++            }
++        }
++        v
++    };
++    continuity_check(rpc, &mut ctx, old, &periods, &cand)
++}
++
++fn opt_rpc<'a>(rpc: &'a mut Option<&mut dyn NodeRpc>) -> Option<&'a mut dyn NodeRpc> {
++    match rpc {
++        Some(r) => Some(&mut **r),
++        None => None,
++    }
++}
++
++fn verify_voter(req: &MigrateRequest, old: &ParsedJournal, old_digest: &str, rpc: &mut Option<&mut dyn NodeRpc>, state: Option<&State>) -> Result<Verified, Block> {
++    let vd = req.voter_dir.as_ref().ok_or_else(|| Block::new("identity_unavailable", "The voter directory is needed to verify the voting records."))?;
++    let vkey = VoterKey::open(&vd.join("voter.key")).map_err(|_| Block::new("identity_unavailable", "The voter key could not be read."))?;
++    let chain_hex = hex::encode(req.chain);
++    if let Ok(b) = std::fs::read(vd.join("voter.json")) {
++        let v: Value = serde_json::from_slice(&b).map_err(|_| Block::new("identity_unavailable", "The voter state could not be read."))?;
++        if let Some(c) = v.get("chain_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
++            if c != chain_hex {
++                return Err(chain_mismatch());
++            }
++        }
++    }
++    let online = rpc.is_some();
++    let info = match opt_rpc(rpc) {
++        Some(r) => Some(check_node(r, &req.chain)?),
++        None => None,
++    };
++    let fin = opt_rpc(rpc).and_then(finality_of);
++    let staking_epochs = opt_rpc(rpc)
++        .and_then(|r| r.call("getstakinginfo", json!({})).ok())
++        .and_then(|v| v.get("epoch_blocks").and_then(Value::as_u64))
++        .filter(|e| *e > 0);
++    let key_period_blocks = fin
++        .as_ref()
++        .and_then(|f| f.get("params"))
++        .and_then(|p| p.get("key_period_blocks"))
++        .and_then(Value::as_u64)
++        .or(req.key_period_blocks)
++        .filter(|k| *k > 0);
++    let epoch_blocks = req.epoch_blocks.or(staking_epochs);
++
++    let mut ctx = ChainCtx::new();
++    for r in &old.records {
++        let Some(tag) = r.bond.as_deref() else {
++            return Err(Block::new("untagged_history", "This voting history predates bond labels."));
++        };
++        let Some(tag_bytes) = hex::decode(tag).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
++            return Err(Block::new("damaged", "A voting record has an invalid bond label."));
++        };
++        let week = if online {
++            let res = ctx.keys(opt_rpc(rpc).expect("online"), r.period).map_err(|_| {
++                node_unavailable()
++            })?;
++            res.get("week").and_then(Value::as_u64)
++        } else {
++            None
++        };
++        let weeks = week_candidates(week, r.period, key_period_blocks, epoch_blocks);
++        if weeks.is_empty() {
++            return Err(Block::new("identity_unavailable", "The week of a voting key period could not be determined."));
++        }
++        let mut ok = false;
++        for wk in &weeks {
++            if kid_hex(&vkey.session_seed(&req.chain, &tag_bytes, *wk)) == r.key_id {
++                ok = true;
++                break;
++            }
++        }
++        if !ok {
++            return Err(identity_mismatch());
++        }
++    }
++
++    if !online {
++        let trusted = state.is_some_and(|s| {
++            s.chain == chain_hex
++                && matches!(s.continuity.as_deref(), Some("checked") | Some("preflight"))
++                && (s.expect_digest == req.expect_digest || s.old_digest.as_deref() == Some(old_digest))
++                && matches!(s.phase.as_str(), "preflight" | "validated" | "aside_written" | "staged")
++        });
++        if !trusted {
++            return Err(Block::new("node_unavailable", "The node is needed to verify the voting history before the voter stops."));
++        }
++        return Ok(Verified { continuity: "preflight", checked_periods: 0, unchecked_periods: 0, links_checked: 0 });
++    }
++
++    let mut periods: BTreeSet<u64> = old.records.iter().map(|r| r.period).collect();
++    let height = info.as_ref().and_then(|i| i.get("height")).and_then(Value::as_u64).unwrap_or(0);
++    if let Some(cur) = current_period(fin.as_ref(), height, key_period_blocks) {
++        for d in 0..3u64 {
++            if cur >= d {
++                periods.insert(cur - d);
++            }
++        }
++    }
++    let bond_refs: Vec<[u8; 32]> = {
++        let mut set: BTreeSet<[u8; 32]> = BTreeSet::new();
++        for r in &old.records {
++            if let Some(b) = r.bond.as_deref().and_then(|t| hex::decode(t).ok()).and_then(|v| <[u8; 32]>::try_from(v).ok()) {
++                set.insert(b);
++            }
++        }
++        set.into_iter().collect()
++    };
++    let chain = req.chain;
++    let cand = |p: u64, rpc_week: Option<u64>| -> Vec<String> {
++        let weeks = week_candidates(rpc_week, p, key_period_blocks, epoch_blocks);
++        let mut v = Vec::new();
++        for b in &bond_refs {
++            for wk in &weeks {
++                v.push(kid_hex(&vkey.session_seed(&chain, b, *wk)));
++            }
++        }
++        v
++    };
++    let _ = (epoch_blocks, key_period_blocks);
++    continuity_check(opt_rpc(rpc).expect("online"), &mut ctx, old, &periods, &cand)
++}
++
++struct Source {
++    bytes: Vec<u8>,
++    parsed: ParsedJournal,
++    from_aside: bool,
++}
++
++fn result_record_path(state_dir: &Path, kind: &str, now: u64) -> PathBuf {
++    for i in 0..1000u32 {
++        let name = match i {
++            0 => format!("result-{kind}-{now}.json"),
++            n => format!("result-{kind}-{now}-{n}.json"),
++        };
++        let p = state_dir.join(name);
++        if !p.exists() {
++            return p;
++        }
++    }
++    state_dir.join(format!("result-{kind}-{now}-{}.json", std::process::id()))
++}
++
++fn already_migrated_outcome(kind: &str, records: u64, floor: Option<u64>, old_digest: &str, new_digest: &str, new_installation: &str, aside: &str, now: u64) -> MigrateOutcome {
++    MigrateOutcome {
++        exit: 0,
++        json: json!({
++            "v": PROBE_VERSION, "ok": true, "kind": kind, "status": "already_migrated",
++            "records": records, "floor": floor, "old_digest": old_digest, "new_digest": new_digest,
++            "new_installation": new_installation, "aside": aside, "resumed": true, "at": now,
++        }),
++    }
++}
++
++/// Finish a migration whose rename already happened but whose state was not yet marked
++/// completed (a crash between the rename and the state write). Returns the outcome if the live
++/// file and the archive verify against the recorded state; otherwise `None` (nothing written).
++fn finish_staged(req: &MigrateRequest, kind: &str, st: &State, state_path: &Path, live: &[u8], here: [u8; 32], now: u64) -> Option<MigrateOutcome> {
++    let chain_hex = hex::encode(req.chain);
++    let new_inst = st.new_installation.as_deref()?;
++    let old_digest = st.old_digest.as_deref()?;
++    if st.kind != kind || st.chain != chain_hex || st.aside_digest.as_deref() != Some(old_digest) {
++        return None;
++    }
++    let p = parse_journal_opt(live, Some(&req.chain)).ok()?;
++    let here_hex = hex::encode(here);
++    if validate_structure(&p).is_err() || p.header.host.as_deref() != Some(here_hex.as_str()) {
++        return None;
++    }
++    if hex::encode(p.installation) != new_inst {
++        return None;
++    }
++    let aside_bytes = match read_capped(&aside_path(&req.journal)) {
++        FileRead::Bytes(b) => b,
++        _ => return None,
++    };
++    if digest_hex(&aside_bytes) != old_digest {
++        return None;
++    }
++    let ap = parse_journal_opt(&aside_bytes, Some(&req.chain)).ok()?;
++    if ap.records != p.records || ap.floor != p.floor || ap.installation == p.installation {
++        return None;
++    }
++    let new_digest = digest_hex(live);
++    if req.prepare_only {
++        return Some(MigrateOutcome {
++            exit: 0,
++            json: json!({"v": PROBE_VERSION, "ok": true, "kind": kind, "status": "prepared", "would": "already_migrated", "records": p.records.len() as u64, "floor": p.floor, "digest": old_digest, "at": now}),
++        });
++    }
++    let mut done = st.clone();
++    done.phase = "completed".into();
++    done.completed_at = Some(now);
++    done.updated_at = now;
++    if save_state(state_path, &mut done).is_err() {
++        return None;
++    }
++    write_result(req, &done, kind, "migrated", "resumed", true, &new_digest, now);
++    Some(MigrateOutcome {
++        exit: 0,
++        json: json!({
++            "v": PROBE_VERSION, "ok": true, "kind": kind, "status": "migrated",
++            "records": p.records.len() as u64, "floor": p.floor, "old_digest": old_digest, "new_digest": new_digest,
++            "new_installation": new_inst, "aside": "resumed", "resumed": true, "at": now,
++            "continuity": {"mode": if done.continuity.as_deref() == Some("preflight") { "preflight" } else { "node" }, "checked_periods": 0, "unchecked_periods": 0, "links_checked": 0},
++        }),
++    })
++}
++
++fn write_result(req: &MigrateRequest, st: &State, kind: &str, status: &str, aside: &str, resumed: bool, new_digest: &str, now: u64) {
++    let path = result_record_path(&req.state_dir, kind, now);
++    let doc = json!({
++        "v": PROBE_VERSION, "ok": true, "kind": kind, "status": status,
++        "records": st.old_records, "floor": st.old_floor, "old_digest": st.old_digest,
++        "new_digest": new_digest, "aside_digest": st.aside_digest, "aside": aside,
++        "new_installation": st.new_installation, "resumed": resumed, "via": "guided", "at": now,
++        "continuity": st.continuity,
++    });
++    let _ = crate::store::write_private(&path, serde_json::to_string(&doc).expect("result serializes").as_bytes());
++}
++
++/// Run the guided migration (or its read-only preflight with `prepare_only`).
++///
++/// `rpc` is the node client; the wallet path requires it, the voter path uses it when available
++/// (before the voter and node are stopped for the write). See the module documentation and
++/// `docs/RECOVERY.md` for the order of checks and the error codes.
++pub fn migrate(req: &MigrateRequest, rpc: Option<&mut dyn NodeRpc>) -> MigrateOutcome {
++    let kind = req.kind.as_str();
++    if kind != "wallet" && kind != "voter" {
++        return usage_error("kind must be wallet or voter");
++    }
++    if !is_lower_hex(&req.expect_digest, 32) {
++        return usage_error("expect-digest must be 64 lowercase hex characters");
++    }
++    let here = match req.host.or_else(machine_id) {
++        Some(h) => h,
++        None => return blocked(kind, &Block::new("not_host_mismatch", "This device has no machine id, so the voting history's binding cannot be checked."), None, None, None),
++    };
++    let chain_hex = hex::encode(req.chain);
++    if !req.prepare_only && !req.confirm_previous_stopped {
++        return blocked(kind, &Block::new("confirmation_required", "Confirm that the previous signer has stopped and cannot restart automatically."), None, None, None);
++    }
++    if ensure_dir(&req.state_dir).is_err() {
++        return blocked(kind, &Block::new("io", "The recovery state directory could not be created."), None, None, None);
++    }
++    let _recovery_lock = match try_lock_file(&req.state_dir.join("recovery.lock")) {
++        LockTry::Acquired(f) => f,
++        LockTry::Busy => return blocked(kind, &Block::new("writer_running", "Another recovery is already in progress."), None, None, None),
++        LockTry::Error => return blocked(kind, &Block::new("io", "The recovery lock could not be taken."), None, None, None),
++    };
++    let _journal_lock = if req.prepare_only {
++        None
++    } else {
++        match try_lock_file(&lock_path(&req.journal)) {
++            LockTry::Acquired(f) => Some(f),
++            LockTry::Busy => return blocked(kind, &Block::new("writer_locked", "The voting service is still using this history. Stop it and try again."), None, None, None),
++            LockTry::Error => return blocked(kind, &Block::new("io", "The voting history lock could not be taken."), None, None, None),
++        }
++    };
++    let state_path = req.state_dir.join(format!("state-{kind}.json"));
++    let prior_state = load_state(&state_path);
++    let mut rpc = rpc;
++    let now = req.now;
++
++    // Resume states from a previous attempt: completed (already migrated) or renamed but not yet
++    // marked completed (finish without ever rewriting the live file or the archive).
++    let live_read = read_capped(&req.journal);
++    if let FileRead::Bytes(live_bytes) = &live_read {
++        let live_digest = digest_hex(live_bytes);
++        if let Some(st) = &prior_state {
++            if st.chain == chain_hex {
++                if st.phase == "completed" && st.new_digest.as_deref() == Some(live_digest.as_str()) {
++                    let aside_ok = match read_capped(&aside_path(&req.journal)) {
++                        FileRead::Bytes(b) => Some(digest_hex(&b)),
++                        _ => None,
++                    };
++                    if let (Some(old_d), Some(aside_d)) = (st.old_digest.as_deref(), aside_ok.as_deref()) {
++                        if old_d == st.aside_digest.as_deref().unwrap_or("") && aside_d == old_d {
++                            if let Some(inst) = st.new_installation.as_deref() {
++                                return already_migrated_outcome(kind, st.old_records.unwrap_or(0), st.old_floor, old_d, &live_digest, inst, "existing_identical", now);
++                            }
++                        }
++                    }
++                }
++                if st.phase == "staged" && st.new_digest.as_deref() == Some(live_digest.as_str()) {
++                    if let Some(out) = finish_staged(req, kind, st, &state_path, live_bytes, here, now) {
++                        return out;
++                    }
++                }
++            }
++        }
++    }
++
++    // Establish the source journal to migrate.
++    let source: Source = match live_read {
++        FileRead::Missing => {
++            let ap = aside_path(&req.journal);
++            let probe = probe_path(&ap, Some(&req.chain), Some(here), true, false);
++            let usable = probe.status == "ok" && probe.host_state == Some("differs");
++            if !usable {
++                return blocked(kind, &Block::new("missing", "The voting history file is missing and no recoverable preserved copy exists."), None, None, None);
++            }
++            let bytes = match read_capped(&ap) {
++                FileRead::Bytes(b) => b,
++                _ => return blocked(kind, &Block::new("missing", "The voting history file is missing and no recoverable preserved copy exists."), None, None, None),
++            };
++            if digest_hex(&bytes) != req.expect_digest {
++                return blocked(kind, &Block::new("state_changed", "The voting history changed since it was reviewed. Review it again."), None, None, None);
++            }
++            let parsed = probe.parsed.expect("status ok implies parsed");
++            Source { bytes, parsed, from_aside: true }
++        }
++        FileRead::Unreadable => return blocked(kind, &Block::new("io", "The voting history file could not be read."), None, None, None),
++        FileRead::TooLarge(_) => return blocked(kind, &Block::new("damaged", "The voting history file is too large to process safely."), None, None, None),
++        FileRead::Bytes(bytes) => {
++            let d = digest_hex(&bytes);
++            if d != req.expect_digest {
++                return blocked(kind, &Block::new("state_changed", "The voting history changed since it was reviewed. Review it again."), None, None, None);
++            }
++            let c = classify_bytes(&bytes, Some(&req.chain), Some(here), false);
++            match c.status {
++                "host_mismatch" if c.confirmed => Source { bytes, parsed: c.parsed.expect("confirmed mismatch implies parsed"), from_aside: false },
++                "host_mismatch" => return blocked(kind, &Block::new("not_host_mismatch", "The chain of this voting history could not be confirmed."), None, None, None),
++                "ok" => {
++                    let aside = probe_path(&aside_path(&req.journal), Some(&req.chain), Some(here), true, false);
++                    if let (Some(ap), Some(lp)) = (aside.parsed.as_ref(), c.parsed.as_ref()) {
++                        if aside.status == "ok" && ap.records == lp.records && ap.floor == lp.floor && ap.installation != lp.installation {
++                            if let Some(ad) = aside.digest.as_deref() {
++                                return already_migrated_outcome(kind, lp.records.len() as u64, lp.floor, ad, &d, &hex::encode(lp.installation), "existing_identical", now);
++                            }
++                        }
++                    }
++                    return blocked(kind, &Block::new("not_host_mismatch", "This voting history already belongs to this device."), None, None, None);
++                }
++                "damaged" => {
++                    let (code, msg) = match c.reason {
++                        "double_vote" | "surround_vote" => ("inconsistent_history", "This voting history contains conflicting votes; it cannot be migrated and must be reviewed."),
++                        "target_below_floor" => ("target_below_floor", "This voting history holds a record at or below its own floor; it cannot be migrated."),
++                        _ => ("damaged", "This voting history is damaged; it cannot be migrated."),
++                    };
++                    return blocked(kind, &Block::new(code, msg), None, None, None);
++                }
++                "wrong_format" => return blocked(kind, &Block::new("wrong_format", "This voting history is of an unknown format or version."), None, None, None),
++                "wrong_chain" => return blocked(kind, &Block::new("wrong_chain", "This voting history belongs to another chain."), None, None, None),
++                "unbound" | "host_unverifiable" => return blocked(kind, &Block::new("not_host_mismatch", "This voting history is not bound to another device."), None, None, None),
++                _ => return blocked(kind, &Block::new("damaged", "This voting history could not be checked."), None, None, None),
++            }
++        }
++    };
++
++    let old = &source.parsed;
++    let old_digest = digest_hex(&source.bytes);
++    let old_records = old.records.len() as u64;
++    let old_floor = old.floor;
++    if old.records.iter().any(|r| r.bond.is_none()) {
++        return blocked(kind, &Block::new("untagged_history", "This voting history predates bond labels; it cannot be carried to a new installation automatically."), Some(old_records), old_floor, None);
++    }
++
++    // Archive precondition: create if absent, reuse only if the same bytes, never overwrite.
++    let aside_file = aside_path(&req.journal);
++    let aside_action = if source.from_aside {
++        "resumed"
++    } else {
++        match read_capped(&aside_file) {
++            FileRead::Missing => "created",
++            FileRead::Bytes(b) if b == source.bytes => "existing_identical",
++            FileRead::Bytes(_) => {
++                return blocked(kind, &Block::new("pre_existing_archive", "A different preserved archive already exists; nothing was changed."), Some(old_records), old_floor, None)
++            }
++            _ => return blocked(kind, &Block::new("pre_existing_archive", "A preserved archive already exists that could not be read; nothing was changed."), Some(old_records), old_floor, None),
++        }
++    };
++
++    // Identity and continuity.
++    let verified = match kind {
++        "wallet" => {
++            let Some(r) = opt_rpc(&mut rpc) else {
++                return blocked(kind, &node_unavailable(), Some(old_records), old_floor, None);
++            };
++            verify_wallet(req, old, r)
++        }
++        _ => verify_voter(req, old, &old_digest, &mut rpc, prior_state.as_ref()),
++    };
++    let verified = match verified {
++        Ok(v) => v,
++        Err(b) => return blocked(kind, &b, Some(old_records), old_floor, None),
++    };
++
++    let resumed = matches!(aside_action, "existing_identical" | "resumed")
++        || prior_state.as_ref().is_some_and(|s| {
++            matches!(s.phase.as_str(), "validated" | "aside_written" | "staged")
++                && s.chain == chain_hex
++                && (s.expect_digest == req.expect_digest || s.old_digest.as_deref() == Some(old_digest.as_str()))
++        });
++    let started_at = prior_state.as_ref().map(|s| s.started_at).filter(|t| *t > 0).unwrap_or(now);
++    let mut st = State {
++        v: PROBE_VERSION,
++        kind: kind.into(),
++        phase: "validated".into(),
++        chain: chain_hex.clone(),
++        expect_digest: req.expect_digest.clone(),
++        old_digest: Some(old_digest.clone()),
++        old_records: Some(old_records),
++        old_floor,
++        aside_digest: None,
++        new_digest: None,
++        new_installation: None,
++        continuity: Some(if verified.continuity == "node" { "checked".to_string() } else { verified.continuity.to_string() }),
++        started_at,
++        updated_at: now,
++        completed_at: None,
++    };
++
++    if req.prepare_only {
++        // The voter path records a clean preflight (digest-bound) so the write can run after the
++        // node and voter are stopped; the wallet path writes nothing at all.
++        if kind == "voter" {
++            let keep = prior_state.as_ref().is_some_and(|s| {
++                matches!(s.phase.as_str(), "validated" | "aside_written" | "staged")
++                    && s.chain == chain_hex
++                    && (s.expect_digest == req.expect_digest || s.old_digest.as_deref() == Some(old_digest.as_str()))
++            });
++            if !keep {
++                let mut pre = st.clone();
++                pre.phase = "preflight".into();
++                if save_state(&state_path, &mut pre).is_err() {
++                    return blocked(kind, &Block::new("io", "The recovery state could not be saved."), Some(old_records), old_floor, None);
++                }
++            }
++        }
++        return MigrateOutcome {
++            exit: 0,
++            json: json!({
++                "v": PROBE_VERSION, "ok": true, "kind": kind, "status": "prepared", "would": "migrate",
++                "records": old_records, "floor": old_floor, "digest": old_digest,
++                "writer_locked": writer_locked(&req.journal), "continuity": continuity_json(&verified), "at": now,
++            }),
++        };
++    }
++
++    // Step 4: validated state.
++    if save_state(&state_path, &mut st).is_err() {
++        return blocked(kind, &Block::new("io", "The recovery state could not be saved."), Some(old_records), old_floor, Some("validated"));
++    }
++
++    // Step 5: archive (exact bytes, exclusive create, never overwrite).
++    if aside_action == "created" {
++        match write_new_private(&aside_file, &source.bytes) {
++            Ok(()) => {}
++            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read_capped(&aside_file) {
++                FileRead::Bytes(b) if b == source.bytes => {}
++                _ => return blocked(kind, &Block::new("pre_existing_archive", "A different preserved archive already exists; nothing was changed."), Some(old_records), old_floor, Some("validated")),
++            },
++            Err(_) => return blocked(kind, &Block::new("io", "The preserved copy of the voting history could not be written; nothing was changed."), Some(old_records), old_floor, Some("validated")),
++        }
++    }
++    let aside_bytes_now = match read_capped(&aside_file) {
++        FileRead::Bytes(b) => b,
++        _ => return blocked(kind, &Block::new("io", "The preserved copy of the voting history could not be read back; nothing was changed."), Some(old_records), old_floor, Some("validated")),
++    };
++    if digest_hex(&aside_bytes_now) != old_digest {
++        return blocked(kind, &Block::new("io", "The preserved copy of the voting history does not match; nothing was changed."), Some(old_records), old_floor, Some("validated"));
++    }
++    st.phase = "aside_written".into();
++    st.aside_digest = Some(old_digest.clone());
++    st.updated_at = now;
++    if save_state(&state_path, &mut st).is_err() {
++        return blocked(kind, &Block::new("io", "The recovery state could not be saved."), Some(old_records), old_floor, Some("validated"));
++    }
++
++    // Step 6: build the new journal (new installation id, this host, same floor and records),
++    // stage it in the journal's directory and validate the staged bytes.
++    let (new_inst, new_bytes) = match new_installation_from_aside(&req.chain, Some(here), Some(old)) {
++        Ok(v) => v,
++        Err(_) => return blocked(kind, &Block::new("io", "The new voting history could not be prepared."), Some(old_records), old_floor, Some("aside_written")),
++    };
++    let check_new = |bytes: &[u8]| -> bool {
++        match parse_journal_opt(bytes, Some(&req.chain)) {
++            Ok(p) => {
++                validate_structure(&p).is_ok()
++                    && p.installation == new_inst
++                    && p.installation != old.installation
++                    && p.floor == old.floor
++                    && p.records == old.records
++                    && p.header.host.as_deref() == Some(hex::encode(here).as_str())
++            }
++            Err(_) => false,
++        }
++    };
++    if !check_new(&new_bytes) {
++        return blocked(kind, &Block::new("io", "The new voting history did not validate; nothing was changed."), Some(old_records), old_floor, Some("aside_written"));
++    }
++    let tmp = match staged_tmp_path(&req.journal) {
++        Some(p) => p,
++        None => return blocked(kind, &Block::new("io", "The new voting history could not be staged."), Some(old_records), old_floor, Some("aside_written")),
++    };
++    if write_new_private(&tmp, &new_bytes).is_err() {
++        return blocked(kind, &Block::new("io", "The new voting history could not be staged; nothing was changed."), Some(old_records), old_floor, Some("aside_written"));
++    }
++    let staged_ok = match read_capped(&tmp) {
++        FileRead::Bytes(b) => b == new_bytes && check_new(&b),
++        _ => false,
++    };
++    if !staged_ok {
++        let _ = std::fs::remove_file(&tmp);
++        return blocked(kind, &Block::new("io", "The staged voting history did not verify; nothing was changed."), Some(old_records), old_floor, Some("aside_written"));
++    }
++    let new_digest = digest_hex(&new_bytes);
++    let new_inst_hex = hex::encode(new_inst);
++    st.phase = "staged".into();
++    st.new_digest = Some(new_digest.clone());
++    st.new_installation = Some(new_inst_hex.clone());
++    st.updated_at = now;
++    if save_state(&state_path, &mut st).is_err() {
++        let _ = std::fs::remove_file(&tmp);
++        return blocked(kind, &Block::new("io", "The recovery state could not be saved; nothing was changed."), Some(old_records), old_floor, Some("aside_written"));
++    }
++
++    // Step 7: replace the live journal in one rename.
++    if std::fs::rename(&tmp, &req.journal).is_err() {
++        let _ = std::fs::remove_file(&tmp);
++        return blocked(kind, &Block::new("io", "The new voting history could not replace the old file; nothing was changed."), Some(old_records), old_floor, Some("staged"));
++    }
++    sync_parent(&req.journal);
++
++    // Step 8: verify the live file and the archive from disk.
++    let live_ok = match read_capped(&req.journal) {
++        FileRead::Bytes(b) => b == new_bytes && digest_hex(&b) == new_digest && check_new(&b),
++        _ => false,
++    };
++    let aside_ok = matches!(read_capped(&aside_file), FileRead::Bytes(b) if digest_hex(&b) == old_digest);
++    if !live_ok || !aside_ok {
++        return blocked(kind, &Block::new("io", "The new voting history could not be verified after writing; the preserved copy is intact and recovery can be resumed."), Some(old_records), old_floor, Some("staged"));
++    }
++    st.phase = "completed".into();
++    st.completed_at = Some(now);
++    st.updated_at = now;
++    if save_state(&state_path, &mut st).is_err() {
++        return blocked(kind, &Block::new("io", "The recovery finished but its state could not be saved; retry to confirm."), Some(old_records), old_floor, Some("staged"));
++    }
++    write_result(req, &st, kind, "migrated", if source.from_aside { "resumed" } else { aside_action }, resumed, &new_digest, now);
++    MigrateOutcome {
++        exit: 0,
++        json: json!({
++            "v": PROBE_VERSION, "ok": true, "kind": kind, "status": "migrated",
++            "records": old_records, "floor": old_floor, "old_digest": old_digest, "new_digest": new_digest,
++            "new_installation": new_inst_hex, "aside": if source.from_aside { "resumed" } else { aside_action },
++            "resumed": resumed, "at": now, "continuity": continuity_json(&verified),
++        }),
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::stake::{save_keystore_for_tests, HotBond};
++    use crate::store::KdfParams;
++    use crate::vote_duty::{journal_bytes, week_session_seed, VoteJournal, VoteRecord, Header, JOURNAL_FORMAT, JOURNAL_VERSION};
++
++    const PASS: &[u8] = b"recovery test passphrase";
++    const KS_KEY: [u8; 32] = [0x55; 32];
++    const OLD_INST: [u8; 32] = [0x09; 32];
++    const HOST_OLD: [u8; 32] = [0xaa; 32];
++    const HOST_HERE: [u8; 32] = [0xbb; 32];
++    const HOST_OTHER: [u8; 32] = [0xcc; 32];
++    const STAKE: [u8; 32] = [4; 32];
++    const VOTE: [u8; 32] = [3; 32];
++    const STAKE2: [u8; 32] = [0x44; 32];
++    const NOW: u64 = 1_767_225_600;
++
++    fn chain() -> ChainId {
++        crate::chain_id_for_network("z0-dev")
++    }
++
++    fn tmp(tag: &str) -> PathBuf {
++        let d = std::env::temp_dir().join(format!("z0-vote-recovery-{tag}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    fn vb() -> VoterBond {
++        VoterBond { label: 0, voting_seed: Zeroizing::new(VOTE), stake_secret: Zeroizing::new(STAKE) }
++    }
++
++    fn vb2() -> VoterBond {
++        VoterBond { label: 1, voting_seed: Zeroizing::new([5; 32]), stake_secret: Zeroizing::new(STAKE2) }
++    }
++
++    fn kid5() -> String {
++        kid_hex(&session_seed(&vb(), &chain(), 5, &OLD_INST))
++    }
++
++    fn bond_tag() -> String {
++        hex::encode(bond_id(&vb(), &chain()))
++    }
++
++    fn rec(period: u64, kid: &str, s: u64, t: u64, msg: u8, bond: Option<&str>) -> VoteRecord {
++        VoteRecord { period, key_id: kid.into(), source_slot: s, target_slot: t, message: hex::encode([msg; 64]), bond: bond.map(str::to_string) }
++    }
++
++    fn wrec(period: u64, kid: &str, s: u64, t: u64, msg: u8) -> VoteRecord {
++        rec(period, kid, s, t, msg, Some(&bond_tag()))
++    }
++
++    fn jbytes(chain: &ChainId, inst: [u8; 32], host: Option<[u8; 32]>, floor: Option<u64>, records: &[VoteRecord]) -> Vec<u8> {
++        let h = Header { format: JOURNAL_FORMAT.into(), version: JOURNAL_VERSION, chain: hex::encode(chain), installation: hex::encode(inst), host: host.map(hex::encode), floor };
++        journal_bytes(&h, records)
++    }
++
++    fn wallet_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
++        let d = tmp(tag);
++        let wpath = d.join("z0-wallet.json");
++        let mut w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
++        w.staking_mut().keystore_key = Some(hex::encode(KS_KEY));
++        w.save_new(&wpath).unwrap();
++        let hb = HotBond {
++            index: 0,
++            commitment: hex::encode([1u8; 32]),
++            denomination: 1_000_000,
++            activation_epoch: 0,
++            unlock_epoch: 0,
++            opening: hex::encode([2u8; 64]),
++            stake_secret: hex::encode(STAKE),
++            voting_seed: hex::encode(VOTE),
++            claim_capabilities: vec![],
++            created_here: false,
++        };
++        save_keystore_for_tests(&wpath, &KS_KEY, &chain(), vec![hb]);
++        let journal = d.join("z0-wallet.votes");
++        (d, wpath, journal)
++    }
++
++    fn keys_json(period: u64, week: Option<u64>, entries: &[(&str, Vec<[u64; 2]>)]) -> Value {
++        let keys: Vec<Value> = entries.iter().map(|(kid, links)| json!({"index": 0, "key_id": kid, "ejected": false, "links": links})).collect();
++        json!({"period": period, "week": week, "keys": keys})
++    }
++
++    struct Mock {
++        chain: ChainId,
++        height: u64,
++        period: u64,
++        key_period: u64,
++        week: Option<u64>,
++        keys: BTreeMap<u64, Value>,
++        fail: bool,
++    }
++
++    impl Mock {
++        fn new(keys: BTreeMap<u64, Value>) -> Self {
++            Self { chain: chain(), height: 1000, period: 5, key_period: 60, week: None, keys, fail: false }
++        }
++    }
++
++    impl NodeRpc for Mock {
++        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
++            if self.fail {
++                return Err(WalletError::Node("unavailable".into()));
++            }
++            match method {
++                "getinfo" => Ok(json!({"chain_id": hex::encode(self.chain), "height": self.height})),
++                "getfinality" => Ok(json!({"enabled": true, "period": self.period, "params": {"key_period_blocks": self.key_period, "weekly_from": Value::Null}})),
++                "getstakinginfo" => Ok(json!({"epoch_blocks": 1440})),
++                "getvotekeys" => {
++                    let p = params.get("period").and_then(Value::as_u64).unwrap_or(0);
++                    let mut v = self.keys.get(&p).cloned().unwrap_or_else(|| json!({"period": p, "week": Value::Null, "keys": []}));
++                    v["week"] = json!(self.week);
++                    Ok(v)
++                }
++                m => Err(WalletError::Node(format!("unexpected {m}"))),
++            }
++        }
++    }
++
++    fn happy_mock() -> Mock {
++        let kid = kid5();
++        let mut keys = BTreeMap::new();
++        keys.insert(5, keys_json(5, None, &[(&kid, vec![[40, 41]])]));
++        Mock::new(keys)
++    }
++
++    fn req_wallet(d: &Path, wpath: &Path, journal: &Path, digest: &str) -> MigrateRequest {
++        MigrateRequest {
++            kind: "wallet".into(),
++            journal: journal.to_path_buf(),
++            chain: chain(),
++            expect_digest: digest.into(),
++            state_dir: d.join("state"),
++            confirm_previous_stopped: true,
++            prepare_only: false,
++            voter_dir: None,
++            wallet_path: Some(wpath.to_path_buf()),
++            passphrase: Some(Zeroizing::new(PASS.to_vec())),
++            epoch_blocks: None,
++            key_period_blocks: None,
++            now: NOW,
++            host: Some(HOST_HERE),
++        }
++    }
++
++    fn inspect_v(path: &Path, chain: Option<&ChainId>, host: Option<[u8; 32]>) -> Value {
++        inspect_with(path, "wallet", chain, host, NOW)
++    }
++
++    #[test]
++    fn probe_classifies_a_confirmed_mismatch_and_hides_identifiers() {
++        let d = tmp("probe");
++        let p = d.join("z0-wallet.votes");
++        let kid = kid5();
++        let bytes = jbytes(&chain(), OLD_INST, Some(HOST_OLD), Some(12), &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&p, &bytes).unwrap();
++        let v = inspect_v(&p, Some(&chain()), Some(HOST_HERE));
++        assert_eq!(v["status"], "host_mismatch");
++        assert_eq!(v["confirmed"], true);
++        assert_eq!(v["reason"], "");
++        assert_eq!(v["records"], 1);
++        assert_eq!(v["bond_tagged"], 1);
++        assert_eq!(v["untagged"], 0);
++        assert_eq!(v["floor"], 12);
++        assert_eq!(v["chain_matches"], true);
++        assert_eq!(v["host_state"], "differs");
++        assert_eq!(v["writer_locked"], false);
++        assert_eq!(v["digest"], digest_hex(&bytes));
++        assert_eq!(v["aside"]["present"], false);
++        assert_eq!(v["aside"]["status"], "absent");
++        assert_eq!(v["aside"]["identical_to_live"], Value::Null);
++        assert_eq!(v["checked_at"], NOW);
++        // The report never carries the old host hash, installation id, chain id or the path.
++        let text = v.to_string();
++        assert!(!text.contains(&hex::encode(HOST_OLD)), "old host leaked");
++        assert!(!text.contains(&hex::encode(OLD_INST)), "installation id leaked");
++        assert!(!text.contains(&hex::encode(chain())), "chain id leaked");
++        assert!(!text.contains("z0-wallet.votes"), "path leaked");
++        assert!(!text.contains("another machine"));
++        // Without the expected chain a host difference is not confirmed.
++        let u = inspect_v(&p, None, Some(HOST_HERE));
++        assert_eq!(u["status"], "host_mismatch");
++        assert_eq!(u["confirmed"], false);
++        assert_eq!(u["chain_matches"], Value::Null);
++        // Same host: ok. No machine id here: unverifiable.
++        assert_eq!(inspect_v(&p, Some(&chain()), Some(HOST_OLD))["status"], "ok");
++        assert_eq!(inspect_v(&p, Some(&chain()), Some(HOST_OTHER))["status"], "host_mismatch");
++        let h = inspect_v(&p, Some(&chain()), None);
++        assert_eq!(h["status"], "host_unverifiable");
++        assert_eq!(h["confirmed"], false);
++        assert_eq!(h["host_state"], "here_unavailable");
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn probe_never_calls_damaged_conflicting_or_floor_violations_a_mismatch() {
++        let d = tmp("probe-damaged");
++        let kid = kid5();
++        let ch = chain();
++        // A double vote (same target, different messages) with a foreign host.
++        let p = d.join("double.votes");
++        let bytes = jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11), wrec(5, &kid, 40, 41, 0x22)]);
++        std::fs::write(&p, &bytes).unwrap();
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "damaged");
++        assert_eq!(v["reason"], "double_vote");
++        assert_eq!(v["confirmed"], false);
++        // A surround vote.
++        let p = d.join("surround.votes");
++        let bytes = jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 45, 0x11), wrec(5, &kid, 41, 44, 0x22)]);
++        std::fs::write(&p, &bytes).unwrap();
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "damaged");
++        assert_eq!(v["reason"], "surround_vote");
++        assert_eq!(v["confirmed"], false);
++        // Identical duplicates are tolerated (same message).
++        let p = d.join("dup.votes");
++        let bytes = jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11), wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&p, &bytes).unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["status"], "host_mismatch");
++        // Target at or below the floor.
++        let p = d.join("floor.votes");
++        let bytes = jbytes(&ch, OLD_INST, Some(HOST_OLD), Some(41), &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&p, &bytes).unwrap();
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "damaged");
++        assert_eq!(v["reason"], "target_below_floor");
++        assert_eq!(v["confirmed"], false);
++        // Bad record fields: source >= target.
++        let p = d.join("fields.votes");
++        let bytes = jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 41, 41, 0x11)]);
++        std::fs::write(&p, &bytes).unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["reason"], "bad_record_fields");
++        // A host that is not 64 lowercase hex is damage, never a mismatch.
++        let p = d.join("badhost.votes");
++        let bad = String::from_utf8(jbytes(&ch, OLD_INST, None, None, &[wrec(5, &kid, 40, 41, 0x11)])).unwrap().replace("\"installation\":\"0909090909090909090909090909090909090909090909090909090909090909\"", "\"installation\":\"0909090909090909090909090909090909090909090909090909090909090909\",\"host\":\"not-hex\"");
++        std::fs::write(&p, bad.as_bytes()).unwrap();
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "damaged");
++        assert_eq!(v["reason"], "bad_host");
++        assert_eq!(v["confirmed"], false);
++        assert_eq!(v["host_state"], Value::Null);
++        // Textual damage.
++        let p = d.join("json.votes");
++        std::fs::write(&p, b"{not json}\n").unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["reason"], "header_json");
++        std::fs::write(&p, b"no newline").unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["reason"], "trailing_newline");
++        std::fs::write(&p, [0xffu8, 0xfe, 0x0a]).unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["reason"], "not_utf8");
++        std::fs::write(&p, b"{\"format\":\"z0-vote-journal\",\"version\":1,\"chain\":\"x\",\"installation\":\"zz\"}\n").unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["reason"], "bad_installation");
++        // A record line that is not a record.
++        let ok = String::from_utf8(jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)])).unwrap();
++        let broken = format!("{}\nbroken\n", ok.lines().next().unwrap());
++        std::fs::write(&p, broken.as_bytes()).unwrap();
++        assert_eq!(inspect_v(&p, Some(&ch), Some(HOST_HERE))["reason"], "record_json");
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn probe_precedence_wrong_format_wrong_chain_unbound_ok() {
++        let d = tmp("probe-order");
++        let ch = chain();
++        let kid = kid5();
++        let p = d.join("j.votes");
++        // Wrong format: version 2.
++        let wrong = String::from_utf8(jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[])).unwrap().replace("\"version\":1", "\"version\":2");
++        std::fs::write(&p, wrong.as_bytes()).unwrap();
++        // Wrong format wins even though the chain differs too.
++        assert_eq!(inspect_v(&p, Some(&[8u8; 32]), Some(HOST_HERE))["status"], "wrong_format");
++        // Wrong chain.
++        std::fs::write(&p, jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)])).unwrap();
++        let v = inspect_v(&p, Some(&[8u8; 32]), Some(HOST_HERE));
++        assert_eq!(v["status"], "wrong_chain");
++        assert_eq!(v["chain_matches"], false);
++        assert_eq!(v["confirmed"], false);
++        // Unbound (no host): never a mismatch; open_on binds it on first open.
++        std::fs::write(&p, jbytes(&ch, OLD_INST, None, None, &[wrec(5, &kid, 40, 41, 0x11)])).unwrap();
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "unbound");
++        assert_eq!(v["host_state"], "unbound");
++        assert_eq!(v["confirmed"], false);
++        // A damaged record beats a wrong chain.
++        std::fs::write(&p, jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11), wrec(5, &kid, 40, 41, 0x22)])).unwrap();
++        assert_eq!(inspect_v(&p, Some(&[8u8; 32]), Some(HOST_HERE))["status"], "damaged");
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn probe_missing_live_with_foreign_aside_and_too_large() {
++        let d = tmp("probe-missing");
++        let ch = chain();
++        let kid = kid5();
++        let p = d.join("z0-wallet.votes");
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "missing");
++        assert_eq!(v["digest"], Value::Null);
++        assert_eq!(v["size"], Value::Null);
++        assert_eq!(v["aside"]["present"], false);
++        // Live moved aside on another device: missing + a foreign archive.
++        let bytes = jbytes(&ch, OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(aside_path(&p), &bytes).unwrap();
++        let v = inspect_v(&p, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "missing");
++        assert_eq!(v["aside"]["present"], true);
++        assert_eq!(v["aside"]["status"], "ok");
++        assert_eq!(v["aside"]["host_state"], "differs");
++        assert_eq!(v["aside"]["identical_to_live"], Value::Null);
++        assert_eq!(v["aside"]["records"], 1);
++        assert_eq!(v["aside"]["digest"], digest_hex(&bytes));
++        // A larger-than-allowed file is reported, not read.
++        let big = d.join("big.votes");
++        let f = File::create(&big).unwrap();
++        f.set_len(ASIDE_MAX_BYTES + 1).unwrap();
++        drop(f);
++        let v = inspect_v(&big, Some(&ch), Some(HOST_HERE));
++        assert_eq!(v["status"], "too_large");
++        assert_eq!(v["size"], ASIDE_MAX_BYTES + 1);
++        assert_eq!(v["digest"], Value::Null);
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn wallet_migration_preserves_history_and_binds_new_installation() {
++        let (d, wpath, jp) = wallet_fixture("wallet-ok");
++        let kid = kid5();
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), Some(10), &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&jp, &original).unwrap();
++        let mut mock = happy_mock();
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&original));
++        let out = migrate(&req, Some(&mut mock));
++        assert!(out.ok(), "{}", out.json);
++        assert_eq!(out.exit, 0);
++        assert_eq!(out.json["status"], "migrated");
++        assert_eq!(out.json["records"], 1);
++        assert_eq!(out.json["floor"], 10);
++        assert_eq!(out.json["aside"], "created");
++        assert_eq!(out.json["resumed"], false);
++        assert_eq!(out.json["old_digest"], digest_hex(&original));
++        assert_eq!(out.json["continuity"]["mode"], "node");
++        assert_eq!(out.json["continuity"]["checked_periods"], 3);
++        assert_eq!(out.json["continuity"]["unchecked_periods"], 0);
++
++        // The archive is the original, byte for byte, readable only by its owner.
++        let old_bytes = std::fs::read(aside_path(&jp)).unwrap();
++        assert_eq!(old_bytes, original);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            assert_eq!(std::fs::metadata(aside_path(&jp)).unwrap().permissions().mode() & 0o777, 0o600);
++            assert_eq!(std::fs::metadata(&jp).unwrap().permissions().mode() & 0o777, 0o600);
++        }
++        // The new live journal: same records and floor, a fresh installation id, this host.
++        let live = std::fs::read(&jp).unwrap();
++        assert_eq!(digest_hex(&live), out.json["new_digest"].as_str().unwrap());
++        let newp = parse_journal_opt(&live, Some(&chain())).unwrap();
++        assert_eq!(newp.records, vec![wrec(5, &kid, 40, 41, 0x11)]);
++        assert_eq!(newp.floor, Some(10));
++        assert_ne!(newp.installation, OLD_INST);
++        assert_eq!(hex::encode(newp.installation), out.json["new_installation"].as_str().unwrap());
++        assert_eq!(newp.header.host.as_deref(), Some(hex::encode(HOST_HERE).as_str()));
++        // State and result records.
++        let st = load_state(&d.join("state").join("state-wallet.json")).unwrap();
++        assert_eq!(st.phase, "completed");
++        assert_eq!(st.old_digest.as_deref(), Some(digest_hex(&original).as_str()));
++        assert_eq!(st.aside_digest.as_deref(), Some(digest_hex(&original).as_str()));
++        assert_eq!(st.new_digest.as_deref(), Some(digest_hex(&live).as_str()));
++        let results: Vec<_> = std::fs::read_dir(d.join("state")).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("result-wallet-")).collect();
++        assert_eq!(results.len(), 1);
++        let result: Value = serde_json::from_slice(&std::fs::read(results[0].path()).unwrap()).unwrap();
++        assert_eq!(result["status"], "migrated");
++        assert_eq!(result["via"], "guided");
++        // The old machine's host can no longer open it; this machine can, and its imported
++        // bond-tagged records still refuse a double vote across installations.
++        assert!(VoteJournal::open_on(&jp, chain(), Some(HOST_OLD)).is_err(), "the new journal is bound to this device");
++        let mut j = VoteJournal::open_on(&jp, chain(), Some(HOST_HERE)).unwrap();
++        assert_eq!(j.installation(), newp.installation);
++        let newkid = kid_hex(&session_seed(&vb(), &chain(), 5, &newp.installation));
++        let link = z0_ledger::finality::VoteLink { sig_suite: 1, period: 5, source_slot: 40, source_id: [1; 64], target_slot: 41, target_id: [2; 64] };
++        assert_eq!(j.reserve_for(&link, &key_id(&[1u8; 3]), &bond_id(&vb(), &chain())).unwrap(), Err(crate::vote_duty::JournalRefusal::DoubleVote));
++        let _ = newkid;
++        drop(j);
++
++        // Repeated taps are idempotent: already_migrated, no writes.
++        let mtime = std::fs::metadata(&jp).unwrap().modified().unwrap();
++        let mut mock = happy_mock();
++        let again = migrate(&req, Some(&mut mock));
++        assert!(again.ok(), "{}", again.json);
++        assert_eq!(again.json["status"], "already_migrated");
++        assert_eq!(std::fs::read(&jp).unwrap(), live);
++        assert_eq!(std::fs::metadata(&jp).unwrap().modified().unwrap(), mtime);
++        assert_eq!(std::fs::read(aside_path(&jp)).unwrap(), original);
++        let mut mock = happy_mock();
++        let third = migrate(&req, Some(&mut mock));
++        assert!(third.ok());
++        assert_eq!(third.json["status"], "already_migrated");
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn migration_refuses_while_a_writer_holds_the_lock() {
++        let (d, wpath, jp) = wallet_fixture("locked");
++        let kid = kid5();
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&jp, &original).unwrap();
++        let holder = VoteJournal::open_on(&jp, chain(), Some(HOST_OLD)).unwrap();
++        // The probe still reads the journal (writers replace it by rename) and reports the lock.
++        let v = inspect_v(&jp, Some(&chain()), Some(HOST_HERE));
++        assert_eq!(v["status"], "host_mismatch");
++        assert_eq!(v["writer_locked"], true);
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&original));
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert!(!out.ok());
++        assert_eq!(out.json["error"]["code"], "writer_locked");
++        assert_eq!(std::fs::read(&jp).unwrap(), original);
++        assert!(!aside_path(&jp).exists());
++        drop(holder);
++        assert_eq!(inspect_v(&jp, Some(&chain()), Some(HOST_HERE))["writer_locked"], false);
++        let mut mock = happy_mock();
++        let ok = migrate(&req, Some(&mut mock));
++        assert!(ok.ok(), "{}", ok.json);
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn migration_refuses_stale_history_and_node_failures() {
++        let (d, wpath, jp) = wallet_fixture("stale");
++        let kid = kid5();
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&jp, &original).unwrap();
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&original));
++        // The chain counted a second link of the old installation's key that the journal lacks.
++        let mut keys = BTreeMap::new();
++        keys.insert(5, keys_json(5, None, &[(&kid, vec![[40, 41], [40, 42]])]));
++        let mut mock = Mock::new(keys);
++        let out = migrate(&req, Some(&mut mock));
++        assert!(!out.ok());
++        assert_eq!(out.json["error"]["code"], "stale_history");
++        assert!(!aside_path(&jp).exists());
++        assert_eq!(std::fs::read(&jp).unwrap(), original);
++        assert!(!d.join("state").join("state-wallet.json").exists(), "nothing written before validation passes");
++        // Wrong chain on the node.
++        let mut mock = happy_mock();
++        mock.chain = [8u8; 32];
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "chain_mismatch");
++        // Node down.
++        let mut mock = happy_mock();
++        mock.fail = true;
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "node_unavailable");
++        // Not synced.
++        let mut mock = happy_mock();
++        mock.height = 0;
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "node_not_synced");
++        // No node at all for the wallet path.
++        let out = migrate(&req, None);
++        assert_eq!(out.json["error"]["code"], "node_unavailable");
++        assert_eq!(std::fs::read(&jp).unwrap(), original);
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn migration_refuses_a_pre_existing_different_archive() {
++        let (d, wpath, jp) = wallet_fixture("archive");
++        let kid = kid5();
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&jp, &original).unwrap();
++        let other = jbytes(&chain(), [0x07; 32], Some(HOST_OLD), None, &[]);
++        std::fs::write(aside_path(&jp), &other).unwrap();
++        let v = inspect_v(&jp, Some(&chain()), Some(HOST_HERE));
++        assert_eq!(v["status"], "host_mismatch");
++        assert_eq!(v["aside"]["status"], "ok");
++        assert_eq!(v["aside"]["identical_to_live"], false);
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&original));
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "pre_existing_archive");
++        assert_eq!(std::fs::read(&jp).unwrap(), original);
++        assert_eq!(std::fs::read(aside_path(&jp)).unwrap(), other, "the existing archive is never overwritten");
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn migration_refuses_wrong_wallet_bad_passphrase_v1_wallet_and_unconfirmed_cases() {
++        let (d, wpath, jp) = wallet_fixture("identity");
++        // A journal made by another wallet (another bond) on the old host.
++        let kid_other = kid_hex(&session_seed(&vb2(), &chain(), 5, &OLD_INST));
++        let tag_other = hex::encode(bond_id(&vb2(), &chain()));
++        let other = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[rec(5, &kid_other, 40, 41, 0x11, Some(&tag_other))]);
++        std::fs::write(&jp, &other).unwrap();
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&other));
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "identity_mismatch");
++        assert!(!aside_path(&jp).exists());
++        assert_eq!(std::fs::read(&jp).unwrap(), other);
++        // This wallet's own record, but with the wrong passphrase.
++        let kid = kid5();
++        let own = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&jp, &own).unwrap();
++        let mut req = req_wallet(&d, &wpath, &jp, &digest_hex(&own));
++        req.passphrase = Some(Zeroizing::new(b"not the passphrase".to_vec()));
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "identity_unavailable");
++        // No passphrase at all.
++        let mut req = req_wallet(&d, &wpath, &jp, &digest_hex(&own));
++        req.passphrase = None;
++        let mut mock = happy_mock();
++        assert_eq!(migrate(&req, Some(&mut mock)).json["error"]["code"], "identity_unavailable");
++        // No confirmation of the previous signer.
++        let mut req = req_wallet(&d, &wpath, &jp, &digest_hex(&own));
++        req.confirm_previous_stopped = false;
++        let mut mock = happy_mock();
++        assert_eq!(migrate(&req, Some(&mut mock)).json["error"]["code"], "confirmation_required");
++        // A digest that does not match the reviewed bytes.
++        let mut req = req_wallet(&d, &wpath, &jp, &digest_hex(b"something else"));
++        let mut mock = happy_mock();
++        assert_eq!(migrate(&req, Some(&mut mock)).json["error"]["code"], "state_changed");
++        req.expect_digest = "not-hex".into();
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.exit, 2);
++        // A wallet file still in the legacy format is refused before it could be rewritten.
++        let v1dir = tmp("v1wallet");
++        let v1 = v1dir.join("z0-wallet.json");
++        std::fs::write(&v1, b"{\"format\":\"z0-wallet\",\"version\":1}").unwrap();
++        let req = req_wallet(&v1dir, &v1, &jp, &digest_hex(&own));
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "wallet_upgrade_required");
++        assert_eq!(std::fs::read(&v1).unwrap(), b"{\"format\":\"z0-wallet\",\"version\":1}", "the wallet file is never rewritten");
++        // Untagged legacy history is never migrated.
++        let untagged = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[rec(5, &kid, 40, 41, 0x11, None)]);
++        std::fs::write(&jp, &untagged).unwrap();
++        let v = inspect_v(&jp, Some(&chain()), Some(HOST_HERE));
++        assert_eq!(v["status"], "host_mismatch");
++        assert_eq!(v["untagged"], 1);
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&untagged));
++        let mut mock = happy_mock();
++        assert_eq!(migrate(&req, Some(&mut mock)).json["error"]["code"], "untagged_history");
++        // Wrong chain on the journal.
++        let req = MigrateRequest { chain: [8u8; 32], ..req_wallet(&d, &wpath, &jp, &digest_hex(&untagged)) };
++        let mut mock = happy_mock();
++        assert_eq!(migrate(&req, Some(&mut mock)).json["error"]["code"], "wrong_chain");
++        std::fs::remove_dir_all(&d).ok();
++        std::fs::remove_dir_all(&v1dir).ok();
++    }
++
++    #[test]
++    fn migration_refuses_inconsistent_and_below_floor_histories() {
++        let (d, wpath, jp) = wallet_fixture("inconsistent");
++        let kid = kid5();
++        let cases: Vec<(Vec<VoteRecord>, Option<u64>, &str)> = vec![
++            (vec![wrec(5, &kid, 40, 41, 0x11), wrec(5, &kid, 40, 41, 0x22)], None, "inconsistent_history"),
++            (vec![wrec(5, &kid, 40, 45, 0x11), wrec(5, &kid, 41, 44, 0x22)], None, "inconsistent_history"),
++            (vec![wrec(5, &kid, 40, 41, 0x11)], Some(41), "target_below_floor"),
++        ];
++        for (i, (records, floor, code)) in cases.into_iter().enumerate() {
++            let bytes = jbytes(&chain(), OLD_INST, Some(HOST_OLD), floor, &records);
++            std::fs::write(&jp, &bytes).unwrap();
++            let req = req_wallet(&d, &wpath, &jp, &digest_hex(&bytes));
++            let mut mock = happy_mock();
++            let out = migrate(&req, Some(&mut mock));
++            assert_eq!(out.json["error"]["code"], code, "case {i}");
++            assert_eq!(std::fs::read(&jp).unwrap(), bytes, "case {i}: live unchanged");
++            assert!(!aside_path(&jp).exists(), "case {i}: no archive written");
++        }
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn migration_resumes_after_a_crash_before_and_after_the_rename() {
++        let (d, wpath, jp) = wallet_fixture("resume");
++        let kid = kid5();
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), Some(10), &[wrec(5, &kid, 40, 41, 0x11)]);
++        std::fs::write(&jp, &original).unwrap();
++        let state_dir = d.join("state");
++        std::fs::create_dir_all(&state_dir).unwrap();
++        let state_path = state_dir.join("state-wallet.json");
++        let old_digest = digest_hex(&original);
++        // Crash after the archive was written (state "aside_written"): the archive is the same
++        // bytes as the live journal, so it is resumed without rewriting it and never duplicates.
++        std::fs::write(aside_path(&jp), &original).unwrap();
++        let aside_mtime = std::fs::metadata(aside_path(&jp)).unwrap().modified().unwrap();
++        let mut st = State {
++            v: PROBE_VERSION,
++            kind: "wallet".into(),
++            phase: "aside_written".into(),
++            chain: hex::encode(chain()),
++            expect_digest: old_digest.clone(),
++            old_digest: Some(old_digest.clone()),
++            old_records: Some(1),
++            old_floor: Some(10),
++            aside_digest: Some(old_digest.clone()),
++            continuity: Some("node".into()),
++            started_at: NOW - 60,
++            updated_at: NOW - 60,
++            ..State::default()
++        };
++        save_state(&state_path, &mut st).unwrap();
++        let req = req_wallet(&d, &wpath, &jp, &old_digest);
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert!(out.ok(), "{}", out.json);
++        assert_eq!(out.json["status"], "migrated");
++        assert_eq!(out.json["aside"], "existing_identical");
++        assert_eq!(out.json["resumed"], true);
++        assert_eq!(std::fs::metadata(aside_path(&jp)).unwrap().modified().unwrap(), aside_mtime, "the archive was not rewritten");
++        assert_eq!(std::fs::read(aside_path(&jp)).unwrap(), original);
++        let live = std::fs::read(&jp).unwrap();
++        let newp = parse_journal_opt(&live, Some(&chain())).unwrap();
++        let new_digest = digest_hex(&live);
++        let completed = load_state(&state_path).unwrap();
++        assert_eq!(completed.phase, "completed");
++        // Now simulate a crash after the rename but before the state was marked completed: the
++        // live file is the new journal, the archive the original, the state "staged".
++        let mut staged = State {
++            v: PROBE_VERSION,
++            kind: "wallet".into(),
++            phase: "staged".into(),
++            chain: hex::encode(chain()),
++            expect_digest: old_digest.clone(),
++            old_digest: Some(old_digest.clone()),
++            old_records: Some(1),
++            old_floor: Some(10),
++            aside_digest: Some(old_digest.clone()),
++            new_digest: Some(new_digest.clone()),
++            new_installation: Some(hex::encode(newp.installation)),
++            continuity: Some("node".into()),
++            started_at: NOW - 60,
++            updated_at: NOW - 30,
++            ..State::default()
++        };
++        save_state(&state_path, &mut staged).unwrap();
++        let live_mtime = std::fs::metadata(&jp).unwrap().modified().unwrap();
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert!(out.ok(), "{}", out.json);
++        assert_eq!(out.json["status"], "migrated");
++        assert_eq!(out.json["aside"], "resumed");
++        assert_eq!(out.json["resumed"], true);
++        assert_eq!(out.json["new_digest"], new_digest);
++        assert_eq!(std::fs::read(&jp).unwrap(), live, "the live journal was not rewritten");
++        assert_eq!(std::fs::metadata(&jp).unwrap().modified().unwrap(), live_mtime);
++        assert_eq!(std::fs::read(aside_path(&jp)).unwrap(), original);
++        let done = load_state(&state_path).unwrap();
++        assert_eq!(done.phase, "completed");
++        assert_eq!(done.completed_at, Some(NOW));
++        // A staged state whose live bytes are different is not silently completed.
++        let mut staged = done.clone();
++        staged.phase = "staged".into();
++        staged.new_digest = Some(digest_hex(b"other live bytes"));
++        save_state(&state_path, &mut staged).unwrap();
++        let mut mock = happy_mock();
++        let again = migrate(&req, Some(&mut mock));
++        assert_eq!(again.json["error"]["code"], "state_changed", "a state that does not match the live bytes is never completed");
++        assert_eq!(std::fs::read(&jp).unwrap(), live, "the live journal is untouched");
++        std::fs::remove_dir_all(&d).ok();
++    }
++
++    #[test]
++    fn migration_resume_variant_when_live_is_missing_and_the_archive_is_foreign() {
++        let (d, wpath, jp) = wallet_fixture("moved-aside");
++        let kid = kid5();
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), Some(7), &[wrec(5, &kid, 40, 41, 0x11)]);
++        // The owner (or a failed outside move) already moved the journal aside.
++        std::fs::write(aside_path(&jp), &original).unwrap();
++        let v = inspect_v(&jp, Some(&chain()), Some(HOST_HERE));
++        assert_eq!(v["status"], "missing");
++        assert_eq!(v["aside"]["host_state"], "differs");
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&original));
++        let mut mock = happy_mock();
++        let out = migrate(&req, Some(&mut mock));
++        assert!(out.ok(), "{}", out.json);
++        assert_eq!(out.json["status"], "migrated");
++        assert_eq!(out.json["aside"], "resumed");
++        assert_eq!(out.json["resumed"], true);
++        assert_eq!(std::fs::read(aside_path(&jp)).unwrap(), original, "the moved-aside original is untouched");
++        let live = std::fs::read(&jp).unwrap();
++        let newp = parse_journal_opt(&live, Some(&chain())).unwrap();
++        assert_eq!(newp.records.len(), 1);
++        assert_eq!(newp.floor, Some(7));
++        assert_ne!(newp.installation, OLD_INST);
++        assert_eq!(newp.header.host.as_deref(), Some(hex::encode(HOST_HERE).as_str()));
++        // Missing live without a recoverable archive is refused.
++        let d2 = tmp("moved-none");
++        let jp2 = d2.join("z0-wallet.votes");
++        let req2 = MigrateRequest { state_dir: d2.join("state"), ..req_wallet(&d2, &wpath, &jp2, &digest_hex(&original)) };
++        let mut mock = happy_mock();
++        let out = migrate(&req2, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "missing");
++        assert!(!jp2.exists(), "no fresh empty journal is ever created by refusal");
++        std::fs::remove_dir_all(&d).ok();
++        std::fs::remove_dir_all(&d2).ok();
++    }
++
++    #[test]
++    fn migration_accepts_weekly_keys_and_the_registration_rollover() {
++        let (d, wpath, jp) = wallet_fixture("weekly");
++        let period = 336u64; // week 2 with K=60, epoch=1440
++        let kid_p = kid_hex(&session_seed(&vb(), &chain(), period, &OLD_INST));
++        let kid_w = kid_hex(&week_session_seed(&vb(), &chain(), 2, &OLD_INST));
++        let records = vec![wrec(period, &kid_p, 100, 101, 0x11), wrec(period, &kid_w, 100, 101, 0x11)];
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &records);
++        std::fs::write(&jp, &original).unwrap();
++        let mut keys = BTreeMap::new();
++        keys.insert(period, keys_json(period, Some(2), &[(&kid_p, vec![[100, 101]]), (&kid_w, vec![[100, 101]])]));
++        let mut mock = Mock::new(keys);
++        mock.period = period;
++        mock.week = Some(2);
++        let req = req_wallet(&d, &wpath, &jp, &digest_hex(&original));
++        let out = migrate(&req, Some(&mut mock));
++        assert!(out.ok(), "{}", out.json);
++        assert_eq!(out.json["records"], 2);
++        let newp = parse_journal_opt(&std::fs::read(&jp).unwrap(), Some(&chain())).unwrap();
++        assert_eq!(newp.records, records);
++        // A record that claims a weekly key id but derives from neither candidate is refused.
++        let (d2, wpath2, jp2) = wallet_fixture("weekly-bad");
++        let wrong = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[wrec(period, &kid_hex(&session_seed(&vb(), &chain(), 999, &OLD_INST)), 100, 101, 0x11)]);
++        std::fs::write(&jp2, &wrong).unwrap();
++        let mut keys = BTreeMap::new();
++        keys.insert(period, keys_json(period, Some(2), &[]));
++        let mut mock = Mock::new(keys);
++        mock.period = period;
++        mock.week = Some(2);
++        let req = req_wallet(&d2, &wpath2, &jp2, &digest_hex(&wrong));
++        let out = migrate(&req, Some(&mut mock));
++        assert_eq!(out.json["error"]["code"], "identity_mismatch");
++        std::fs::remove_dir_all(&d).ok();
++        std::fs::remove_dir_all(&d2).ok();
++    }
++
++    #[test]
++    fn voter_migration_online_and_offline_after_a_recorded_preflight() {
++        let d = tmp("voter");
++        let vdir = d.join("voter");
++        std::fs::create_dir_all(&vdir).unwrap();
++        let vkey = VoterKey::create(&vdir.join("voter.key")).unwrap();
++        let jp = vdir.join("votes");
++        let bond_ref = [0x2au8; 32];
++        let period = 5u64;
++        let week = 0u64; // week_of_period(5, 60, 1440)
++        let kid = kid_hex(&vkey.session_seed(&chain(), &bond_ref, week));
++        let original = jbytes(&chain(), OLD_INST, Some(HOST_OLD), Some(3), &[rec(period, &kid, 20, 21, 0x44, Some(&hex::encode(bond_ref)))]);
++        std::fs::write(&jp, &original).unwrap();
++        let mut keys = BTreeMap::new();
++        keys.insert(period, keys_json(period, Some(week), &[(&kid, vec![[20, 21]])]));
++        let mk = || {
++            let mut m = Mock::new(keys.clone());
++            m.week = Some(week);
++            m
++        };
++        let base = MigrateRequest {
++            kind: "voter".into(),
++            journal: jp.clone(),
++            chain: chain(),
++            expect_digest: digest_hex(&original),
++            state_dir: d.join("state"),
++            confirm_previous_stopped: false,
++            prepare_only: true,
++            voter_dir: Some(vdir.clone()),
++            wallet_path: None,
++            passphrase: None,
++            epoch_blocks: None,
++            key_period_blocks: None,
++            now: NOW,
++            host: Some(HOST_HERE),
++        };
++        // Preflight with the node up records a digest-bound clean check (no journal writes).
++        let mut m = mk();
++        let pre = migrate(&base, Some(&mut m));
++        assert!(pre.ok(), "{}", pre.json);
++        assert_eq!(pre.json["status"], "prepared");
++        assert_eq!(pre.json["would"], "migrate");
++        assert_eq!(pre.json["continuity"]["mode"], "node");
++        assert_eq!(std::fs::read(&jp).unwrap(), original, "preflight never writes the journal");
++        assert!(!aside_path(&jp).exists());
++        let st = load_state(&d.join("state").join("state-voter.json")).unwrap();
++        assert_eq!(st.phase, "preflight");
++        assert_eq!(st.continuity.as_deref(), Some("checked"));
++        // The write runs with the node and voter stopped: the week comes from the passed
++        // parameters and continuity from the recorded preflight for the same digest.
++        let req = MigrateRequest { confirm_previous_stopped: true, prepare_only: false, epoch_blocks: Some(1440), key_period_blocks: Some(60), now: NOW + 5, ..base.clone() };
++        let out = migrate(&req, None);
++        assert!(out.ok(), "{}", out.json);
++        assert_eq!(out.json["status"], "migrated");
++        assert_eq!(out.json["continuity"]["mode"], "preflight");
++        assert_eq!(out.json["records"], 1);
++        assert_eq!(out.json["floor"], 3);
++        assert_eq!(std::fs::read(aside_path(&jp)).unwrap(), original);
++        let newp = parse_journal_opt(&std::fs::read(&jp).unwrap(), Some(&chain())).unwrap();
++        assert_eq!(newp.records.len(), 1);
++        assert_ne!(newp.installation, OLD_INST);
++        // Offline without a recorded preflight is refused.
++        let d2 = tmp("voter-offline");
++        let vdir2 = d2.join("voter");
++        std::fs::create_dir_all(&vdir2).unwrap();
++        let vkey2 = VoterKey::create(&vdir2.join("voter.key")).unwrap();
++        let jp2 = vdir2.join("votes");
++        let kid2 = kid_hex(&vkey2.session_seed(&chain(), &bond_ref, week));
++        let original2 = jbytes(&chain(), OLD_INST, Some(HOST_OLD), None, &[rec(period, &kid2, 20, 21, 0x44, Some(&hex::encode(bond_ref)))]);
++        std::fs::write(&jp2, &original2).unwrap();
++        let req2 = MigrateRequest { journal: jp2.clone(), expect_digest: digest_hex(&original2), state_dir: d2.join("state"), voter_dir: Some(vdir2.clone()), confirm_previous_stopped: true, prepare_only: false, epoch_blocks: Some(1440), key_period_blocks: Some(60), now: NOW, ..base.clone() };
++        let out = migrate(&req2, None);
++        assert_eq!(out.json["error"]["code"], "node_unavailable");
++        assert_eq!(std::fs::read(&jp2).unwrap(), original2);
++        // A voter key that is not this voter's is an identity mismatch.
++        let jp3 = d2.join("foreign.votes");
++        std::fs::write(&jp3, &original).unwrap();
++        let mut m = mk();
++        let out = migrate(&MigrateRequest { voter_dir: Some(vdir2.clone()), journal: jp3.clone(), state_dir: d2.join("state2"), ..base.clone() }, Some(&mut m));
++        assert_eq!(out.json["error"]["code"], "identity_mismatch");
++        assert_eq!(std::fs::read(&jp3).unwrap(), original);
++        std::fs::remove_dir_all(&d).ok();
++        std::fs::remove_dir_all(&d2).ok();
++    }
++}
 diff --git a/crates/z0-wallet/src/voter.rs b/crates/z0-wallet/src/voter.rs
 index 777d945..5a2b87b 100644
 --- a/crates/z0-wallet/src/voter.rs
@@ -1045,5 +3460,264 @@ index 3d15b94..45f8e3e 100644
 +        assert_eq!(std::fs::read(d.join("votes.old")).unwrap(), bad, "{what}: votes.old is left as it was");
 +        assert!(!d.join("votes").exists(), "{what}: no new journal is created");
 +    }
++    std::fs::remove_dir_all(&d).ok();
++}
+diff --git a/crates/z0-wallet/tests/vote_journal_recovery.rs b/crates/z0-wallet/tests/vote_journal_recovery.rs
+new file mode 100644
+index 0000000..7ea4632
+--- /dev/null
++++ b/crates/z0-wallet/tests/vote_journal_recovery.rs
+@@ -0,0 +1,253 @@
++//! The guided-recovery probe and helper as the app runs them: the real `z0-wallet` binary,
++//! synthetic journals only (no real wallet, keystore, key or journal), machine id from
++//! `Z0_MACHINE_ID` exactly like the Android app passes it. The node-free refusals, exit codes,
++//! JSON on stdout and the journal lock are exercised here; the identity and continuity paths
++//! are unit-tested in `z0_wallet::vote_recovery` against a scripted node.
++
++use std::fs::OpenOptions;
++use std::process::Command;
++
++use serde_json::{json, Value};
++use sha3::{Digest, Sha3_256};
++
++const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
++
++fn bin() -> &'static str {
++    env!("CARGO_BIN_EXE_z0-wallet")
++}
++
++fn chain() -> [u8; 32] {
++    let mut c = [0u8; 32];
++    c[..6].copy_from_slice(b"z0-dev");
++    c
++}
++
++fn tmp(tag: &str) -> std::path::PathBuf {
++    let d = std::env::temp_dir().join(format!("z0-vote-recovery-cli-{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    std::fs::create_dir_all(&d).unwrap();
++    d
++}
++
++/// The machine id a device id hashes to (`vote_duty::machine_id` with `Z0_MACHINE_ID`).
++fn host_for(device: &str) -> [u8; 32] {
++    let mut h = Sha3_256::new();
++    h.update(HOST_DOMAIN);
++    h.update(device.as_bytes());
++    h.finalize().into()
++}
++
++fn digest(bytes: &[u8]) -> String {
++    hex::encode(Sha3_256::digest(bytes))
++}
++
++fn jbytes(inst: [u8; 32], host: Option<[u8; 32]>, floor: Option<u64>, records: &[Value]) -> Vec<u8> {
++    let mut header = serde_json::Map::new();
++    header.insert("format".into(), json!("z0-vote-journal"));
++    header.insert("version".into(), json!(1));
++    header.insert("chain".into(), json!(hex::encode(chain())));
++    header.insert("installation".into(), json!(hex::encode(inst)));
++    if let Some(h) = host {
++        header.insert("host".into(), json!(hex::encode(h)));
++    }
++    if let Some(f) = floor {
++        header.insert("floor".into(), json!(f));
++    }
++    let mut out = serde_json::to_string(&Value::Object(header)).unwrap();
++    out.push('\n');
++    for r in records {
++        out.push_str(&serde_json::to_string(r).unwrap());
++        out.push('\n');
++    }
++    out.into_bytes()
++}
++
++fn record() -> Value {
++    json!({"period": 5, "key_id": hex::encode([9u8; 64]), "source_slot": 40, "target_slot": 41, "message": hex::encode([1u8; 64]), "bond": hex::encode([2u8; 32])})
++}
++
++#[test]
++fn status_probe_prints_one_json_per_journal_and_leaks_nothing() {
++    let d = tmp("probe");
++    let jp = d.join("z0-wallet.votes");
++    let vp = d.join("voter-votes");
++    let inst = [0x09u8; 32];
++    let host = [0xaau8; 32];
++    let bytes = jbytes(inst, Some(host), Some(12), &[record()]);
++    std::fs::write(&jp, &bytes).unwrap();
++    let out = Command::new(bin())
++        .env("Z0_MACHINE_ID", "synthetic-device-b")
++        .current_dir(&d)
++        .arg("vote-journal-status")
++        .arg("--wallet-journal")
++        .arg(&jp)
++        .arg("--voter-journal")
++        .arg(&vp)
++        .arg("--chain")
++        .arg(hex::encode(chain()))
++        .output()
++        .unwrap();
++    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
++    let text = String::from_utf8(out.stdout).unwrap();
++    let lines: Vec<&str> = text.lines().collect();
++    assert_eq!(lines.len(), 2, "{text}");
++    let w: Value = serde_json::from_str(lines[0]).unwrap();
++    assert_eq!(w["kind"], "wallet");
++    assert_eq!(w["status"], "host_mismatch");
++    assert_eq!(w["confirmed"], true);
++    assert_eq!(w["digest"], digest(&bytes));
++    assert_eq!(w["records"], 1);
++    assert_eq!(w["floor"], 12);
++    assert_eq!(w["aside"]["status"], "absent");
++    let v: Value = serde_json::from_str(lines[1]).unwrap();
++    assert_eq!(v["kind"], "voter");
++    assert_eq!(v["status"], "missing");
++    // Nothing identifying leaks to stdout or stderr.
++    let both = format!("{text}{}", String::from_utf8_lossy(&out.stderr));
++    for needle in [hex::encode(inst), hex::encode(host), hex::encode(chain()), jp.display().to_string(), "another machine".to_string()] {
++        assert!(!both.contains(&needle), "leaked {needle}");
++    }
++    // Without a chain the probe cannot confirm a mismatch.
++    let out = Command::new(bin())
++        .env("Z0_MACHINE_ID", "synthetic-device-b")
++        .current_dir(&d)
++        .arg("vote-journal-status")
++        .arg("--wallet-journal")
++        .arg(&jp)
++        .output()
++        .unwrap();
++    assert!(out.status.success());
++    let w: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(w["status"], "host_mismatch");
++    assert_eq!(w["confirmed"], false);
++    assert_eq!(w["chain_matches"], Value::Null);
++    std::fs::remove_dir_all(&d).ok();
++}
++
++#[test]
++fn migrate_refuses_before_any_write_and_reports_json_exit_codes() {
++    let d = tmp("refuse");
++    let jp = d.join("z0-wallet.votes");
++    let state = d.join("state");
++    let bytes = jbytes([0x09u8; 32], Some([0xaau8; 32]), None, &[record()]);
++    std::fs::write(&jp, &bytes).unwrap();
++    let run = |extra: &[&str], device: &str| {
++        let mut c = Command::new(bin());
++        c.env("Z0_MACHINE_ID", device).env("Z0_WALLET_PASSPHRASE", "synthetic-passphrase-not-a-secret").current_dir(&d).arg("vote-journal-migrate").arg("--kind").arg("wallet").arg("--journal").arg(&jp).arg("--chain").arg(hex::encode(chain())).arg("--state-dir").arg(&state);
++        for e in extra {
++            c.arg(e);
++        }
++        c.output().unwrap()
++    };
++    // No confirmation of the previous signer: refused, nothing written.
++    let out = run(&["--expect-digest", &digest(&bytes)], "synthetic-device-b");
++    assert_eq!(out.status.code(), Some(1));
++    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(j["ok"], false);
++    assert_eq!(j["error"]["code"], "confirmation_required");
++    assert_eq!(std::fs::read(&jp).unwrap(), bytes);
++    assert!(!d.join("z0-wallet.votes.old").exists());
++    // Wrong reviewed digest: refused as changed, nothing written.
++    let out = run(&["--expect-digest", &digest(b"other"), "--confirm-previous-stopped"], "synthetic-device-b");
++    assert_eq!(out.status.code(), Some(1));
++    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(j["error"]["code"], "state_changed");
++    assert_eq!(std::fs::read(&jp).unwrap(), bytes);
++    // A bad digest argument is a usage error (exit 2) and still prints one JSON document.
++    let out = run(&["--expect-digest", "not-hex", "--confirm-previous-stopped"], "synthetic-device-b");
++    assert_eq!(out.status.code(), Some(2));
++    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(j["error"]["code"], "usage");
++    // The same device that made the journal: nothing to recover (never a mismatch).
++    let same = jbytes([0x09u8; 32], Some(host_for("synthetic-device-a")), None, &[record()]);
++    std::fs::write(&jp, &same).unwrap();
++    let out = run(&["--expect-digest", &digest(&same), "--confirm-previous-stopped"], "synthetic-device-a");
++    assert_eq!(out.status.code(), Some(1));
++    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(j["error"]["code"], "not_host_mismatch");
++    assert_eq!(std::fs::read(&jp).unwrap(), same);
++    // An unknown kind is a usage error too.
++    let out = Command::new(bin())
++        .env("Z0_MACHINE_ID", "synthetic-device-b")
++        .current_dir(&d)
++        .args(["vote-journal-migrate", "--kind", "other", "--journal"])
++        .arg(&jp)
++        .args(["--chain", &hex::encode(chain()), "--expect-digest", &digest(&same), "--state-dir"])
++        .arg(&state)
++        .args(["--confirm-previous-stopped"])
++        .output()
++        .unwrap();
++    assert_eq!(out.status.code(), Some(2));
++    std::fs::remove_dir_all(&d).ok();
++}
++
++#[test]
++fn migrate_refuses_while_the_journal_lock_is_held_by_a_writer() {
++    let d = tmp("lock");
++    let jp = d.join("z0-wallet.votes");
++    let state = d.join("state");
++    let bytes = jbytes([0x09u8; 32], Some([0xaau8; 32]), None, &[record()]);
++    std::fs::write(&jp, &bytes).unwrap();
++    let lock_path = d.join("z0-wallet.votes.lock");
++    let lf = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
++    // A writer is alive and holds the journal's lock for its lifetime.
++    {
++        use std::fs::TryLockError;
++        match lf.try_lock() {
++            Ok(()) => {}
++            Err(TryLockError::WouldBlock) => panic!("the fresh lock file is already locked"),
++            Err(TryLockError::Error(e)) => panic!("lock: {e}"),
++        }
++    }
++    // The probe still reads the journal and reports the lock.
++    let out = Command::new(bin())
++        .env("Z0_MACHINE_ID", "synthetic-device-b")
++        .current_dir(&d)
++        .arg("vote-journal-status")
++        .arg("--wallet-journal")
++        .arg(&jp)
++        .arg("--chain")
++        .arg(hex::encode(chain()))
++        .output()
++        .unwrap();
++    let w: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(w["status"], "host_mismatch");
++    assert_eq!(w["writer_locked"], true);
++    // The helper refuses with writer_locked while the lock is held.
++    let run = || {
++        Command::new(bin())
++            .env("Z0_MACHINE_ID", "synthetic-device-b")
++            .env("Z0_WALLET_PASSPHRASE", "synthetic-passphrase-not-a-secret")
++            .current_dir(&d)
++            .arg("vote-journal-migrate")
++            .arg("--kind")
++            .arg("wallet")
++            .arg("--journal")
++            .arg(&jp)
++            .arg("--chain")
++            .arg(hex::encode(chain()))
++            .arg("--expect-digest")
++            .arg(digest(&bytes))
++            .arg("--state-dir")
++            .arg(&state)
++            .args(["--confirm-previous-stopped"])
++            .output()
++            .unwrap()
++    };
++    let out = run();
++    assert_eq!(out.status.code(), Some(1));
++    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(j["error"]["code"], "writer_locked");
++    assert_eq!(std::fs::read(&jp).unwrap(), bytes);
++    assert!(!d.join("z0-wallet.votes.old").exists());
++    // Once the writer is gone the lock is free: the helper proceeds to its next check (here
++    // no node answers, so it stops before any write).
++    drop(lf);
++    let out = run();
++    assert_eq!(out.status.code(), Some(1));
++    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert_eq!(j["error"]["code"], "node_unavailable");
++    assert_eq!(std::fs::read(&jp).unwrap(), bytes);
++    assert!(!d.join("z0-wallet.votes.old").exists());
 +    std::fs::remove_dir_all(&d).ok();
 +}

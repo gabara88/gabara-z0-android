@@ -61,10 +61,11 @@
 # Needs:   bash, tar, Rust toolchain with target aarch64-linux-android (rustup target add), Android NDK r28c
 #
 # Patch-stack note (WP1 follow-up): patches/android-journal-safety.patch was regenerated (520 ->
-# 1049 lines: moved-aside vote-journal carry-over). A native/z0 tree that was already patched by
-# the earlier WP1 build still carries the old journal-safety hunks, which the regenerated patch
-# cannot reverse; restore native/z0 once (`git checkout -- native/z0`) before running this
-# script on such a tree. Fresh checkouts are unaffected.
+# 1049 lines: moved-aside vote-journal carry-over), and again for v3.2.0 (1049 -> 3723 lines:
+# the vote-journal-status probe and the guided vote-journal-migrate helper). A native/z0 tree
+# that was already patched by an earlier build still carries the old journal-safety hunks, which
+# the regenerated patch cannot reverse; restore native/z0 once (`git checkout -- native/z0`)
+# before running this script on such a tree. Fresh checkouts are unaffected.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=android_env.sh

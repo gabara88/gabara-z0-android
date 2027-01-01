@@ -55,10 +55,13 @@ daemon start; it fails if the `step_until` refresh is removed) (WP3 F022).
 `STACK_PATCHES` shortcut (see `scripts/build_android.sh`): journal-safety also reaches trees
 that already carry the older storage stack, and log-privacy is the ninth patch and upstream-wallet-claim-binding-pairing (WP3 F022) the tenth and last.
 The WP1 follow-up regenerated `android-journal-safety.patch` (520 → 1049 lines: the moved-aside
-vote-journal carry-over); a `native/z0` tree patched by the earlier WP1 build still carries
-the old journal-safety hunks, which the regenerated patch cannot reverse — restore `native/z0`
-once (`git checkout -- native/z0`) before re-running `scripts/build_android.sh` on such a tree.
-Fresh checkouts are unaffected.
+vote-journal carry-over), and v3.2.0 regenerated it again (1049 → 3723 lines: the read-only
+`vote-journal-status` probe, the guided `vote-journal-migrate` helper and its tests); a
+`native/z0` tree patched by an earlier build still carries the old journal-safety hunks, which
+the regenerated patch cannot reverse — restore `native/z0` once (`git checkout -- native/z0`)
+before re-running `scripts/build_android.sh` on such a tree. Fresh checkouts are unaffected.
+The patch count (ten) and the order are unchanged: the recovery helper lives inside the eighth
+patch.
 
 **Miner patch (applied to `native/z0-Miner`, not to `native/z0`; the ten-patch stack above is
 unchanged):** `patches/miner-parent-watch.patch` (763 lines, sha256
@@ -251,7 +254,7 @@ stack, `android-journal-safety`, `android-log-privacy` and last
 | 5 | `android-v3-storage.patch` | 586 | `d9d736a9667d416f88cfa77c6196911dfa60b398c42f731471cb4f12a97ef94f` |
 | 6 | `android-statements-cache.patch` | 1069 | `09a50e83cb7b2b455ad0712afbd3c3b8fdc1899c34da3fd507a171d34f69324e` |
 | 7 | `android-v3-storage-tests.patch` | 621 | `3a63d18392b308835f0aa6cfdc64f1252b115b459c6cef7d0b174445dbb584ff` |
-| 8 | `android-journal-safety.patch` | 1049 | `19497fcf6dca153547d75f40f2f33f08cd4364fde395c263a5fcea44c865b0e0` |
+| 8 | `android-journal-safety.patch` | 3723 | `c70318c2b30a6aa35315c0df6a06fab2927b086cbbe2da6214ffcd813f1d515c` |
 | 9 | `android-log-privacy.patch` | 190 | `e1fe69c247ba7236b08c7c1330b9b7173e664c409d2f526f07ad21019de7eb93` |
 | 10 | `upstream-wallet-claim-binding-pairing.patch` | 233 | `417e7d090c765bd8db2918ada3e08617e687e04bc75de5fc98f24101cbf2be67` |
 
