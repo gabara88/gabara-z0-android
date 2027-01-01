@@ -93,6 +93,36 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   lines, sha256 `58a34cd2…ccd2`, BUILD_GUIDE refreshed); production pruning code unchanged. All
   ten patches re-apply cleanly to v3.0.2 and the prune target passes on Linux (see the v3.2.0
   engineering report).
+- **Five themes: Original Dark, Original Light, Eclipse, Nineveh, Kyoto (Theme Kit integration).**
+  Settings → Appearance → Theme offers the two original designs (unchanged, Dark default) plus
+  the three illustrated themes from the Gabara Z0 Theme Kit: Eclipse (dark nebula with the large
+  realistic eye in the overview hero), Nineveh (sunset walls and palms) and Kyoto (paper, red
+  sun, pines). Previews and theme artwork are drawn locally in the page (no external assets,
+  fonts, network requests, storage or timers; preview data stays in the app). Selection is
+  immediate, persists in the existing `z0ui` preferences cookie across restarts/upgrades, an
+  unknown value falls back to Dark, and the top-bar toggle still alternates the original
+  Dark/Light base designs. `?theme=` accepts the custom themes in memory only. Eclipse uses the
+  kit eye renderer at a sharper scale for the large hero (`canvas.gz-real-eye`) with a
+  scale-keyed pigment cache and a per-host instance guard, a contained classic-eye SVG/canvas
+  fallback, and the existing confirmed-unlocked state mapping: decorative only, opens only for a
+  confirmed unlocked spending session, closes for spending lock, attestation-only mode, unknown
+  state, disconnect and backgrounding, waits for fresh status on return, respects reduced
+  motion/low-power settings and has no idle animation; dark, light, Nineveh and Kyoto keep the
+  original small status eye (`gabara-wallet-eye.js` untouched). Fixes against the kit review:
+  removed the `.hero::after` rule that conflicted with the hardening contract; mobile
+  `.gz-real-eye` `inset:auto` (eye sized ~272×155 instead of ~109×62 at 390 px); Nineveh status
+  colours overridden (`--blue #8cc0ff`, `--red #ff9a9a`, `--violet #c0adff`, `--emerald #3fe0aa`)
+  and Kyoto `--dim`/`--violet` adjusted so all probed text/chip/button pairs meet WCAG AA
+  (worst probed per theme: dark 4.90, light 4.51, eclipse 4.70, nineveh 5.67, kyoto 4.63);
+  recovery banner `.vj-also` readable in Light/Kyoto; Nineveh/Kyoto 55 px ring is round
+  (`border-radius:50%`); Appearance/Layout wording updated to five themes and toggle-button
+  semantics; the three custom themes render the v3.2.0 recovery banner/modals and Storage Saver
+  panel without overflow. UI selftest 624 → 666 steps (+42 theme/eye/contrast/a11y steps; 666/666,
+  tracked report regenerated); hardening contract 1472 → 1553 passed (+81 theme pins), 0 failed on
+  Windows and Linux (mawk). Docs: USER_GUIDE (five themes, eye sizes, reduced motion),
+  FEATURE_INVENTORY, ARCHITECTURE, tests/ui/README. Known exclusions: hover tints on
+  `--surface-3` for status chips in base Dark/Light (unchanged by design) and Eclipse do not
+  occur in the UI and were not altered; real Android WebView rendering remains device acceptance.
 - **Embedded core updated to official Z0 v3.0.2 (upstream commit
   `634501b2083c47bebe2b03067f4345696a4d50fe`).** `native/z0` replaced with the verified v3.0.2
   source (51 files changed over v3.0.1, including the compiled checkpoint `main.bin` to 56,400

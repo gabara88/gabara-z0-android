@@ -1,4 +1,609 @@
 "use strict";
+/* Gabara Z0 dashboard themes (v3.2.0 theme pack, embedded into ui.js). Local procedural artwork
+   on canvases only: no data fetching, authentication, signing, polling, storage or persistence is
+   performed here. Token blocks live in ui.css under :root[data-gabara="..."]; data-theme stays
+   light/dark for charts, contrast helpers and existing rules. */
+const GabaraLooks = (function () {
+  "use strict";
+  const designs = Object.freeze(["eclipse","nineveh","kyoto"]);
+  const names = Object.freeze(["dark","light",...designs]);
+  const valid = key => names.includes(key);
+  const base = key => (key === "light" || key === "kyoto") ? "light" : "dark";
+  const isCustom = key => designs.includes(key);
+  const themeName = key => key.charAt(0).toUpperCase()+key.slice(1);
+  const descriptions = ["Turquoise iris", "Lapis and gold", "Ink and blossom"];
+  const miniatures = new Map();
+  // v3.2.0 fixes: per-scale pigment cache (the 1.65 mounted eye and the 0.55 thumbnail never
+  // evict each other) and a per-host instance guard so a host cannot hold two live eyes.
+  const pigmentCache = new Map();
+  const instances = new WeakMap();
+  let scene = null, sceneType = null;
+
+  function choose(key) {
+    const root = document.documentElement;
+    root.setAttribute("data-theme",base(key));
+    if(isCustom(key))root.setAttribute("data-gabara",key);
+    else root.removeAttribute("data-gabara");
+    if(key!==sceneType && scene){
+      scene.remove();
+      scene = null;
+      sceneType = null;
+    }
+  }
+  function choices(selected) {
+    const themed = designs.map((key,i) =>
+      '<button type="button" class="gz-choice" data-gz-choice="'+key+'" aria-pressed="'+(selected===key)+'" onclick="setThemeChoice(\''+key+'\')">'+
+      '<span class="gz-thumb" aria-hidden="true" data-gz-mini="'+key+'"></span><span class="gz-copy"><b>'+themeName(key)+'</b><small>'+descriptions[i]+'</small></span>'+
+      '<span class="gz-tick" aria-hidden="true"></span></button>').join("");
+    const classic = ["dark","light"].map(key =>
+      '<button type="button" class="gz-classic" data-gz-choice="'+key+'" aria-pressed="'+(selected===key)+'" onclick="setThemeChoice(\''+key+'\')">'+
+      '<span class="gz-swatch" aria-hidden="true"></span>'+themeName(key)+'<span class="gz-tick" aria-hidden="true"></span></button>').join("");
+    return '<fieldset class="gz-options"><legend>Theme</legend><div class="gz-options-grid">'+themed+'</div><div class="gz-classics">'+classic+'</div></fieldset>';
+  }
+  function canvasForArt(){
+    const c=document.createElement("canvas");
+    c.setAttribute("aria-hidden","true");
+    return c;
+  }
+  function thumb(key){
+    if(miniatures.has(key))return miniatures.get(key);
+    const pic=canvasForArt(),small=canvasForArt();
+    small.width=296;small.height=156;
+    paint(pic,designs.indexOf(key),.6);
+    const c=small.getContext("2d");
+    if(key==="kyoto") c.drawImage(pic,0,-113,296,296);
+    else c.drawImage(pic,-315,0,624,156);
+    if(key==="eclipse"){
+      const demo=canvasForArt();
+      const draw=makeEye(demo,.55);
+      draw.show(true,false);
+      c.drawImage(demo,3,-5,290,166);
+      draw.dispose();
+    }
+    miniatures.set(key,small);
+    return small;
+  }
+  function thumbnails(container){
+    for(const slot of container.querySelectorAll("[data-gz-mini]")){
+      const key=slot.getAttribute("data-gz-mini");
+      if(!isCustom(key)||slot.firstChild)continue;
+      try { slot.appendChild(thumb(key)); } catch(e) {
+        // The button label and swatch remain usable without canvas support.
+        slot.setAttribute("data-fallback","true");
+      }
+    }
+  }
+  function decorate(container,key){
+    if(!container)return;
+    const host=container.querySelector(".hero-left");
+    if(host && isCustom(key)){
+      if(!scene || sceneType!==key){
+        try{
+          const artwork=canvasForArt();
+          artwork.className="gz-scenery";
+          paint(artwork,designs.indexOf(key),1.15);
+          scene=artwork;sceneType=key;
+        }catch(e){
+          scene=null;sceneType=null;
+        }
+      }
+      if(scene && scene.parentNode!==host)host.appendChild(scene);
+    }
+    thumbnails(container);
+  }
+
+  // Decoration only. The existing wallet state machine controls every transition.
+  function mountEye(host){
+    if(instances.has(host))return instances.get(host);
+    const canvas=canvasForArt();
+    canvas.className="gz-real-eye";
+    const eye=makeEye(canvas);
+    let last="unknown",gone=false;
+    function setState(state,animate){
+      if(gone)return;
+      const wasKnown = last === "locked" || last === "unlocked";
+      const known = state === "locked" || state === "unlocked";
+      const canOpen = state === "unlocked" && !document.hidden;
+      eye.show(canOpen,!!animate && known && wasKnown && !document.hidden && last !== state);
+      last=document.hidden?"unknown":state;
+    }
+    function hide(){ if(document.hidden)setState("unknown",false); }
+    host.appendChild(canvas);
+    document.addEventListener("visibilitychange",hide);
+    const api=Object.freeze({setState,destroy(){
+      if(gone)return;
+      gone=true;
+      instances.delete(host);
+      document.removeEventListener("visibilitychange",hide);
+      eye.dispose();
+      canvas.remove();
+    }});
+    instances.set(host,api);
+    return api;
+  }
+ function makeEye(surface,s=1.65){
+   const w=560,h=320,pi=Math.PI,twopi=2*pi;
+   const cx=280,cy=158,range=213,radius=91;
+   // v3.2.0 fix: pigment layers + lashes are cached per scale (a Map, not one slot, so the 0.55
+   // thumbnail never evicts the 1.65 mounted eye). A remount reuses the procedural iris instead
+   // of recomputing its ~4.7x pigment pixel loop and the 65,536-sample table.
+   const cached=pigmentCache.get(s);
+   const layer=cached?cached.layer:document.createElement("canvas");
+   surface.width=Math.round(w*s);surface.height=Math.round(h*s);
+   if(!cached){layer.width=surface.width;layer.height=surface.height;}
+   const ctx=surface.getContext("2d");
+   const clip=v=>Math.min(Math.max(v,0),1);
+   const smooth=v=>{v=clip(v);return v*v*(3-2*v)};
+   const exp=Math.exp,sin=Math.sin,cos=Math.cos;
+   function gradient(g,stops){
+     for(const [pos,col] of stops)g.addColorStop(pos,col);
+     return g;
+   }
+   function spot(p,x,y,rx,ry,color,angle=0){
+     p.save();p.translate(x,y);p.rotate(angle);p.scale(rx,ry);
+     const g=p.createRadialGradient(0,0,0,0,0,1);g.addColorStop(0,color);g.addColorStop(1,color.slice(0,7)+"00");
+     p.fillStyle=g;p.fillRect(-1,-1,2,2);p.restore()
+   }
+   function oval(p,x,y,rx,ry,c,a=0){
+     p.beginPath();p.ellipse(x,y,rx,ry,a,0,twopi);p.fillStyle=c;p.fill()
+   }
+   const lashes=cached?cached.lashes:[];
+   if(!cached){
+   const b=layer.getContext("2d");
+   let seed=74813;
+   const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+   const samples=new Float32Array(65536);
+   for(let k=0;k<samples.length;k++)samples[k]=random()*2-1;
+   function n(x,y,P){
+     const a=Math.floor(x),q=Math.floor(y),f=smooth(x-a),t=smooth(y-q);
+     const ia=((a%P)+P)%P,ib=(ia+1)%P;
+     const u=(q*779)&65535,v=(u+779)&65535;
+     return (samples[(u+ia)&65535]*(1-f)+samples[(u+ib)&65535]*f)*(1-t)+(samples[(v+ia)&65535]*(1-f)+samples[(v+ib)&65535]*f)*t;
+   }
+   b.setTransform(s,0,0,s,Math.round(cx*s),Math.round(cy*s));
+   const base=gradient(b.createRadialGradient(-8,16,55,0,-20,239),[
+    [0,"#b3ddd9"],[.15,"#97c2c4"],[.42,"#64939e"],[.68,"#315e72"],[.9,"#103246"],[1,"#02101c"]
+   ]);
+   b.fillStyle=base;b.fillRect(-range-6,-110,2*range+12,220);
+   spot(b,130,0,97,56,"#defbff73",-.37);spot(b,-119,3,66,56,"#edfff96e",.3);
+   for(let side of [-1,1]){
+    for(let k=0;k<65;k++){
+     let x=side*(198+random()*12),y=(random()-.42)*104;
+     let lengths=6+random()*24;
+     b.beginPath();b.moveTo(x,y);
+     for(let j=0;j<lengths;j++){
+       let xx=x-side*random()*6,yy=y+(random()-.5)*9;
+       b.quadraticCurveTo((xx+x)/2,y+random()*6-3,xx,yy);x=xx;y=yy
+     }
+     b.lineWidth=.3+random()*.62;b.strokeStyle=k%4?"#13384825":"#b2f1ec47";b.stroke()
+    }
+   }
+   const size=Math.ceil(radius*s)+1,X=Math.round(cx*s)-size,Y=Math.round(cy*s)-size;
+   const field=b.getImageData(X,Y,size*2,size*2);
+   for(let j=0;j<2*size;j++)for(let i=0;i<size*2;i++){
+    const x=(i-size+.5)/(radius*s),y=(j-size+.5)/(radius*s);
+    const r=Math.sqrt(x*x+y*y);
+    if(r>=1)continue;
+    const theta=Math.atan2(y,x);
+    const raw=.5+theta/twopi;
+    const a=raw+.0025*n(raw*32,r*5,32)+.0016*n(raw*11,11*r,11)+.002*sin(3*theta+1.5*r)+.0007*n(raw*170,7*r,170);
+    const rays=(groups,depth,shift)=>n(a*groups+shift,r*depth+shift,groups);
+    const rad=r+.014*rays(37,6,9)+.012*rays(18,4,22);
+    const fray=rays(68,8,11)*.031+rays(155,7,1)*.012;
+    const coll=.512+.032*sin(theta*8+1)+.032*n(21*raw,31,21)+.027*n(raw*47,7,47)+fray;
+    const pupil=.357+.0025*n(75*raw,23,75);
+    const band=rad-coll;
+    let structure=.28*rays(64,3,1)+.25*rays(174,4,4)+.32*rays(390,4,8)+.17*rays(522,13,8)+.18*rays(890,21,5)+.10*rays(250,46,14);
+    const folds=(cos(113*rad+6*rays(21,3,0))*.03+cos(203*rad+9*rays(31,3,15))*.042)*smooth((r-.61)*8);
+    const filament=1.25*structure+.09*sin(382*a*twopi+7*r+2*rays(81,8,1))+folds;
+    const crest=exp(-Math.abs(band)*39)*(.51+.33*rays(68,22,13));
+    const voids=smooth((-rays(74,12,11)-.26)*2.8)*exp(-Math.abs(band)*12);
+    const valleys=.55*exp(-Math.abs(band+.042)*40)+.19*exp(-Math.abs(band-.052)*34);
+    const depth=.65+.22*sin(theta-.8)-.08*rays(19,4,9);
+    let power=depth+.22*(1-r)+filament+crest-valleys-voids*.72;
+    const lum=smooth((1-r)*6.3)*smooth((r-pupil)*24);
+    power=Math.max(.013,power)*lum;
+    const cyan=smooth((r-.5)*8);
+    const warm=(.46+.3*sin(theta*7)+.3*rays(22,11,1))*exp(-Math.abs(band+.06)*9);
+    let R=3+power*(13+warm*170)+120*Math.pow(Math.max(0,power-.75),1.16);
+    let G=22+power*(163+warm*36+13*cyan);
+    let B=35+power*(135+cyan*22-warm*80);
+    const black=smooth((pupil+.018-r)*230);
+    R=R*(1-black)+black*2;G=G*(1-black)+black*6;B=B*(1-black)+black*12;
+    const shade=.72+.28*smooth((y+.65)*1.6);
+    const u=(i+j*2*size)*4;
+    const aa=smooth((1-r)*110),v=2*(random()-.5);
+    for(let k=0;k<3;k++){
+      let rgb=k===0?R:k===1?G:B;
+      field.data[u+k]=field.data[u+k]*(1-aa)+(rgb*shade+v)*aa
+    }
+   }
+   b.save();b.setTransform(1,0,0,1,0,0);b.putImageData(field,X,Y);b.restore();
+   b.save();b.beginPath();b.arc(0,0,radius,0,twopi);b.clip();
+   spot(b,-29,-40,78,48,"#82f3ff49",-.3);spot(b,3,55,88,29,"#24d7db33");
+   for(let i=0;i<96;i++){
+     let a=random()*twopi,r=36+random()*46;
+     oval(b,r*cos(a),r*sin(a),.2+random()*1.1,.16+random()*.93,random()<.35?"#020e16b3":"#e1fff87f",a);
+   }
+   const glass=gradient(b.createLinearGradient(0,-74,0,1),[[0,"#91d9ff26"],[.55,"#dffaff17"],[1,"#c8fcff00"]]);
+   b.fillStyle=glass;b.beginPath();b.moveTo(-85,-6);b.quadraticCurveTo(0,-42,86,-9);b.lineTo(88,-88);b.lineTo(-82,-86);b.fill();
+   spot(b,-35,-27,39,24,"#abffff76",-.5);
+   for(let i=0;i<3;i++){
+    b.save();b.translate(-34,-29);b.rotate(-.41);b.transform(1,.02,-.19,1,0,0);
+    let x=i*10-16,y=i===0?-6:-8;
+    b.fillStyle=["#ebffffe0","#fffffffb","#ebffff7e"][i];
+    b.beginPath();b.moveTo(x+2,y);b.lineTo(x+9,y-.9);b.lineTo(x+7.7,6);b.lineTo(x,8.2);b.closePath();b.fill();b.restore()
+   }
+   oval(b,-15,-17,3.6,3.1,"#f4fffff5");
+   oval(b,-8,-21,1.35,1.24,"#ffffffcc");
+   oval(b,48,21,8,2.4,"#c6faffad",-.87);
+   oval(b,54,11,2.2,1.25,"#c6faffbd",-.8);
+   for(let k=0;k<140;k++){
+    let a=random()*1.16+.52,r=79+random()*5;
+    oval(b,cos(a)*r,sin(a)*r,.45+random()*.85,random()*.54,"#c6fbff74",a+pi/2)
+   }
+   b.restore();
+   for(let i=0;i<126;i++)lashes.push([i/126*2-1+random()*.012,random(),random(),random()]);
+   if(pigmentCache.size>=6)pigmentCache.delete(pigmentCache.keys().next().value);
+   pigmentCache.set(s,{layer,lashes});
+   }
+   const lineGradient=(...cols)=>gradient(ctx.createLinearGradient(-range,0,range,0),cols.map((v,i)=>[i/(cols.length-1),v]));
+   function render(p){
+    ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,surface.width,surface.height);
+    ctx.setTransform(s,0,0,s,s*cx,Math.round(s*cy));
+    const c=ctx;
+    const openY=(t,top)=>{
+     const f=Math.pow(Math.max(0,1-t*t),.92);
+     const edge=4-12*t-2*sin(t*3);
+     const corner=5*exp(-Math.pow((t+.908)*19,2));
+     const shut=edge+f*39-2+corner*(top?.4:.8);
+     const move=top?-79*(1-.185*t)-6*cos(2.6*t):64*(1+.185*t)+4*cos(t*2.5);
+     const opened=edge+f*move+corner*(top?-.45:1.0);
+     return shut+(opened-shut)*p+corner*(top?.2:-.2)*(1-p)
+    };
+    function curve(top,inset,begin=-1,end=1){
+      for(let k=0;k<=138;k++){
+       let t=begin+(end-begin)*k/138;
+       let y=openY(t,top)+inset*(.11+.89*(1-t*t));
+       if(k)c.lineTo(t*range,y);else c.moveTo(t*range,y)
+      }
+    }
+    function line(top,inset,stroke,width,begin=-1,end=1){
+      c.beginPath();curve(top,inset,begin,end);c.strokeStyle=stroke;c.lineWidth=width;c.stroke()
+    }
+    function luminous(top,inset,clr,full){
+      for(let i=6;i>0;i--){c.globalAlpha=full*.12*(7-i)/6;line(top,inset,clr,i*i*1.1)}
+      c.globalAlpha=1
+    }
+    const black=lineGradient("#06102100","#020a13","#01070f","#020914","#040c1300");
+    const aqua=lineGradient("#54fff42b","#a1f6f6","#51dedb","#a8fcff","#62fff531");
+    const extra=lineGradient("#36dfff00","#28eae790","#4febf256","#22d8e4a4","#22f1e500");
+    const dark=lineGradient("#1a4e6300","#153448","#0a2231","#18394c","#163a4400");
+    spot(c,0,-9,249,133,"#010712ee");
+    spot(c,-6,4,235,124,p>.5?"#22fdea4f":"#18def535");
+    c.lineCap="round";
+    if(p>.001){
+     c.save();c.beginPath();curve(true,0);
+     for(let k=140;k>=0;k--){let t=k/70-1;c.lineTo(range*t,openY(t,false))}
+     c.closePath();c.clip();
+     c.drawImage(layer,-cx,-cy,w,h);
+     for(let k=0;k<14;k++){
+      line(true,0,"#00091d1a",4+k*4.3);
+      line(false,0,"#00132614",2+k*1.75)
+     }
+     line(false,-4,"#cbfffcd9",1.85,-.77,.79);
+     line(false,-6.8,"#8fdadc8c",.9,-.91,.92);
+     c.restore()
+    }
+    const fold=-18-7*p;
+    luminous(true,fold,"#19c9e5",.42);
+    line(true,fold,black,5,-.96,1);
+    line(true,fold-2,extra,1.15,-.95,.99);
+    line(true,fold-9,extra,.48,-.81,.87);
+    line(false,15,dark,4,-.87,.88);
+    line(false,19,extra,1,-.92,.85);
+    luminous(false,1,"#46f3ec",.82);
+    line(false,0,black,7);line(false,1,aqua,1.9);
+    line(false,5,extra,1.25);
+    for(const [t,r1,r2,r3] of lashes){
+      if(t<-.91||t>.99)continue;
+      const u=Math.sqrt(1-t*t);
+      const x=range*t;
+      const l=(12+26*r1)*Math.pow(u,.5)*(.75+.5*t);
+      const y=openY(t,true),d=(t+.29)*l*(.45+.58*r2);
+      const h1=l*(.7+r2*.52)*(1-2*p);
+      c.beginPath();c.moveTo(x-1.3,y-.5);c.quadraticCurveTo(x+d*.45,y+h1*.6,x+d*1.26+3*r3,y+h1);
+      c.quadraticCurveTo(x+d*.5+1.45,y+h1*.66,x+1.3,y+1);
+      c.fillStyle=r1>.3?"#010814dc":"#061022ba";c.fill();
+      if(r3>.7){
+        c.beginPath();c.moveTo(x,y-.5);c.quadraticCurveTo(x+d*.43,y+h1*.64,x+d*1.26+3*r3,y+h1);
+        c.lineWidth=.56;c.strokeStyle="#80e7e966";c.stroke()
+      }
+      if(p>.4&&r3<.58){
+        const y2=openY(t,false);
+        c.beginPath();c.moveTo(x,y2+3);c.quadraticCurveTo(x+2,y2+6,x+d*.62,y2+l*.56+3);
+        c.lineWidth=.5+r3*2;c.strokeStyle="#010710b3";c.stroke()
+      }
+    }
+    line(true,-1,black,8+3*p);
+    luminous(true,-3,"#0df6e4",.85);
+    line(true,-3,aqua,1.5);
+    line(true,-6,extra,1.6);
+    if(p<1){c.globalAlpha=1-p;line(true,-1,"#e5ffff",1.5,-.8,.85);c.globalAlpha=1}
+    for(let side of [-1,1]){
+      const u=side*range,vy=openY(side,true);
+      spot(c,u,vy,55,22,"#31f4ee86");spot(c,u,vy,9,7,"#81fbffff");
+      spot(c,u,vy,59,1.6,"#b4fffefa");oval(c,u,vy,1.8,1.8,"#e5ffff")
+    }
+    if(p<1){
+     c.save();c.globalAlpha=1-p;
+     spot(c,0,7,96,31,"#35b4d03d");spot(c,9,39,73,9,"#37fff654");
+     c.restore()
+    }
+   }
+   let frame=0,current=0;
+   render(current);
+   function show(open,animate){
+    const next=open?1:0;
+    if(current===next && !frame)return;
+    if(frame){ cancelAnimationFrame(frame); frame=0; }
+    if(!animate || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) || !window.requestAnimationFrame){
+      current=next;render(current);return;
+    }
+    let from=current,start=performance.now();
+    function step(time){
+      let t=clip((time-start)/(open?380:255));
+      current=from+(next-from)*smooth(t);
+      render(current);
+      frame=t<1?requestAnimationFrame(step):0
+    }
+    frame=requestAnimationFrame(step)
+   }
+   return {show,dispose(){if(frame)cancelAnimationFrame(frame);frame=0;}};
+ }
+ function paint(canvas,index,scale){
+  const W=index===2?560:1200,H=index===2?560:300;
+
+  canvas.width=Math.round(W*scale);canvas.height=Math.round(H*scale);
+  const c=canvas.getContext("2d");
+  c.scale(scale,scale);
+  let seed=731+index;
+  const rand=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+  const pi=Math.PI,tau=2*pi,cos=Math.cos,sin=Math.sin;
+  function color(g,colors){colors.forEach((v,i)=>g.addColorStop(i/(colors.length-1),v));return g}
+  const linear=(x1,y1,x2,y2,...colors)=>color(c.createLinearGradient(x1,y1,x2,y2),colors);
+  const halo=(x,y,r,...colors)=>color(c.createRadialGradient(x,y,0,x,y,r),colors);
+  const box=(x,y,w,h,col)=>{c.fillStyle=col;c.fillRect(x,y,w,h)};
+  const disc=(x,y,r,col)=>{c.fillStyle=col;c.beginPath();c.arc(x,y,r,0,tau);c.fill()};
+  function path(points,col,width){
+    c.beginPath();c.moveTo(points[0],points[1]);
+    for(let j=2;j<points.length;j+=2)c.lineTo(points[j],points[j+1]);
+    if(width){c.strokeStyle=col;c.lineWidth=width;c.stroke()}else{c.fillStyle=col;c.closePath();c.fill()}
+  }
+  function oval(x,y,rx,ry,a,col){c.beginPath();c.ellipse(x,y,rx,ry,a,0,tau);c.fillStyle=col;c.fill()}
+  function glow(x,y,rx,ry,rgb){
+    c.save();c.translate(x,y);c.scale(rx,ry);disc(0,0,1,halo(0,0,1,rgb,rgb.slice(0,7)+"00"));c.restore()
+  }
+  function grain(amount){
+   c.setTransform(1,0,0,1,0,0);const img=c.getImageData(0,0,canvas.width,canvas.height),buf=img.data;
+   for(let k=0;k<buf.length;k+=4){let a=(rand()+rand()-1)*amount;buf[k]+=a;buf[k+1]+=a;buf[k+2]+=a}
+   c.putImageData(img,0,0);
+  }
+  function stars(n,col){
+   for(let i=0;i<n;i++){let x=rand()*W,y=rand()*H,r=Math.pow(rand(),5)*1+.2;
+    c.globalAlpha=rand()*.72+.12;disc(x,y,r,col);
+    if(r>1.16){path([x-r*3,y,x+r*3,y],col,.55);path([x,y-3*r,x,y+3*r],col,.55)}
+   }
+   c.globalAlpha=1;
+  }
+  function hills(base,a,b,col,rough=1){
+   let pts=[0,H];let d=0;
+   for(let j=0;j<=W+2;j+=1){d=(d+rand()-.49)*.93;
+    pts.push(j,base+a*cos(j*.015+b)+a*.37*sin(j*.036+b*5)+a*.19*sin(j*.073+b*3)+d*rough)}
+   pts.push(W,H);path(pts,col)
+  }
+  if(index===0){
+   const x=876,y=150;
+   box(0,0,W,H,linear(0,0,W,H,"#101e2b","#091422","#07101b","#081726"));
+   box(0,0,W,H,halo(x,y,485,"#075263","#09293d","#07152400"));
+   stars(690,"#aeebff");
+   c.globalCompositeOperation="lighter";
+   for(let i=0;i<190;i++){
+     let xx=rand()*W;
+     let yy=y+(xx-x)*-.2+25*sin(xx*.014)+(rand()-.5)*85;
+     glow(xx,yy,40+rand()*120,4+rand()*44,i%3===0?"#11457713":"#07737008");
+   }
+   for(let i=0;i<220;i++){
+     let a=rand()-.5;const pts=[];
+     for(let q=100;q<1210;q+=6)pts.push(q,155+sin(q*.007+a*.93)*51+sin(q*.0019+a*4)*54+a*37);
+     path(pts,i%4?"#00e1e507":"#22aaff09",.25+rand()*.42);
+   }
+   for(let i=0;i<3;i++){
+     c.strokeStyle=["#5fffff55","#4fbccc3b","#5fffff27"][i];c.lineWidth=.8;
+     c.beginPath();c.ellipse(x,y,202+128*i,110+i*23,-.27-i*.07,0,tau);c.stroke()
+   }
+   for(let k=0;k<14;k++){
+     let a=k*.57,b=k%3;
+     let xx=(202+128*b)*cos(a),yy=(110+b*23)*sin(a),d=-.27-b*.07;
+     let px=x+xx*cos(d)-yy*sin(d),py=y+xx*sin(d)+yy*cos(d);
+     glow(px,py,9,9,"#49f7ea9a");disc(px,py,k%3===0?2.2:1.5,"#c4fff4")
+   }
+   for(let k=0;k<80;k++){
+     let a=rand()*tau, v=rand()*48;
+     let xx=x+(243+v)*cos(a),yy=y+(108+v*.48)*sin(a)+sin(a*4)*4;
+     const rad=rand()**3*1.35+.23;
+     disc(xx,yy,rad,"#73d3da80");
+     if(k%8===1)glow(xx,yy,9,9,"#2ad5f397");
+   }
+   glow(x,y,395,209,"#0a5f6322");
+   c.globalCompositeOperation="source-over";
+   box(0,0,744,H,linear(0,0,744,0,"#0a1724","#091421fb","#08141fca","#08141f00"));
+   grain(5);
+  }
+  if(index===1){
+   box(0,0,W,H,linear(0,0,0,300,"#061426","#0d2846","#17405b","#97604a","#df9e53","#13273a"));
+   stars(460,"#ffe4a3");
+   const sx=928,sy=146;
+   glow(sx,sy,270,200,"#ffc356c9");
+   for(let l=0;l<5;l++){
+    c.strokeStyle=l===0?"#ffda82a4":"#ffda8255";c.lineWidth=l%3===0?1.15:.5;
+    c.beginPath();c.arc(sx,sy,97+l*14,0,tau);c.stroke()
+   }
+   for(let l=0;l<120;l++){
+    const a=l*pi/60,s=102+(l%5===0?8:3);
+    path([sx+101*cos(a),sy+101*sin(a),sx+s*cos(a),sy+s*sin(a)],"#ffdc96",.7)
+   }
+   disc(sx,sy,87,linear(0,55,0,203,"#fff2be","#ffca69","#ef8731"));
+   for(let l=0;l<100;l++){
+    let xx=rand()*W,b=rand()*135+72;
+    box(xx,b,rand()*178,rand()*1.6,"#ffe2a355")
+   }
+   hills(179,12,.5,"#aa6b4696");hills(187,13,.9,"#744b3caa");
+   for(let i=0;i<385;i++){
+     let u=rand()*W,v=165+rand()*48+sin(u*.03)*10;
+     box(u,v,rand()*22+6,56,"#44353b");box(u,v,rand()*17+3,1,"#d18a51");
+   }
+   function wall(x,y,w,h,lit,top){
+    box(x,y,w,h,linear(0,y,0,y+h,lit?"#9a5835":"#2b2b36",lit?"#a6653e":"#152431",lit?"#543d35":"#142333"));
+    for(let d=0;d<w;d+=7){box(x+d,y-3,4,4,lit?"#b6733e":"#2a2a31");box(x+d,y-3,4,1,"#ffcf7a")}
+    box(x,y,w,2.3,"#fac479");box(x,y+4,w,1,"#bf8046");box(x,y+h-3,w,1.3,"#dd9a4d");
+    for(let d=3;d<w-4;d+=top?9:14){
+      box(x+d,y+7,3,h-11,"#1321338e");box(x+d+3,y+7,1.2,h-11,"#fbbd6b86");
+      if(rand()>.41)box(x+d+1,y+8,1.5,3.4,"#ffce6d");
+    }
+   }
+   for(let j=0;j<4;j++){
+     let w=294-j*66,xx=903-w/2,yy=198-j*27;
+     wall(xx,yy,w,29,false,j>1);wall(xx+w,yy,63-j*13,29,true,j>1)
+   }
+   wall(867,88,72,31,false,true);wall(939,88,18,31,true,true);
+   box(883,84,40,4,"#f2b251");box(885,81,36,3,"#3a3740");box(890,78,26,3,"#ca8741");
+   box(895,94,16,25,"#130f18");box(899,99,8,20,"#ffb241");
+   glow(902,109,15,23,"#fe9a3dab");
+   path([890,119,916,119,955,228,849,228],"#112232");
+   for(let y=120;y<228;y+=3.5){let w=(y-119)*.35+11;box(903-w,y,2*w,1.2,"#c68950")}
+   path([890,119,849,228],"#dea55e",3);path([916,119,955,228],"#dea55e",3);
+   wall(481,215,330,25,false);wall(989,215,240,25,false);
+   for(let x of [671,766,1013,1110]){
+    wall(x,190,41,53,false);wall(x+41,190,11,53,true);
+    box(x+11,211,19,31,"#0e1b2a");disc(x+20,212,9,"#0e1b2a");
+    for(let u of [x+5,x+35]){glow(u,204,11,13,"#ffc440c1");disc(u,204,1.7,"#ffe5a8")}
+   }
+   box(0,239,W,61,linear(0,239,0,300,"#6c6052","#214159","#0b2339","#0b1c2e"));
+   for(let i=0;i<1500;i++){
+     const x=rand()*W,y=239+rand()*63;
+     box(x,y,rand()*37,rand()*1.5,Math.abs(x-893)<rand()*180?"#f3b45799":"#dfb37632")
+   }
+   function palm(x,y,h){
+    const s=h/82;c.save();c.translate(x,y);c.scale(s,s);
+    path([0,0,3,-22,1,-51,-4,-80],"#081728",5);
+    for(let d of [-1,1]){
+     for(let k=0;k<5;k++){
+       const a=d*(k*.38+.17),b=44+rand()*23;
+       for(let j=0;j<24;j++){
+        let t=j/23,px=-4+sin(a)*b*t,py=-80-cos(a)*b*t+t*t*25;
+        path([px,py,px+d*7*(1-t),py+13*(1-t)+2],"#091929",2.3);
+        disc(px,py,1.8,"#091929");
+       }
+     }
+    }c.restore();
+   }
+   palm(1112,263,107);palm(1168,264,148);palm(740,261,59);palm(691,259,81);palm(631,270,114);
+   path([1200,223,1143,239,1101,242,1083,269,970,294,974,300,1200,300],"#091928");
+   path([510,232,706,236,725,248,763,254,814,277,869,300,500,300],"#0c1b29");
+   box(0,0,825,H,linear(0,0,825,0,"#0c1d32","#0c1d32","#0c1d32f7","#0c1d32bb","#0c1d3200"));
+   for(let top of [10,H-10]){
+    for(let i=0;i<W;i+=20){path([i,top,i+5,top-3.5,i+10,top,i+5,top+3.5,i,top],"#f4c66e73",.9);disc(i+15,top,1,"#efc48390")}
+    box(0,top===10?17:H-17,W,1,"#e5bf785a")
+   }
+   grain(8)
+  }
+  if(index===2){
+   box(0,0,W,H,linear(0,0,0,H,"#f7f2e9","#f5eee2","#f6e7d5","#d6c6b2"));
+   const ink="#373339";
+   disc(354,300,78,linear(0,222,0,387,"#b73237","#dc5947","#f58762"));
+   for(let i=0;i<85;i++){
+    const xx=rand()*W,yy=238+rand()*142;
+    box(xx,yy,rand()*116,rand()*2,"#fcf4e45e")
+   }
+   hills(372,20,.5,"#b6a494",2);
+   hills(377,16,1.4,"#c7b3a6",1.2);
+   let summit=215;
+   const slope=x=>300+Math.pow(Math.max(0,Math.abs(summit-x)-13),.82)*1.6+Math.sin((x-summit)/12)*2+Math.sin(x/8)*1.3;
+   let ridge=[0,H];
+   for(let x=0;x<=W;x+=2)ridge.push(x,slope(x)+rand()*3);
+   ridge.push(W,H);path(ridge,linear(0,305,0,448,"#6f7175","#9c918d","#e5d7c5"));
+   for(let i=0;i<400;i++){
+    let x=summit-76+rand()*151,y=slope(x)+1;
+    const l=rand()*Math.max(0,1-Math.abs(x-summit)/76)*41;
+    const d=(x-summit)/45;
+    path([x,y,x+4,y+2,x+d*l*.4,y+l*.6,x+d*l,y+l],"#fff8e7aa");
+   }
+   for(let i=0;i<150;i++){
+    const x=rand()*W,y=351+rand()*107;oval(x,y,6+rand()*97,rand()*4,0,"#faf5e934")
+   }
+   hills(433,17,.4,"#858482",2.1);
+   hills(449,15,.8,"#535659",1.9);
+   function pine(x,y,h,col){
+    path([x,y-h,x,y],col,Math.max(1,h*.034));
+    for(let b=0;b<18;b++){
+     let t=(b+1)/18,u=y-h+t*h*.88,v=(rand()*.07+.13)*h*t+.6;
+     path([x,u-h*.12,x-v,u+3,x-v*.37,u,x,u+4,x+v,u+1],col)
+    }
+   }
+   for(let j=0;j<235;j++){let x=rand()*W;pine(x,455+16*sin(x*.017),rand()*27+11,"#515459")}
+   const px=394,py=339;
+   box(px-1.1,py-35,2.2,55,ink);
+   for(let j=0;j<7;j++)oval(px,py-21+j*3,j*.45+1.4,1.2,0,ink);
+   for(let i=0;i<5;i++){
+    let y=py+20*i,w=28+i*5;
+    box(px-w*.54,y+7,w*1.08,25,ink);
+    box(px-w*.47,y+15,w*.94,7,"#ab6550");
+    for(let t=-3;t<4;t++)box(px+t*w*.14,y+14,2.2,9,"#3c3131");
+    path([px-w,y+7,px-w*.79,y+8,px-w*.37,y+3,px-3,y-4,px+3,y-4,px+w*.37,y+3,px+w*.79,y+8,px+w,y+7,px+w*.85,y+12,px+w*.35,y+15,px-w*.35,y+15,px-w*.85,y+12],"#302e32");
+    path([px-w*1.04,y+4,px-w*.81,y+11,px+w*.8,y+11,px+w*1.04,y+4],ink,1.8)
+   }
+   box(0,462,W,98,linear(0,462,0,560,"#e2cfc1","#aead9f","#7e7774"));
+   for(let i=0;i<520;i++){box(rand()*W,462+rand()*99,rand()*71,rand()*1.2,"#f3e8d694")}
+   path([560,389,507,414,461,421,427,439,378,436,339,447,289,461,267,470,207,474,560,487],"#353a3a");
+   for(let j=0;j<66;j++){let x=440+rand()*129;pine(x,446-(x-440)*.34,rand()*76+11,"#373835")}
+   for(let j=0;j<80;j++){let x=rand()*160;pine(x,550-x*.23,rand()*64+35,"#333337")}
+   path([0,495,52,466,85,503,172,485,200,524,371,560,0,560],"#343238");
+   for(let i=0;i<6;i++){
+     let x=238+rand()*85,y=241+rand()*42,s=rand()*5+3;
+     path([x-s,y-2,x-2,y-1,x,y+1,x+2,y-2,x+s,y-4],ink,1.2)
+   }
+   function twig(x,y,dx,dy,deep){
+    let len=Math.hypot(dx,dy),endX=x+dx,endY=y+dy;
+    let kneeX=x+dx*.59+rand()*7,kneeY=y+dy*.35+rand()*7;
+    path([x,y,kneeX,kneeY,endX,endY],deep>=2?ink:"#6c4847",Math.max(.75,deep*deep*.45));
+    if(deep===0){
+      for(let b=0;b<10;b++){
+       let px=endX+rand()*31-15,py=endY+rand()*26-13,s=rand()*4+1;
+       let shade=["#d88683","#e8aba0","#fee3cb","#f3c9be","#ffebd9","#b9555b"][b%6];
+       for(let j=0;j<5;j++){let a=j*tau/5;oval(px+s*cos(a),py+s*sin(a),s,.58*s,a,shade)}
+       disc(px,py,s*.44,"#ae4c46")
+      }
+    }else{
+     const a=Math.atan2(dy,dx);
+     for(let k=-1;k<=1;k+=2){
+       const theta=a+k*(rand()*.55+.15),l=len*(.55+rand()*.29);
+       twig(endX,endY,l*cos(theta),l*sin(theta),deep-1)
+     }
+    }
+   }
+   twig(583,48,-57,61,4);twig(582,81,-53,-6,3);
+   twig(-32,545,74,-42,3);
+   for(let i=0;i<57;i++){
+     let x=130+rand()*430,y=210+rand()*350;
+     oval(x,y,1+rand()*3,.8+rand(),rand()*pi,"#f7b9adcc")
+   }
+   grain(14)
+  }
+ }
+  return Object.freeze({valid,base,isCustom,choose,choices,decorate,thumbnails,mountEye,makeEye,paint});
+})();
+
 /* ================================================================================================
    Gabara Z0 Node — dashboard v7 (Phase 18, v2.2.0-rc1)
    A single-page local control panel. Bundled locally: no CDN, no external fonts, no analytics, no
@@ -319,7 +924,7 @@ function loadPrefs() {
     if (!raw) return;
     const j = JSON.parse(raw);
     if (j && typeof j === "object") {
-      if (j.theme === "light" || j.theme === "dark") S.prefs.theme = j.theme;
+      if (GabaraLooks.valid(j.theme)) S.prefs.theme = j.theme;
       if (typeof j.collapsed === "boolean") S.prefs.collapsed = j.collapsed;
       if (j.alerts && typeof j.alerts === "object") Object.assign(S.prefs.alerts, j.alerts);
     }
@@ -331,17 +936,25 @@ function savePrefs() {
   } catch (e) {}
 }
 function applyTheme() {
-  const t = S.prefs.theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", t);
+  // data-theme stays light/dark (base); custom themes add data-gabara="<theme>" and token blocks.
+  const t = GabaraLooks.base(S.prefs.theme);
+  GabaraLooks.choose(S.prefs.theme);
   const ic = $("themeIc");
   if (ic) ic.innerHTML = icon(t === "light" ? "moon" : "sun");
 }
 function toggleTheme() {
-  S.prefs.theme = S.prefs.theme === "light" ? "dark" : "light";
+  // The top-bar button keeps alternating the base dark/light theme: from a custom theme it
+  // switches to the opposite base (eclipse/nineveh -> light, kyoto -> dark).
+  S.prefs.theme = GabaraLooks.base(S.prefs.theme) === "light" ? "dark" : "light";
   savePrefs();
   applyTheme();
   renderTopbar();
-  paintCharts();
+  if (S.tab === "settings" && (S.sub.settings || "wallet") === "appearance") {
+    renderView(true);
+  } else {
+    paintCharts();
+    syncWalletEye({ force: true });
+  }
 }
 function toggleSidebar() {
   S.prefs.collapsed = !S.prefs.collapsed;
@@ -3984,7 +4597,7 @@ function renderTopbar() {
     <div class="sp"></div>
     <div class="tb-item tb-hide-sm" title="Battery">${icon(charging ? "zap" : "battery")}<span class="tnum">${bat != null ? bat + "%" : "—"}</span></div>
     <div class="tb-item tb-hide-sm" id="tbClock">${fmtTime(s.now || Date.now() / 1000)}</div>
-    <button class="icon-btn" onclick="toggleTheme()" id="themeBtn" title="Switch to ${S.prefs.theme === "light" ? "dark" : "light"} theme" aria-label="Toggle theme"><span id="themeIc">${icon(S.prefs.theme === "light" ? "moon" : "sun")}</span></button>
+    <button class="icon-btn" onclick="toggleTheme()" id="themeBtn" title="Switch to ${GabaraLooks.base(S.prefs.theme) === "light" ? "dark" : "light"} theme" aria-label="Toggle theme"><span id="themeIc">${icon(GabaraLooks.base(S.prefs.theme) === "light" ? "moon" : "sun")}</span></button>
     <button class="status-chip tb-wallet ${walCls}" onclick="openTab('wallet')" title="Open the wallet">${icon(walIc)}<span>${esc(walTxt)}</span>${icon("chev-down")}</button>`;
 }
 function renderSideFoot() {
@@ -4125,6 +4738,7 @@ function renderView(force) {
   v.innerHTML = html;
   const newEye = v.querySelector("[data-wallet-eye-host]");
   if (oldEye && oldEye === walletEyeHostEl && newEye) newEye.replaceWith(oldEye);
+  GabaraLooks.decorate(v, S.prefs.theme);
   paintCharts();
   syncWalletEye();
   if (tab === "system" && (S.sub.system || "resources") === "diagnostics" && S.logs.data) renderLogViewer();
@@ -4138,16 +4752,21 @@ let walletEyeApi = null;
 let walletEyeHostEl = null;
 let walletEyeLastState = null;
 let walletEyeSuspended = false;
+// v3.2.0 theme pack: true only while the large kit eye (.gz-real-eye) is mounted in the eclipse
+// theme. Set after a successful kit mount and false on the classic eye/fallback path.
+let renderedEclipseEye = false;
 function syncWalletEye(opts) {
   opts = opts || {};
   const host = document.querySelector("[data-wallet-eye-host]");
-  if (walletEyeApi && walletEyeHostEl !== host) {
+  const eclipse = S.prefs.theme === "eclipse";
+  if (walletEyeApi && (walletEyeHostEl !== host || renderedEclipseEye !== eclipse)) {
     try {
       walletEyeApi.destroy();
     } catch (e) {}
     walletEyeApi = null;
     walletEyeHostEl = null;
     walletEyeLastState = null;
+    renderedEclipseEye = false;
   }
   const lbl = document.querySelector("[data-wallet-eye-label]");
   if (walletEyeSuspended || document.hidden) {
@@ -4167,11 +4786,23 @@ function syncWalletEye(opts) {
   }
   if (!walletEyeApi) {
     try {
-      walletEyeApi = window.GabaraWalletEye.mount(host);
+      if (eclipse) {
+        try {
+          walletEyeApi = GabaraLooks.mountEye(host);
+          renderedEclipseEye = true;
+        } catch (e) {
+          renderedEclipseEye = false;
+          walletEyeApi = window.GabaraWalletEye.mount(host);
+        }
+      } else {
+        renderedEclipseEye = false;
+        walletEyeApi = window.GabaraWalletEye.mount(host);
+      }
       walletEyeHostEl = host;
       walletEyeLastState = null;
     } catch (e) {
       walletEyeApi = null;
+      renderedEclipseEye = false;
       return;
     }
   }
@@ -8257,13 +8888,13 @@ function settingsMining() {
   </div>`;
 }
 function settingsAppearance() {
-  const t = S.prefs.theme === "light" ? "light" : "dark";
+  const t = S.prefs.theme;
   return `<div class="split"><div class="card"><div class="card-h"><div class="card-ic">${icon("sun")}</div><h2>Appearance</h2></div>
-    <div class="note">Dark theme is the default. The light theme is optional and tuned for daylight readability. The choice is saved on this device (cookie), not on any server.</div>
-    <div class="rowf mt12"><button class="btn ${t === "dark" ? "btn-primary" : "btn-ghost"}" onclick="setThemeChoice('dark')">${icon("moon")}Dark</button><button class="btn ${t === "light" ? "btn-primary" : "btn-ghost"}" onclick="setThemeChoice('light')">${icon("sun")}Light</button></div>
-    <div class="rows tight mt12">${krow("Sidebar (desktop)", `<button class="btn btn-ghost btn-sm" onclick="toggleSidebar();renderView(true)">${S.prefs.collapsed ? "Expand sidebar" : "Collapse sidebar"}</button>`)}${krow("Motion", "Animations are short and light; the system 'reduce motion' setting is respected automatically.")}${krow("Assets", "All icons, styles and charts are bundled locally — no CDN, no external fonts, no internet requests.")}</div>
+    <div class="note">Dark is the default. Eclipse, Nineveh and Kyoto are optional illustrated themes with their own locally drawn artwork; Dark and Light stay classic. The choice is saved on this device in the dashboard's existing preferences cookie, not on any server, and older app builds fall back to Dark for a custom theme name. The top-bar sun/moon button switches between the base Light and Dark themes.</div>
+    ${GabaraLooks.choices(t)}
+    <div class="rows tight mt12">${krow("Sidebar (desktop)", `<button class="btn btn-ghost btn-sm" onclick="toggleSidebar();renderView(true)">${S.prefs.collapsed ? "Expand sidebar" : "Collapse sidebar"}</button>`)}${krow("Motion", "Animations are short and light; the system 'reduce motion' setting is respected automatically.")}${krow("Assets", "All icons, theme artwork, styles and charts are bundled locally — no CDN, no external fonts, no internet requests.")}</div>
   </div>
-  <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Layout</h2></div><div class="rows tight">${krow("Desktop", "Fixed sidebar (collapsible to an icon rail) + top status bar")}${krow("Tablet", "Sidebar or bottom navigation depending on width; touch targets at least 40 px (primary actions 50–52 px)")}${krow("Phone", "Bottom navigation with all eight sections; single-column cards")}${krow("Accessibility", "WCAG AA text contrast in both themes, visible focus rings, semantic buttons and radio cards, ARIA labels on icon buttons, aria-current on the active navigation item")}</div></div></div>`;
+  <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Layout</h2></div><div class="rows tight">${krow("Desktop", "Fixed sidebar (collapsible to an icon rail) + top status bar")}${krow("Tablet", "Sidebar or bottom navigation depending on width; touch targets at least 40 px (primary actions 50–52 px)")}${krow("Phone", "Bottom navigation with all eight sections; single-column cards")}${krow("Accessibility", "WCAG AA text contrast in all five themes (Dark, Light, Eclipse, Nineveh and Kyoto), visible focus rings, native toggle buttons with aria-pressed for the theme picker, radio-card option controls for wallet mode, performance and wizard choices, ARIA labels on icon buttons, aria-current on the active navigation item")}</div></div></div>`;
 }
 function settingsAlerts() {
   const a = S.prefs.alerts || {};
@@ -8794,11 +9425,14 @@ function systemDevice() {
 }
 
 async function setThemeChoice(t) {
-  S.prefs.theme = t === "light" ? "light" : "dark";
+  if (!GabaraLooks.valid(t)) return;
+  S.prefs.theme = t;
   savePrefs();
   applyTheme();
   renderTopbar();
   renderView(true);
+  const b = document.querySelector('[data-gz-choice="' + t + '"]');
+  if (b) b.focus({ preventScroll: true });
 }
 function toggleAlert(k) {
   if (!S.prefs.alerts) S.prefs.alerts = {};
@@ -9289,7 +9923,8 @@ function boot() {
   loadPrefs();
   applyTheme();
   const q = new URLSearchParams(location.search);
-  if (q.get("theme") === "light" || q.get("theme") === "dark") {
+  if (GabaraLooks.valid(q.get("theme"))) {
+    // Boot override (capture/test tooling): in memory only, never saved to the preferences cookie.
     S.prefs.theme = q.get("theme");
     applyTheme();
   }

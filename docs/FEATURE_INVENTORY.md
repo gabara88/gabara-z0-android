@@ -19,8 +19,8 @@
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
 in the current dashboard (v7, 8 sections, plus the native **Node screen** entry) and lists what
 is new. Each row was checked against the UI source (`dashboard/src/ui.js`), the API smoke test
-(`tests/ui/api_smoke.sh`) and the UI self-test (`tests/ui/selftest.js`, 624 steps — 547 at v3.1.0: 478 at WP2
-C4, +48 WP3 steps, +1 WP3 review-fix step and +15 WP4 steps; +46 v3.2.0 recovery steps; +31 v3.2.0 Storage Saver forecast steps).
+(`tests/ui/api_smoke.sh`) and the UI self-test (`tests/ui/selftest.js`, 666 steps — 547 at v3.1.0: 478 at WP2
+C4, +48 WP3 steps, +1 WP3 review-fix step and +15 WP4 steps; +46 v3.2.0 recovery steps; +31 v3.2.0 Storage Saver forecast steps; +42 v3.2.0 theme pack steps: five-choice picker and painted previews, `data-theme`/`data-gabara` mapping, cookie persistence/invalid fallback/independence, top-bar base toggle, `?theme=` boot parameter, Eclipse kit-eye pixel probes for unlocked/locked/attest-only/offline/background/return, classic eye in Dark/Light/Nineveh/Kyoto with the round 55 px badge, remount without orphan instances/leaked listeners/idle rAF, no-request/no-state-change switching, per-theme chart redraw, five-theme WCAG AA contrast probe, recovery and Storage Saver panels in the custom themes).
 
 **Nothing was removed.** Endpoints, wallet modes, confirmations and safety rules are unchanged;
 new requirements (CSRF header, fresh re-authentication for value-moving actions, explicit consent
@@ -165,7 +165,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | QR scanner | Send Z0 → Scan QR code button (in-app only; CAMERA permission requested on first use; no dedicated Settings sub-tab) |
 | Onboarding wizard reset / rerun (`startWizard`) | Settings → Advanced → Run setup wizard |
 | About / version | Settings → About (About the Developer, donation) + Settings → Advanced + sidebar footer + topbar |
-| — (new) | Access & security (token, device-lock protection, Stop all services), Appearance (dark/light theme, sidebar collapse), Alerts (toggles), Backup & recovery (last backup time), Node, Storage (Storage Saver card, retention profiles card, profile row, estimator), Mining, Staking automation (info), Updates, Performance (six profiles), About |
+| — (new) | Access & security (token, device-lock protection, Stop all services), Appearance (five themes — Original Dark/Light, Eclipse, Nineveh, Kyoto — with illustrated preview cards and classic Dark/Light toggles, sidebar collapse), Alerts (toggles), Backup & recovery (last backup time), Node, Storage (Storage Saver card, retention profiles card, profile row, estimator), Mining, Staking automation (info), Updates, Performance (six profiles), About |
 
 ## 3. New capabilities in v2.2.0-rc1
 
@@ -182,6 +182,7 @@ desktop sidebar collapses to an icon rail; the state is remembered in the `z0ui`
 | Auto-lock while the staking daemon runs (locks spending only) | Settings → Wallet security; backend `tick_locked` |
 | `last_backup_at`, `fresh_secs_left`, `daemon_starting`, `system.restarts_z0d`, `system.network_up`, `system.storage_est`, `node.genesis_time`, `node.block_target_seconds` in `/api/status` | Status API / Overview / Settings |
 | Light theme, collapsible sidebar, mobile bottom nav, responsive layouts, reduced-motion support | Appearance / all sections |
+| **v3.2.0 theme pack:** five themes — Original Dark (default), Original Light, Eclipse, Nineveh, Kyoto — five-choice Theme picker (three illustrated preview cards painted locally on 296×156 canvases + classic Dark/Light toggles, `aria-pressed`, focus returns to the chosen button), per-theme `:root[data-gabara]` tokens while `data-theme` stays dark/light, illustrated hero scenes + serif totals (Nineveh/Kyoto), large high-resolution kit eye for Eclipse vs the classic small eye in Dark/Light/Nineveh/Kyoto (round 55 px accent badge in Nineveh/Kyoto), choice saved in the existing `z0ui` cookie (invalid → Dark; older builds → Dark), top-bar button alternates the base Dark/Light pair, `?theme=` boot parameter accepts custom themes in memory only, WCAG AA contrast across all five themes, local procedural canvases only (no network/storage/external assets) | Settings → Appearance; Overview / Wallet heroes; `ui.js` GabaraLooks module, `ui.css` [data-gabara] blocks |
 | `Z0_RELEASE=1` non-debuggable APK build path | `scripts/build_apk.sh`, `docs/BUILD_GUIDE.md` |
 
 ## 3b. v2.2.0 additions (automatic Storage Saver, switch, honest figures, launcher, native screen, mobile Settings, wizard)

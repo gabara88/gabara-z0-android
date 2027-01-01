@@ -10,7 +10,7 @@ Applies to the **v3.1.0** line (app 3.1.0 = versionCode 34, published 2027-01-01
 
 Loopback-only (`127.0.0.1:8080`; from a PC `adb forward tcp:18080 tcp:8080`). The page loads no
 external fonts, scripts or images. On desktop the left sidebar can be collapsed to an icon rail
-(Settings → Appearance also switches dark/light theme); on narrower tablet and phone layouts
+(Settings → Appearance offers five themes — Original Dark, Original Light, Eclipse, Nineveh and Kyoto — with illustrated preview cards and the classic Dark/Light toggles; the top-bar sun/moon button switches between the base Light and Dark themes); on narrower tablet and phone layouts
 the sidebar is hidden and a fixed bottom navigation bar shows all eight sections (each tab's
 sub-pages stay reachable from the sub-tab row at the top of the page). The Android **Back**
 button or back gesture closes an open dialog or menu, steps the setup wizard back, returns from
@@ -20,7 +20,7 @@ a sub-page to its tab and from any tab to Overview, and only leaves the app at O
 
 | Section | What you do there |
 |---|---|
-| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the **wallet status eye** (the illustrated Eclipse eye) beside the balance shows the spending state (open only while the spending session is confirmed unlocked; closed when locked, disconnected or attestation-only); quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
+| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the **wallet status eye** beside the balance shows the spending state (open only while the spending session is confirmed unlocked; closed when locked, disconnected or attestation-only) — the large illustrated Eclipse eye in the Eclipse theme, the smaller classic eye in Dark, Light, Nineveh and Kyoto; quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
 | **Wallet** | Unlock / Lock; balance; Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New subaddress |
 | **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring. **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
 | **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
@@ -43,6 +43,37 @@ animates only on a genuine lock/unlock change — no frames run while idle — a
 loads and returns from the background show the confirmed state without replaying an old
 animation. The standalone preview/demo page and captured frames are local developer artefacts
 only and are not shipped in the APK.
+
+**Themes (v3.2.0 theme pack):** Settings → Appearance offers **five themes**: **Original Dark**
+(the default), **Original Light**, and the three illustrated themes **Eclipse** (Turquoise iris),
+**Nineveh** (Lapis and gold) and **Kyoto** (Ink and blossom). Each illustrated card shows a
+locally painted preview (a CSS gradient is shown if Canvas painting is unavailable); the classic
+**Dark** and **Light** toggles stay underneath. The picker is a labelled Theme fieldset of native
+toggle buttons: exactly one choice is marked `aria-pressed="true"`, selecting a theme applies it
+immediately, re-renders the screen being viewed and returns keyboard focus to the chosen button.
+The selection is saved on this device in the dashboard's existing `z0ui` preferences cookie and
+survives restarts and app updates; existing Dark/Light choices keep working unchanged, an
+invalid or missing stored value falls back to Dark, and the sidebar-collapsed and alert toggles
+are independent of the theme. Older app builds do not know the custom theme names and fall back
+to Dark. The top-bar sun/moon button keeps alternating the base Light and Dark themes: from
+Eclipse or Nineveh it switches to Light, from Kyoto it switches to Dark. The `?theme=<name>` page
+parameter (for screen captures and testing) accepts any of the five names in memory only and
+never rewrites the saved preference.
+
+Custom themes change the colour tokens (surfaces, text, lines, accents, gradients) and the hero
+cards: an illustrated scene drawn locally on a canvas behind the holdings text, with serif
+headings in Nineveh and Kyoto. All artwork is procedural canvas drawing — no image files,
+external fonts, network requests or new browser storage — and switching themes does not send any
+request or change balances, lock state, staking data or previews. Dark and Light keep their
+existing look. Per-theme eye sizes: **Eclipse shows the large high-resolution eye** filling the
+right side of the hero card (on phones it is a centred wide eye above the text); **Dark, Light,
+Nineveh and Kyoto keep the small classic eye** in the wallet badge slot (104 px in Dark/Light,
+a round 55 px accent badge in Nineveh/Kyoto). The same status rules apply in every theme: the
+eye opens only after the dashboard confirms `wallet.unlocked` for a full spending session and
+stays closed for locked, attestation-only, unknown, disconnected and background states; reduced
+motion and Performance → Reduce animations make it snap without animation. Key text, chips,
+status labels, pickers and buttons meet WCAG AA contrast (>= 4.5:1) in all five themes, and the
+guided-recovery banner/modals and Storage Saver panel use the theme tokens.
 
 **Gabara Storage Saver:** the product name for this app's storage optimisation (proof pruning
 plus the bounded statements cache). It is Gabara's own feature layered on the official z0 node's

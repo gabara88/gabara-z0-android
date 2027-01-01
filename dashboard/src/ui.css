@@ -847,3 +847,119 @@ body.reduce-anim *,body.reduce-anim *::before,body.reduce-anim *::after{animatio
   .vj-review .krow .kk,.vj-details .krow .kk{max-width:100%}
   .vj-banner .vj-actions .btn{flex:1 1 auto}
 }
+
+/* ---------- v3.2.0 theme pack: theme picker, per-theme tokens and illustrated heroes ----------
+   Dark and Light keep the existing tokens and classic eye. Custom themes add
+   :root[data-gabara="<theme>"] token overrides while data-theme stays dark/light for charts,
+   contrast helpers and existing rules. All artwork is drawn locally on canvases; no external
+   assets, stylesheet imports, fonts or hosts. Previews fall back to the CSS gradients below. */
+.gz-options{min-width:0;border:0;margin:0 0 14px;padding:0;color:var(--fg)}
+.gz-options legend{font-size:15px;font-weight:650;margin:0 0 10px;padding:0}
+.gz-options-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,128px),1fr));gap:10px}
+.gz-choice,.gz-classic{appearance:none;position:relative;display:flex;align-items:center;justify-content:flex-start;background:var(--surface-2);color:var(--fg);border:1px solid var(--line-strong);border-radius:14px;overflow:hidden;cursor:pointer;font:inherit;min-width:0;text-align:left;min-height:48px}
+.gz-choice{padding:0;flex-direction:column;align-items:stretch}
+.gz-choice:hover,.gz-classic:hover{border-color:var(--gz-accent,var(--blue))}
+.gz-options button:focus-visible{outline:3px solid var(--gz-accent,var(--blue));outline-offset:3px}
+.gz-options button[aria-pressed="true"]{border-color:var(--gz-accent,var(--blue));box-shadow:0 0 0 1px var(--gz-accent,var(--blue))}
+.gz-thumb{width:100%;display:block;overflow:hidden;aspect-ratio:1.9;min-height:55px;background:linear-gradient(135deg,#05101c,#0d746e)}
+.gz-thumb[data-gz-mini="nineveh"]{background:linear-gradient(135deg,#0b1f39,#daa451)}
+.gz-thumb[data-gz-mini="kyoto"]{background:linear-gradient(135deg,#f6f0e4,#ad4853)}
+.gz-thumb canvas{display:block;width:100%;height:100%;object-fit:cover;pointer-events:none}
+.gz-copy{display:grid;gap:2px;padding:11px 12px}
+.gz-copy b{font-size:14px;font-weight:650;letter-spacing:-.2px}
+.gz-copy small{font-size:12px;color:var(--fg-2);line-height:1.45}
+.gz-tick{display:none;background:var(--gz-accent,var(--fg));color:var(--gz-on-accent,var(--bg));border-radius:50%;width:22px;height:22px;font:700 14px/1 system-ui;align-items:center;justify-content:center}
+.gz-choice .gz-tick{position:absolute;right:7px;top:7px;box-shadow:0 0 0 2px var(--bg)}
+.gz-options button[aria-pressed="true"] .gz-tick{display:inline-flex}
+.gz-classics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:11px}
+.gz-classic{padding:8px 10px;gap:8px;font-size:13px;font-weight:550}
+.gz-classic .gz-tick{margin-left:auto;flex-shrink:0}
+.gz-swatch{width:18px;height:18px;border-radius:50%;background:#0f1729;border:1px solid #7891ac;flex-shrink:0}
+[data-gz-choice="light"] .gz-swatch{background:#fcfbff}
+@media(max-width:580px){
+ .gz-options-grid{grid-template-columns:1fr}
+ .gz-choice{flex-direction:row;align-items:center}
+ .gz-choice .gz-tick{position:static;margin:0 9px 0 auto;flex-shrink:0}
+ .gz-thumb{width:31%;min-height:65px;max-height:94px;align-self:stretch;flex-shrink:0}
+ .gz-copy{padding:8px 9px}
+}
+/* data-theme remains light or dark for charts, contrast and existing UI helpers. */
+:root[data-gabara="eclipse"]{
+ --bg:#070c13;--bg-2:#0a131e;--sidebar:#09111c;--surface:#0e1723;--surface-2:#142231;
+ --surface-3:#1a2f3d;--surface-glass:#0c1724f2;--line:#233748;--line-strong:#3c5767;
+ --fg:#f3fbff;--fg-2:#c6d8e6;--mut:#a4b6c8;--dim:#92a8bb;--emerald:#59efda;--emerald-2:#33cbb6;
+ --gz-accent:#59f8e2;--gz-on-accent:#042029;--gz-wash:#103a40;
+ --grad-primary:linear-gradient(125deg,#68ffe9,#3bdec6);--grad-hero:#0d1826;--grad-card:linear-gradient(160deg,#101e2c,#0d1723);
+ --shadow-glow:0 5px 25px #33cdb629;
+}
+:root[data-gabara="nineveh"]{
+ --bg:#081522;--bg-2:#0c1c30;--sidebar:#0b1c30;--surface:#102238;--surface-2:#172d47;
+ --surface-3:#203959;--surface-glass:#0b1c30f2;--line:#2c425e;--line-strong:#465976;
+ --fg:#fff3d7;--fg-2:#e5e6e6;--mut:#c0cbda;--dim:#a6b8c9;--gz-accent:#f5c879;--gz-on-accent:#1d190e;--gz-wash:#352e25;
+ --grad-primary:linear-gradient(125deg,#ffe3a1,#e7b05f);--grad-hero:#0e2035;--grad-card:linear-gradient(160deg,#11253e,#0f2036);
+ --shadow-glow:0 5px 19px #e5ae5021;--r-xl:14px;--r-lg:12px;--r-md:9px;
+ /* v3.2.0 WCAG AA fix: Nineveh's lighter surfaces inherited dark status tokens that fell below
+    4.5:1 (chip.bad 4.27 on --surface-2 and 3.64 on --surface-3 tints, chip.blue 4.07/3.46,
+    chip.violet 4.10/3.49, op-stage.bad 4.46, status text 4.24-4.31 on --surface-3). Lighter
+    status colours keep every probed pair >= 4.82:1 (worst: chip.violet on the --surface-3 tint). */
+ --blue:#8cc0ff;--red:#ff9a9a;--violet:#c0adff;--emerald:#3fe0aa;
+}
+:root[data-gabara="kyoto"]{
+ --bg:#f8f6f0;--bg-2:#f4efe6;--sidebar:#fffefb;--surface:#fffefb;--surface-2:#f6f2ec;
+ --surface-3:#efe7e1;--surface-glass:#fffdf9f7;--line:#dfd9d3;--line-strong:#c6bab1;
+ --fg:#2b2728;--fg-2:#484044;--mut:#686260;--dim:#6b6463;--gz-accent:#962e40;--gz-on-accent:#fff9f6;--gz-wash:#fbe6e0;
+ --grad-primary:linear-gradient(125deg,#f7cdc6,#f0aaa4);--grad-hero:#fffdf8;--grad-card:linear-gradient(155deg,#fffefc,#fefbf5);
+ --shadow-glow:0 4px 16px #8a2c3719;--shadow-card:0 4px 16px #552e210b;
+ /* v3.2.0 WCAG AA fix: --dim #706968 was 4.40:1 on --surface-3; #6b6463 is 4.74:1 there and
+    still >= 5.19:1 on every other Kyoto surface. --violet #7c3aed was 4.43/4.06:1 as
+    .chip.violet on --surface-2/--surface-3 tints; #6d28d9 is >= 5.07:1. */
+ --violet:#6d28d9;
+}
+/* v3.2.0 theme compatibility: .vj-also (recovery banner note) sits on the tinted .banner.bad
+   background; the light base (Light and Kyoto) needs the deep amber there (amber was 3.63-4.34:1). */
+[data-theme="light"] .vj-also{color:var(--amber-deep)}
+[data-gabara] body::before{background:radial-gradient(ellipse at 75% 0%,var(--gz-wash),transparent 65%)}
+[data-gabara] .brand-mark,[data-gabara] .btn-primary,[data-gabara] .btn-primary:hover{background:var(--grad-primary);color:#10141d}
+[data-gabara] .side-link.active,[data-gabara] .side-link.active:hover{color:var(--gz-accent);border-color:var(--line-strong);background:var(--gz-wash)}
+[data-gabara] .side-link.active .ic,[data-gabara] .bn-item.on,[data-gabara] .hero-label .ic{color:var(--gz-accent)}
+[data-gabara] .side-link.active::before{background:var(--gz-accent)}
+[data-gabara] .hero-inner{gap:18px}
+[data-gabara] .hero-break{flex:1 1 100%;min-width:0}
+[data-gabara] .hero-left{isolation:isolate;position:relative;flex:1 1 100%;width:100%;min-width:0;gap:14px;min-height:202px;overflow:hidden;border-radius:var(--r-lg);background:var(--surface-2);padding:18px clamp(14px,2.4vw,30px)}
+[data-gabara] .hero-left .gz-scenery{z-index:-1;position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;object-fit:cover;object-position:73% 50%}
+[data-gabara] .hero-left>div:not(.hero-ring){min-width:0;max-width:39%}
+[data-gabara] .hero-total{color:var(--fg);background:none;-webkit-text-fill-color:currentColor;overflow-wrap:anywhere;white-space:normal;font-weight:600;letter-spacing:-.04em}
+[data-gabara] .hero-label{flex-wrap:wrap}
+[data-gabara] .hero-verified{color:var(--fg-2);overflow-wrap:anywhere}
+[data-gabara="nineveh"] .hero-total,[data-gabara="kyoto"] .hero-total{font-family:Georgia,"Noto Serif",serif;font-weight:500}
+[data-gabara="nineveh"] .hero-ring,[data-gabara="kyoto"] .hero-ring{width:55px;height:55px;padding:2px;background:var(--gz-accent);box-shadow:none;border-radius:50%;overflow:hidden}
+[data-gabara="nineveh"] .hero-left .gz-scenery{object-position:76% 50%;mask-image:linear-gradient(to right,transparent 0%,#0004 36%,#000 65%);-webkit-mask-image:linear-gradient(to right,transparent 0%,#0004 36%,#000 65%)}
+[data-gabara="kyoto"] .hero-left{background:#f6f0e6}
+[data-gabara="kyoto"] .hero-left .gz-scenery{left:auto;right:0;width:52%;object-position:50% 83%;mask-image:linear-gradient(to right,transparent,#000 30%);-webkit-mask-image:linear-gradient(to right,transparent,#000 30%)}
+[data-gabara="eclipse"] .hero-left{justify-content:space-between}
+[data-gabara="eclipse"] .hero-left>div:not(.hero-ring){max-width:46%}
+[data-gabara="eclipse"] .hero-ring{order:2;box-shadow:none;pointer-events:none;display:block;position:absolute;right:0;top:0;width:54%;height:100%;background:none;border-radius:0;padding:0}
+[data-gabara="eclipse"] .hero-ring .inner{position:relative;display:grid;place-items:center;width:100%;height:100%;aspect-ratio:auto;border-radius:0;background:transparent}
+[data-gabara="eclipse"] .gz-real-eye{pointer-events:none;width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+/* v3.2.0 fix: classic .gabara-iris fallback when the kit mount throws stays contained and centred
+   in the wide Eclipse slot (desktop and mobile); the base 120% badge rule is overridden. */
+[data-gabara="eclipse"] .hero-ring .inner .gabara-iris{position:absolute;inset:0;top:0;left:0;transform:none;width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;pointer-events:none}
+[data-gabara="eclipse"] .hero-ring .inner svg{width:85px;height:85px}
+@media(max-width:700px){
+ [data-gabara] .hero{padding:12px}
+ [data-gabara] .hero-left{padding:16px 14px;gap:10px}
+ [data-gabara] .hero-left>div:not(.hero-ring){max-width:70%}
+ [data-gabara] .hero-total{font-size:clamp(22px,6vw,32px)}
+ [data-gabara="eclipse"] .hero-left{padding:126px 12px 16px;justify-content:center;text-align:center}
+ [data-gabara="eclipse"] .hero-left>div:not(.hero-ring){max-width:100%}
+ [data-gabara="eclipse"] .hero-ring{top:0;width:100%;height:125px}
+ /* v3.2.0 fix: reset the desktop inset:0 so height:auto resolves from the canvas ratio (~272x155)
+    instead of bottom:0 pinning it to 50% of the 125 px ring. */
+ [data-gabara="eclipse"] .gz-real-eye{inset:auto;top:50%;left:50%;width:100%;max-width:272px;max-height:none;height:auto;transform:translate(-50%,-50%)}
+ [data-gabara="eclipse"] .hero-verified,[data-gabara="eclipse"] .hero-label{justify-content:center}
+ [data-gabara="eclipse"] .hero-left .gz-scenery{top:-80px;left:calc(50% - 880px);width:1200px;max-width:none;height:300px;mask-image:linear-gradient(#000 53%,transparent 76%);-webkit-mask-image:linear-gradient(#000 53%,transparent 76%)}
+ [data-gabara="nineveh"] .hero-left,[data-gabara="kyoto"] .hero-left{padding:130px 12px 15px;justify-content:flex-start}
+ [data-gabara="nineveh"] .hero-left .gz-scenery{width:1200px;max-width:none;height:300px;top:-79px;left:calc(50% - 900px);mask-image:linear-gradient(#000 51%,transparent 71%);-webkit-mask-image:linear-gradient(#000 51%,transparent 71%)}
+ [data-gabara="kyoto"] .hero-left .gz-scenery{height:141px;width:100%;object-position:50% 77%;mask-image:linear-gradient(#000 62%,transparent);-webkit-mask-image:linear-gradient(#000 62%,transparent)}
+}
+.gz-tick::after{content:"✓"}

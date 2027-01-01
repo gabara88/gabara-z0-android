@@ -479,6 +479,26 @@ carry `X-Z0-CSRF` and pass the loopback Origin check. Sensitive wallet operation
 `/api/status` every 5 s by default (3–60 s depending on the Settings → Performance profile) and
 fetches `/api/history` at most every 60 s; both are paused while the page is hidden.
 
+**Dashboard themes (v3.2.0 theme pack).** `ui.js` embeds the `GabaraLooks` module (at the top,
+after `"use strict";`): it owns the five theme names (`dark`, `light`, `eclipse`, `nineveh`,
+`kyoto`), maps each to its base (`data-theme` stays `dark`/`light` for charts, contrast helpers
+and existing rules) plus `data-gabara="<theme>"` on `<html>` for custom themes, renders the
+Settings → Appearance picker (three illustrated preview cards + classic Dark/Light toggles),
+paints the procedural hero scenes/previews on local canvases and mounts the large Eclipse kit eye
+(`canvas.gz-real-eye`, 924×528, per-scale pigment cache and per-host instance WeakMap guard). The
+theme choice lives in the existing `z0ui` preferences cookie (`loadPrefs` validates with
+`GabaraLooks.valid`; invalid values fall back to Dark) and `?theme=<name>` overrides it in memory
+for captures/tests only. `ui.css` appends the picker CSS and `:root[data-gabara="..."]` token
+blocks (Eclipse / Nineveh / Kyoto, with WCAG AA status-token overrides for Nineveh and Kyoto)
+plus `[data-gabara]` hero/scenery/eye rules; no external assets, fonts, network or storage are
+used. `syncWalletEye` mounts the kit eye only for `eclipse` (falling back to the classic
+`window.GabaraWalletEye.mount(host)` on error, contained by the Eclipse `.gabara-iris` CSS) and
+keeps the classic `gabara-wallet-eye.js` component (canvas `.gabara-iris`, 104 px slot) for
+Dark/Light/Nineveh/Kyoto; Nineveh and Kyoto show it in a round 55 px accent ring. The confirmed
+spending-state mapping `walletEyeStateFor` is unchanged in every theme. Theme switches only
+re-render, repaint charts and remount the eye — no request and no change to balances, locks,
+staking data or previews.
+
 **Storage Saver backend (rc11, `main.rs`).** `Base.saver_lock` serialises one evaluation
 (`saver_tick`) per `/api/status` call; observations come from `run/install.json` (fresh vs
 existing installation, written once by `NodeService`), the node RPC (`getstallreport` top-level

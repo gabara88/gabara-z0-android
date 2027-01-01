@@ -4014,6 +4014,555 @@
     click(nav("Overview"));
     await sleep(400);
 
+    // ---------------------------------------------------------------- v3.2.0 theme pack (picker, persistence, per-theme eyes, charts, contrast, recovery/saver)
+    const thPrevPrefs = JSON.stringify(S.prefs);
+    const thCookie = () => { const m = document.cookie.match(/(?:^|;\s*)z0ui=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) : null; };
+    const thSetCookie = (v) => { document.cookie = "z0ui=" + encodeURIComponent(v) + "; path=/; max-age=31536000; SameSite=Strict"; };
+    const thRoot = document.documentElement;
+    const thPicked = () => qa("#view [data-gz-choice]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.getAttribute("data-gz-choice"));
+    const thChoice = (key) => q('#view [data-gz-choice="' + key + '"]');
+    const thPick = async (key) => { const b = thChoice(key); if (!b) return false; b.focus(); b.click(); await sleep(90); return true; };
+    const thRgb = (s) => {
+      s = String(s == null ? "" : s).trim();
+      if (!s) return null;
+      if (s[0] === "#") {
+        let h = s.slice(1);
+        if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+        if (h.length === 8) return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16), a: parseInt(h.slice(6, 8), 16) / 255 };
+        if (h.length === 6) return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16), a: 1 };
+        return null;
+      }
+      const m = s.match(/rgba?\(([^)]+)\)/);
+      if (!m) return null;
+      const p = m[1].split(",").map((x) => Number(x.trim()));
+      return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+    };
+    const thBlend = (fg, bg) => ({ r: fg.r * fg.a + bg.r * (1 - fg.a), g: fg.g * fg.a + bg.g * (1 - fg.a), b: fg.b * fg.a + bg.b * (1 - fg.a), a: 1 });
+    const thLum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
+    const thCr = (a, b) => { const la = thLum(a), lb = thLum(b); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); };
+    const thTok = (name) => getComputedStyle(thRoot).getPropertyValue(name).trim();
+    const thColorList = (s) => { const out = []; const re = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]+\)/g; let m; while ((m = re.exec(String(s || "")))) { const c = thRgb(m[0]); if (c) out.push(c); } return out; };
+    const thSameColor = (a, b) => !!a && !!b && Math.abs(a.r - b.r) < 1.5 && Math.abs(a.g - b.g) < 1.5 && Math.abs(a.b - b.b) < 1.5;
+    const thVarColor = (name) => { const d = document.createElement("div"); d.style.backgroundColor = "var(" + name + ")"; document.body.appendChild(d); const c = thRgb(getComputedStyle(d).backgroundColor); document.body.removeChild(d); return c; };
+    await setThemeChoice("dark");
+    z.stopPolling();
+    await sleep(120);
+    click(nav("Settings"));
+    await sleep(280);
+    sub("Appearance");
+    await sleep(320);
+    // (1) picker structure, aria state, painted previews and CSS-gradient fallback
+    const thChoices = qa("#view .gz-choice");
+    const thClassics = qa("#view .gz-classic");
+    const thLegend = q("#view .gz-options legend");
+    step("theme: Settings → Appearance renders a Theme fieldset with five choices — illustrated Eclipse/Nineveh/Kyoto cards and classic Dark/Light toggles",
+      !!q("#view fieldset.gz-options") && !!thLegend && txt(thLegend) === "Theme" &&
+      thChoices.length === 3 && thClassics.length === 2 &&
+      thChoices.map((b) => b.getAttribute("data-gz-choice")).join(",") === "eclipse,nineveh,kyoto" &&
+      thClassics.map((b) => b.getAttribute("data-gz-choice")).join(",") === "dark,light" &&
+      thChoices.concat(thClassics).every((b) => b.tagName === "BUTTON" && b.type === "button" && visible(b) && b.getBoundingClientRect().height >= 48) &&
+      /Eclipse/.test(txt(thChoices[0])) && /Turquoise iris/.test(txt(thChoices[0])) && /Nineveh/.test(txt(thChoices[1])) && /Kyoto/.test(txt(thChoices[2])) &&
+      thClassics.every((b) => /^(Dark|Light)/.test(txt(b).trim())),
+      JSON.stringify({ choices: thChoices.map((b) => txt(b)), classics: thClassics.map((b) => txt(b)) }));
+    step("theme: exactly one choice is aria-pressed=true (Dark by default); all five choices are native button toggles with aria-pressed true/false",
+      thPicked().join(",") === "dark" && thChoices.concat(thClassics).length === 5 &&
+      thChoices.concat(thClassics).every((b) => b.getAttribute("aria-pressed") === "true" || b.getAttribute("aria-pressed") === "false"),
+      JSON.stringify(thPicked()));
+    const thThumbs = qa("#view [data-gz-mini]").map((slot) => {
+      const k = slot.getAttribute("data-gz-mini");
+      const c = slot.querySelector("canvas");
+      return { key: k, has: !!c, w: c ? c.width : 0, h: c ? c.height : 0, drawn: c ? canvasDrawn('#view .gz-thumb[data-gz-mini="' + k + '"] canvas') : false, fallback: slot.getAttribute("data-fallback"), gradient: /gradient/.test(getComputedStyle(slot).backgroundImage), ariaHidden: c ? c.getAttribute("aria-hidden") : "" };
+    });
+    const thFbHost = document.createElement("div");
+    const thFbSlot = document.createElement("span");
+    thFbSlot.setAttribute("data-gz-mini", "eclipse");
+    thFbSlot.appendChild = () => { throw new Error("canvas unavailable"); };
+    thFbHost.appendChild(thFbSlot);
+    let thFbFlag = "";
+    try { GabaraLooks.thumbnails(thFbHost); thFbFlag = thFbSlot.getAttribute("data-fallback") || ""; } catch (e) { thFbFlag = "throw"; }
+    step("theme: Eclipse/Nineveh/Kyoto previews are painted local 296x156 canvases (aria-hidden) over CSS-gradient fallbacks; a failed paint marks data-fallback",
+      thThumbs.length === 3 && thThumbs.every((t) => t.has && t.w === 296 && t.h === 156 && t.drawn && t.gradient && t.ariaHidden === "true" && !t.fallback) && thFbFlag === "true",
+      JSON.stringify(thThumbs) + " fb=" + thFbFlag);
+    // (2) selection: mapping, cookie, focus, re-render
+    const thSelOk = await thPick("eclipse");
+    step("theme: selecting Eclipse re-renders the view, sets data-theme=dark + data-gabara=eclipse, saves it in the z0ui cookie and returns focus to the chosen button",
+      thSelOk && S.prefs.theme === "eclipse" && thRoot.getAttribute("data-theme") === "dark" && thRoot.getAttribute("data-gabara") === "eclipse" &&
+      (thCookie() || {}).theme === "eclipse" && thPicked().join(",") === "eclipse" && document.activeElement === thChoice("eclipse"),
+      JSON.stringify({ theme: S.prefs.theme, dt: thRoot.getAttribute("data-theme"), dg: thRoot.getAttribute("data-gabara"), cookie: thCookie() && thCookie().theme, focused: document.activeElement === thChoice("eclipse") }));
+    await thPick("nineveh");
+    const thNine = thRoot.getAttribute("data-theme") === "dark" && thRoot.getAttribute("data-gabara") === "nineveh" && S.prefs.theme === "nineveh" && thPicked().join(",") === "nineveh" && (thCookie() || {}).theme === "nineveh";
+    await thPick("kyoto");
+    const thKyotoMap = thRoot.getAttribute("data-theme") === "light" && thRoot.getAttribute("data-gabara") === "kyoto" && S.prefs.theme === "kyoto" && thPicked().join(",") === "kyoto" && (thCookie() || {}).theme === "kyoto";
+    step("theme: Nineveh maps to the dark base (data-theme=dark + data-gabara=nineveh) and Kyoto to the light base (data-theme=light + data-gabara=kyoto); the picker highlight follows",
+      thNine && thKyotoMap, JSON.stringify({ nine: thNine, kyoto: thKyotoMap }));
+    await thPick("light");
+    const thLightMap = thRoot.getAttribute("data-theme") === "light" && !thRoot.hasAttribute("data-gabara") && S.prefs.theme === "light" && thPicked().join(",") === "light" && (thCookie() || {}).theme === "light";
+    await thPick("dark");
+    const thDarkMap = thRoot.getAttribute("data-theme") === "dark" && !thRoot.hasAttribute("data-gabara") && S.prefs.theme === "dark" && thPicked().join(",") === "dark" && (thCookie() || {}).theme === "dark";
+    step("theme: classic Light and Dark remove data-gabara and set data-theme light/dark (existing selections are unchanged)",
+      thLightMap && thDarkMap, JSON.stringify({ light: thLightMap, dark: thDarkMap }));
+    const thBadSaved = JSON.stringify(S.prefs);
+    await setThemeChoice("neon");
+    await setThemeChoice("");
+    await setThemeChoice(null);
+    step("theme: setThemeChoice rejects unknown keys without changing the theme or the saved cookie",
+      S.prefs.theme === "dark" && thRoot.getAttribute("data-theme") === "dark" && !thRoot.hasAttribute("data-gabara") && JSON.stringify(S.prefs) === thBadSaved && (thCookie() || {}).theme === "dark");
+    // (3) persistence: existing z0ui cookie, legacy light/dark, invalid fallback
+    const thPrefsNow = JSON.parse(JSON.stringify(S.prefs));
+    const thLoadTry = (themeVal) => {
+      S.prefs.theme = "dark";
+      thSetCookie(JSON.stringify(Object.assign({}, thPrefsNow, { theme: themeVal })));
+      loadPrefs();
+      return S.prefs.theme;
+    };
+    const thLoads = { eclipse: thLoadTry("eclipse"), nineveh: thLoadTry("nineveh"), kyoto: thLoadTry("kyoto"), light: thLoadTry("light"), dark: thLoadTry("dark"), bogus: thLoadTry("neon"), num: thLoadTry(42) };
+    S.prefs.theme = "dark";
+    thSetCookie(JSON.stringify({ collapsed: false, alerts: { storage: true, offline: true, daemon: true } }));
+    loadPrefs();
+    thLoads.missing = S.prefs.theme;
+    thSetCookie(JSON.stringify(thPrefsNow));
+    S.prefs.theme = "dark"; loadPrefs(); applyTheme();
+    let thNoWebStorage = false;
+    try { thNoWebStorage = localStorage.length === 0 && sessionStorage.length === 0; } catch (e) {}
+    step("theme: stored preferences reload Eclipse/Nineveh/Kyoto and legacy light/dark from the existing z0ui cookie; an invalid or missing stored theme falls back to Dark; no new browser storage is used",
+      thLoads.eclipse === "eclipse" && thLoads.nineveh === "nineveh" && thLoads.kyoto === "kyoto" && thLoads.light === "light" && thLoads.dark === "dark" && thLoads.bogus === "dark" && thLoads.num === "dark" && thLoads.missing === "dark" && thNoWebStorage,
+      JSON.stringify(thLoads) + " noWebStorage=" + thNoWebStorage);
+    // (4) collapsed sidebar + alert toggles independent of the theme
+    toggleSidebar();
+    toggleAlert("storage");
+    await sleep(140);
+    await setThemeChoice("kyoto");
+    await sleep(140);
+    const thInd1 = S.prefs.collapsed === true && S.prefs.alerts.storage === false && S.prefs.theme === "kyoto" && q("#app").classList.contains("collapsed") && (thCookie() || {}).collapsed === true && thCookie().alerts.storage === false && thCookie().theme === "kyoto";
+    toggleSidebar();
+    toggleAlert("storage");
+    await setThemeChoice("eclipse");
+    await sleep(140);
+    const thInd2 = S.prefs.collapsed === false && S.prefs.alerts.storage === true && S.prefs.theme === "eclipse" && !q("#app").classList.contains("collapsed") && thCookie().theme === "eclipse" && thCookie().collapsed === false && thCookie().alerts.storage === true;
+    step("theme: collapsed sidebar and alert toggles are independent of the theme preference and share the z0ui cookie", thInd1 && thInd2, JSON.stringify({ ind1: thInd1, ind2: thInd2 }));
+    // (5) top-bar toggle alternates the base theme
+    await thPick("eclipse");
+    await sleep(90);
+    const thBtnTitleEclipse = q("#themeBtn").getAttribute("title");
+    q("#themeBtn").click();
+    await sleep(140);
+    const thTog1 = S.prefs.theme === "light" && thRoot.getAttribute("data-theme") === "light" && !thRoot.hasAttribute("data-gabara") && thPicked().join(",") === "light" && thBtnTitleEclipse === "Switch to light theme" && (thCookie() || {}).theme === "light";
+    await thPick("nineveh");
+    q("#themeBtn").click();
+    await sleep(140);
+    const thTog2 = S.prefs.theme === "light" && thRoot.getAttribute("data-theme") === "light" && !thRoot.hasAttribute("data-gabara") && thPicked().join(",") === "light";
+    await thPick("kyoto");
+    q("#themeBtn").click();
+    await sleep(140);
+    const thTog3 = S.prefs.theme === "dark" && thRoot.getAttribute("data-theme") === "dark" && !thRoot.hasAttribute("data-gabara") && thPicked().join(",") === "dark" && q("#themeBtn").getAttribute("title") === "Switch to light theme";
+    step("theme: the top-bar sun/moon button alternates the base theme — Eclipse/Nineveh → Light, Kyoto → Dark — updates its title and the Appearance highlight",
+      thTog1 && thTog2 && thTog3, JSON.stringify({ eclipseTitle: thBtnTitleEclipse, tog1: thTog1, tog2: thTog2, tog3: thTog3 }));
+    // (6) ?theme= boot parameter accepts custom themes in memory only (iframe boot against the same fixture)
+    await thPick("dark");
+    const thCookieBefore = document.cookie;
+    const thFrame = document.createElement("iframe");
+    thFrame.style.cssText = "position:absolute;left:-9999px;top:0;width:1024px;height:700px;visibility:hidden";
+    thFrame.src = "/?theme=eclipse&shot=1";
+    document.body.appendChild(thFrame);
+    let thBootOk = false, thBootInfo = "";
+    try {
+      thBootOk = await until(() => { try { const d = thFrame.contentDocument; return !!(d && d.documentElement && d.documentElement.getAttribute("data-gabara") === "eclipse" && thFrame.contentWindow && thFrame.contentWindow.__z0 && thFrame.contentWindow.__z0.S); } catch (e) { return false; } }, 9000);
+      if (thBootOk) {
+        const w = thFrame.contentWindow;
+        thBootInfo = w.document.documentElement.getAttribute("data-theme") + "/" + w.document.documentElement.getAttribute("data-gabara") + "/" + w.__z0.S.prefs.theme + "/eye=" + !!w.document.querySelector(".gz-real-eye");
+        thBootOk = w.document.documentElement.getAttribute("data-theme") === "dark" && w.document.documentElement.getAttribute("data-gabara") === "eclipse" && w.__z0.S.prefs.theme === "eclipse";
+      }
+    } catch (e) { thBootInfo = "err:" + e.message; }
+    thFrame.remove();
+    const thCookieAfter = document.cookie;
+    const thFrameBad = document.createElement("iframe");
+    thFrameBad.style.cssText = "position:absolute;left:-9999px;top:0;width:800px;height:500px;visibility:hidden";
+    thFrameBad.src = "/?theme=neon&shot=1";
+    document.body.appendChild(thFrameBad);
+    let thBootBadOk = false;
+    try {
+      await until(() => { try { const w = thFrameBad.contentWindow; return !!(w && w.__z0 && w.__z0.S && w.document.documentElement.getAttribute("data-theme") === "dark"); } catch (e) { return false; } }, 9000);
+      const w = thFrameBad.contentWindow;
+      thBootBadOk = !!w && !!w.__z0 && w.__z0.S.prefs.theme === "dark" && w.document.documentElement.getAttribute("data-theme") === "dark" && !w.document.documentElement.hasAttribute("data-gabara");
+    } catch (e) {}
+    thFrameBad.remove();
+    await sleep(160);
+    step("theme: the ?theme= boot parameter accepts a custom theme (eclipse) in memory only — the z0ui cookie is not rewritten — and an invalid ?theme= falls back to the saved Dark theme",
+      thBootOk && thCookieBefore === thCookieAfter && (thCookie() || {}).theme === "dark" && thBootBadOk,
+      JSON.stringify({ boot: thBootInfo, sameCookie: thCookieBefore === thCookieAfter, bad: thBootBadOk }));
+    // (7) Eclipse kit eye: geometry, gating (pixel probe), background, teardown
+    const thKit = () => { const h = q("#view [data-wallet-eye-host]"); return { host: h, canvas: h && h.querySelector("canvas.gz-real-eye"), label: q("#view [data-wallet-eye-label]"), ring: q("#view .hero-ring") }; };
+    const thKitDrawn = () => renderedEye(thKit().canvas);
+    await setState("full");
+    S.prefs.theme = "eclipse"; applyTheme();
+    z.openTab("overview");
+    await sleep(380);
+    await until(() => thKit().canvas, 3000);
+    await until(() => thKitDrawn() === "open", 2500);
+    await sleep(350);
+    let thK = thKit();
+    const thRingR = thK.ring.getBoundingClientRect();
+    const thHeroLR = q("#view .hero-left").getBoundingClientRect();
+    const thCanR = thK.canvas.getBoundingClientRect();
+    step("theme: Eclipse mounts the large local kit eye (canvas.gz-real-eye, 924x528) in the 54%-wide hero ring, contained and non-interactive, with the existing screen-reader status label",
+      !!thK.host && !!thK.canvas && thK.canvas.width === 924 && thK.canvas.height === 528 &&
+      qa("#view [data-wallet-eye-host] canvas").length === 1 && !thK.host.querySelector(".gabara-iris") && !thK.host.querySelector("svg") &&
+      thK.canvas.getAttribute("aria-hidden") === "true" && getComputedStyle(thK.canvas).pointerEvents === "none" && !thK.host.hasAttribute("onclick") && !thK.canvas.hasAttribute("onclick") &&
+      !!thK.label && thK.label.className === "sr-only" && thK.label.getAttribute("role") === "status" && !thK.host.contains(thK.label) &&
+      Math.abs(thRingR.width - thHeroLR.width * 0.54) <= 2 && Math.abs(thRingR.height - thHeroLR.height) <= 2 && Math.abs(thRingR.right - thHeroLR.right) <= 2 &&
+      thCanR.left >= thRingR.left - 1 && thCanR.right <= thRingR.right + 1 && thCanR.top >= thRingR.top - 1 && thCanR.bottom <= thRingR.bottom + 1 &&
+      getComputedStyle(thK.ring).backgroundImage === "none" && getComputedStyle(thK.ring).backgroundColor === "rgba(0, 0, 0, 0)" &&
+      qa("#view .hero-left .gz-scenery").length === 1 && getComputedStyle(q("#view .hero-left .gz-scenery")).zIndex === "-1",
+      JSON.stringify({ ring: [Math.round(thRingR.width), Math.round(thRingR.height)], heroL: [Math.round(thHeroLR.width), Math.round(thHeroLR.height)], can: [Math.round(thCanR.width), Math.round(thCanR.height)], state: thK.host && thK.host.dataset.eyeState }));
+    step("theme: Eclipse eye — unlocked wallet opens the kit eye (rendered pixel probe) with the existing unlocked status text",
+      thK.host.dataset.eyeState === "unlocked" && thKitDrawn() === "open" && /Wallet unlocked — spending session open, eye open/.test(txt(thK.label)),
+      JSON.stringify({ state: thK.host.dataset.eyeState, drawn: thKitDrawn() }));
+    await setState("locked");
+    await sleep(700);
+    await until(() => thKitDrawn() === "closed", 2200);
+    thK = thKit();
+    step("theme: Eclipse eye — locked wallet shows closed lids (rendered pixel probe) and the locked label",
+      thK.host.dataset.eyeState === "locked" && thKitDrawn() === "closed" && /Wallet locked — spending locked, eye closed/.test(txt(thK.label)),
+      JSON.stringify({ state: thK.host.dataset.eyeState, drawn: thKitDrawn() }));
+    await setState("restricted");
+    await sleep(700);
+    await until(() => thKitDrawn() === "closed", 2200);
+    thK = thKit();
+    step("theme: Eclipse eye — attestation-only (restricted signer) keeps the kit eye closed with the attestation label",
+      thK.host.dataset.eyeState === "attest-only" && thKitDrawn() === "closed" && /Automatic attestations running — spending locked, eye closed/.test(txt(thK.label)),
+      JSON.stringify({ state: thK.host.dataset.eyeState, drawn: thKitDrawn() }));
+    const thRealFetch = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/status") === 0 ? Promise.reject(new Error("offline")) : thRealFetch.call(window, u, o));
+    await z.refreshStatus(true);
+    await sleep(160);
+    thK = thKit();
+    const thOfflineClosed = !S.connected && thK.host.dataset.eyeState === "unknown" && thKitDrawn() === "closed" && /Wallet status unknown — eye closed/.test(txt(thK.label));
+    window.fetch = thRealFetch;
+    await setState("full");
+    await sleep(750);
+    await until(() => thKitDrawn() === "open", 2500);
+    step("theme: Eclipse eye — lost connection marks the wallet unknown and closes the kit eye; reconnect refreshes and reopens",
+      thOfflineClosed && thKit().host.dataset.eyeState === "unlocked" && thKitDrawn() === "open",
+      JSON.stringify({ offline: thOfflineClosed, state: thKit().host && thKit().host.dataset.eyeState, drawn: thKitDrawn() }));
+    const thHiddenBox = { v: true };
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => thHiddenBox.v });
+    const thBgHost = thKit().host;
+    const thBgStates = [];
+    const thMo = new MutationObserver(() => thBgStates.push(thBgHost.dataset.eyeState || ""));
+    thMo.observe(thBgHost, { attributes: true, attributeFilter: ["data-eye-state"] });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(150);
+    const thClosedHidden = thKitDrawn() === "closed" && thBgHost.dataset.eyeState === "unknown";
+    await fetch("/__state?set=locked");
+    thHiddenBox.v = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(850);
+    const thRetLocked = thKitDrawn() === "closed" && thBgHost.dataset.eyeState === "locked" && thBgStates.indexOf("unlocked") < 0 && /Wallet locked — spending locked, eye closed/.test(txt(thKit().label));
+    step("theme: Eclipse eye — backgrounding closes the kit eye; returning refreshes the locked state before opening (no stale reopen)",
+      thClosedHidden && thRetLocked, JSON.stringify(thBgStates));
+    thHiddenBox.v = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(150);
+    const thClosedHidden2 = thKitDrawn() === "closed" && thBgHost.dataset.eyeState === "unknown";
+    await fetch("/__state?set=full");
+    await z.refreshStatus(true);
+    await sleep(120);
+    thHiddenBox.v = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(900);
+    delete document.hidden;
+    step("theme: Eclipse eye — returning while still unlocked refreshes then reopens the kit eye",
+      thClosedHidden2 && thKitDrawn() === "open" && thBgHost.dataset.eyeState === "unlocked",
+      JSON.stringify({ closed: thClosedHidden2, drawn: thKitDrawn(), state: thBgHost.dataset.eyeState }));
+    thMo.disconnect();
+    z.stopPolling();
+    const thOrigRaf = window.requestAnimationFrame, thOrigCaf = window.cancelAnimationFrame;
+    let thRafCalls = 0;
+    const thRafPending = new Set();
+    window.requestAnimationFrame = (cb) => { thRafCalls++; let id = 0; id = thOrigRaf.call(window, (t) => { thRafPending.delete(id); cb(t); }); thRafPending.add(id); return id; };
+    window.cancelAnimationFrame = (id) => { thRafPending.delete(id); return thOrigCaf.call(window, id); };
+    z.openTab("staking");
+    await sleep(360);
+    const thTeardown = !q("#view [data-wallet-eye-host]") && z.walletEyeDebug().mounted === false && qa("canvas.gz-real-eye").length === 0;
+    thRafCalls = 0;
+    z.openTab("overview");
+    await sleep(260);
+    await until(() => thKit().canvas, 3000);
+    step("theme: Eclipse eye — leaving hero pages destroys the kit eye (no orphan canvas or mounted instance) and a fresh mount snaps to the confirmed open state without rAF",
+      thTeardown && thKitDrawn() === "open" && qa("canvas.gz-real-eye").length === 1 && thRafCalls === 0 && thRafPending.size === 0,
+      JSON.stringify({ teardown: thTeardown, raf: thRafCalls, drawn: thKitDrawn() }));
+    // theme-change remounts: one canvas, no orphan instances, no leaked visibilitychange listeners
+    const thOrigAdd = EventTarget.prototype.addEventListener;
+    const thOrigRem = EventTarget.prototype.removeEventListener;
+    let thVisNet = 0;
+    EventTarget.prototype.addEventListener = function (type, fn, opts) { if (this === document && type === "visibilitychange") thVisNet++; return thOrigAdd.call(this, type, fn, opts); };
+    EventTarget.prototype.removeEventListener = function (type, fn, opts) { if (this === document && type === "visibilitychange") thVisNet--; return thOrigRem.call(this, type, fn, opts); };
+    const thSeq = ["nineveh", "eclipse", "kyoto", "eclipse", "dark", "eclipse"];
+    const thSeqOk = [];
+    for (const thKey of thSeq) {
+      await setThemeChoice(thKey);
+      await sleep(280);
+      if (thKey === "eclipse") thSeqOk.push(qa("#view [data-wallet-eye-host] canvas").length === 1 && !!thKit().canvas && !q("#view .gabara-iris") && thKitDrawn() === "open" && qa("canvas.gz-real-eye").length === 1);
+      else thSeqOk.push(qa("#view [data-wallet-eye-host] canvas.gabara-iris").length === 1 && qa("canvas.gz-real-eye").length === 0 && renderedEye(q("#view [data-wallet-eye-host] canvas.gabara-iris")) === "open");
+    }
+    EventTarget.prototype.addEventListener = thOrigAdd;
+    EventTarget.prototype.removeEventListener = thOrigRem;
+    step("theme: changing themes on a hero page remounts the right eye (classic .gabara-iris for Dark/Nineveh/Kyoto, kit .gz-real-eye for Eclipse) with one canvas, no orphan instances and no leaked visibilitychange listeners",
+      thSeqOk.every(Boolean) && thSeqOk.length === 6 && thVisNet === 0 && qa("canvas.gz-real-eye, canvas.gabara-iris").length === 1 && z.walletEyeDebug().mounted === true && z.walletEyeDebug().hostConnected === true,
+      JSON.stringify({ seq: thSeqOk, visNet: thVisNet }));
+    const thIdle0 = thRafCalls;
+    await sleep(700);
+    step("theme: no animation frames run while the Eclipse kit eye is idle", thRafCalls === thIdle0 && thRafPending.size === 0, "raf=" + (thRafCalls - thIdle0));
+    // classic eye in the other four themes (104 px in Dark/Light; round 55 px accent badge in Nineveh/Kyoto)
+    const thClassicGeo = {};
+    for (const thKey of ["dark", "light", "nineveh", "kyoto"]) {
+      await setThemeChoice(thKey);
+      await sleep(280);
+      const thRing = q("#view .hero-ring");
+      const thCs = getComputedStyle(thRing);
+      const thRr = thRing.getBoundingClientRect();
+      const thCvs = q("#view [data-wallet-eye-host] canvas.gabara-iris");
+      thClassicGeo[thKey] = { w: Math.round(thRr.width), h: Math.round(thRr.height), r: thCs.borderRadius, ov: thCs.overflow, bg: thCs.backgroundColor, accent: thVarColor("--gz-accent"), canvas: !!thCvs, drawn: renderedEye(thCvs), kit: qa("canvas.gz-real-eye").length };
+    }
+    step("theme: Dark and Light keep the classic 104 px eye; Nineveh and Kyoto show the classic eye in a round 55 px accent badge (border-radius 50%, clipped)",
+      thClassicGeo.dark.w === 104 && thClassicGeo.dark.h === 104 && thClassicGeo.light.w === 104 && thClassicGeo.light.h === 104 &&
+      ["dark", "light", "nineveh", "kyoto"].every((k) => thClassicGeo[k].canvas && thClassicGeo[k].drawn === "open" && thClassicGeo[k].kit === 0) &&
+      thClassicGeo.nineveh.w === 55 && thClassicGeo.nineveh.h === 55 && thClassicGeo.nineveh.r === "50%" && thClassicGeo.nineveh.ov === "hidden" &&
+      thClassicGeo.kyoto.w === 55 && thClassicGeo.kyoto.h === 55 && thClassicGeo.kyoto.r === "50%" && thClassicGeo.kyoto.ov === "hidden" &&
+      thSameColor(thRgb(thClassicGeo.nineveh.bg), thClassicGeo.nineveh.accent) && thSameColor(thRgb(thClassicGeo.kyoto.bg), thClassicGeo.kyoto.accent),
+      JSON.stringify(thClassicGeo));
+    // fallback: kit mount throws under Eclipse -> classic .gabara-iris, contained and centred; flag false until a kit mount succeeds
+    await setThemeChoice("eclipse");
+    await sleep(280);
+    const thOrigGetCtx = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function () { if (this.className === "gz-real-eye") throw new Error("forced kit canvas failure"); return thOrigGetCtx.apply(this, arguments); };
+    await setThemeChoice("dark");
+    await sleep(240);
+    await setThemeChoice("eclipse");
+    await sleep(320);
+    HTMLCanvasElement.prototype.getContext = thOrigGetCtx;
+    const thFbHostEl = q("#view [data-wallet-eye-host]");
+    const thFbRing = q("#view .hero-ring");
+    const thFbCanvas = thFbHostEl && thFbHostEl.querySelector("canvas.gabara-iris");
+    const thFbKitN = qa("canvas.gz-real-eye").length;
+    let thFbGeo = null;
+    if (thFbCanvas) {
+      const cr = thFbCanvas.getBoundingClientRect(), rr = thFbRing.getBoundingClientRect(), cs = getComputedStyle(thFbCanvas);
+      thFbGeo = { cw: Math.round(cr.width), ch: Math.round(cr.height), rw: Math.round(rr.width), rh: Math.round(rr.height), fit: cs.objectFit, tr: cs.transform, inside: cr.left >= rr.left - 1 && cr.right <= rr.right + 1 && cr.top >= rr.top - 1 && cr.bottom <= rr.bottom + 1, cx: Math.round((cr.left + cr.right) / 2 - (rr.left + rr.right) / 2), cy: Math.round((cr.top + cr.bottom) / 2 - (rr.top + rr.bottom) / 2) };
+    }
+    const thFbDrawn = renderedEye(thFbCanvas);
+    // with the kit working again, a forced sync now replaces the classic fallback with the kit eye (the fallback flag was false)
+    z.syncWalletEye({ force: true });
+    await sleep(260);
+    const thFbRecovered = !!thKit().canvas && qa("canvas.gz-real-eye").length === 1 && !q("#view .gabara-iris") && qa("#view [data-wallet-eye-host] canvas").length === 1 && thKitDrawn() === "open";
+    step("theme: if the kit eye mount throws, Eclipse falls back to the classic .gabara-iris eye contained and centred in the large ring, and the next sync (canvas healthy again) swaps it for the kit eye",
+      !!thFbCanvas && thFbKitN === 0 && !!thFbGeo && thFbGeo.fit === "contain" && thFbGeo.tr === "none" && thFbGeo.inside && Math.abs(thFbGeo.cx) <= 2 && Math.abs(thFbGeo.cy) <= 2 && thFbGeo.cw <= thFbGeo.rw + 1 && thFbGeo.ch <= thFbGeo.rh + 1 && thFbDrawn === "open" && thFbRecovered,
+      JSON.stringify({ geo: thFbGeo, drawn: thFbDrawn, recovered: thFbRecovered, kits: thFbKitN }));
+    const thKitNode = thKit().canvas;
+    z.syncWalletEye({ force: true }); await sleep(140);
+    z.syncWalletEye({ force: true }); await sleep(140);
+    step("theme: repeated syncs with a healthy kit eye keep the same mounted .gz-real-eye canvas (no remount)",
+      !!thKitNode && thKit().canvas === thKitNode && qa("canvas.gz-real-eye").length === 1 && thKitDrawn() === "open");
+    // (8) theme switching: no network request, balances/locks/staking/previews untouched
+    await setState("full");
+    z.openTab("wallet");
+    await until(() => S.extra.balance && S.extra.transfers, 6000);
+    await sleep(260);
+    S.sendPreview = { ok: true, to: "z01fixturepreview", amount: "1.5", fee: "default", max_inputs: 1, out: "synthetic preview" };
+    const thSnap = () => JSON.stringify({ bal: S.extra.balance, tx: (S.extra.transfers.transfers || []).length, bonds: S.bonds && S.bonds.count, wallet: S.status.wallet, alerts: S.prefs.alerts, collapsed: S.prefs.collapsed, sp: S.sendPreview, forms: S.forms });
+    const thSnapBefore = thSnap();
+    const thHeroBefore = txt(q("#view .hero"));
+    let thFetchCount = 0;
+    const thRealFetch2 = window.fetch;
+    window.fetch = function (u, o) { thFetchCount++; return thRealFetch2.apply(window, arguments); };
+    z.stopPolling();
+    for (const thKey of ["eclipse", "nineveh", "kyoto", "light", "dark", "eclipse"]) { await setThemeChoice(thKey); await sleep(220); }
+    window.fetch = thRealFetch2;
+    const thSnapAfter = thSnap();
+    const thHeroAfter = txt(q("#view .hero"));
+    S.sendPreview = null;
+    step("theme: switching themes issues no network request and leaves balances, lock state, staking data, forms and previews untouched",
+      thFetchCount === 0 && thSnapBefore === thSnapAfter && thHeroAfter === thHeroBefore && /513\.4600 Z0/.test(thHeroAfter) && z.walletEyeDebug().mounted === true,
+      JSON.stringify({ fetches: thFetchCount, same: thSnapBefore === thSnapAfter, hero: thHeroAfter === thHeroBefore }));
+    // (9) charts redraw from the theme tokens
+    z.openTab("overview");
+    await sleep(380);
+    await until(() => q("canvas[data-chart='ovRewards']"), 3000);
+    const thChartOrig = CanvasRenderingContext2D.prototype.fillText;
+    for (const thKey of ["dark", "light", "eclipse", "nineveh", "kyoto"]) {
+      await setThemeChoice(thKey);
+      await sleep(240);
+      const thFills = [];
+      CanvasRenderingContext2D.prototype.fillText = function (t, x, y) { if (this.canvas && this.canvas.getAttribute && this.canvas.getAttribute("data-chart")) thFills.push(String(this.fillStyle)); return thChartOrig.apply(this, arguments); };
+      try { z.paintCharts(); } finally { CanvasRenderingContext2D.prototype.fillText = thChartOrig; }
+      const thMut = thTok("--mut");
+      const thMutRgb = thRgb(thMut);
+      const thDrawn = canvasDrawn("canvas[data-chart='ovRewards']") && canvasDrawn("canvas[data-chart='ovStorage']") && canvasDrawn("canvas[data-chart='ovHealth']");
+      const thMatch = thFills.some((f) => thSameColor(thRgb(f), thMutRgb));
+      step("theme: Overview charts redraw from the " + thKey + " theme tokens (axis/label colour --mut " + thMut + ", all three charts non-blank)",
+        thDrawn && thFills.length > 0 && thMatch,
+        JSON.stringify({ drawn: thDrawn, fills: Array.from(new Set(thFills)).slice(0, 4), mut: thMut, match: thMatch }));
+    }
+    // (10) WCAG AA contrast probe for all five themes (computed colours over the surfaces where they occur)
+    const thProbeHost = document.createElement("div");
+    document.body.appendChild(thProbeHost);
+    const thStyleOf = (cls, inner) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      let target = el;
+      if (inner) { const c = inner === "small" ? document.createElement("small") : document.createElement("span"); if (inner !== "small") c.className = inner; el.appendChild(c); target = c; }
+      thProbeHost.appendChild(el);
+      const cs = getComputedStyle(target), ce = getComputedStyle(el);
+      const out = { color: thRgb(cs.color), bg: thRgb(ce.backgroundColor), img: ce.backgroundImage };
+      thProbeHost.removeChild(el);
+      return out;
+    };
+    const thWorst = (color, st, unders) => {
+      const stops = thColorList(st.img);
+      let worst = 99, where = "";
+      for (const u of unders) {
+        const bases = stops.length ? stops.map((c) => (c.a >= 0.999 ? c : thBlend(c, u.c))) : [st.bg && st.bg.a > 0.001 ? thBlend(st.bg, u.c) : u.c];
+        for (const b of bases) { const r = thCr(color, b); if (r < worst) { worst = r; where = u.name; } }
+      }
+      return { worst, where };
+    };
+    const thContrast = (themeKey) => {
+      S.prefs.theme = themeKey; applyTheme();
+      const bg = thRgb(thTok("--bg"));
+      const mk = (n, c) => ({ name: n, c: c || bg });
+      const surf = { bg: mk("bg"), bg2: mk("bg-2", thRgb(thTok("--bg-2"))), sidebar: mk("sidebar", thRgb(thTok("--sidebar"))), surface: mk("surface", thRgb(thTok("--surface"))), surface2: mk("surface-2", thRgb(thTok("--surface-2"))), surface3: mk("surface-3", thRgb(thTok("--surface-3"))) };
+      const thGlass = thRgb(thTok("--surface-glass"));
+      const glassOverBg = mk("glass", thGlass && thGlass.a < 0.999 ? thBlend(thGlass, bg) : (thGlass || bg));
+      const cards = thColorList(thTok("--grad-card")).map((c, i) => mk("card" + (i + 1), c.a >= 0.999 ? c : thBlend(c, bg)));
+      const allText = [surf.bg, surf.bg2, surf.sidebar, surf.surface, surf.surface2, surf.surface3];
+      const chipSurfs = [surf.surface, surf.surface2].concat(cards, [glassOverBg]);
+      const chipCats = [surf.surface, surf.surface2, surf.bg, glassOverBg];
+      const fails = [], worst = {};
+      let pairs = 0;
+      const add = (group, label, color, st, unders) => {
+        pairs++;
+        if (!color) { fails.push(label + ":no-colour"); return; }
+        const w = thWorst(color, st, unders);
+        if (!worst[group] || w.worst < worst[group].r) worst[group] = { r: w.worst, l: label + "@" + w.where };
+        if (w.worst < 4.5) fails.push(label + "=" + w.worst.toFixed(2));
+      };
+      const plain = { bg: null, img: "none" };
+      for (const tok of ["--fg", "--fg-2", "--mut", "--dim"]) for (const s of allText) add("text", tok + "/" + s.name, thRgb(thTok(tok)), plain, [s]);
+      for (const cls of ["chip ok", "chip blue", "chip warn", "chip bad", "chip violet"]) { const st = thStyleOf(cls); for (const s of chipSurfs) add("chip", "." + cls.replace(" ", ".") + "/" + s.name, st.color, st, [s]); }
+      for (const cls of ["status-chip ok", "status-chip warn", "status-chip bad", "status-chip blue"]) { const st = thStyleOf(cls); for (const s of chipCats) add("status-chip", "." + cls.replace(" ", ".") + "/" + s.name, st.color, st, [s]); }
+      for (const cls of ["op-stage done", "op-stage on", "op-stage bad"]) { const st = thStyleOf(cls); for (const s of [surf.surface, surf.surface2]) add("op-stage", "." + cls.replace(" ", ".") + "/" + s.name, st.color, st, [s]); }
+      for (const cls of ["ok", "warn", "bad", "info"]) { const st = thStyleOf("saver-metric " + cls, "sv"); add("saver-metric", ".saver-metric." + cls + " .sv/surface-2", st.color, plain, [surf.surface2]); }
+      for (const cls of ["warn", "bad", "info"]) { const st = thStyleOf("saver-reason " + cls); add("saver-reason", ".saver-reason." + cls + "/surface", st.color, plain, [surf.surface]); }
+      { const st = thStyleOf("banner bad", "vj-also"); for (const s of [surf.bg, surf.surface].concat(cards)) add("vj-also", ".vj-also/.banner.bad/" + s.name, st.color, st, [s]); }
+      { const st = thStyleOf("gz-copy", "small"); for (const s of [surf.surface2].concat(cards)) add("picker", ".gz-copy small/" + s.name, st.color, plain, [s]); }
+      { const st = thStyleOf("gz-classic"); for (const s of [surf.surface2].concat(cards)) add("picker", ".gz-classic/" + s.name, st.color, st, [s]); }
+      { const st = thStyleOf("gz-tick"); add("picker", ".gz-tick/accent", st.color, st, [surf.bg]); }
+      {
+        const st = thStyleOf("btn btn-primary");
+        const stops = thColorList(st.img);
+        for (const c of stops) { pairs++; const r = thCr(st.color, c); if (!worst.button || r < worst.button.r) worst.button = { r, l: ".btn-primary/stop" }; if (r < 4.5) fails.push(".btn-primary/stop=" + r.toFixed(2)); }
+      }
+      // hero text: fg on hero-left surface (custom: --surface-2; dark/light: --bg-2 approximation of --grad-hero)
+      add("hero", ".hero-total/fg on surface-2", thRgb(thTok("--fg")), plain, [surf.surface2]);
+      return { fails, worst, pairs };
+    };
+    const thContrastLabels = { dark: "Dark", light: "Light", eclipse: "Eclipse", nineveh: "Nineveh", kyoto: "Kyoto" };
+    for (const thKey of ["dark", "light", "eclipse", "nineveh", "kyoto"]) {
+      const thRes = thContrast(thKey);
+      const thWorstTxt = Object.keys(thRes.worst).map((g) => g + "=" + thRes.worst[g].r.toFixed(2) + " (" + thRes.worst[g].l + ")").join("; ");
+      step("theme: WCAG AA contrast probe — " + thContrastLabels[thKey] + ": all " + thRes.pairs + " computed pairs >= 4.5:1 (worst per group: " + thWorstTxt + ")",
+        thRes.fails.length === 0, thRes.fails.slice(0, 12).join(" ") || "ok");
+    }
+    document.body.removeChild(thProbeHost);
+    S.prefs.theme = "dark"; applyTheme();
+    // (11) custom themes stay within the viewport on Overview, Wallet and Settings → Appearance
+    const thOvRes = [];
+    for (const thKey of ["eclipse", "nineveh", "kyoto"]) {
+      await setThemeChoice(thKey);
+      await sleep(220);
+      z.openTab("overview"); await sleep(340);
+      const thA = document.documentElement.scrollWidth <= window.innerWidth + 1 && q("#view .hero-left").getBoundingClientRect().right <= window.innerWidth + 1;
+      z.openTab("wallet"); await sleep(340);
+      const thB = document.documentElement.scrollWidth <= window.innerWidth + 1 && q("#view .hero-left").getBoundingClientRect().right <= window.innerWidth + 1;
+      click(nav("Settings")); await sleep(280); sub("Appearance"); await sleep(320);
+      const thC = document.documentElement.scrollWidth <= window.innerWidth + 1 && qa("#view .gz-choice").every((x) => x.getBoundingClientRect().right <= window.innerWidth + 1);
+      thOvRes.push([thKey, thA && thB && thC]);
+    }
+    step("theme: custom themes render Overview, Wallet and Settings → Appearance within the viewport without horizontal overflow", thOvRes.every((x) => x[1]), JSON.stringify(thOvRes));
+    // (12) v3.2.0 recovery banner/modal and Storage Saver panel render in the custom themes without overflow
+    const thPrevNative2 = window.Z0Native;
+    window.Z0Native = Object.assign({}, thPrevNative2 || {}, {
+      deviceSecure: () => true,
+      preflightVoteJournal: (kind) => fetch("/api/wallet/vote-journal/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind }) }).then((r) => r.text()),
+      recoverVoteJournal: (kind, digest) => fetch("/api/wallet/vote-journal/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, expect_digest: digest, confirm: true }) }).then((r) => r.text()),
+    });
+    for (const thKey of ["eclipse", "nineveh", "kyoto"]) {
+      S.prefs.theme = thKey; applyTheme();
+      S.vj = null; S.vjDismissed = {};
+      z.stopPolling();
+      await vjState("set=full");
+      await vjState("vj=wallet&vjlast=1&fresh=92&daemon=0");
+      z.openTab("staking", "overview"); await sleep(380);
+      const thB1 = q("#vjBannerWallet");
+      const thStCard = cardEl("Staking Daemon");
+      const thOv1 = !!thB1 && visible(thB1) && thB1.getBoundingClientRect().right <= window.innerWidth + 1 && thB1.scrollWidth <= thB1.clientWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1 && !!thStCard && thStCard.getBoundingClientRect().right <= window.innerWidth + 1 && /voting history belongs to another device/.test(cardText("Staking Daemon"));
+      z.openTab("wallet");
+      await until(() => S.extra.balance && S.extra.transfers && S.extra.addr, 6000);
+      await sleep(300);
+      const thB2 = q("#vjBannerWallet");
+      const thBannerRed = thRgb(thTok(thRoot.getAttribute("data-theme") === "light" ? "--red-deep" : "--red"));
+      const thOv2 = !!thB2 && visible(thB2) && thB2.getBoundingClientRect().right <= window.innerWidth + 1 && thB2.scrollWidth <= thB2.clientWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1 && !!q("#vjStatusWallet") && thSameColor(thRgb(getComputedStyle(thB2).color), thBannerRed);
+      const thRb = thB2 && btn(thB2, "Review recovery", true);
+      if (thRb) thRb.click();
+      let thModalOk = false, thModInfo = "";
+      try {
+        await until(() => modal() && /Review recovery/.test(mtext()) && q("#vjPreflight") && txt(q("#vjPreflight")).length > 0 && !/Checking the recovery preflight/.test(txt(q("#vjPreflight"))), 6000);
+        const thM = modal();
+        if (thM) {
+          const mr = thM.getBoundingClientRect();
+          const ow = getComputedStyle(thM).overflowWrap;
+          thModalOk = thM.scrollWidth <= thM.clientWidth + 1 && mr.left >= -1 && mr.right <= window.innerWidth + 1 && mr.top >= -1 && /anywhere|break-word/.test(ow) && qa("#overlay .modal button").filter(visible).length >= 2 && /vj-/.test(thM.className + " " + qa("#overlay .modal .vj-h, #overlay .modal .vj-check, #overlay .modal [id^=vj]").length);
+          thModInfo = JSON.stringify({ ow, sw: thM.scrollWidth, cw: thM.clientWidth, lr: [Math.round(mr.left), Math.round(mr.right)], vw: window.innerWidth, cls: thM.className });
+        }
+      } catch (e) { thModInfo = "err:" + (e && e.message); }
+      if (modal()) await closeTop();
+      step("theme: recovery banner (Wallet + Staking & Voting) and the Review recovery modal render without overflow in " + thContrastLabels[thKey] + " and inherit the theme text tokens",
+        thOv1 && thOv2 && thModalOk, JSON.stringify({ staking: thOv1, wallet: thOv2, modal: thModalOk, info: thModInfo }));
+    }
+    if (thPrevNative2) window.Z0Native = thPrevNative2; else { try { delete window.Z0Native; } catch (e) {} }
+    S.vj = null; S.vjDismissed = {};
+    for (const thKey of ["eclipse", "nineveh", "kyoto"]) {
+      S.prefs.theme = thKey; applyTheme();
+      await vjState("set=full");
+      await fetch("/__state?saver=active");
+      await z.refreshStatus(true);
+      await sleep(240);
+      z.openTab("node", "storage"); await sleep(380);
+      const thSc = q("#view .saver-card");
+      let thSaverOk = false, thSaverInfo = "";
+      if (thSc) {
+        const thCs2 = getComputedStyle(thSc);
+        const thSr = thSc.getBoundingClientRect();
+        const thMetrics = qa("#view .saver-metric");
+        const thScRight = thSr.right;
+        thSaverOk = visible(thSc) && thSc.scrollWidth <= thSc.clientWidth + 1 && thScRight <= window.innerWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1 &&
+          thMetrics.length >= 6 && thMetrics.every((m) => { const r = m.getBoundingClientRect(); return r.left >= thSr.left - 1 && r.right <= thScRight + 1; }) &&
+          thSameColor(thRgb(thCs2.backgroundColor), thRgb(thTok("--surface"))) && !!q("#view .saver-details") && /Active/.test(txt(thSc));
+        thSaverInfo = JSON.stringify({ sw: thSc.scrollWidth, cw: thSc.clientWidth, bg: thCs2.backgroundColor, surface: thTok("--surface"), metrics: thMetrics.length });
+      }
+      step("theme: Storage Saver panel renders on the " + thContrastLabels[thKey] + " surface tokens without overflow", thSaverOk, thSaverInfo);
+    }
+    await fetch("/__state?set=full&saver=base");
+    window.requestAnimationFrame = thOrigRaf;
+    window.cancelAnimationFrame = thOrigCaf;
+    Object.assign(S.prefs, JSON.parse(thPrevPrefs));
+    savePrefs();
+    applyTheme();
+    renderTopbar();
+    await setState("full");
+    z.startPolling();
+    z.openTab("overview");
+    await sleep(400);
     // final: report
     R.ok = R.errors.length === 0;
     R.total = R.steps.length;
