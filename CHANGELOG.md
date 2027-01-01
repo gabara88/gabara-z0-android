@@ -1,15 +1,16 @@
 # Changelog
 
 All notable changes to Gabara Z0 Android. The released line follows the version progression
-`2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` → `3.1.0` (each release increments `versionCode`);
-**v3.1.0** (versionCode 34) is the remediation release published 2027-01-01, production-signed
-with the same production key as v3.0.3, listed under `[3.1.0]`. Earlier `v2.x.0-rcN` entries are
+`2.2.0` → `3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` → `3.1.0` → `3.2.0` (each release increments `versionCode`);
+**v3.2.0** (versionCode 36) is the latest published release (2027-01-02), production-signed with
+the same production key as v3.0.3–v3.1.0 and listed under `[3.2.0]`. **v3.1.0** (versionCode 34)
+is the previous release, published 2027-01-01. Earlier `v2.x.0-rcN` entries are
 pre-release history; dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0`
 progression mentioned in older entries below was superseded by the v3.0.0 release.
 
-## [3.2.0] — production-signed release candidate, awaiting publication approval (branch `feat/v3.2.0`)
+## [3.2.0] — 2027-01-02 (published)
 
-- **v3.2.0 production signing and final release-candidate verification (2027-01-02) — awaiting GitHub publication approval.** Clean LF clone of documentation HEAD `8355da5430e7600eb241a70a9370a76a3a0b9740` (verified markdown-only over approved source `e459b254cba0bad7b0a36a3ab239171920699a83`: CHANGELOG, README, release notes only) built the nine ARM64 binaries with all 11 patches; `Z0_RELEASE=1 scripts/build_apk.sh` with the original production signing key produced `GabaraZ0Node-v3.2.0-release.apk`: **49,414,667 bytes, SHA-256 `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`**, non-debuggable, versionCode 36, versionName 3.2.0, embedded core `3.0.2 (g634501b)`, APK Signature Scheme v3 only, one signer, certificate SHA-256 `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02` (identical to the production v3.1.0 and the private v3.1.1 hotfix). A second build with the same clean tree, binaries and key was byte-identical. Production binaries: z0d `f349c0c4…`, z0-voter `b3cd4d27…`, z0-wallet `993d8508…`, z0-wallet-rpc `a56b97f8…`, z0-miner `49e94371…`, z0-dashboard `d8ed761f…`, z0-updater `75afd107…`, sa2-prover `7d4d9ac2…`, pa2-prover `25a55cb7…` (the seven non-prover binaries match the test-signed candidate; the two upstream provers are rebuilt fresh and are not bit-for-bit reproducible). Verified on the actual production-signed APK on the isolated x86_64 Android 16 emulator with a synthetic wallet and fresh one-day devnet only (physical tablet, live wallet and funds not accessed): installed APK bytes equal the release APK and the app is non-debuggable (`run-as` refused); synthetic wallet unlock and balance; live-balances enrolment and Live/Green full-view snapshot at height 81; automatic-staking bond `f0c2e413…57bb` created with the bundled `sa2-prover` present (`prover_sa2_ready:true`) on a `verifier:"dev-native"` node and reconciled confirmed at height 81; actual Android notifications on channel `z0-wallet-alerts` (`VISIBILITY_SECRET`, generic public version) for `mining_reward` (id 23006, height 82), `mining_mature` (id 23001, heights 2881 and 2962), `staking_reward` (id 23007, height 2940) and `staking_mature` (id 23002, height 5820), delivered to the alert outbox and acknowledged by the poller (the final event captured immediately before its ack tick), with no spurious mature alert before maturity; production-signed private v3.1.1 (35) → v3.2.0 (36) in-place upgrade `PROD_UPGRADE_OK` with marker/settings hashes preserved; acceptance harness 62/62 with the owner comparator exit 0 on the production-signed APK; in-app updater recognises the prepared release metadata in an isolated loopback test; privacy/secret scan of the clean source, production APK and production binaries 0 hits. Nothing pushed, merged, tagged, published or installed on a personal device; release stopped pending the owner's separate GitHub publication approval.
+- **v3.2.0 production signing and final verification (2027-01-02) — published.** Clean LF clone of documentation HEAD `8355da5430e7600eb241a70a9370a76a3a0b9740` (verified markdown-only over approved source `e459b254cba0bad7b0a36a3ab239171920699a83`: CHANGELOG, README, release notes only) built the nine ARM64 binaries with all 11 patches; `Z0_RELEASE=1 scripts/build_apk.sh` with the original production signing key produced `GabaraZ0Node-v3.2.0-release.apk`: **49,414,667 bytes, SHA-256 `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`**, non-debuggable, versionCode 36, versionName 3.2.0, embedded core `3.0.2 (g634501b)`, APK Signature Scheme v3 only, one signer, certificate SHA-256 `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02` (identical to the production v3.1.0 and the private v3.1.1 hotfix). A second build with the same clean tree, binaries and key was byte-identical. Production binaries: z0d `f349c0c4…`, z0-voter `b3cd4d27…`, z0-wallet `993d8508…`, z0-wallet-rpc `a56b97f8…`, z0-miner `49e94371…`, z0-dashboard `d8ed761f…`, z0-updater `75afd107…`, sa2-prover `7d4d9ac2…`, pa2-prover `25a55cb7…` (the seven non-prover binaries match the test-signed candidate; the two upstream provers are rebuilt fresh and are not bit-for-bit reproducible). Verified on the actual production-signed APK on the isolated x86_64 Android 16 emulator with a synthetic wallet and fresh one-day devnet only (physical tablet, live wallet and funds not accessed): installed APK bytes equal the release APK and the app is non-debuggable (`run-as` refused); synthetic wallet unlock and balance; live-balances enrolment and Live/Green full-view snapshot at height 81; automatic-staking bond `f0c2e413…57bb` created with the bundled `sa2-prover` present (`prover_sa2_ready:true`) on a `verifier:"dev-native"` node and reconciled confirmed at height 81; actual Android notifications on channel `z0-wallet-alerts` (`VISIBILITY_SECRET`, generic public version) for `mining_reward` (id 23006, height 82), `mining_mature` (id 23001, heights 2881 and 2962), `staking_reward` (id 23007, height 2940) and `staking_mature` (id 23002, height 5820), delivered to the alert outbox and acknowledged by the poller (the final event captured immediately before its ack tick), with no spurious mature alert before maturity; production-signed private v3.1.1 (35) → v3.2.0 (36) in-place upgrade `PROD_UPGRADE_OK` with marker/settings hashes preserved; acceptance harness 62/62 with the owner comparator exit 0 on the production-signed APK; in-app updater recognises the prepared release metadata in an isolated loopback test; privacy/secret scan of the clean source, production APK and production binaries 0 hits. Published as GitHub release v3.2.0 on 2027-01-02 (source commit `e459b25`, final documentation commit `cca639e`; the APK was not installed on a personal device). GitHub Actions `ci`: pull request #1 run 53210903282 passed (host-tests, ui-selftest, wallet-lock-tests); main run 53211820303 failed only in the `tests/host/test_update_android.sh` harness (a SIGPIPE race under `pipefail`: 11 false missing-code checks; product code unaffected), fixed in test-harness-only commit `f37190f`; main run 53212457433 passed; the manual `android-build.yml` workflow was not run.
 - **v3.2.0 pre-signing remediation phase (2027-01-02) — pre-production test-signed candidate.** Local commits
   `087cba72`, `a32e9959`, `0715b36` and `e459b25` on `feat/v3.2.0`; at that phase nothing was
   pushed, merged, tagged, published or installed, and the owner's tablet, live wallet and funds
@@ -99,7 +100,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   Pre-production test-signed candidate APK from `e459b25` + clean-build binaries: **49,414,667 B,
   SHA-256 `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6`** (test-signed
   throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT production; independent
-  `build_apk.sh` rebuild byte-identical; superseded by the production-signed release APK above). Evidence: `v321/evidence/phase4-final-remediation/`.
+  `build_apk.sh` rebuild byte-identical; superseded by the production-signed release APK above). Verification evidence is retained privately and is not included in the repository.
   Remaining limitations: physical tablet not accessed; host-test-only devnet profile patches;
   the tip-move race above; emulator reward-notification and prover-precedence runs used the
   interim pre-review remediation build (`46d42d48…19d7`; the final candidate differs in the
@@ -107,7 +108,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   and the chain-scoped native prover gate covered by native unit tests; acceptance and direct
   upgrades ran on the final APK); on-device F2FS reclamation unverified; upstream SA2/PA2
   prover binaries are not bit-for-bit reproducible.
-- **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build (superseded by the production-signed release candidate above).**
+- **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build (superseded by the production-signed release above).**
   Local isolated x86_64 Android 16 (API 36) emulator + local synthetic devnet, actual ARM64 APK
   through NDK translation: watch enrolment/Keystore-sealed view material and Live snapshots while
   spending is locked; block-driven (114→117), screen-off (117→118) and forced-Doze deep-idle
@@ -125,7 +126,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   alert tick baseline ordering, ledger fail-closed when `bonds_known:false`, matured-fallback
   removal and per-kind immature attribution, NodeService SharedPreferences commit checks,
   notification-tap extra consumption, stale stake-queue/retry limitation documented, docs/counts
-  reconciled. Candidate at that phase (superseded by the 2027-01-02 production-signed release candidate
+  reconciled. Candidate at that phase (superseded by the 2027-01-02 production-signed release
   above): commit `a1915f9fc079a190b8b312c4a8b548f43507b734`; APK
   49,410,571 B SHA-256 `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5`
   (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable; NOT production);
@@ -139,8 +140,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   resumed/cleared; `staking_reward`/`mining_mature`/`staking_mature` and the prep/merge path were
   not triggered on the devnet (synthetic/route tests cover them); reboot monitoring resumes after
   first unlock; Storage Saver real pruning/mode not exercised on the devnet emulator; upstream
-  SA2/PA2 prover binaries are not bit-for-bit reproducible. Evidence: `v321/evidence/phase4-final/`,
-  matrix `v321/phase4/TEST_MATRIX.md`, report `v321/V321_COMPLETION_REPORT.md`.
+  SA2/PA2 prover binaries are not bit-for-bit reproducible. Verification evidence and the test matrix are retained privately and are not included in the repository.
 - **v3.2.0 final completion — Phase 3 automatic staking: same-wallet preparation, accurate fee
   preview and enforced fee cap, result-JSON reconciliation and recovery.** Native patch 11
   `patches/upstream-wallet-stake-json.patch` (5414 lines, sha256 `122905c7…c2c6`, eleventh/last in
@@ -381,8 +381,8 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   check` inside WSL. Documented in the new `tests/acceptance/README.md` (build with
   `rustc --edition 2021`, `check.py --mode approval`, evidence format, synthetic-chain nature,
   test-only and never in the APK). Adapter core verified with 0 mismatches at API/runtime level;
-  the verified real-UI acceptance run result, evidence path, and the final candidate commit/APK
-  hash are recorded in the final engineering report (no claims here). Counts on the working
+  the verified real-UI acceptance run result, evidence path, and the final release commit/APK
+  hash are recorded in the [v3.2.0 release notes](docs/RELEASE_NOTES-v3.2.0.md) (no claims here). Counts on the working
   tree: dashboard Rust **359 passed / 0 failed** at completion (299 at Phase 1; 12 new route tests; `cargo build --release`
   OK), Java host tests (1696 at the Rust stage; **3080 passed / 0 failed** after Phase 1 and
   Phase 2, incl. `WalletAlertsPolicyTest` 453 and `WalletAlertsDeliveryTest` 433),
@@ -395,7 +395,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   `docs/TROUBLESHOOTING.md`, `docs/PRUNING.md`, `docs/BUILD_GUIDE.md`, `tests/ui/README.md` and
   the new `tests/acceptance/README.md` (`docs/API.md` and `docs/ARCHITECTURE.md` were updated
   with the backend wiring).
-- **Release preparation, deterministic checkouts and GitHub front page (local).** Version bumped to **3.2.0 (versionCode 36)** — coordinated with the owner-approved private v3.1.1 hotfix (versionCode 35) so a hotfixed tablet can later upgrade normally; manifest, fixture status, selftest/docs/hardening pins updated. New `.gitattributes`: `* text=auto eol=lf` with binaries never converted and the network manifest/legacy list, `app/assets/network/**`, build/test scripts and patches pinned to LF; the two CRLF-stored files (`app/AndroidManifest.xml`, `native/z0-Wallet/examples/e2e_live.rs`) were renormalized. Clean Windows default (`autocrlf=true`), Windows LF and Linux checkouts now produce byte-identical `app/assets/network-manifest.txt` (`82fe9269…73d3`), `network-legacy.txt`, `scripts/build_android.sh`, `AndroidManifest.xml` and `README.md` (evidence `LF_CHECKOUT_VERIFICATION.md`); checksum verification unchanged; 13 hardening pins added (hardening 1553 → 1566). README front page prepared for v3.2.0 while the public download still points at the published stable v3.1.0 (banner-v3.2.0.png, five-theme gallery + phone/tablet shots, refreshed Appearance picker, recovery banner/review and filling-phase Storage Saver screenshots, all fixture-server synthetic data and metadata-clean; donation details and "Made by Gabara" unchanged; `tests/ui/capture_v320.ps1` with fixture identity gate on the assigned port range). Guided-recovery Review: the "Current backup" status text is now itself a keyboard-reachable button opening the Export app backup dialog (live tablet finding: taps on the status text beside the small button did nothing); selftest assertion strengthened, 666/666 on the identity-verified fixture (port 18143 / DevTools 9343).
+- **Release preparation, deterministic checkouts and GitHub front page (local).** Version bumped to **3.2.0 (versionCode 36)** — coordinated with the owner-approved private v3.1.1 hotfix (versionCode 35) so a hotfixed tablet can later upgrade normally; manifest, fixture status, selftest/docs/hardening pins updated. New `.gitattributes`: `* text=auto eol=lf` with binaries never converted and the network manifest/legacy list, `app/assets/network/**`, build/test scripts and patches pinned to LF; the two CRLF-stored files (`app/AndroidManifest.xml`, `native/z0-Wallet/examples/e2e_live.rs`) were renormalized. Clean Windows default (`autocrlf=true`), Windows LF and Linux checkouts now produce byte-identical `app/assets/network-manifest.txt` (`82fe9269…73d3`), `network-legacy.txt`, `scripts/build_android.sh`, `AndroidManifest.xml` and `README.md` (evidence `LF_CHECKOUT_VERIFICATION.md`); checksum verification unchanged; 13 hardening pins added (hardening 1553 → 1566). README front page prepared for v3.2.0 while the public download then still pointed at the published stable v3.1.0 (banner-v3.2.0.png, five-theme gallery + phone/tablet shots, refreshed Appearance picker, recovery banner/review and filling-phase Storage Saver screenshots, all fixture-server synthetic data and metadata-clean; donation details and "Made by Gabara" unchanged; `tests/ui/capture_v320.ps1` with fixture identity gate on the assigned port range). Guided-recovery Review: the "Current backup" status text is now itself a keyboard-reachable button opening the Export app backup dialog (live tablet finding: taps on the status text beside the small button did nothing); selftest assertion strengthened, 666/666 on the identity-verified fixture (port 18143 / DevTools 9343).
 
 - **Guided recovery for a vote journal made on another device (native helper + dashboard +
   Android bridge + UI).**
@@ -480,7 +480,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   `tip − depth = 8`; the two expectations are corrected to 8 with a comment (patch 621 → 624
   lines, sha256 `58a34cd2…ccd2`, BUILD_GUIDE refreshed); production pruning code unchanged. All
   ten patches re-apply cleanly to v3.0.2 and the prune target passes on Linux (see the v3.2.0
-  engineering report).
+  release notes).
 - **Five themes: Original Dark, Original Light, Eclipse, Nineveh, Kyoto (Theme Kit integration).**
   Settings → Appearance → Theme offers the two original designs (unchanged, Dark default) plus
   the three illustrated themes from the Gabara Z0 Theme Kit: Eclipse (dark nebula with the large

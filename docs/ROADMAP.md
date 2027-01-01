@@ -1,30 +1,34 @@
 # Roadmap
 
-> **v3.1.0 note:** the current release is app **3.1.0** (versionCode 34, published 2027-01-01, production-signed with the same key as v3.0.3) with Z0 core v3.0.1 (commit `db20455`, unchanged from 3.0.3; no consensus change; ten client-side patches on Z0 v3.0.1 plus the `miner-parent-watch` patch on z0-Miner v1.0.0). Open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage) and in the v3.1.0 release notes.
+> **v3.2.0 note:** the current release is app **3.2.0** (versionCode 36, published 2027-01-02, production-signed with the same key as v3.0.3–v3.1.0) with Z0 core v3.0.2 (commit `634501b`, no consensus change; eleven client-side patches plus the `miner-parent-watch` patch on z0-Miner v1.0.0). Open items and limitations are listed in [MIGRATION_V3.md](MIGRATION_V3.md#known-limitations-and-coverage) and in the v3.2.0 release notes.
 
-Status: **v3.1.0** (versionCode 34, embedded Z0 core v3.0.1) is the current release, production-signed
-and published 2027-01-01 (same production key as v3.0.3). The previous official release was
-**v3.0.3** (versionCode 33, embedded Z0 core v3.0.1) (experimental — see the README disclaimer).
+Status: **v3.2.0** (versionCode 36, embedded Z0 core v3.0.2) is the current release, production-signed
+and published 2027-01-02 (same production key as v3.0.3–v3.1.0). The previous official release was
+**v3.1.0** (versionCode 34, embedded Z0 core v3.0.1), production-signed and published 2027-01-01;
+**v3.0.3** (versionCode 33, embedded Z0 core v3.0.1) was the previous release before it
+(experimental — see the README disclaimer).
 The app runs on ARM64 Android 9+; the reference
 environment is a Samsung Galaxy Tab A11+ (Android 16). The released line is `2.2.0` →
-`3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` → `3.1.0`; **v3.1.0** (versionCode 34) is the remediation line
+`3.0.0` → `3.0.1` → `3.0.2` → `3.0.3` → `3.1.0` → `3.2.0`; **v3.2.0** (versionCode 36) is the
+current feature release and **v3.1.0** (versionCode 34) was the remediation line
 (the v3.1.0 work packages WP1–WP5 are in `main`; physical-device acceptance on a spare device
 is pending). `2.2.1` / `2.2.2` / `2.3.0` are not planned; the v2.2.x line was superseded by
 v3.0.0.
 
-**v3.2.0 (production-signed release candidate on branch `feat/v3.2.0`; awaiting publication approval):**
+**v3.2.0 (published 2027-01-02):**
 app 3.2.0 (versionCode 36), embedded core Z0 v3.0.2, eleven client-side patches; approved source
-commit `e459b25` after the 2027-01-02 remediation and production-signing verification
+commit `e459b25`, final documentation commit `cca639e`, production-signing verification
 (production-signed APK `GabaraZ0Node-v3.2.0-release.apk`, 49,414,667 B, SHA-256
 `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`, production cert
-`12b961d3…0f02`, verified on the isolated emulator with synthetic wallets; nothing pushed, tagged
-or published). It adds the five themes, guided vote-journal recovery, truthful Storage Saver
-retention phase and forecast, and the additional scope (Automatic Staking owner-approved approval
-mode, live balances while locked, private wallet alerts, forecast verification). GitHub publication
-awaits the owner's separate approval; see the README release-candidate section and
+`12b961d3…0f02`, verified on the isolated emulator with synthetic wallets). It adds the five
+themes, guided vote-journal recovery, truthful Storage Saver retention phase and forecast, and the
+additional scope (Automatic Staking owner-approved approval mode, live balances while locked,
+private wallet alerts, forecast verification); see the README What's new section and
 `docs/RELEASE_NOTES-v3.2.0.md`.
 
 ## Done in v3.1.0 (published 2027-01-01)
+
+Status: **v3.1.0** (versionCode 34, embedded Z0 core v3.0.1) — previous release, published 2027-01-01.
 
 - Ten client-side patches on the embedded Z0 v3.0.1 core (no consensus change), `Z0D_GIT_DESCRIBE=gdb20455`.
 - WP1 + follow-up safety: storage-key ownership in Storage Saver, user-action-only wallet
@@ -74,11 +78,9 @@ awaits the owner's separate approval; see the README release-candidate section a
    rendering, device-lock prompts, notification permission, scanner, update install, backup
    restore) on a clean device.
 3. Reproducible clean-checkout builds on a Linux host and CI. Status: `ci.yml` has run on
-   GitHub for the v3.0.3 snapshot (host-tests job, recorded run 52732698100, conclusion
-   success); the steps/jobs added there for v3.1.0 (update tooling tests, API smoke, update
-   simulation, v2.2.0 compatibility, the UI self-test job) have not yet run on a GitHub runner.
-   `android-build.yml` (ARM64 binaries + APK + privacy scan) is authored and has not been
-   executed on a CI runner.
+   GitHub for the v3.2.0 release pull request and `main` (host-tests, ui-selftest and
+   wallet-lock-tests jobs); `android-build.yml` (ARM64 binaries + APK + privacy scan) is
+   manual/tag-triggered and has not been executed on a CI runner.
 4. Release-key custody: the production release key signs v2.2.0 and future releases; keep an
    offline backup of the keystore and document a staged migration path for test-signed installs.
 5. When the network's finality parameters become active: monitor finality participation and

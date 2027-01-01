@@ -1,17 +1,19 @@
-# Gabara Z0 Android v3.2.0 — release notes (production-signed release candidate, awaiting publication approval)
+# Gabara Z0 Android v3.2.0
 
-> **Status: production-signed release candidate on branch `feat/v3.2.0`; awaiting the owner's
-> separate approval for GitHub publication — nothing pushed, merged, tagged, published or
-> installed on a personal device.** Target: app **3.2.0 (versionCode 36)**, package
-> `com.gabara.z0node`, embedded core **Z0 v3.0.2** (upstream commit
-> `634501b2083c47bebe2b03067f4345696a4d50fe`) with the eleven client-side patches plus
-> `miner-parent-watch` on z0-Miner v1.0.0 — no consensus change. Public downloads, the release
-> tag and the published v3.1.0 records remain untouched until publication.
->
-> **Production-signed release candidate (2027-01-02):** built from approved source commit
+**Feature release — app 3.2.0 (versionCode 36), published 2027-01-02.** Package
+`com.gabara.z0node`, embedded core **Z0 v3.0.2** (upstream commit
+`634501b2083c47bebe2b03067f4345696a4d50fe`) with the eleven client-side patches plus
+`miner-parent-watch` on z0-Miner v1.0.0 — no consensus change. Production-signed with the same
+release key as v3.0.3–v3.1.0 (certificate SHA-256
+`12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02`); installs in place over
+v3.1.0, the private v3.1.1 hotfix (versionCode 35) and v3.0.3.
+
+> **Production-signed release build (2027-01-02):** built from approved source commit
 > `e459b254cba0bad7b0a36a3ab239171920699a83` after verifying documentation HEAD
-> `8355da5430e7600eb241a70a9370a76a3a0b9740` differed only in markdown (CHANGELOG, README,
-> release notes). Production-signed APK **`GabaraZ0Node-v3.2.0-release.apk`** — **49,414,667
+> `8355da5430e7600eb241a70a9370a76a3a0b9740` differed only in markdown (CHANGELOG, README, release notes); two later
+> markdown-only commits (`d5faa43`, `cca639e`) finalised the documentation, and the source
+> archive is cut at `cca639e`. Production-signed APK
+> **`GabaraZ0Node-v3.2.0-release.apk`** — **49,414,667
 > bytes**, SHA-256
 > `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`, non-debuggable,
 > versionCode 36, versionName 3.2.0, embedded core `3.0.2 (g634501b)`, APK Signature Scheme v3
@@ -31,20 +33,26 @@
 > on a dev-native node and confirmed at height 81, actual Android notifications for
 > `mining_reward`, `mining_mature` (heights 2881 and 2962), `staking_reward` (2940) and
 > `staking_mature` (5820), and a production-signed v3.1.1 → v3.2.0 in-place upgrade with data
-> preserved. Local evidence: `audit-303/v321/evidence/phase4-final-remediation/` and
-> `validation/prod-v3.2.0/verify/evidence/`.
+> preserved. Verification evidence is retained in the project's private audit records (not
+> included in the repository).
 
-## Release assets (prepared in the local release bundle; not yet published)
+## Release assets
+
+Published on GitHub as [release v3.2.0](https://github.com/gabara88/gabara-z0-android/releases/tag/v3.2.0):
 
 - `GabaraZ0Node-v3.2.0-release.apk` — production-signed, non-debuggable, versionCode 36,
   versionName 3.2.0, ARM64 (Android 9+); SHA-256
   `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`; `49,414,667` bytes.
 - `GabaraZ0Node-v3.2.0-release.apk.sha256` — SHA-256 sidecar of the APK (`sha256sum -b`).
-- `GabaraZ0Node-v3.2.0-source.zip` — sanitised source archive of the final release commit
-  (documentation finalisation on top of `e459b25`; executable trees identical to the approved
-  source); checksum in `GabaraZ0Node-v3.2.0-source.zip.sha256` and `SHA256SUMS`.
+- `GabaraZ0Node-v3.2.0-source.zip` — sanitised source archive of the release commit `cca639e`
+  (executable trees identical to approved source `e459b25`; `e459b25..cca639e` changes
+  markdown only); `54,989,963` bytes; SHA-256
+  `d1395aabd0877aa7df6733759051eab1de2662ff62989d4e8c165d5f2a3b3baa`; checksum in
+  `GabaraZ0Node-v3.2.0-source.zip.sha256` and `SHA256SUMS`.
 - `GabaraZ0Node-v3.2.0-source.zip.sha256` — SHA-256 sidecar of the source archive.
 - `SHA256SUMS` — checksums of the APK and source archive.
+- `RELEASE_NOTES.md` — the release notes copy attached from the release bundle.
+- `BINARIES-SHA256SUMS.txt` — SHA-256 of the nine ARM64 binaries built for this release.
 
 ## Highlights
 
@@ -254,7 +262,7 @@ authentication and confirmation, never by a locked background signer.
   intents and keeps broadcast intents only for reconciliation. No further signature is permitted.
 
 > **Verification status — real isolated devnet (2027-01-02 remediation).** With the final
-> candidate dashboard code on an isolated one-day devnet that verifies **real upstream PA2-V1
+> final v3.2.0 dashboard code on an isolated one-day devnet that verifies **real upstream PA2-V1
 > payment proofs** (the upstream `z0d` with two test-only devnet profile patches — payment suite
 > beside dev-native staking and upstream-suite proof limits — and no product code patched), the
 > approval flow ran end to end. Wallet A (60 + 50 Z0 notes): plan fee 0.005 Z0, change 9.995 Z0;
@@ -270,7 +278,7 @@ authentication and confirmation, never by a locked background signer.
 > change, 0.007 Z0 fee), bond (`cc664ba7…7586`, index 0, reference 385) accepted and confirmed at
 > height 437; final balance 19.99802997 Z0 = 11.972 unlocked + 8.02602997 immature; state
 > `waiting`/`below_threshold`, no duplicate. Exact evidence files and the observed limitation are
-> in `audit-303/v321/evidence/phase4-final-remediation/autostake-prep-merge/README.md`.
+> in the private verification records (not included in the repository).
 >
 > **Disclosed limitation — chain tip movement between commit re-plan and the real run.** If a
 > block arrives after the commit route's read-only re-plan and before the real `z0-wallet stake`
@@ -286,7 +294,7 @@ authentication and confirmation, never by a locked background signer.
 > method or scoped capability. `background_permission` and `locked_capability` are always
 > `false`; restricted mode stays disabled; **every bond requires per-bond owner approval**.
 > Implementing a locked bond-only capability needs a new key/relation design and an independent
-> security review, which is not part of this candidate.
+> security review, which is not part of this release.
 
 ### 7. Live balances while locked — read-only full view key (additional scope; opt-in)
 
@@ -373,7 +381,7 @@ authentication and confirmation, never by a locked background signer.
   card shows **Read-only scanner: ready / not ready**, bond provenance, reward-account
   diagnostics and the recent transaction history; enabling from a locked spending session unlocks
   only for the gesture and locks again afterwards, and retries once after `reauth_required`.
-- **Delivered in this candidate (Phase 1):** the read-only state machine, exact-atom ledger
+- **Delivered in v3.2.0 (Phase 1):** the read-only state machine, exact-atom ledger
   accounting, canonical/reorg rollback, catch-up planning, field provenance and JSON contract
   (`dashboard/src/viewwatch.rs`), the `/api/watch/*` routes including `POST /api/watch/enroll` and
   the `status.watch` object, the Android scanner (`WatchMonitor.java` + pure `WatchScanner.java`
@@ -454,8 +462,8 @@ authentication and confirmation, never by a locked background signer.
 > Z0, outbox `staking_reward:2940:5a4bbe0b52b66042`), `mining_mature` at heights 2881 and 2962
 > (8.02602997 Z0 each; no spurious mature alert when the staking claim cache arrived) and
 > `staking_mature` at height 5820 (11,553.47012742 Z0, `staking_mature:5820:832b2fb66ec32dbd`), all
-> on channel `z0-wallet-alerts` with the generic public version (evidence
-> `audit-303/v321/evidence/phase4-final-remediation/notifications/`).
+> on channel `z0-wallet-alerts` with the generic public version (verification evidence
+> retained privately).
 
 ### 9. Storage Saver forecast verification — contract view (additional scope)
 
@@ -487,12 +495,12 @@ authentication and confirmation, never by a locked background signer.
   44,832,440,320 B (**487,628,800 B = 465.0 MiB physically released**) while its logical size
   stayed 45,320,017,638 B; `blocks.z0.statements` was compacted from 1,330,196,457 B to
   243,067,848 B (under the 256 MiB cap). On-device physical measurement on the tablet's F2FS
-  remains **unverified**; evidence `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
+  remains **unverified**; verification evidence is retained privately and is not included in the repository.
 
 ## Upgrade and compatibility
 
 - v3.2.0 keeps the guided vote-journal recovery from the private v3.1.1 hotfix; versionCode 36 is
-  higher than the hotfix's 35, so a hotfixed installation upgrades normally once published.
+  higher than the hotfix's 35, so a hotfixed installation upgrades normally.
 - The three new opt-ins are **off by default** on upgrade; enabling Automatic Staking, live
   balances or wallet notifications requires fresh authentication. No new Android permission is
   requested (notifications use the existing `POST_NOTIFICATIONS`). The per-installation state
@@ -508,9 +516,10 @@ authentication and confirmation, never by a locked background signer.
 - Your existing Light/Dark choice keeps working; older builds ignore the three new theme names
   and fall back to Dark (forward-only preference).
 - The live tablet and the owner's desktop wallet were not touched while preparing this
-  candidate; device acceptance checks are listed in the engineering report.
+  release; device acceptance checks are listed in the Known limitations section of the README
+  and in this document.
 
-## What is NOT enabled / unverified in this candidate
+## What is NOT enabled / unverified in this release
 
 - **Unattended bond signing while spending is locked is NOT enabled.** Automatic Staking is
   approval mode only: `background_permission` and `locked_capability` are always `false`,
@@ -533,23 +542,21 @@ authentication and confirmation, never by a locked background signer.
   `getblockinfo` for an old height took 479–488 s
   with the bounded statements cache and timed out during capture. The forecast contract
   arithmetic is verified on the host and against the synthetic fixture; the 6.63 GB/day fill
-  trend is a fixture input, not a monthly forecast. Evidence:
-  `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
+  trend is a fixture input, not a monthly forecast. Verification evidence is retained
+  privately and is not included in the repository.
 - **Real-UI acceptance evidence is recorded in the final report.** The test-only adapter core and
   the headless self-test driver cover the owner's 62 approval-mode scenarios at API/runtime level
   (0 mismatches against the comparator contract at that level). The browser-driven real-UI run
   (`tests/acceptance/run_acceptance.sh` with `acceptance.js` against the test-only `ACC_MODE=1`
-  fixture server) passed on the production-signed release APK; evidence is in
-  `validation/prod-v3.2.0/verify/evidence/acceptance/`. Production signing was performed locally
-  with the owner's approval; nothing was pushed, tagged, published or installed on a personal
-  device from this work.
+  fixture server) passed on the production-signed release APK. Production signing was performed
+  locally with the owner's approval; the APK was not installed on a personal device.
+- **CI status.** GitHub Actions `ci`: pull request #1 run 53210903282 passed (host-tests, ui-selftest, wallet-lock-tests); main run 53211820303 failed only in the `tests/host/test_update_android.sh` harness (a SIGPIPE race under `pipefail`: 11 false missing-code checks; product code unaffected), fixed in test-harness-only commit `f37190f`; main run 53212457433 passed; the manual `android-build.yml` workflow was not run.
 - **Existing device acceptance still applies:** Android WebView rendering of the new cards and
   the three illustrated themes, the guided-recovery flow and in-app update installation on a real
-  device remain device acceptance. The v3.2.0 APK is a locally prepared, production-signed
-  release candidate awaiting publication approval; the public download is still the published
-  stable v3.1.0. The physical tablet was not accessed.
+  device remain device acceptance. The v3.2.0 APK is published as GitHub release v3.2.0; the
+  previous stable release is v3.1.0. The physical tablet was not accessed.
 
-## Verification summary (production-signed release candidate)
+## Verification summary (production-signed release)
 
 - Native (production source): the eleven-patch stack on v3.0.2 applies cleanly; patch 11
   `patches/upstream-wallet-stake-json.patch` is 5,414 lines (292,195 B, sha256 `122905c7…c2c6`),
@@ -559,7 +566,7 @@ authentication and confirmation, never by a locked background signer.
   vote_duty 8, vote_journal_recovery 3); `cargo clippy -p z0-wallet --all-targets --no-deps -D
   warnings` clean with the two pre-existing lints allowed (`clippy::map_entry`,
   `clippy::needless_borrows_for_generic_args`).
-- **Production-signed release candidate (2027-01-02):** clean LF clone of documentation HEAD
+- **Production-signed release build (2027-01-02):** clean LF clone of documentation HEAD
   `8355da5430e7600eb241a70a9370a76a3a0b9740` (verified markdown-only over approved source
   `e459b254cba0bad7b0a36a3ab239171920699a83`: CHANGELOG, README, release notes only) built the
   nine ARM64 binaries with all 11 patches, then `Z0_RELEASE=1 scripts/build_apk.sh` with the
@@ -569,7 +576,7 @@ authentication and confirmation, never by a locked background signer.
   only, one signer, certificate SHA-256
   `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02` (identical to the
   production v3.1.0 and the private v3.1.1 hotfix). A second build with the same clean tree,
-  binaries and key was byte-identical. Production binaries (`SHA256SUMS`): z0d
+  binaries and key was byte-identical. Production binaries (`BINARIES-SHA256SUMS.txt`): z0d
   `f349c0c4…`, z0-voter `b3cd4d27…`, z0-wallet `993d8508…`, z0-wallet-rpc `a56b97f8…`, z0-miner
   `49e94371…`, z0-dashboard `d8ed761f…`, z0-updater `75afd107…`, sa2-prover `7d4d9ac2…`,
   pa2-prover `25a55cb7…`; the seven non-prover binaries match the test-signed candidate, while
@@ -593,8 +600,7 @@ authentication and confirmation, never by a locked background signer.
   preserved; acceptance harness 62/62 with the owner comparator exit 0 against the
   production-signed APK; in-app updater metadata recognition in an isolated loopback test;
   privacy/secret scan of the clean source, production APK and production binaries 0 hits.
-  Evidence: `validation/prod-v3.2.0/verify/evidence/` and
-  `audit-303/v321/evidence/phase4-final-remediation/logs/`.
+  Verification evidence is retained privately and is not included in the repository.
 - Additional scope modules and dashboard Rust: `autobond.rs` 51 unit tests, `viewwatch.rs` 50,
   `alerts.rs` 38, `autostake_plan.rs` 7, `forecast.rs` 18 — included in the dashboard Rust suite
   **359 passed, 0 failed** on Windows and **377 passed, 0 failed** on Linux in Docker
@@ -616,10 +622,9 @@ authentication and confirmation, never by a locked background signer.
   (`c33ae9c4…1ca3`). The five-theme screenshots and the additional-scope cards (settings
   staking automation, live balances, alerts enabled/blocked, automatic-staking overview,
   approval dialog, unresolved state, locked live snapshot, storage forecast) were re-captured
-  from the final candidate UI with fixture-only states (72 numbered shots + 5 banner clips;
+  from the final v3.2.0 UI with fixture-only states (72 numbered shots + 5 banner clips;
   9 new published PNGs; identity gate checked `app 3.2.0 (36)` / core `3.0.2 (g634501b)` and the
-  new DOM/routes; synthetic data only, no metadata chunks; evidence under
-  `audit-303/v321/evidence/phase4-final-remediation/` and `screenshots/v3.2.0/`).
+  new DOM/routes; synthetic data only, no metadata chunks).
 - Acceptance harness: 62 approval-mode scenarios from the owner's package ran through the
   production UI (`tests/acceptance/run_acceptance.sh` / `acceptance.js`, test-only `ACC_MODE=1`
   fixture server) against the **production-signed release APK**
@@ -627,8 +632,6 @@ authentication and confirmation, never by a locked background signer.
   `e459b254cba0bad7b0a36a3ab239171920699a83`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
   and the owner's comparator `check.py --mode approval check` exited 0 ("62 supplied scenarios
   agree with the contract"). The earlier test-signed candidate `b241812f…d5b6` also passed.
-  Evidence: `validation/prod-v3.2.0/verify/evidence/acceptance/` and
-  `v321/evidence/phase4-final-remediation/acceptance/`.
 - Phase 4 emulator verification (local isolated x86_64 Android 16 API 36 emulator, actual ARM64
   APK through NDK translation, local synthetic devnet): live scanner enrolment/Live-while-locked,
   block/screen-off/forced-Doze refresh, restart/bridge/reboot recovery, notifications on channel
@@ -636,9 +639,8 @@ authentication and confirmation, never by a locked background signer.
   automatic-staking prepare→commit→devnet bond #1 at height 115→confirmation at height 117,
   failed-attempt classification and retry, five-theme screenshots, and the upgrade chain
   v3.0.3 (33) → v3.1.0 (34) → v3.1.1 (35) → v3.2.0 (36) `UPGRADE_OK` with data preserved.
-  Evidence: `v321/evidence/phase4-final/`; matrix: `v321/phase4/TEST_MATRIX.md`. Remaining
-  limitations are listed in the README Known limitations and the Phase 5 engineering report.
+  Remaining limitations are listed in the README Known limitations and in this document.
 - Dashboard Rust (Windows / Linux Docker), Java host checks, UI self-test (five themes, guided
   recovery and Storage Saver steps), Android hardening contract, API smoke test, update tooling
-  tests, secret/privacy scan, isolated upgrade simulations and two clean builds: recorded in
-  `v320` engineering report with exact counts.
+  tests, secret/privacy scan, isolated upgrade simulations and two clean builds: exact counts
+  are recorded in this verification summary.

@@ -1,6 +1,6 @@
 # Gabara Storage Saver — pruning, statements cache and storage reclamation (technical reference)
 
-> **v3.2.0 note (production-signed release candidate, awaiting publication approval):** the dashboard now reports a retention **phase** and a truthful forecast instead of a linear lifespan: *Saver enabled*, *Filling retention window*, *Eligible for pruning*, *Reclaiming space*, *Steady growth measured*, *Paused or blocked*, *Insufficient data* (network finality is separate; a 0 B prune report while filling is normal). It shows measured allocated growth with its window, logical growth, free space, estimated additional fill and free space at fill end, estimated eligibility height/time, the post-fill projection (measured only once a real post-fill window exists; otherwise clearly labelled as a projection) and the time to the configured stop reserve. The old linear figure appears only as a labelled constant-rate scenario. No retention rule, prune depth, validation rule or z0d behaviour changed; the brief's device numbers are used only as a synthetic regression fixture. The v3.2.0 additional scope adds the `GET /api/storage/forecast` contract view (`forecast::contract_eval`, UI `#saverForecastV2`) with exact two-decimal strings, measured physical growth kept separate from the projected model, and no unconditional days-left figure; see “v3.2.0 forecast verification contract view” below. Physical reclamation on Android remains unverified (only the existing Linux hole-punch tests exist).
+> **v3.2.0 note (production-signed v3.2.0 release, 2027-01-02):** the dashboard now reports a retention **phase** and a truthful forecast instead of a linear lifespan: *Saver enabled*, *Filling retention window*, *Eligible for pruning*, *Reclaiming space*, *Steady growth measured*, *Paused or blocked*, *Insufficient data* (network finality is separate; a 0 B prune report while filling is normal). It shows measured allocated growth with its window, logical growth, free space, estimated additional fill and free space at fill end, estimated eligibility height/time, the post-fill projection (measured only once a real post-fill window exists; otherwise clearly labelled as a projection) and the time to the configured stop reserve. The old linear figure appears only as a labelled constant-rate scenario. No retention rule, prune depth, validation rule or z0d behaviour changed; the brief's device numbers are used only as a synthetic regression fixture. The v3.2.0 additional scope adds the `GET /api/storage/forecast` contract view (`forecast::contract_eval`, UI `#saverForecastV2`) with exact two-decimal strings, measured physical growth kept separate from the projected model, and no unconditional days-left figure; see “v3.2.0 forecast verification contract view” below. On-device physical reclamation on Android (tablet F2FS) remains unverified; physical reclamation was exercised on an isolated host ext4 copy of a real mainnet store (see Isolated validation below).
 
 > **Gabara Storage Saver** is Gabara's product name for this Android app's storage profiles:
 > official z0 proof pruning plus the 256 MiB bounded statements cache, driven by
@@ -226,7 +226,7 @@ interrupted pruning with SIGKILLs recovered its journal and finished the next pa
 or skip; an unmodified official node replayed the pruned store from genesis identically; a
 256 MiB cap compacted a 1.3 GB statements index to ≈ 201 MB with identical answers.
 
-### Isolated validation (v3.0.2 host z0d + final release-candidate source, 2027-01-02 remediation)
+### Isolated validation (v3.0.2 host z0d + final v3.2.0 source, 2027-01-02 remediation)
 
 A fresh `cp -a --sparse=never` copy of the same mainnet store (height 49,157, 49,220 records) was
 opened by a host x86_64 `z0d 3.0.2 (g634501b)` built with `--features pqzk` (sha256
@@ -244,7 +244,7 @@ released** on ext4. `blocks.z0.statements` was compacted from 1,330,196,457 B to
 rebuilt from the block store) and timed out in the capture probes; height/status RPCs stayed
 fast. Not verified here: the tablet's F2FS, the app-driven restart flow on a physical device and
 the `reclaim` path for stores copied without holes (covered by unit tests). Evidence:
-`audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
+the private verification records.
 
 ### Model projections (not measured)
 
@@ -314,7 +314,7 @@ strings and never introduces a new estimate or fallback rate.
   with the seven-day Storage Saver profile (`dropped the proofs of 134 stored blocks (465 MiB
   reclaimed)`; `st_blocks × 512` fell 487,628,800 B; logical size unchanged; statements cache
   compacted to 243 MB; see the isolated validation section above and
-  `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`). **Physical reclamation on
+  the private verification records). **Physical reclamation on
   Android is not measured here:** the tablet's F2FS, the app-driven Storage Saver restart flow on
   a physical device and actual post-pruning growth on a supported Android test filesystem remain
   unverified.

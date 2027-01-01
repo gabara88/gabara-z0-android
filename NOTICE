@@ -6,13 +6,14 @@ This project packages, patches and builds third-party open-source software. The 
 copyright notices and license texts of that software are kept in its source directories under
 native/, app/libs/ and apply to the corresponding files and binaries:
 
-  z0 v3.0.1 (node, voter, wallet, wallet-rpc, provers — bundled in the APK)   native/z0/
+  z0 v3.0.2 (node, voter, wallet, wallet-rpc, provers — bundled in the APK)   native/z0/
       MIT License — Copyright (c) 2026 th0rigin
       See native/z0/LICENSE. Third-party components bundled inside the z0 source tree are
       listed in native/z0/THIRD_PARTY_NOTICES.md with their own licenses.
-      Pinned upstream source: z0-Network/z0 tag v3.0.1, commit
-      db20455d3322b3f36a1eb6140b8a008297058d2a (release archive
-      z0-3.0.1-gdb20455-x86_64-linux-gnu.tar.gz, SHA-256 1110c197…f549).
+      Pinned upstream source: z0-Network/z0 tag v3.0.2, commit
+      634501b2083c47bebe2b03067f4345696a4d50fe (release archive
+      z0-3.0.2-g634501b-x86_64-linux-gnu.tar.gz, SHA-256
+      ecab50f858dc67d63507e96456f71d7c978490a1be192da5f8c2ea1730ae45e9).
       Bundled binaries: z0d, z0-voter, z0-wallet, z0-wallet-rpc, pa2-prover, sa2-prover - built
       from this source tree with the patches in patches/ applied by scripts/build_android.sh
       (android-lock-fallbacks, upstream-wallet-rpc-owner-binder, upstream-wallet-dry-run-safety,
@@ -53,8 +54,8 @@ native/, app/libs/ and apply to the corresponding files and binaries:
   Official Z0 mainnet network bundle         app/assets/network/
       genesis.json, payment-suites/, stake-suites/, epoch-roots/ — public network
       configuration/verifier-key data taken unmodified from the official Z0 release archive
-      (z0-3.0.1-gdb20455-x86_64-linux-gnu.tar.gz, network/; the same 114 files as the v3.0.0
-      archive) and shipped so that a fresh install can start a mainnet node. Not our original work; it is the network's
+      (z0-3.0.2-g634501b-x86_64-linux-gnu.tar.gz, network/; the same 114 files as the v3.0.0
+      and v3.0.1 archives) and shipped so that a fresh install can start a mainnet node. Not our original work; it is the network's
       canonical public bootstrap data. app/assets/network-manifest.txt lists its checksums and
       app/assets/network-legacy.txt those of the v2.2.0 bundle.
 

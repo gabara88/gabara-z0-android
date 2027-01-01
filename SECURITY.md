@@ -18,8 +18,9 @@ logs.
 
 | Version | Status |
 |---|---|
-| `v3.1.0` (code 34) | **Latest published official release** (2027-01-01; production-signed with the same production key as v3.0.3; experimental — see the README disclaimer): embedded Z0 core v3.0.1 (commit `db20455`, no consensus change) plus ten client-side patches; the v3.1.0 remediation (WP1–WP4, see [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md)) |
-| `v3.0.3` (code 33) | Previous official release (experimental — see the README disclaimer): Z0 core v3.0.1 (multi-peer sync, checkpoints to block 53,000), one-time post-update replay, bounded statements cache, in-app updates, Storage Saver profiles |
+| `v3.2.0` (code 36) | **Latest published official release** (2027-01-02; production-signed with the same production key as v3.0.3–v3.1.0; experimental — see the README disclaimer): embedded Z0 core v3.0.2 (commit `634501b`, no consensus change) plus eleven client-side patches; five themes, guided vote-journal recovery, truthful Storage Saver forecast, Automatic Staking (owner-approval mode only), live balances while locked and private wallet alerts (see [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md)) |
+| `v3.1.0` (code 34) | Previous official release (2027-01-01; production-signed with the same production key as v3.0.3): embedded Z0 core v3.0.1 (commit `db20455`, no consensus change) plus ten client-side patches; the v3.1.0 remediation (WP1–WP4, see [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md)) |
+| `v3.0.3` (code 33) | Earlier official release (experimental — see the README disclaimer): Z0 core v3.0.1 (multi-peer sync, checkpoints to block 53,000), one-time post-update replay, bounded statements cache, in-app updates, Storage Saver profiles |
 | `v3.0.0` – `v3.0.2` and `v2.2.0` (code 29) | Earlier official releases; superseded |
 | earlier pre-release candidates (`v2.2.0-rc1` … `v2.2.0-rc11`, `v2.1.0-rc1`, `v2.0.0-rc1`) | Superseded — test-signed builds; migrate with the app's encrypted backup or install the release APK on a fresh device |
 

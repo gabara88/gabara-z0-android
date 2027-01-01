@@ -16,7 +16,7 @@ driving or computing observations.
 ## Mode: approval
 
 The harness implements the **approval** profile only. Unattended bond-only signing while spending
-is locked is not supported by the native wallet in this candidate (the owner keys are sealed, the
+is locked is not supported by the native wallet in this release (the owner keys are sealed, the
 restricted attestation key cannot spend and `z0-wallet-rpc` has no bond method or scoped
 capability), so Automatic Staking works as an authenticated queue: one durable proposal while
 locked, fresh owner authentication, refreshed preview and explicit confirmation per bond.
@@ -89,8 +89,8 @@ python check.py --mode approval check <evidence-dir>/observations.json <candidat
 manifest; it cannot prove genuine execution by itself — review the raw evidence independently.
 A comparator self-test pass is never an app test.
 
-**Result for this candidate:** the verified run result, the comparator outcome and the evidence
-path are recorded in the final v3.2.0 engineering report (with the candidate APK SHA-256 and Git
+**Result for v3.2.0:** the verified run result and comparator outcome are recorded in the
+[v3.2.0 release notes](../../docs/RELEASE_NOTES-v3.2.0.md) (with the release APK SHA-256 and Git
 commit). No pass counts or hashes are claimed in this README.
 
 ## Observations and evidence format
@@ -117,7 +117,7 @@ file.
   in Phase 4 on a local isolated x86_64 Android 16 emulator running the actual ARM64 APK against
   a local synthetic devnet (Keystore ViewVault seal/open, live scanner incl. screen-off/Doze and
   restart/reboot recovery, notifications, automatic-staking bond creation/confirmation and
-  failure paths) — see the engineering report; the physical tablet was not accessed, and
+  failure paths) — see the release notes; the physical tablet was not accessed, and
   first-scan latency, large-wallet history and pruned-node behaviour on a physical device
   remain unexercised.
 - The headless adapter core (`acc_selftest.exe --oracle`) is verified at API/runtime level

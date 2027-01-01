@@ -11,7 +11,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 | `z0d` | `native/z0` (official z0 v3.0.2, commit `634501b`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) + `patches/android-log-privacy.patch` | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys; `--epoch-roots` refused unless the policy is archive mode) and bounded statements cache (background `statements-compact` thread every 10 s off the node lock, non-fatal startup compaction; companion `patches/android-statements-cache.md`); the `--voter` start line keeps the pairing code out of z0d's log when `Z0_NO_PAIRING_CODE_LOG=1` (fingerprint only; the authenticated dashboard flow and the pairing file still show the code); `z0d version` reports `3.0.2 (g634501b)` |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch`, both get `patches/upstream-wallet-rpc-flush-save.patch` (explicit `refresh` saves unconditionally) and `patches/upstream-wallet-claim-binding-pairing.patch` (WP3 F022: the staking daemon loads the paired voter's keys at start / before every step and uses the voter's weekly key for the first claim binding) | finality voter, wallet CLI, hot-wallet JSON-RPC; journal host binding (`Z0_MACHINE_ID`), `ever_issued` voter marker, atomic staking journal with restore barrier |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) + `patches/miner-parent-watch.patch` | optional pool miner, off by default. With `Z0_MINER_PARENT_WATCH=1` (set by `NodeService` only for `z0-miner`; argv unchanged) the miner records its parent pid at startup and stops itself (exit code 0, `logs/miner.log` line `parent process exited; miner stopping`) within ~1–2 s after the app process that started it dies (crash / OOM); without the variable (manual / host runs) it is unchanged. Companion `patches/miner-parent-watch.md` (F090) |
-| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.1.0` |
+| `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.2.0` |
 | `z0-updater` | `dashboard/updater/` | upstream/app release checker |
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
 | APK | `app/` + the nine binaries in `app/assets/bin/` + `bin/SHA256SUMS` + `bin/core-version.txt` + `config/installed-releases.json` + `app/assets/network/` + `app/assets/network-manifest.txt` + `app/assets/network-legacy.txt` + `app/libs/zxing-core-3.5.3.jar` + `app/res/` | `dist/apk/z0node.apk` (debug) or `dist/apk/z0node-release.apk` (`Z0_RELEASE=1`) |
@@ -416,7 +416,7 @@ local deliverables, not in the repository.
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 release candidate
+(cd dashboard && cargo test --release --locked)           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 release
 (cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive, VoteJournalRecovery, WalletAlertsPolicy)
@@ -475,15 +475,15 @@ throwaway RSA keystore generated for the run.
 `--edition 2021` is required when compiling the fixture server or the acceptance driver: both
 include `dashboard/src/forecast.rs` via `#[path]` and that module uses edition-2021 `use FJ::*`
 imports, so a plain `rustc` without `--edition 2021` (default 2015 edition) fails on `forecast.rs`.
-The v3.2.0 additional-scope modules `dashboard/src/autobond.rs` (45 tests),
-`viewwatch.rs` (49 tests), `alerts.rs` (13 tests) and `forecast.rs` (18 tests, 4 new contract
-tests) are pure std with no external crates, so they compile standalone (as their header
+The v3.2.0 additional-scope modules `dashboard/src/autobond.rs` (51 tests),
+`viewwatch.rs` (50 tests), `alerts.rs` (38 tests), `autostake_plan.rs` (7 tests) and `forecast.rs`
+(18 tests, 4 new contract tests) are pure std with no external crates, so they compile standalone (as their header
 comments note, `rustc --edition 2021 --test <file>`) and are included unchanged by the dashboard,
 the fixture server (`forecast.rs`) and the acceptance adapter (`autobond`, `viewwatch`, `alerts`,
 `forecast`). The 666-step UI self-test has no new steps for the additional-scope cards; the
 browser-driven real-UI acceptance run (`acceptance.js` via `run_acceptance.sh` against the
 test-only `ACC_MODE=1` fixture server) writes its evidence under `tests/acceptance/out/` by
-default, and its verified result is recorded in the final engineering report
+default, and its verified result is recorded in the [v3.2.0 release notes](RELEASE_NOTES-v3.2.0.md)
 (`tests/acceptance/README.md`).
 
 The z0 patch tests (`prune`, `prune_finality`, `prune_reorg`, `statements_cache`, `stripped_sync`,
@@ -540,7 +540,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.1.0)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 release candidate
+(cd dashboard && cargo test --locked)                           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 release
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
 Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 3142 checks = 367 JavaHelpers + 88 StoragePolicy + 126 AssetSync + 102 SyncPolicy + 97 NodeRpcJson + 204 C2Helpers + 30 WP3 + 41 WP4 + 276 VoteJournalRecovery + 453 WalletAlertsPolicy + 433 WalletAlertsDelivery + 565 WatchHelpers + 315 WatchScanner + 45 WP4InstallGuard
 bash tests/host/test_android_hardening.sh                       # 2026 Android source-contract checks
@@ -559,13 +559,13 @@ tests/acceptance/acc_selftest.exe --inputs <package>/inputs-approval.json   # 62
 bash tests/acceptance/run_acceptance.sh --apk <candidate.apk>               # real-UI acceptance run (ACC_MODE=1 fixture server + acceptance.js + headless Chrome)
 ```
 
-The v3.2.0 additional-scope modules (`autobond.rs` 45 tests, `viewwatch.rs` 50, `alerts.rs` 38
+The v3.2.0 additional-scope modules (`autobond.rs` 51 tests, `viewwatch.rs` 50, `alerts.rs` 38
 incl. the Phase 2 engine/outbox/ack tests, `forecast.rs` 18 incl. 4 contract tests) are part of
 the dashboard Rust suite; the Java total includes `WalletAlertsPolicyTest` (453 checks) and
 `WalletAlertsDeliveryTest` (433 checks) for the Phase 2 Android alert delivery policy. The acceptance harness is test-only and
 uses a synthetic offline chain; the comparator (`python check.py --mode approval ...`) and the
 real-UI acceptance evidence are described in `tests/acceptance/README.md` and the final result
-is recorded in the final v3.2.0 engineering report.
+is recorded in the [v3.2.0 release notes](RELEASE_NOTES-v3.2.0.md).
 
 The one-command form is `bash tests/host/run_native_tests.sh`: it extracts a clean copy of
 `native/z0` from the repository (`git archive HEAD`), applies the eleven patches in CI order with

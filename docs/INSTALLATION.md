@@ -1,10 +1,10 @@
 # Installation Guide
 
-> **v3.2.0 note (production-signed release candidate, awaiting publication approval):** target app **3.2.0 (versionCode 36)** with embedded core **Z0 v3.0.2** (`g634501b`, checkpoint 56,400). It installs in place over v3.1.1, v3.1.0 or v3.0.3 with the same production key once published and keeps the wallet, voter key, vote journals, staking state, settings and Storage Saver configuration (the production-signed v3.1.1 → v3.2.0 in-place upgrade was verified on the isolated emulator with synthetic data; v3.0.3/v3.1.0 direct upgrades were verified on the byte-compatible test-signed candidate); v3.0.1 restart data is reused without a first replay. Back up first (Settings → Backup & recovery → Export app backup). The published release remains v3.1.0 until the owner approves publication. The v3.2.0 additional-scope opt-ins (**Automatic Staking** in approval mode, **Live balances while locked**, **Wallet notifications**) are all **off by default**, request **no new Android permission**, and need fresh authentication to enable; the Android live-balance scanner (Phase 1) and wallet-notification delivery (Phase 2: the foreground service's `z0-alerts` poller posts and acknowledges alerts, with ten per-category switches) are wired and were verified on the isolated emulator with synthetic wallets and a synthetic devnet; physical-device verification is pending (see below). A v3.1.1-hotfixed installation (versionCode 35) upgrades normally (36 > 35).
+> **v3.2.0 note (published 2027-01-02, production-signed):** target app **3.2.0 (versionCode 36)** with embedded core **Z0 v3.0.2** (`g634501b`, checkpoint 56,400). It installs in place over v3.1.1, v3.1.0 or v3.0.3 with the same production key and keeps the wallet, voter key, vote journals, staking state, settings and Storage Saver configuration (the production-signed v3.1.1 → v3.2.0 in-place upgrade was verified on the isolated emulator with synthetic data; v3.0.3/v3.1.0 direct upgrades were verified on the byte-compatible test-signed candidate); v3.0.1 restart data is reused without a first replay. Back up first (Settings → Backup & recovery → Export app backup). v3.2.0 is the published release since 2027-01-02. The v3.2.0 additional-scope opt-ins (**Automatic Staking** in approval mode, **Live balances while locked**, **Wallet notifications**) are all **off by default**, request **no new Android permission**, and need fresh authentication to enable; the Android live-balance scanner (Phase 1) and wallet-notification delivery (Phase 2: the foreground service's `z0-alerts` poller posts and acknowledges alerts, with ten per-category switches) are wired and were verified on the isolated emulator with synthetic wallets and a synthetic devnet; physical-device verification is pending (see below). A v3.1.1-hotfixed installation (versionCode 35) upgrades normally (36 > 35).
 >
-> **v3.2.0 additional scope after installing (production-signed release candidate, awaiting publication approval).** Nothing changes automatically on upgrade: Automatic Staking stays off until enabled in **Settings → Staking automation** (fresh authentication required; it only queues a **100 Z0 bond** proposal at **110 Z0** confirmed spendable and never signs while spending is locked — every bond needs your fresh approval), live balances stay off in **Settings → Wallet security** (enabling in the app confirms your passphrase, exports the full view key into an isolated watch-only wallet, seals the watch-wallet passphrase in the device Keystore and starts the isolated watch-only scanner; until its first full scan finishes the dashboard shows Unavailable/red "read-only scanner is not running"; the bond-derived figures need the verified bond cache, refreshed once right after enrolment while unlocked), and Wallet notifications stay off in **Settings → Alerts** (enabling needs fresh authentication and the Android 13+ notification permission; the foreground service's `z0-alerts` poller then delivers private notifications — generic text on the lock screen — and acknowledges them to the dashboard, with ten per-category switches; ledger categories need the live-balance scanner to be Live; validated on a local isolated Android 16 emulator with a synthetic devnet, physical device not accessed). The new per-installation files (`run/autostake.json`, `run/watch.json`, `run/watch.snapshot.json`, `run/watch.sealed`, `run/alerts.json`, `run/wallet.identity`) are never exported in an app backup and the opt-ins start off/fail closed after a restore, recovery or identity change.
+> **v3.2.0 additional scope after installing (production-signed v3.2.0 release, 2027-01-02).** Nothing changes automatically on upgrade: Automatic Staking stays off until enabled in **Settings → Staking automation** (fresh authentication required; it only queues a **100 Z0 bond** proposal at **110 Z0** confirmed spendable and never signs while spending is locked — every bond needs your fresh approval), live balances stay off in **Settings → Wallet security** (enabling in the app confirms your passphrase, exports the full view key into an isolated watch-only wallet, seals the watch-wallet passphrase in the device Keystore and starts the isolated watch-only scanner; until its first full scan finishes the dashboard shows Unavailable/red "read-only scanner is not running"; the bond-derived figures need the verified bond cache, refreshed once right after enrolment while unlocked), and Wallet notifications stay off in **Settings → Alerts** (enabling needs fresh authentication and the Android 13+ notification permission; the foreground service's `z0-alerts` poller then delivers private notifications — generic text on the lock screen — and acknowledges them to the dashboard, with ten per-category switches; ledger categories need the live-balance scanner to be Live; validated on a local isolated Android 16 emulator with a synthetic devnet, physical device not accessed). The new per-installation files (`run/autostake.json`, `run/watch.json`, `run/watch.snapshot.json`, `run/watch.sealed`, `run/alerts.json`, `run/wallet.identity`) are never exported in an app backup and the opt-ins start off/fail closed after a restore, recovery or identity change.
 
-> **v3.1.0 note (versionCode 34, published 2027-01-01):** app **3.1.0** is the v3.1.0 remediation release, production-signed with the official production key (the same key as v3.0.3) and published as the latest GitHub release. It installs in place from **Settings → Updates** or with `adb install -r`; the embedded Z0 core is unchanged at **Z0 v3.0.1** (commit `db20455`) with the ten client-side patches plus the `miner-parent-watch` patch on z0-Miner v1.0.0 — no consensus change. See [Upgrade from v3.0.3 to v3.1.0](#upgrade-from-v303-to-v310) below, [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
+> **v3.1.0 note (versionCode 34, published 2027-01-01):** app **3.1.0** is the v3.1.0 remediation release, production-signed with the official production key (the same key as v3.0.3) and published as the latest GitHub release on 2027-01-01 (previous release since 2027-01-02). It installs in place from **Settings → Updates** or with `adb install -r`; the embedded Z0 core is unchanged at **Z0 v3.0.1** (commit `db20455`) with the ten client-side patches plus the `miner-parent-watch` patch on z0-Miner v1.0.0 — no consensus change. See [Upgrade from v3.0.3 to v3.1.0](#upgrade-from-v303-to-v310) below, [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
 >
 > **v3.0.3 note:** the current release is app 3.0.3 (versionCode 33; Z0 core v3.0.1 — no consensus change, faster sync). Install over 3.0.2 in place from **Settings → Updates** (Android's confirmation dialog), or over 2.2.0/3.0.x with the APK (same production signing key). Back up first. The first start after a core update migrates the bundled files and reopens the stored chain from the last usable checkpoint (or the whole store when none is usable; proofs already verified are not re-checked), shown as **First replay after the core update N%** once after a core update and **Replaying saved blocks N%** after an unclean stop; a restart checkpoint is bound to the build that wrote it. Existing wallets, voter key/journal, chain data and storage settings are preserved. See [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md) and [MIGRATION_V3.md](MIGRATION_V3.md).
 
@@ -32,8 +32,9 @@ on a Samsung Galaxy Tab A11+ running Android 16). For the architecture and secur
 
 The official release is the signed APK on the
 [GitHub releases page](https://github.com/gabara88/gabara-z0-android/releases)
-(`GabaraZ0Node-v<version>-release.apk` — the latest published release v3.1.0 is
-`GabaraZ0Node-v3.1.0-release.apk`, versionCode 34; the previous release v3.0.3 is
+(`GabaraZ0Node-v<version>-release.apk` — the latest published release v3.2.0 is
+`GabaraZ0Node-v3.2.0-release.apk`, versionCode 36, 49,414,667 bytes; the previous releases are
+v3.1.0 `GabaraZ0Node-v3.1.0-release.apk`, versionCode 34, and v3.0.3
 `GabaraZ0Node-v3.0.3-release.apk`, versionCode 33)
 or an in-app update (Settings → Updates). A
 build from source produces the debuggable `dist/apk/z0node.apk`; install it on the device with:
@@ -140,6 +141,38 @@ bash scripts/build_apk.sh         # links resources, compiles Java/dex, signs ->
   before enabling proof pruning consider keeping a pre-pruning copy if you may need old proofs.
 
 ## Updates
+
+### Upgrade to v3.2.0 (from v3.1.0, the v3.1.1 hotfix or v3.0.3)
+
+v3.2.0 is published (2027-01-02) and production-signed with the same production key as v3.1.0
+and v3.0.3; app 3.2.0 has versionCode 36 and embedded core Z0 v3.0.2 (`g634501b`, compiled
+checkpoint 56,400 — no consensus change).
+
+- **In-app update (production-signed release).** Settings → Updates → **Check for Updates** →
+  **Download & verify update** → **Install update**, then confirm in the app and in Android's
+  confirmation dialog. versionCode 36 is higher than v3.1.0 (34), the private v3.1.1 hotfix (35)
+  and v3.0.3 (33), so Android installs it in place. Wallet file, voter key and voting journal
+  (never rolled back or replaced), staking keystore, chain data, settings, Storage Saver state
+  and the dashboard access token are kept. Installing stops a running staking daemon: after the
+  update, unlock the wallet and start the staking daemon again. The embedded core moves to
+  **Z0 v3.0.2**; v3.0.1 restart data is reused without a first replay (checkpoints are a
+  superset; no consensus change). The three opt-ins (Automatic Staking in approval mode, live
+  balances while locked, Wallet notifications) stay **off by default** and need fresh
+  authentication to enable; no new Android permission is requested.
+- **adb (production-signed APK over the official v3.1.0 / v3.1.1 hotfix / v3.0.3):**
+
+  ```bash
+  adb install -r GabaraZ0Node-v3.2.0-release.apk
+  ```
+
+  Same production signing key, so the install succeeds and data is kept. A test-signed build
+  cannot install over a production-signed installation (see Signing identities below).
+- **Before updating:** export a backup (Settings → Backup & recovery → Export app backup) and
+  keep it off the device. Never run the same voting keys on two machines.
+- **After the update:** Settings → Advanced shows app `3.2.0 (36)` with embedded core
+  `3.0.2 (g634501b)`; the Node screen and dashboard show the node running and the same chain
+  height; the wallet balance matches; the vote journal is intact (never roll back or delete a
+  voting journal). See [RELEASE_NOTES-v3.2.0.md](RELEASE_NOTES-v3.2.0.md) for what changed.
 
 ### Upgrade from v3.0.3 to v3.1.0
 
