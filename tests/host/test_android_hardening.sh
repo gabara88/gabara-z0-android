@@ -2156,6 +2156,28 @@ body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if ((wl.mode || 
 body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if (wl.unlocked === true) return "unlocked";' "theme: walletEyeStateFor mapping unchanged — only confirmed unlocked opens"
 body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";' "theme: walletEyeStateFor mapping unchanged — attestation-only when staking holds the key"
 
+# LF line endings / deterministic checkouts (v3.2.0, owner directive; see
+# validation/audit-303/v320/repro/LF_CHECKOUT_VERIFICATION.md). A clean Windows checkout
+# (core.autocrlf=true) must give the same bytes as a Linux checkout: the network manifest
+# and build/test scripts are pinned to LF in .gitattributes, and no text file may be stored
+# CRLF. All checksum verification (build_apk.sh against network-manifest.txt) stays in place.
+GA="$ROOT/.gitattributes"
+has "$GA" '* text=auto eol=lf' "LF rule: .gitattributes forces LF for all text on every checkout"
+has "$GA" '*.png binary' "LF rule: known binary formats are never converted"
+has "$GA" 'app/assets/network-manifest.txt text eol=lf' "LF rule: the network manifest is pinned to LF"
+has "$GA" 'app/assets/network-legacy.txt text eol=lf' "LF rule: the network legacy list is pinned to LF"
+has "$GA" 'app/assets/network/** text=auto eol=lf' "LF rule: network bundle text files stay LF"
+has "$GA" 'scripts/*.sh text eol=lf' "LF rule: build scripts are pinned to LF"
+has "$GA" 'scripts/*.pl text eol=lf' "LF rule: build perl helpers are pinned to LF"
+has "$GA" 'tests/host/*.sh text eol=lf' "LF rule: host test scripts are pinned to LF"
+has "$GA" 'tests/ui/*.sh text eol=lf' "LF rule: UI test scripts are pinned to LF"
+has "$GA" '*.patch text eol=lf' "LF rule: patches are pinned to LF"
+lacks "$GA" 'network-manifest.txt -text' "LF rule: the network manifest is never excluded from conversion"
+n_crlf="$(awk 'sub(/\r$/,""){n++} END{print n+0}' "$ROOT/app/assets/network-manifest.txt" 2>/dev/null || echo x)"
+if [ "$n_crlf" = "0" ]; then ok "LF rule: app/assets/network-manifest.txt has no CRLF line endings in this checkout"; else bad "LF rule: app/assets/network-manifest.txt has no CRLF line endings in this checkout" "found $n_crlf CRLF lines"; fi
+n_crlf_src="$(awk 'sub(/\r$/,""){n++} END{print n+0}' "$ROOT/scripts/build_android.sh" 2>/dev/null || echo x)"
+if [ "$n_crlf_src" = "0" ]; then ok "LF rule: scripts/build_android.sh has no CRLF line endings in this checkout"; else bad "LF rule: scripts/build_android.sh has no CRLF line endings in this checkout" "found $n_crlf_src CRLF lines"; fi
+
 echo
 echo "Android hardening contract: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

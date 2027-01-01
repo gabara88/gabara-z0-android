@@ -2409,7 +2409,12 @@ function vjPreconditions(kind) {
     add("fresh", "Wallet passphrase confirmation", "not applicable (no wallet passphrase needed for the voter path)", "neutral");
   }
   const bk = vjBackupInfo(kind);
-  const bkHtml = (bk.match === true ? `<span class="ok">verified for this journal</span>` : bk.has ? `<span class="warn">not current — export an app backup</span>` : `<span class="warn">missing — export an app backup</span>`) + ` <button type="button" class="btn btn-ghost btn-sm vj-export-btn" onclick="vjExportBackup()">Export app backup</button>`;
+  const bkBtn = `<button type="button" class="btn btn-ghost btn-sm vj-export-btn" onclick="vjExportBackup()">Export app backup</button>`;
+  // v3.2.0 (live tablet finding): when the backup is missing or not current, the status text is a
+  // keyboard-reachable button too, so a tap anywhere on the "Current backup" value (not only on the
+  // small Export app backup button) opens the export dialog.
+  const tapAct = `role="button" tabindex="0" onclick="vjExportBackup()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();vjExportBackup();}"`;
+  const bkHtml = bk.match === true ? `<span class="ok">verified for this journal</span> ${bkBtn}` : `<span class="warn vj-export-tap" ${tapAct} title="Export a current app backup">${bk.has ? "not current" : "missing"} — export an app backup</span> ${bkBtn}`;
   add("backup", "Current backup", "", bk.match === true ? "ok" : "warn", bkHtml);
   if (bk.match !== true) blocked = true;
   const ns = nodeSyncState(s);

@@ -3708,12 +3708,14 @@
     await vjReviewReopen("wallet");
     const vjBkMissRow = vjPre("backup");
     await vjTick();
-    const vjMissDisabled = q("#vjRecoverBtn").disabled && /missing — export an app backup/.test(vjBkMissRow) && !!btn(modal().querySelector('[data-vj-pre="backup"]'), "Export app backup", true);
+    const vjBkTap = (function () { var s = modal().querySelector('[data-vj-pre="backup"] .vj-export-tap'); return s ? (s.getAttribute("role") + "|" + s.innerText) : ""; })();
+    const vjMissDisabled = q("#vjRecoverBtn").disabled && /missing — export an app backup/.test(vjBkMissRow) && !!btn(modal().querySelector('[data-vj-pre="backup"]'), "Export app backup", true) && /^button\|missing — export an app backup/.test(vjBkTap);
     await vjState("vjbackup=mismatch");
     await vjReviewReopen("wallet");
     const vjMisRow = vjPre("backup");
     await vjTick();
-    const vjMisDisabled = q("#vjRecoverBtn").disabled && /not current — export an app backup/.test(vjMisRow);
+    const vjMisTap = (function () { var s = modal().querySelector('[data-vj-pre="backup"] .vj-export-tap'); return s ? (s.getAttribute("role") + "|" + s.innerText) : ""; })();
+    const vjMisDisabled = q("#vjRecoverBtn").disabled && /not current — export an app backup/.test(vjMisRow) && /^button\|not current — export an app backup/.test(vjMisTap);
     await vjState("vjbackup=");
     await vjReviewReopen("wallet");
     await vjTick();

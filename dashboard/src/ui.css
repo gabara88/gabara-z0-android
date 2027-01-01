@@ -963,3 +963,7 @@ body.reduce-anim *,body.reduce-anim *::before,body.reduce-anim *::after{animatio
  [data-gabara="kyoto"] .hero-left .gz-scenery{height:141px;width:100%;object-position:50% 77%;mask-image:linear-gradient(#000 62%,transparent);-webkit-mask-image:linear-gradient(#000 62%,transparent)}
 }
 .gz-tick::after{content:"✓"}
+
+/* v3.2.0: the Current backup status text is clickable (same action as Export app backup) */
+.vj-export-tap{cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;border-radius:4px}
+.vj-export-tap:hover,.vj-export-tap:focus-visible{text-decoration:underline solid}
