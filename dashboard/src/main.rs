@@ -1303,14 +1303,19 @@ fn acc_reconcile_engine(root: &Path, engine: &mut autobond::Engine, now: u64, al
     };
     let id = p.id;
     let state = p.state;
+    let approved_at = p.approved_at.unwrap_or(0);
+    // A freshly approved Submitting intent (within 120 s of approval) is never resolved to
+    // Unknown by a status/reconcile poll: it covers the crash window between persisting the
+    // durable intent and writing the starting job marker. After the grace window a Submitting
+    // intent with no owned marker/job becomes Unknown (never re-signed).
+    let submitting_fresh_grace = state == autobond::IntentState::Submitting && approved_at > 0 && now.saturating_sub(approved_at) <= 120;
     let actionable = matches!(
         state,
         autobond::IntentState::Broadcast | autobond::IntentState::Pending | autobond::IntentState::Unknown
-    ) || (state == autobond::IntentState::Submitting && allow_submitting_resolution);
+    ) || (state == autobond::IntentState::Submitting && allow_submitting_resolution && !submitting_fresh_grace);
     if !actionable {
         return false;
     }
-    let approved_at = p.approved_at.unwrap_or(0);
     if approved_at > 0 {
         if let Some((at, out)) = acc_bonds_cache_parse(root) {
             if at >= approved_at {
@@ -1330,7 +1335,7 @@ fn acc_reconcile_engine(root: &Path, engine: &mut autobond::Engine, now: u64, al
     }
     match state {
         autobond::IntentState::Broadcast => engine.reconcile(id, None, None, now).is_ok(),
-        autobond::IntentState::Submitting if allow_submitting_resolution => engine.mark_unknown(id, now).is_ok(),
+        autobond::IntentState::Submitting if allow_submitting_resolution && !submitting_fresh_grace => engine.mark_unknown(id, now).is_ok(),
         _ => false,
     }
 }
@@ -2304,6 +2309,15 @@ fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: 
                     return Err("the approved plan changed and cannot be executed; request a fresh preview".to_string());
                 }
                 acc_persist_engine(&b.root, &engine)?;
+                // Baseline of exact 100 Z0 bonds in the cached bonds list (for reconcile) and
+                // the starting job marker are written INSIDE this same ACC_LOCK critical
+                // section as the durable Submitting intent. A concurrent status/reconcile poll
+                // (which needs ACC_LOCK) can therefore never observe Submitting without the
+                // marker and resolve it to Unknown while the commit route is still between the
+                // lock release and wallet.cmd below.
+                let baseline = acc_bonds_cache_parse(&b.root).map(|(_, out)| (true, acc_parse_bond_rows(&out).idx_100));
+                let _ = acc_save_bonds_before(&b.root, c.intent_id, baseline, now);
+                acc_save_job_marker(&b.root, c.intent_id, 0, true, now_unix())?;
                 c
             }
             Err(e) => {
@@ -2317,25 +2331,14 @@ fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: 
             }
         }
     };
-    // Baseline of exact 100 Z0 bonds in the cached bonds list (for reconcile).
-    let baseline = acc_bonds_cache_parse(&b.root).map(|(_, out)| (true, acc_parse_bond_rows(&out).idx_100));
-    {
-        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = acc_save_bonds_before(&b.root, commit.intent_id, baseline, now);
-    }
     // Execute the fixed plan through the normal wallet stake job (syncer + prover while the
     // wallet is unlocked in the fresh-auth window). No other signer path exists here. The job
-    // runs with the default zero bond fee and no preparation payment.
+    // runs with the default zero bond fee and no preparation payment. The starting marker
+    // written under ACC_LOCK above makes status/reconcile treat the intent as owned during the
+    // short window before the job id is recorded below.
     let args: Vec<(String, AJ)> = vec![("amount".to_string(), AJ::Str("100".to_string())), ("max_bonds".to_string(), AJ::Str("1".to_string()))];
     let req_s = AJ::obj(vec![("cmd", AJ::Str("stake".to_string())), ("args", AJ::Obj(args))]).to_json();
     let req_j = parse_json(&req_s).map_err(|e| e.to_string())?;
-    // The starting marker is written BEFORE the signer job starts: status/reconcile treat the
-    // intent as owned for a short grace window and cannot move it to Unknown while the job is
-    // being started.
-    {
-        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = acc_save_job_marker(&b.root, commit.intent_id, 0, true, now_unix());
-    }
     let job_id = match b.wallet.cmd(&req_j) {
         Err(e) => {
             let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -12148,8 +12151,12 @@ mod acc_routes_tests {
         fs::write(dir.join("run/wallet.bonds.json"), r#"{"at":50,"out":"height 500 epoch 1; window 1..2 (open); eligible weight 0 Z0\n#0  100.00000000 Z0 open from epoch 1 active claims 0 (0 Z0) missed 0\n"}"#).unwrap();
         assert!(!acc_reconcile_engine(&dir, &mut e, 103, false), "a running Submitting job is never resolved early");
         assert_eq!(e.pending.as_ref().map(|p| p.state), Some(autobond::IntentState::Submitting));
-        // A leftover Submitting intent with no running job (restart) -> Unknown, blocking new bonds.
-        assert!(acc_reconcile_engine(&dir, &mut e, 104, true));
+        // A freshly approved Submitting intent stays Submitting inside the 120 s grace window
+        // even with no job marker (a status poll can never wedge it to Unknown).
+        assert!(!acc_reconcile_engine(&dir, &mut e, 180, true));
+        assert_eq!(e.pending.as_ref().map(|p| p.state), Some(autobond::IntentState::Submitting));
+        // A leftover Submitting intent past the grace window with no running job -> Unknown, blocking new bonds.
+        assert!(acc_reconcile_engine(&dir, &mut e, 300, true));
         assert_eq!(e.pending.as_ref().map(|p| p.state), Some(autobond::IntentState::Unknown));
         // Cache at/after approval but with the SAME baseline count cannot confirm.
         fs::write(dir.join("run/wallet.bonds.json"), r#"{"at":200,"out":"height 500 epoch 1; window 1..2 (open); eligible weight 0 Z0\nno bonds\n"}"#).unwrap();
