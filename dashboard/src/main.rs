@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod insights;
 mod sha256;
+mod vote_journal;
 mod wallet;
 
 // ---------------------------------------------------------------------------------------------
@@ -741,6 +742,22 @@ fn dechunk(mut s: &str) -> Option<String> {
     Some(out)
 }
 
+/// v3.2.0: the node's `getinfo` answer for the vote-journal routes (the chain id feeds the
+/// probe's expected chain; `None` when the node does not answer).
+fn node_getinfo_for_route(root: &Path) -> Option<J> {
+    let tok = read_token(root);
+    if tok.is_empty() {
+        None
+    } else {
+        rpc(&tok, "getinfo")
+    }
+}
+
+/// v3.2.0: node `getinfo.chain_id` for the vote-journal routes, if the node answered.
+fn node_chain_for_route(root: &Path) -> Option<String> {
+    node_getinfo_for_route(root).and_then(|i| i.get("chain_id").and_then(|v| v.s()).map(|s| s.to_string()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------------------------
@@ -1043,6 +1060,19 @@ fn redact_wallet_status_fields(j: &mut J, secrets: &[String]) {
                     *s = insights::redact_log(s, secrets);
                 }
             }
+            // v3.2.0: the daemon progress last_message is a daemon-log line (display only) and
+            // is redacted at the same API boundary.
+            if k == "daemon_progress" {
+                if let J::Obj(dp) = val {
+                    for (dk, dv) in dp.iter_mut() {
+                        if dk == "last_message" {
+                            if let J::Str(s) = dv {
+                                *s = insights::redact_log(s, secrets);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1260,9 +1290,10 @@ fn json_or_null(o: Option<String>) -> J {
 const BLOCKS_MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
 /// z0 3.0.0 default: proofs of the last day (2,880 blocks of 30 s; `prune::MIN_DEPTH`).
 const DEFAULT_PRUNE_DEPTH: u64 = 2_880;
-/// z0 3.0.1 compiled assume-valid checkpoint (blocks 1..=53,000; 46,500 in z0 3.0.0), bundled
+/// z0 3.0.2 compiled assume-valid checkpoint (blocks 1..=56,400; 53,000 in z0 3.0.1; 46,500 in
+/// z0 3.0.0), bundled
 /// in native/z0/crates/z0-node/checkpoints/main.bin; the unit test ties the two together.
-const MAIN_COMPILED_CHECKPOINT: u64 = 53_000;
+const MAIN_COMPILED_CHECKPOINT: u64 = 56_400;
 
 /// Prune-eligible height shown by the dashboard (F050/F060): None for archive mode or before
 /// the first block; otherwise tip - depth, capped at the compiled assume-valid checkpoint for
@@ -3149,6 +3180,10 @@ fn status(b: &Arc<Base>) -> String {
     // job builder uses the same parser).
     let pay_suites = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getpaymentsuites") };
     let stake_suites = if rpc_tok.is_empty() { None } else { rpc(&rpc_tok, "getstakesuites") };
+    // v3.2.0: finality parameters (`getfinality.params.key_period_blocks` / `weekly_from`) for
+    // the recovery voter path and diagnostics. Only asked when the node already answered
+    // getinfo, so an offline node costs no extra timeout.
+    let finality_rpc = if info.is_some() { rpc(&rpc_tok, "getfinality") } else { None };
     let node_pa2_active = pay_suites.as_ref().and_then(|r| wallet::parse_active_suite(r, "pa2"));
     let node_sa2_active = stake_suites.as_ref().and_then(|r| wallet::parse_active_suite(r, "sa2"));
     // The Android app's watchdog writes run/manager.state every 30 s with the battery, thermal,
@@ -3868,6 +3903,69 @@ fn status(b: &Arc<Base>) -> String {
     // paused_detail / paused_since / rate_limited.
     miner_obj.extend(miner_state_fields(&mstate, miner_want));
 
+    // ---- v3.2.0 guided vote-journal recovery: typed probe, backup currency, eligibility ----
+    // One cached read-only probe covers both journals (bounded by the 2 s probe timeout and
+    // reused for up to 10 s while the cache key is unchanged). The probe objects carry only
+    // whitelisted contract fields; the node chain comes from this status's own getinfo answer.
+    let node_chain = info.as_ref().and_then(|i| i.get("chain_id")).and_then(|v| v.s()).map(|s| s.to_string());
+    let epoch_blocks = staking_rpc.as_ref().and_then(|s| s.get("epoch_blocks")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as u64);
+    let key_period_blocks = finality_rpc
+        .as_ref()
+        .and_then(|f| f.get("params"))
+        .and_then(|p| p.get("key_period_blocks"))
+        .and_then(|v| v.f())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v as u64);
+    b.wallet.note_vote_params(epoch_blocks, key_period_blocks);
+    let vj_payload = parse_json(&b.wallet.vote_journal_status(node_chain.as_deref(), !voter_pids.is_empty(), false)).unwrap_or(J::Null);
+    let wallet_vj = vj_payload.get("wallet").cloned().unwrap_or(J::Null);
+    let voter_vj = vj_payload.get("voter").cloned().unwrap_or(J::Null);
+    let backup_j = vj_payload.get("backup").cloned().unwrap_or(J::Null);
+    if let J::Obj(ref mut v) = wallet_json {
+        v.push(("vote_journal".into(), wallet_vj));
+    }
+    let node_json = J::Obj(vec![
+        ("running".into(), J::Bool(!z0d_pids.is_empty())),
+        ("pid".into(), o(z0d_pids.first().map(|p| *p as f64))),
+        ("uptime_secs".into(), o(z0d_uptime)),
+        ("rpc_ok".into(), J::Bool(info.is_some())),
+        ("version".into(), info.as_ref().and_then(|i| i.get("version")).cloned().unwrap_or(J::Null)),
+        ("network".into(), info.as_ref().and_then(|i| i.get("network")).cloned().unwrap_or(J::Null)),
+        ("genesis_time".into(), info.as_ref().and_then(|i| i.get("genesis_time")).cloned().unwrap_or(J::Null)),
+        ("block_target_seconds".into(), info.as_ref().and_then(|i| i.get("block_target_seconds")).cloned().unwrap_or(J::Null)),
+        ("height".into(), height.clone()),
+        ("mempool".into(), info.as_ref().and_then(|i| i.get("mempool")).cloned().unwrap_or(J::Null)),
+        ("peers".into(), peers.clone()),
+        ("finalized_height".into(), info.as_ref().and_then(|i| i.get("finalized_height")).cloned().unwrap_or(J::Null)),
+        ("epoch".into(), staking.and_then(|s| s.get("epoch")).cloned().unwrap_or(J::Null)),
+        ("next_epoch".into(), staking.and_then(|s| s.get("epoch")).and_then(|e| e.f()).map(|e| J::Num(e + 1.0)).unwrap_or(J::Null)),
+        ("eligible_weight_atoms".into(), staking.and_then(|s| s.get("eligible_weight")).cloned().unwrap_or(J::Null)),
+        ("tip_age_secs".into(), o(node_tip_age)),
+        ("tip_lane_age_secs".into(), o(lane_age)),
+        ("stalled".into(), moving.clone().unwrap_or(J::Null)),
+        ("stall_reasons".into(), stall.as_ref().and_then(|s| s.get("reasons")).cloned().unwrap_or(J::Null)),
+        ("tip_lanes_late".into(), tip_lanes_late),
+        ("sync_state".into(), J::Str(sync_st.into())),
+        ("caught_up".into(), J::Bool(caught_up)),
+        ("progress_stalled".into(), J::Bool(progress_stalled)),
+        ("height_unchanged_secs".into(), o(height_unchanged_secs.map(|v| v as f64))),
+    ]);
+    let voter_json = J::Obj(vec![
+        ("running".into(), J::Bool(!voter_pids.is_empty())),
+        ("pid".into(), o(voter_pids.first().map(|p| *p as f64))),
+        ("uptime_secs".into(), o(voter_uptime)),
+        // WP2 F108: voter pid alive while z0d is absent = a stopping/orphaned voter
+        ("stopping".into(), J::Bool(voter_stopping(&voter_pids, &z0d_pids))),
+        ("key_exists".into(), J::Bool(voter_key)),
+        ("initialized".into(), J::Bool(voter_paired)),
+        ("waiting_for_node".into(), J::Bool(voter_waiting)),
+        ("votes_reported".into(), J::Num(votes_lines.len() as f64)),
+        ("last_vote_line".into(), os(&last_vote)),
+        ("vote_journal".into(), voter_vj),
+    ]);
+    // Signing eligibility is a pure display computation over the status fields assembled above.
+    let signing_eligibility = signing_eligibility_json(&wallet_json, &voter_json, &node_json, &backup_j, now_unix());
+
     let obj = J::Obj(vec![
         ("now".into(), J::Num(now_unix() as f64)),
         ("app_version".into(), J::Str(app_version)),
@@ -3894,32 +3992,7 @@ fn status(b: &Arc<Base>) -> String {
         ("updates".into(), updates),
         ("storage".into(), storage_json),
         ("storage_saver".into(), saver_j),
-        ("node".into(), J::Obj(vec![
-            ("running".into(), J::Bool(!z0d_pids.is_empty())),
-            ("pid".into(), o(z0d_pids.first().map(|p| *p as f64))),
-            ("uptime_secs".into(), o(z0d_uptime)),
-            ("rpc_ok".into(), J::Bool(info.is_some())),
-            ("version".into(), info.as_ref().and_then(|i| i.get("version")).cloned().unwrap_or(J::Null)),
-            ("network".into(), info.as_ref().and_then(|i| i.get("network")).cloned().unwrap_or(J::Null)),
-            ("genesis_time".into(), info.as_ref().and_then(|i| i.get("genesis_time")).cloned().unwrap_or(J::Null)),
-            ("block_target_seconds".into(), info.as_ref().and_then(|i| i.get("block_target_seconds")).cloned().unwrap_or(J::Null)),
-            ("height".into(), height.clone()),
-            ("mempool".into(), info.as_ref().and_then(|i| i.get("mempool")).cloned().unwrap_or(J::Null)),
-            ("peers".into(), peers.clone()),
-            ("finalized_height".into(), info.as_ref().and_then(|i| i.get("finalized_height")).cloned().unwrap_or(J::Null)),
-            ("epoch".into(), staking.and_then(|s| s.get("epoch")).cloned().unwrap_or(J::Null)),
-            ("next_epoch".into(), staking.and_then(|s| s.get("epoch")).and_then(|e| e.f()).map(|e| J::Num(e + 1.0)).unwrap_or(J::Null)),
-            ("eligible_weight_atoms".into(), staking.and_then(|s| s.get("eligible_weight")).cloned().unwrap_or(J::Null)),
-            ("tip_age_secs".into(), o(node_tip_age)),
-            ("tip_lane_age_secs".into(), o(lane_age)),
-            ("stalled".into(), moving.clone().unwrap_or(J::Null)),
-            ("stall_reasons".into(), stall.as_ref().and_then(|s| s.get("reasons")).cloned().unwrap_or(J::Null)),
-            ("tip_lanes_late".into(), tip_lanes_late),
-            ("sync_state".into(), J::Str(sync_st.into())),
-            ("caught_up".into(), J::Bool(caught_up)),
-            ("progress_stalled".into(), J::Bool(progress_stalled)),
-            ("height_unchanged_secs".into(), o(height_unchanged_secs.map(|v| v as f64))),
-        ])),
+        ("node".into(), node_json),
         ("finality".into(), J::Obj(vec![
             ("enabled".into(), fin.and_then(|f| f.get("enabled")).cloned().unwrap_or(J::Null)),
             ("active".into(), fin.and_then(|f| f.get("active")).cloned().unwrap_or(J::Null)),
@@ -3933,25 +4006,21 @@ fn status(b: &Arc<Base>) -> String {
             ("offences".into(), fin.and_then(|f| f.get("offences")).cloned().unwrap_or(J::Null)),
             ("vote_pool".into(), fin.and_then(|f| f.get("vote_pool")).cloned().unwrap_or(J::Null)),
             ("weekly".into(), weekly.cloned().unwrap_or(J::Null)),
+            // v3.2.0: `getfinality.params` (null when the node did not answer or has no
+            // finality parameters).
+            ("params".into(), finality_params_json(finality_rpc.as_ref())),
         ])),
-        ("voter".into(), J::Obj(vec![
-            ("running".into(), J::Bool(!voter_pids.is_empty())),
-            ("pid".into(), o(voter_pids.first().map(|p| *p as f64))),
-            ("uptime_secs".into(), o(voter_uptime)),
-            // WP2 F108: voter pid alive while z0d is absent = a stopping/orphaned voter
-            ("stopping".into(), J::Bool(voter_stopping(&voter_pids, &z0d_pids))),
-            ("key_exists".into(), J::Bool(voter_key)),
-            ("initialized".into(), J::Bool(voter_paired)),
-            ("waiting_for_node".into(), J::Bool(voter_waiting)),
-            ("votes_reported".into(), J::Num(votes_lines.len() as f64)),
-            ("last_vote_line".into(), os(&last_vote)),
-        ])),
+        ("voter".into(), voter_json),
         ("miner".into(), J::Obj(miner_obj)),
         ("miner_config".into(), json_or_null(fs::read_to_string(root.join("run/miner.json")).ok())),
         // WP3 F005: true while the saved config differs from the running miner's spawn args.
         ("miner_config_pending_restart".into(), J::Bool(miner_pending_restart)),
         ("onboarding".into(), json_or_null(fs::read_to_string(root.join("run/onboarding.json")).ok())),
         ("wallet".into(), wallet_json),
+        // v3.2.0: backup currency (`run/backup.last.json` manifest vs live journals) and the
+        // pure status-field signing eligibility (top level, additive).
+        ("backup".into(), backup_j),
+        ("signing_eligibility".into(), signing_eligibility),
         ("staking".into(), staking_rpc.clone().unwrap_or(J::Null)),
         // Phase 21: hardware/OS details written by NodeService into manager.state.
         ("device".into(), mstate.get("device").cloned().unwrap_or(J::Null)),
@@ -3999,6 +4068,134 @@ fn status(b: &Arc<Base>) -> String {
         ("error_lines".into(), J::Arr(err_lines.iter().map(|s| J::Str(s.to_string())).collect())),
     ]);
     obj.to_json()
+}
+
+/// v3.2.0: `finality.params` from the node's `getfinality` answer (`params.key_period_blocks`,
+/// `params.weekly_from`) — `null` when the node did not answer or has no finality parameters.
+fn finality_params_json(getfinality: Option<&J>) -> J {
+    let p = getfinality.and_then(|r| r.get("params"));
+    let kp = p.and_then(|q| q.get("key_period_blocks")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v > 0.0);
+    match kp {
+        Some(k) => {
+            let wf = p.and_then(|q| q.get("weekly_from")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0);
+            J::Obj(vec![("key_period_blocks".into(), J::Num(k)), ("weekly_from".into(), wf.map(J::Num).unwrap_or(J::Null))])
+        }
+        None => J::Null,
+    }
+}
+
+/// v3.2.0 signing eligibility: a pure computation over the `/api/status` fields already
+/// assembled (no I/O). `eligible` is true only when `reasons` is empty. Reasons:
+/// * `wallet_locked` — wallet not unlocked; `wallet_not_full` — mode is not full;
+/// * `restore_pending`, `update_pending`, `busy_job`, `daemon_starting`, `daemon_running`,
+///   `recovery_running` — conflicting / already-running operations;
+/// * `journal_host_mismatch_wallet` / `journal_host_mismatch_voter` — a recoverable foreign
+///   vote journal (confirmed host mismatch or the live-missing resume variant);
+/// * `journal_not_verified` — a journal is `unavailable` or in any other state that neither
+///   matches this device (`ok`), is a fresh/absent journal (`missing`) nor is a recoverable
+///   mismatch (fail closed when the probe cannot classify the journal);
+/// * `archive_pre_existing` — a host-mismatch journal has a preserved archive that is not an
+///   identical copy (the helper refuses `pre_existing_archive`);
+/// * `node_offline` (not running or RPC failed), `node_not_synced` (sync state != synced);
+/// * `wallet_sync_stale` — wallet sync stale or a sync error is active;
+/// * `backup_not_current` — a journal exists but `run/backup.last.json` is missing or its
+///   manifest does not match every journal present;
+/// * `keystore_missing` — only when the status explicitly reports it (never invented here).
+fn signing_eligibility_json(wallet: &J, voter: &J, node: &J, backup: &J, nowu: u64) -> J {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let wb = |k: &str| wallet.get(k).and_then(|v| v.b()).unwrap_or(false);
+    let wstatus = |k: &str| wallet.get(k).and_then(|v| v.s()).unwrap_or("").to_string();
+    if wallet.get("unlocked").and_then(|v| v.b()) != Some(true) {
+        reasons.push("wallet_locked");
+    }
+    if wstatus("mode") != "full" {
+        reasons.push("wallet_not_full");
+    }
+    if wb("restore_pending") {
+        reasons.push("restore_pending");
+    }
+    if wb("update_pending") {
+        reasons.push("update_pending");
+    }
+    if !matches!(wallet.get("busy_job"), None | Some(J::Null)) {
+        reasons.push("busy_job");
+    }
+    if wb("daemon_starting") {
+        reasons.push("daemon_starting");
+    }
+    if wb("daemon_running") {
+        reasons.push("daemon_running");
+    }
+    if wb("recovering") {
+        reasons.push("recovery_running");
+    }
+    // Vote journals (wallet + voter): a recoverable mismatch is named; any state that is
+    // neither `ok` nor `missing` (including `unavailable`) is "not verified". A host mismatch
+    // whose preserved archive is not an identical copy is additionally `archive_pre_existing`.
+    let wvj = wallet.get("vote_journal");
+    let vvj = voter.get("vote_journal");
+    let mut journal_not_verified = false;
+    let mut archive_pre_existing = false;
+    for (vj, reason) in [(wvj, "journal_host_mismatch_wallet"), (vvj, "journal_host_mismatch_voter")] {
+        let status = vj.and_then(|v| v.get("status")).and_then(|v| v.s()).unwrap_or("unavailable");
+        let recoverable = vj.and_then(|v| v.get("recoverable")).and_then(|v| v.b()).unwrap_or(false);
+        if recoverable {
+            reasons.push(reason);
+        } else if status != "ok" && status != "missing" {
+            journal_not_verified = true;
+        }
+        if status == "host_mismatch" {
+            if let Some(aside) = vj.and_then(|v| v.get("aside")) {
+                let present = aside.get("present").and_then(|v| v.b()).unwrap_or(false);
+                let identical = aside.get("identical_to_live").and_then(|v| v.b());
+                if present && identical != Some(true) {
+                    archive_pre_existing = true;
+                }
+            }
+        }
+    }
+    if journal_not_verified {
+        reasons.push("journal_not_verified");
+    }
+    if archive_pre_existing {
+        reasons.push("archive_pre_existing");
+    }
+    let node_online = node.get("running").and_then(|v| v.b()) == Some(true) && node.get("rpc_ok").and_then(|v| v.b()) == Some(true);
+    if !node_online {
+        reasons.push("node_offline");
+    }
+    if node.get("sync_state").and_then(|v| v.s()) != Some("synced") {
+        reasons.push("node_not_synced");
+    }
+    let sync = wallet.get("sync");
+    let sync_fresh = sync.and_then(|s| s.get("balance_stale")).and_then(|v| v.b()) == Some(false) && sync.and_then(|s| s.get("error_active")).and_then(|v| v.b()) != Some(true);
+    if !sync_fresh {
+        reasons.push("wallet_sync_stale");
+    }
+    // Backup currency: only required when there is a vote journal to protect. A missing journal
+    // (fresh wallet / no voter) does not need a manifest entry; every journal present must
+    // match the last exported manifest.
+    let w_present = wvj.and_then(|v| v.get("status")).and_then(|v| v.s()).map_or(true, |s| s != "missing");
+    let v_present = vvj.and_then(|v| v.get("status")).and_then(|v| v.s()).map_or(true, |s| s != "missing");
+    if w_present || v_present {
+        let last = backup.get("last").filter(|l| matches!(l, J::Obj(_)));
+        let m = last.and_then(|l| l.get("manifest_journal_match"));
+        let match_ok = |kind: &str, present: bool| !present || m.and_then(|x| x.get(kind)).and_then(|v| v.b()) == Some(true);
+        let current = last.is_some() && match_ok("wallet", w_present) && match_ok("voter", v_present);
+        if !current {
+            reasons.push("backup_not_current");
+        }
+    }
+    // Keystore state is not part of /api/status today: only honor it when explicitly known.
+    if wallet.get("keystore_missing").and_then(|v| v.b()) == Some(true) {
+        reasons.push("keystore_missing");
+    }
+    reasons.dedup();
+    J::Obj(vec![
+        ("eligible".into(), J::Bool(reasons.is_empty())),
+        ("reasons".into(), J::Arr(reasons.iter().map(|r| J::Str(r.to_string())).collect())),
+        ("computed_at".into(), J::Num(nowu as f64)),
+    ])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4584,6 +4781,25 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
         ("POST", "/api/wallet/mode") => {
             let m = parse_json(&r.body).ok().and_then(|j| j.get("mode").and_then(|v| v.s().map(|x| x.to_string()))).unwrap_or_default();
             jreply(&mut s, b.wallet.set_mode(&m));
+        }
+        // ---- v3.2.0 guided vote-journal recovery (session + CSRF protected by the guards above) ----
+        ("POST", "/api/wallet/vote-journal/status") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            let refresh = j.get("refresh").and_then(|v| v.b()).unwrap_or(false);
+            let body = b.wallet.vote_journal_status(node_chain_for_route(&b.root).as_deref(), !pids_named("z0-voter").is_empty(), refresh);
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/wallet/vote-journal/prepare") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            let info = node_getinfo_for_route(&b.root);
+            let node_chain = info.as_ref().and_then(|i| i.get("chain_id")).and_then(|v| v.s()).map(|s| s.to_string());
+            let body = b.wallet.vote_journal_prepare(&j, info.is_some(), node_chain.as_deref(), !pids_named("z0-voter").is_empty());
+            respond(&mut s, "200 OK", "application/json", "", &body);
+        }
+        ("POST", "/api/wallet/vote-journal/recover") => {
+            let j = parse_json(&r.body).unwrap_or(J::Null);
+            let body = b.wallet.vote_journal_recover(&j, node_chain_for_route(&b.root).as_deref(), !pids_named("z0-voter").is_empty());
+            respond(&mut s, "200 OK", "application/json", "", &body);
         }
         ("POST", "/api/node/rpc") => {
             let j = parse_json(&r.body).unwrap_or(J::Null);
@@ -7855,13 +8071,13 @@ mod saver_tests {
         let bin = include_bytes!("../../native/z0/crates/z0-node/checkpoints/main.bin");
         assert_eq!(bin.len() % 32, 0, "compiled assume-valid checkpoint ids are 32 bytes each");
         assert_eq!(MAIN_COMPILED_CHECKPOINT as usize, bin.len() / 32, "MAIN_COMPILED_CHECKPOINT must match the bundled z0 core's checkpoint file");
-        assert_eq!(MAIN_COMPILED_CHECKPOINT, 53_000);
+        assert_eq!(MAIN_COMPILED_CHECKPOINT, 56_400);
     }
 
     #[test]
     fn eligible_height_uses_the_compiled_checkpoint_for_checkpoint_only_profiles() {
         assert_eq!(eligible_height_for(54_600, false, true, Some(2_880)), Some(51_720));
-        assert_eq!(eligible_height_for(100_000, false, true, Some(40_320)), Some(53_000), "capped at the compiled checkpoint");
+        assert_eq!(eligible_height_for(100_000, false, true, Some(40_320)), Some(56_400), "capped at the compiled checkpoint");
         assert_eq!(eligible_height_for(54_600, false, false, Some(2_880)), Some(51_720));
         assert_eq!(eligible_height_for(54_600, false, false, None), Some(51_720));
         assert_eq!(eligible_height_for(100_000, false, false, Some(40_320)), Some(59_680));
@@ -8139,5 +8355,355 @@ mod sync_tests {
         assert_eq!(combine_progress(Some(60), Some((false, 30))), (false, Some(60)));
         assert_eq!(combine_progress(Some(950), Some((false, 899))), (true, Some(950)), "either clock at/after 900 s stalls, longer clock reported");
         assert_eq!(combine_progress(Some(899), Some((true, 950))), (true, Some(950)));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn jset(j: &mut J, key: &str, val: J) {
+        if let J::Obj(v) = j {
+            if let Some(slot) = v.iter_mut().find(|(k, _)| k == key) {
+                slot.1 = val;
+            } else {
+                v.push((key.to_string(), val));
+            }
+        }
+    }
+
+    fn jsub<'a>(j: &'a mut J, key: &str) -> &'a mut J {
+        match j {
+            J::Obj(v) => {
+                if let Some(i) = v.iter().position(|(k, _)| k == key) {
+                    &mut v[i].1
+                } else {
+                    v.push((key.to_string(), J::Obj(vec![])));
+                    &mut v.last_mut().unwrap().1
+                }
+            }
+            _ => panic!("jsub on a non-object"),
+        }
+    }
+
+    #[test]
+    fn finality_params_come_from_getfinality_params_or_are_null() {
+        assert_eq!(finality_params_json(None), J::Null);
+        assert_eq!(finality_params_json(Some(&parse_json(r#"{"enabled":true}"#).unwrap())), J::Null, "no params object -> null");
+        assert_eq!(finality_params_json(Some(&parse_json(r#"{"params":{}}"#).unwrap())), J::Null, "no key_period_blocks -> null");
+        assert_eq!(finality_params_json(Some(&parse_json(r#"{"params":{"key_period_blocks":0}}"#).unwrap())), J::Null);
+        let j = parse_json(r#"{"enabled":true,"params":{"key_period_blocks":60,"weekly_from":86400,"vote_delay":5}}"#).unwrap();
+        let p = finality_params_json(Some(&j));
+        assert_eq!(p.get("key_period_blocks").and_then(|v| v.f()), Some(60.0));
+        assert_eq!(p.get("weekly_from").and_then(|v| v.f()), Some(86400.0));
+        assert!(!p.to_json().contains("vote_delay"), "only the two contract fields are exposed");
+        let j = parse_json(r#"{"params":{"key_period_blocks":30}}"#).unwrap();
+        let p = finality_params_json(Some(&j));
+        assert_eq!(p.get("key_period_blocks").and_then(|v| v.f()), Some(30.0));
+        assert_eq!(p.get("weekly_from"), Some(&J::Null));
+    }
+
+    fn elig_base() -> (J, J, J, J) {
+        let wallet = parse_json(
+            r#"{"unlocked":true,"mode":"full","restore_pending":false,"update_pending":false,"busy_job":null,"daemon_starting":false,"daemon_running":false,"recovering":false,"sync":{"balance_stale":false,"error_active":false},"vote_journal":{"status":"ok","confirmed":false,"recoverable":false,"aside":{"present":false,"identical_to_live":null}}}"#,
+        )
+        .unwrap();
+        let voter = parse_json(r#"{"vote_journal":{"status":"ok","confirmed":false,"recoverable":false,"aside":{"present":false,"identical_to_live":null}}}"#).unwrap();
+        let node = parse_json(r#"{"running":true,"rpc_ok":true,"sync_state":"synced"}"#).unwrap();
+        let backup = parse_json(r#"{"last":{"at":1,"files":2,"bytes":3,"manifest_journal_match":{"wallet":true,"voter":true}}}"#).unwrap();
+        (wallet, voter, node, backup)
+    }
+
+    const ELIG_REASONS: &[&str] = &[
+        "wallet_locked",
+        "wallet_not_full",
+        "restore_pending",
+        "update_pending",
+        "busy_job",
+        "daemon_starting",
+        "daemon_running",
+        "journal_host_mismatch_wallet",
+        "journal_host_mismatch_voter",
+        "journal_not_verified",
+        "node_not_synced",
+        "node_offline",
+        "wallet_sync_stale",
+        "keystore_missing",
+        "archive_pre_existing",
+        "backup_not_current",
+        "recovery_running",
+    ];
+
+    fn elig(w: &J, v: &J, n: &J, b: &J) -> (bool, Vec<String>) {
+        let e = signing_eligibility_json(w, v, n, b, 123);
+        let eligible = e.get("eligible").and_then(|x| x.b()).expect("eligible bool");
+        let reasons: Vec<String> = match e.get("reasons") {
+            Some(J::Arr(a)) => a.iter().map(|r| r.s().expect("reason string").to_string()).collect(),
+            other => panic!("reasons must be an array: {other:?}"),
+        };
+        assert_eq!(e.get("computed_at").and_then(|x| x.f()), Some(123.0));
+        assert_eq!(eligible, reasons.is_empty(), "eligible iff reasons is empty");
+        for r in &reasons {
+            assert!(ELIG_REASONS.contains(&r.as_str()), "reason {r} is not in the contract subset");
+        }
+        (eligible, reasons)
+    }
+
+    #[test]
+    fn signing_eligibility_is_eligible_only_when_no_reason_applies() {
+        let (w, v, n, b) = elig_base();
+        assert_eq!(elig(&w, &v, &n, &b), (true, vec![]));
+        let s = |x: &str| J::Str(x.to_string());
+        // Wallet state reasons.
+        let mut w1 = w.clone();
+        jset(&mut w1, "unlocked", J::Bool(false));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["wallet_locked".into()]));
+        let mut w1 = w.clone();
+        jset(&mut w1, "mode", s("voting-only"));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["wallet_not_full".into()]));
+        for (key, reason) in [
+            ("restore_pending", "restore_pending"),
+            ("update_pending", "update_pending"),
+            ("daemon_starting", "daemon_starting"),
+            ("daemon_running", "daemon_running"),
+            ("recovering", "recovery_running"),
+        ] {
+            let mut w1 = w.clone();
+            jset(&mut w1, key, J::Bool(true));
+            assert_eq!(elig(&w1, &v, &n, &b), (false, vec![reason.to_string()]), "{key}");
+        }
+        let mut w1 = w.clone();
+        jset(&mut w1, "busy_job", J::Num(3.0));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["busy_job".into()]));
+        let mut w1 = w.clone();
+        jset(&mut w1, "keystore_missing", J::Bool(true));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["keystore_missing".into()]));
+        // Vote journal reasons: recoverable mismatches (wallet / voter), not verified, archive.
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "vote_journal"), "status", s("host_mismatch"));
+        jset(jsub(&mut w1, "vote_journal"), "recoverable", J::Bool(true));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["journal_host_mismatch_wallet".into()]));
+        let mut v1 = v.clone();
+        jset(jsub(&mut v1, "vote_journal"), "status", s("host_mismatch"));
+        jset(jsub(&mut v1, "vote_journal"), "recoverable", J::Bool(true));
+        assert_eq!(elig(&w, &v1, &n, &b), (false, vec!["journal_host_mismatch_voter".into()]));
+        // Both journals mismatched: both reasons, in wallet-then-voter order.
+        assert_eq!(elig(&w1, &v1, &n, &b), (false, vec!["journal_host_mismatch_wallet".into(), "journal_host_mismatch_voter".into()]));
+        // A host mismatch with a preserved archive that is not an identical copy.
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "vote_journal"), "status", s("host_mismatch"));
+        jset(jsub(&mut w1, "vote_journal"), "recoverable", J::Bool(true));
+        jset(jsub(jsub(&mut w1, "vote_journal"), "aside"), "present", J::Bool(true));
+        jset(jsub(jsub(&mut w1, "vote_journal"), "aside"), "identical_to_live", J::Bool(false));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["journal_host_mismatch_wallet".into(), "archive_pre_existing".into()]));
+        // An identical copy is a resumable archive, not a pre-existing different one.
+        jset(jsub(jsub(&mut w1, "vote_journal"), "aside"), "identical_to_live", J::Bool(true));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["journal_host_mismatch_wallet".into()]));
+        // Unconfirmed mismatch / unavailable / damaged / wrong chain: journal not verified.
+        for st in ["host_mismatch", "unavailable", "damaged", "wrong_chain", "wrong_format", "too_large", "unreadable", "unbound", "host_unverifiable"] {
+            let mut w1 = w.clone();
+            jset(jsub(&mut w1, "vote_journal"), "status", s(st));
+            jset(jsub(&mut w1, "vote_journal"), "recoverable", J::Bool(false));
+            assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["journal_not_verified".into()]), "{st}");
+        }
+        let mut v1 = v.clone();
+        jset(jsub(&mut v1, "vote_journal"), "status", s("damaged"));
+        assert_eq!(elig(&w, &v1, &n, &b), (false, vec!["journal_not_verified".into()]));
+        // Both journals not verified: the reason appears once.
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "vote_journal"), "status", s("unavailable"));
+        let mut v1 = v.clone();
+        jset(jsub(&mut v1, "vote_journal"), "status", s("unavailable"));
+        assert_eq!(elig(&w1, &v1, &n, &b), (false, vec!["journal_not_verified".into()]));
+        // A missing journal is not "not verified" (fresh install / no voter).
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "vote_journal"), "status", s("missing"));
+        let mut v1 = v.clone();
+        jset(jsub(&mut v1, "vote_journal"), "status", s("missing"));
+        assert_eq!(elig(&w1, &v1, &n, &b), (true, vec![]));
+        // Node reasons.
+        let mut n1 = n.clone();
+        jset(&mut n1, "running", J::Bool(false));
+        jset(&mut n1, "rpc_ok", J::Bool(false));
+        jset(&mut n1, "sync_state", s("offline"));
+        assert_eq!(elig(&w, &v, &n1, &b), (false, vec!["node_offline".into(), "node_not_synced".into()]));
+        let mut n1 = n.clone();
+        jset(&mut n1, "sync_state", s("catching_up"));
+        assert_eq!(elig(&w, &v, &n1, &b), (false, vec!["node_not_synced".into()]));
+        let mut n1 = n.clone();
+        jset(&mut n1, "rpc_ok", J::Bool(false));
+        assert_eq!(elig(&w, &v, &n1, &b), (false, vec!["node_offline".into()]));
+        // Wallet sync stale / errored.
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "sync"), "balance_stale", J::Bool(true));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["wallet_sync_stale".into()]));
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "sync"), "error_active", J::Bool(true));
+        assert_eq!(elig(&w1, &v, &n, &b), (false, vec!["wallet_sync_stale".into()]));
+        // Backup currency: a journal exists but the manifest is absent or does not match it.
+        let mut b1 = b.clone();
+        jset(&mut b1, "last", J::Null);
+        assert_eq!(elig(&w, &v, &n, &b1), (false, vec!["backup_not_current".into()]));
+        let mut b1 = b.clone();
+        jset(jsub(jsub(&mut b1, "last"), "manifest_journal_match"), "wallet", J::Bool(false));
+        assert_eq!(elig(&w, &v, &n, &b1), (false, vec!["backup_not_current".into()]));
+        let mut b1 = b.clone();
+        jset(jsub(jsub(&mut b1, "last"), "manifest_journal_match"), "voter", J::Null);
+        assert_eq!(elig(&w, &v, &n, &b1), (false, vec!["backup_not_current".into()]), "a present voter journal needs a matching manifest entry");
+        // No journal at all (fresh wallet, no voter): no backup requirement.
+        let mut w1 = w.clone();
+        jset(jsub(&mut w1, "vote_journal"), "status", s("missing"));
+        let mut v1 = v.clone();
+        jset(jsub(&mut v1, "vote_journal"), "status", s("missing"));
+        let mut b1 = b.clone();
+        jset(&mut b1, "last", J::Null);
+        assert_eq!(elig(&w1, &v1, &n, &b1), (true, vec![]));
+        // Several reasons at once are all listed.
+        let mut w1 = w.clone();
+        jset(&mut w1, "unlocked", J::Bool(false));
+        jset(&mut w1, "restore_pending", J::Bool(true));
+        let mut b1 = b.clone();
+        jset(&mut b1, "last", J::Null);
+        assert_eq!(elig(&w1, &v, &n, &b1), (false, vec!["wallet_locked".into(), "restore_pending".into(), "backup_not_current".into()]));
+    }
+
+    fn recovery_base(tag: &str) -> (Arc<Base>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("z0-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::create_dir_all(dir.join("data/voter")).unwrap();
+        let b = Arc::new(Base {
+            root: dir.clone(),
+            token: String::new(),
+            dash_token: Mutex::new(String::new()),
+            csrf: "test".into(),
+            sessions: Mutex::new(HashMap::new()),
+            sessions_saved: Mutex::new(0),
+            login_fails: Mutex::new((0, 0)),
+            ui_html: String::new(),
+            classic_html: String::new(),
+            cpu: Mutex::new(None),
+            storage: StorageMon::default(),
+            wallet: Arc::new(wallet::WalletMon::new(&dir)),
+            saver_lock: Mutex::new(()),
+            progress: Mutex::new(HeightProgress::default()),
+            first_seen: Mutex::new(FirstSeen::default()),
+        });
+        (b, dir)
+    }
+
+    /// End-to-end `/api/status` additions on a synthetic base with no binaries/node: the
+    /// typed probe falls back to `unavailable`, the manifest comparison uses the live journal
+    /// SHA-256, recovery_at/balance freshness follow the state file, and signing eligibility is
+    /// derived from the status fields only.
+    #[test]
+    fn status_includes_vote_journal_backup_eligibility_and_recovery_fields() {
+        let (b, dir) = recovery_base("v3-recovery-status");
+        let wbytes = b"wallet-journal-synthetic\n";
+        let vbytes = b"voter-journal-synthetic\n";
+        fs::write(dir.join("data/wallet/z0-wallet.votes"), wbytes).unwrap();
+        fs::write(dir.join("data/voter/votes"), vbytes).unwrap();
+        let wsha = sha256::sha256_hex(wbytes);
+        let vsha = sha256::sha256_hex(vbytes);
+        fs::write(
+            dir.join("run/backup.last.json"),
+            format!(r#"{{"v":1,"at":1767225600,"files":8,"bytes":999,"manifest":{{"data/wallet/z0-wallet.votes":"{wsha}","data/voter/votes":"{vsha}"}}}}"#),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("run/vote-journal-recovery")).unwrap();
+        fs::write(dir.join("run/vote-journal-recovery/state-wallet.json"), r#"{"v":1,"kind":"wallet","phase":"completed","completed_at":1700000000}"#).unwrap();
+        let st = parse_json(&status(&b)).unwrap();
+        // Probe objects (unavailable: no z0-wallet binary on this fixture), with dashboard fields.
+        let wj = st.get("wallet").and_then(|w| w.get("vote_journal")).expect("wallet.vote_journal");
+        assert_eq!(wj.get("status").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(wj.get("confirmed").and_then(|v| v.b()), Some(false));
+        assert_eq!(wj.get("recoverable").and_then(|v| v.b()), Some(false));
+        assert_eq!(wj.get("recovery_phase").and_then(|v| v.s()), Some("done"));
+        assert_eq!(wj.get("recovery_at").and_then(|v| v.f()), Some(1700000000.0));
+        assert_eq!(wj.get("digest"), Some(&J::Null));
+        let vj = st.get("voter").and_then(|w| w.get("vote_journal")).expect("voter.vote_journal");
+        assert_eq!(vj.get("status").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(vj.get("recoverable").and_then(|v| v.b()), Some(false));
+        assert_eq!(vj.get("recovery_phase"), Some(&J::Null));
+        assert_eq!(vj.get("recovery_at"), Some(&J::Null));
+        // Wallet additions.
+        let wallet = st.get("wallet").unwrap();
+        assert_eq!(wallet.get("update_pending").and_then(|v| v.b()), Some(false));
+        assert_eq!(wallet.get("recovering").and_then(|v| v.b()), Some(false));
+        assert_eq!(wallet.get("recovery_at").and_then(|v| v.f()), Some(1700000000.0));
+        assert_eq!(wallet.get("balance_fresh_after_recovery").and_then(|v| v.b()), Some(false), "no get_balance at/after recovery yet");
+        let dp = wallet.get("daemon_progress").expect("wallet.daemon_progress");
+        assert_eq!(dp.get("last_attested_epoch"), Some(&J::Null));
+        assert_eq!(dp.get("last_attested_at"), Some(&J::Null));
+        assert_eq!(dp.get("registration_pending").and_then(|v| v.b()), Some(false));
+        assert_eq!(dp.get("last_message"), Some(&J::Null));
+        // finality.params: no node answer -> null.
+        assert_eq!(st.get("finality").and_then(|f| f.get("params")), Some(&J::Null));
+        // backup: both manifest entries match the live files.
+        let last = st.get("backup").and_then(|x| x.get("last")).expect("backup.last");
+        assert_eq!(last.get("at").and_then(|v| v.f()), Some(1767225600.0));
+        assert_eq!(last.get("files").and_then(|v| v.f()), Some(8.0));
+        assert_eq!(last.get("bytes").and_then(|v| v.f()), Some(999.0));
+        let m = last.get("manifest_journal_match").unwrap();
+        assert_eq!(m.get("wallet").and_then(|v| v.b()), Some(true));
+        assert_eq!(m.get("voter").and_then(|v| v.b()), Some(true));
+        // signing eligibility: derived from the status fields only.
+        let se = st.get("signing_eligibility").expect("signing_eligibility");
+        assert_eq!(se.get("eligible").and_then(|v| v.b()), Some(false));
+        let reasons: Vec<String> = match se.get("reasons") {
+            Some(J::Arr(a)) => a.iter().map(|r| r.s().unwrap().to_string()).collect(),
+            _ => panic!("reasons"),
+        };
+        assert_eq!(
+            reasons,
+            vec!["wallet_locked", "wallet_not_full", "journal_not_verified", "node_offline", "node_not_synced"],
+            "no backup_not_current (manifest matches) and no wallet_sync_stale while locked"
+        );
+        assert!(se.get("computed_at").and_then(|v| v.f()).is_some());
+        // Voter journal bytes change -> the manifest no longer matches it; update.pending is
+        // reported in the wallet block and as an eligibility reason.
+        fs::write(dir.join("data/voter/votes"), b"changed voter journal\n").unwrap();
+        fs::write(dir.join("run/update.pending"), "nonce\n").unwrap();
+        let st2 = parse_json(&status(&b)).unwrap();
+        let last2 = st2.get("backup").and_then(|x| x.get("last")).unwrap();
+        assert_eq!(last2.get("manifest_journal_match").and_then(|x| x.get("wallet")).and_then(|v| v.b()), Some(true));
+        assert_eq!(last2.get("manifest_journal_match").and_then(|x| x.get("voter")).and_then(|v| v.b()), Some(false));
+        assert_eq!(st2.get("wallet").and_then(|w| w.get("update_pending")).and_then(|v| v.b()), Some(true));
+        let reasons2: Vec<String> = match st2.get("signing_eligibility").and_then(|s| s.get("reasons")) {
+            Some(J::Arr(a)) => a.iter().map(|r| r.s().unwrap().to_string()).collect(),
+            _ => panic!("reasons"),
+        };
+        assert!(reasons2.contains(&"backup_not_current".to_string()), "{reasons2:?}");
+        assert!(reasons2.contains(&"update_pending".to_string()), "{reasons2:?}");
+        // The existing status fields are unchanged by the additive fields.
+        assert!(st2.get("node").is_some() && st2.get("storage").is_some() && st2.get("system").is_some() && st2.get("staking").is_some());
+        // No wallet status string leaks paths or credentials from the new fields.
+        let new_fields = format!(
+            "{}{}{}",
+            st.get("wallet").and_then(|w| w.get("vote_journal")).unwrap().to_json(),
+            st.get("voter").and_then(|w| w.get("vote_journal")).unwrap().to_json(),
+            st.get("signing_eligibility").unwrap().to_json()
+        );
+        assert!(!new_fields.contains("z0-wallet.votes") && !new_fields.contains("/data/") && !new_fields.contains("last_error"), "{new_fields}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_wallet_status_fields_also_masks_daemon_progress_last_message() {
+        let token = "tok0123456789abcdef0123456789abcdef01234567";
+        let mut j = parse_json(&format!(
+            r#"{{"daemon_progress":{{"last_attested_epoch":3,"last_attested_at":10,"registration_pending":false,"last_message":"height 5: bond #1 vote: Bearer {token}"}},"last_error":null}}"#
+        ))
+        .unwrap();
+        redact_wallet_status_fields(&mut j, &[token.to_string()]);
+        let out = j.to_json();
+        assert!(!out.contains(token), "{out}");
+        assert_eq!(
+            j.get("daemon_progress").and_then(|d| d.get("last_message")).and_then(|v| v.s()),
+            Some("height 5: bond #1 vote: Bearer [redacted]")
+        );
+        assert_eq!(j.get("daemon_progress").and_then(|d| d.get("last_attested_epoch")).and_then(|v| v.f()), Some(3.0));
     }
 }

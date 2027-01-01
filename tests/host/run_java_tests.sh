@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupPolicy, BackupZip,
 # KeeperHeartbeat, LogScrub, MinerActive, MinerGuard, NodeRpcJson, RelockPolicy, ReplayLog,
-# StoragePolicy, SyncPolicy, VaultPolicy, WatchdogPolicy):
+# StoragePolicy, SyncPolicy, VaultPolicy, VoteJournalRecovery, WatchdogPolicy):
 # JavaHelpersTest (367 checks), StoragePolicyTest (63 checks),
 # AssetSyncTest/ReplayLog (126 checks, incl. the Phase 1 F024 reassessment cases and the
 # 2027-01-01 F024 re-assessment checks: later-3.0.x KEEP marker, restore nuances, carried backup),
@@ -10,7 +10,11 @@
 # WP3HelpersTest (30 checks, WP3: MinerActive — running-argv snapshot and the CPU-workers cap /
 # applied-cap rule; the pending-restart rule lives on the dashboard side in main.rs),
 # WP4HelpersTest (41 checks, WP4: AppUpdate busy/install-outcome/verified-update helpers —
-# F141/F144/F148/F100, plus the F147 review update_pending_id parser) and
+# F141/F144/F148/F100, plus the F147 review update_pending_id parser),
+# VoteJournalRecoveryTest (276 checks, v3.2.0 guided vote-journal recovery — RECOVERY_CONTRACT.md:
+# typed snapshot parsing, kind selection, resume variant, reviewDigest, pre/post-prompt blockers
+# for wallet and voter, redacted-details whitelist, copy constants, typed-only detection and the
+# BackupZip backup.last.json manifest) and
 # WP4InstallGuardTest (45 checks, WP4 F147 review): drives the REAL AppUpdateManager.install()
 # (app/src) compiled against the minimal Android stubs in tests/host/android-stubs and a
 # loopback mock dashboard that flips update_pending to true once run/update.pending exists —
@@ -50,6 +54,7 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/app/src/com/gabara/z0node/StoragePolicy.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/SyncPolicy.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/VaultPolicy.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/VoteJournalRecovery.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/WatchdogPolicy.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/JavaHelpersTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/StoragePolicyTest.java")" \
@@ -58,7 +63,8 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/tests/host/com/gabara/z0node/NodeRpcJsonTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/C2HelpersTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/WP3HelpersTest.java")" \
-  "$(W "$ROOT/tests/host/com/gabara/z0node/WP4HelpersTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WP4HelpersTest.java")" \
+  "$(W "$ROOT/tests/host/com/gabara/z0node/VoteJournalRecoveryTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
 grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.JavaHelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.StoragePolicyTest
@@ -68,6 +74,7 @@ grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.C2HelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WP3HelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WP4HelpersTest
+"$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.VoteJournalRecoveryTest
 
 # WP4 F147 review: AppUpdateManager.install() against the Android stubs + a loopback busy mock.
 GUARD_OUT="$OUT/guard"

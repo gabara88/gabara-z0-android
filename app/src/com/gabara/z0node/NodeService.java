@@ -1720,6 +1720,56 @@ public class NodeService extends Service {
         }
     }
 
+    /**
+     * v3.2.0: targeted quiesce for the voter-path vote-journal recovery. Stops ONLY z0d
+     * (SIGTERM = its graceful stop) and its child z0-voter — the writers of data/voter/votes —
+     * while the local dashboard (and the rest of the service) keeps running, so the recovery
+     * request still reaches the dashboard endpoint. Same SUPERVISE_LOCK + quiescing gate as
+     * quiesceForRestore, so no watchdog tick can respawn z0d meanwhile. Returns null when z0d
+     * and z0-voter are gone (the caller MUST call resumeAfterRestore(true) in a finally block);
+     * otherwise returns the user-facing error and resumes the services itself.
+     */
+    static String quiesceForVoterRecovery() {
+        quiescing = true;
+        try {
+            synchronized (SUPERVISE_LOCK) {
+                // waits for an in-flight tick to finish; quiescing blocks the next one
+            }
+            long start = SystemClock.elapsedRealtime();
+            long deadline = start + 45_000L;
+            boolean signalled = false;
+            java.util.Set<Integer> voterKilled = new java.util.HashSet<>();
+            while (SystemClock.elapsedRealtime() < deadline) {
+                List<Integer> z = pidsOf("z0d");
+                if (!signalled) {
+                    signalled = true;
+                    for (int p : z) kill(p); // SIGTERM = z0d's graceful stop
+                    slog("recovery: stopping node and voter (z0d " + z + ")");
+                }
+                if (z.isEmpty() || SystemClock.elapsedRealtime() - start > 12_000L) {
+                    for (int p : pidsOf("z0-voter")) {
+                        if (voterKilled.add(p)) kill(p);
+                    }
+                }
+                if (pidsOf("z0d").isEmpty() && pidsOf("z0-voter").isEmpty()) {
+                    slog("recovery: node and voter stopped");
+                    return null;
+                }
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+            slog("recovery: node and voter did not stop in time");
+            resumeAfterRestore(true);
+            return "The node and voter did not stop in time — nothing was changed. Try again.";
+        } catch (Throwable t) {
+            resumeAfterRestore(true);
+            return "Could not stop the node and voter — nothing was changed. Try again. (" + t + ")";
+        }
+    }
+
     /** Log line from a static method (uses the service log file captured in onCreate). */
     private static void slog(String msg) {
         try {

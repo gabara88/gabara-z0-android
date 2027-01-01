@@ -321,6 +321,28 @@ struct St {
     /// WP1 D5: a restored installation waiting for activation (run/restore.pending.json):
     /// status reports restore_pending true and the staking daemon start is refused.
     restore_pending: bool,
+    // v3.2.0 vote-journal recovery fixtures (synthetic): typed vote_journal status objects for
+    // the wallet and the voter journal, backup manifest state, preflight/recover responses.
+    //   vj_wallet / vj_voter: "" (absent fields) | "recoverable" | "ok" | "damaged" | "resume" |
+    //     "unconfirmed" | "in_progress" | "done"
+    //   vj_backup: "" (manifest matches both) | "missing" | "mismatch" | "votermismatch" | "votermissing"
+    //   vj_prepare: "" (prepared/migrate) | "already" | "blocked_identity" | "blocked_stale" |
+    //     "blocked_archive" | "blocked_node" | "error"
+    //   vj_recover: "" (migrated) | "already" | "blocked_identity" | "blocked_stale" |
+    //     "blocked_archive" | "blocked_untagged" | "blocked_backup" | "blocked_node" | "reauth" | "error"
+    //   vj_last_error: wallet.last_error carries the synthetic "another machine" text (never a
+    //     detection source). vj_leak: probe carries extra digest/path/raw-log fields and a reason
+    //     with a 64-hex token and a /data/ path that the UI must never render.
+    vj_wallet: String,
+    vj_voter: String,
+    vj_backup: String,
+    vj_prepare: String,
+    vj_recover: String,
+    vj_last_error: bool,
+    vj_leak: bool,
+    vj_daemon: String,
+    vj_balance_fresh: bool,
+    vj_at: u64,
 }
 fn fixture_token(n: u8) -> String {
     // 64 hex chars (256-bit shape) — clearly a test value, never the real device token.
@@ -450,6 +472,16 @@ impl St {
             stake_queue: false,
             stake_ambig: false,
             restore_pending: false,
+            vj_wallet: String::new(),
+            vj_voter: String::new(),
+            vj_backup: String::new(),
+            vj_prepare: String::new(),
+            vj_recover: String::new(),
+            vj_last_error: false,
+            vj_leak: false,
+            vj_daemon: String::new(),
+            vj_balance_fresh: false,
+            vj_at: 0,
         }
     }
     fn apply_state(&mut self, name: &str) {
@@ -485,6 +517,16 @@ impl St {
         self.stake_queue = false;
         self.stake_ambig = false;
         self.restore_pending = false;
+        self.vj_wallet.clear();
+        self.vj_voter.clear();
+        self.vj_backup.clear();
+        self.vj_prepare.clear();
+        self.vj_recover.clear();
+        self.vj_last_error = false;
+        self.vj_leak = false;
+        self.vj_daemon.clear();
+        self.vj_balance_fresh = false;
+        self.vj_at = 0;
         self.addr_contacts = ADDR_DEFAULT.into();
         self.miner_cfg = "{}".into();
         self.perf = PERF_DEFAULT_VALUE.into();
@@ -604,6 +646,275 @@ fn saver_fixture_json(name: &str) -> String {
         jstr(detail),
         !custom
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 vote-journal recovery fixtures (synthetic; 64-hex values are test tokens, never real).
+// ---------------------------------------------------------------------------------------------
+const VJ_DIGEST_WALLET: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const VJ_DIGEST_VOTER: &str = "b2c3d4e5f60718293a4b5c6d7e8f90b2c3d4e5f60718293a4b5c6d7e8f90b2c3";
+const VJ_DIGEST_ASIDE: &str = "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2";
+const VJ_DIGEST_NEW: &str = "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3";
+const VJ_SYNTH_LAST_ERROR: &str = "staking daemon refused vote journal data/wallet/z0-wallet.votes: it was made on another machine; move it aside to continue (synthetic fixture)";
+const VJ_SYNTH_PATH: &str = "/data/user/0/com.gabara.z0node/files/z0-wallet.votes";
+const VJ_SYNTH_LONG: &str = "synthetic-long-reason-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+/// End byte index (the closing brace) of the JSON object whose opening brace is at `start`.
+fn json_object_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Insert `extra` (an object member list without the leading comma) just before the closing brace
+/// of the top-level-ish object `"key":{...}`.
+fn object_insert(s: &mut String, key: &str, extra: &str) -> bool {
+    let needle = format!("\"{key}\":{{");
+    let Some(pos) = s.find(&needle) else { return false };
+    let start = pos + needle.len() - 1;
+    let Some(end) = json_object_end(s.as_bytes(), start) else { return false };
+    if end == start + 1 {
+        s.insert_str(end, extra);
+    } else {
+        s.insert_str(end, &format!(",{extra}"));
+    }
+    true
+}
+
+fn vj_aside_json(present: bool, status: &str, identical: Option<bool>, host_state: Option<&str>, records: Option<u64>, floor: Option<u64>, digest: Option<&str>) -> String {
+    let b = |v: Option<bool>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+    let n = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+    let d = |v: Option<&str>| v.map(jstr).unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"present\":{present},\"status\":{},\"identical_to_live\":{},\"host_state\":{},\"records\":{},\"floor\":{},\"digest\":{}}}",
+        jstr(status), b(identical), d(host_state), n(records), n(floor), d(digest)
+    )
+}
+
+/// Synthetic probe object (+ dashboard fields recoverable / recovery_phase / recovery_at) for one
+/// journal. `mode`: "ok" | "recoverable" | "resume" | "damaged" | "unconfirmed" | "in_progress" | "done".
+fn vj_probe_json(kind: &str, mode: &str, at: u64, nowu: u64, leak: bool) -> String {
+    let voter = kind == "voter";
+    let digest = if voter { VJ_DIGEST_VOTER } else { VJ_DIGEST_WALLET };
+    let (records, floor): (u64, u64) = if voter { (5, 410) } else { (7, 420) };
+    let mut status = "ok";
+    let mut confirmed = false;
+    let mut reason = String::new();
+    let mut host_state = "matches";
+    let mut chain_matches = "true";
+    let mut size = "4096".to_string();
+    let mut live_digest: Option<&str> = Some(digest);
+    let mut aside = vj_aside_json(false, "absent", None, None, None, None, None);
+    let mut recoverable = false;
+    let mut phase = "null";
+    let mut recovery_at = "null".to_string();
+    match mode {
+        "recoverable" => {
+            status = "host_mismatch";
+            confirmed = true;
+            reason = "written on a different device".into();
+            host_state = "differs";
+            recoverable = true;
+        }
+        "resume" => {
+            status = "missing";
+            reason = "live journal missing; preserved archive from another device".into();
+            host_state = "unbound";
+            chain_matches = "null";
+            size = "null".into();
+            live_digest = None;
+            aside = vj_aside_json(true, "ok", None, Some("differs"), Some(records), Some(floor), Some(VJ_DIGEST_ASIDE));
+            recoverable = true;
+        }
+        "damaged" => {
+            status = "damaged";
+            reason = "internal double vote in record 3".into();
+            host_state = "differs";
+            chain_matches = "null";
+            live_digest = None;
+        }
+        "unconfirmed" => {
+            status = "host_mismatch";
+            reason = "written on a different device; chain not verified".into();
+            host_state = "differs";
+            chain_matches = "null";
+        }
+        "in_progress" => {
+            status = "host_mismatch";
+            confirmed = true;
+            reason = "written on a different device".into();
+            host_state = "differs";
+            recoverable = true;
+            phase = "\"in_progress\"";
+        }
+        "done" => {
+            status = "ok";
+            reason = "recovered for this device".into();
+            live_digest = Some(VJ_DIGEST_NEW);
+            aside = vj_aside_json(true, "ok", Some(false), Some("differs"), Some(records), Some(floor), Some(digest));
+            phase = "\"done\"";
+            recovery_at = format!("{}", if at > 0 { at } else { nowu });
+        }
+        _ => {}
+    }
+    let reason_val = if leak {
+        format!("{reason} {VJ_SYNTH_PATH} {VJ_DIGEST_ASIDE} {VJ_SYNTH_LONG}")
+    } else {
+        reason
+    };
+    let leak_fields = if leak {
+        format!(
+            ",\"path\":{},\"raw_log\":{},\"last_error\":{}",
+            jstr(VJ_SYNTH_PATH),
+            jstr("synthetic raw helper log line /data/user/0/keystore/secret"),
+            jstr("raw helper error at /data/wallet/z0-wallet.votes")
+        )
+    } else {
+        String::new()
+    };
+    let digest_val = live_digest.map(jstr).unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"v\":1,\"kind\":{},\"status\":{},\"confirmed\":{},\"reason\":{},\"size\":{},\"records\":{},\"floor\":{},\"bond_tagged\":{},\"untagged\":0,\"chain_matches\":{},\"host_state\":{},\"writer_locked\":false,\"digest\":{},\"aside\":{},\"checked_at\":{nowu},\"recoverable\":{recoverable},\"recovery_phase\":{phase},\"recovery_at\":{recovery_at}{leak_fields}}}",
+        jstr(kind), jstr(status), confirmed, jstr(&reason_val), size, records, floor, records, chain_matches, jstr(host_state), digest_val, aside
+    )
+}
+
+fn vj_backup_json(st: &St, nowu: u64) -> String {
+    let at = nowu.saturating_sub(600);
+    match st.vj_backup.as_str() {
+        "missing" => "{\"last\":null}".into(),
+        "mismatch" => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":false,\"voter\":true}}}}}}"),
+        "votermismatch" => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":true,\"voter\":false}}}}}}"),
+        "votermissing" => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":true,\"voter\":null}}}}}}"),
+        _ => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":true,\"voter\":true}}}}}}"),
+    }
+}
+
+fn vj_eligibility_json(st: &St) -> String {
+    let w = st.vj_wallet.as_str();
+    let v = st.vj_voter.as_str();
+    let mut r: Vec<&str> = Vec::new();
+    if w == "recoverable" || w == "resume" || w == "in_progress" {
+        r.push("journal_host_mismatch_wallet");
+    }
+    if w == "damaged" || w == "unconfirmed" {
+        r.push("journal_not_verified");
+    }
+    if v == "recoverable" {
+        r.push("journal_host_mismatch_voter");
+    }
+    if v == "damaged" {
+        r.push("journal_not_verified");
+    }
+    if r.is_empty() {
+        return format!("{{\"eligible\":true,\"reasons\":[],\"computed_at\":{}}}", now());
+    }
+    let items: Vec<String> = r.iter().map(|x| jstr(x)).collect();
+    format!("{{\"eligible\":false,\"reasons\":[{}],\"computed_at\":{}}}", items.join(","), now())
+}
+
+fn vj_prepare_response(st: &St, kind: &str) -> String {
+    let digest = if kind == "voter" {
+        VJ_DIGEST_VOTER
+    } else if st.vj_wallet == "resume" {
+        VJ_DIGEST_ASIDE
+    } else {
+        VJ_DIGEST_WALLET
+    };
+    let (records, floor): (u64, u64) = if kind == "voter" { (5, 410) } else { (7, 420) };
+    let at = now();
+    let blocked = |code: &str, msg: &str| {
+        format!(
+            "{{\"ok\":false,\"result\":{{\"v\":1,\"ok\":false,\"kind\":{},\"status\":\"blocked\",\"error\":{{\"code\":{},\"message\":{}}},\"details\":{{\"records\":null,\"floor\":null,\"phase\":null}}}},\"error\":null,\"kind\":{}}}",
+            jstr(kind), jstr(code), jstr(msg), jstr(kind)
+        )
+    };
+    match st.vj_prepare.as_str() {
+        "blocked_identity" => blocked("identity_unavailable", "keystore missing: /data/user/0/com.gabara.z0node/files/secret (synthetic raw helper message)"),
+        "blocked_stale" => blocked("stale_history", "synthetic raw helper message /data/wallet/z0-wallet.votes"),
+        "blocked_archive" => blocked("pre_existing_archive", "synthetic raw helper message"),
+        "blocked_node" => blocked("node_not_synced", "synthetic raw helper message"),
+        "error" => format!("{{\"ok\":false,\"result\":null,\"error\":\"prepare did not answer (synthetic)\",\"kind\":{}}}", jstr(kind)),
+        "already" => format!(
+            "{{\"ok\":true,\"result\":{{\"v\":1,\"ok\":true,\"kind\":{},\"status\":\"prepared\",\"would\":\"already_migrated\",\"records\":{records},\"floor\":{floor},\"digest\":{},\"writer_locked\":false,\"continuity\":{{\"mode\":\"node\",\"checked_periods\":6,\"unchecked_periods\":0,\"links_checked\":3}},\"at\":{at}}},\"error\":null,\"kind\":{}}}",
+            jstr(kind), jstr(digest), jstr(kind)
+        ),
+        _ => format!(
+            "{{\"ok\":true,\"result\":{{\"v\":1,\"ok\":true,\"kind\":{},\"status\":\"prepared\",\"would\":\"migrate\",\"records\":{records},\"floor\":{floor},\"digest\":{},\"writer_locked\":false,\"continuity\":{{\"mode\":\"node\",\"checked_periods\":6,\"unchecked_periods\":0,\"links_checked\":3}},\"at\":{at}}},\"error\":null,\"kind\":{}}}",
+            jstr(kind), jstr(digest), jstr(kind)
+        ),
+    }
+}
+
+/// Synthetic recover response; "ok"/"already" flip the journal to its recovered ("done") state.
+fn vj_recover_response(g: &mut St, kind: &str) -> String {
+    let v = kind == "voter";
+    let digest = if v { VJ_DIGEST_VOTER } else if g.vj_wallet == "resume" { VJ_DIGEST_ASIDE } else { VJ_DIGEST_WALLET };
+    let (records, floor): (u64, u64) = if v { (5, 410) } else { (7, 420) };
+    let at = now();
+    let mode = g.vj_recover.clone();
+    let blocked = |code: &str, msg: &str| {
+        format!(
+            "{{\"ok\":false,\"result\":{{\"v\":1,\"ok\":false,\"kind\":{},\"status\":\"blocked\",\"error\":{{\"code\":{},\"message\":{}}},\"details\":{{\"records\":null,\"floor\":null,\"phase\":null}}}},\"kind\":{}}}",
+            jstr(kind), jstr(code), jstr(msg), jstr(kind)
+        )
+    };
+    match mode.as_str() {
+        "blocked_identity" => blocked("identity_unavailable", "keystore missing at /data/user/0/secret (synthetic raw helper message)"),
+        "blocked_stale" => blocked("stale_history", "raw /data/wallet/z0-wallet.votes"),
+        "blocked_archive" => blocked("pre_existing_archive", "raw hidden message"),
+        "blocked_untagged" => blocked("untagged_history", "raw hidden message"),
+        "blocked_backup" => blocked("backup_not_current", "raw hidden message"),
+        "blocked_node" => blocked("node_not_synced", "raw hidden message"),
+        "reauth" => format!("{{\"ok\":false,\"result\":null,\"error\":\"reauth required: confirm your wallet passphrase\",\"kind\":{}}}", jstr(kind)),
+        "error" => format!("{{\"ok\":false,\"result\":null,\"error\":\"bridge failure (synthetic)\",\"kind\":{}}}", jstr(kind)),
+        "already" | "" | "ok" => {
+            let already = mode == "already";
+            let status = if already { "already_migrated" } else { "migrated" };
+            g.vj_at = at;
+            if v {
+                g.vj_voter = "done".into();
+            } else {
+                g.vj_wallet = "done".into();
+                if g.w.daemon {
+                    g.w.daemon = false;
+                    g.w.staking_locked = false;
+                }
+            }
+            format!(
+                "{{\"ok\":true,\"result\":{{\"v\":1,\"ok\":true,\"kind\":{},\"status\":\"{status}\",\"records\":{records},\"floor\":{floor},\"old_digest\":{},\"new_digest\":{},\"new_installation\":{},\"aside\":\"created\",\"resumed\":false,\"at\":{at},\"continuity\":{{\"mode\":\"node\",\"checked_periods\":6,\"unchecked_periods\":0,\"links_checked\":3}}}},\"kind\":{}}}",
+                jstr(kind), jstr(digest), jstr(VJ_DIGEST_NEW), jstr(VJ_DIGEST_NEW), jstr(kind)
+            )
+        }
+        _ => blocked("io", "raw hidden message"),
+    }
 }
 
 fn status_json(st: &St) -> String {
@@ -855,6 +1166,58 @@ fn status_json(st: &St) -> String {
             jstr("bond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)\nbond 1 of 4: preparing a note of exactly 100.00000000 Z0 (a payment to this wallet)")
         );
         s = s.replacen("\"busy_job\":null,", &busy, 1);
+    }
+    // v3.2.0 vote-journal recovery fixtures: the typed vote_journal status objects (wallet and
+    // voter), wallet.daemon_progress / update_pending / recovery_at / balance_fresh_after_recovery,
+    // finality.params, signing_eligibility and backup — injected only while a vj fixture is set,
+    // so the base status for all existing steps is unchanged.
+    let vj_on = !st.vj_wallet.is_empty()
+        || !st.vj_voter.is_empty()
+        || st.vj_last_error
+        || st.vj_leak
+        || !st.vj_backup.is_empty()
+        || !st.vj_prepare.is_empty()
+        || !st.vj_recover.is_empty()
+        || !st.vj_daemon.is_empty();
+    if vj_on {
+        let wmode = if st.vj_wallet.is_empty() { "ok" } else { st.vj_wallet.as_str() };
+        let vmode = if st.vj_voter.is_empty() { "ok" } else { st.vj_voter.as_str() };
+        let wprobe = vj_probe_json("wallet", wmode, st.vj_at, nowu, st.vj_leak);
+        let vprobe = vj_probe_json("voter", vmode, st.vj_at, nowu, st.vj_leak);
+        let w_done = wmode == "done";
+        let v_done = vmode == "done";
+        let rec_at = if w_done || v_done {
+            format!("{}", if st.vj_at > 0 { st.vj_at } else { nowu })
+        } else {
+            "null".into()
+        };
+        let fresh_after = if !w_done || st.vj_balance_fresh { "true" } else { "false" };
+        let dp = match st.vj_daemon.as_str() {
+            "pending" => "{\"last_attested_epoch\":null,\"last_attested_at\":null,\"registration_pending\":true,\"last_message\":null}".to_string(),
+            "attested" => format!("{{\"last_attested_epoch\":16,\"last_attested_at\":{nowu},\"registration_pending\":false,\"last_message\":null}}"),
+            "running" => format!("{{\"last_attested_epoch\":15,\"last_attested_at\":{},\"registration_pending\":false,\"last_message\":null}}", nowu.saturating_sub(3600)),
+            _ => "{\"last_attested_epoch\":null,\"last_attested_at\":null,\"registration_pending\":false,\"last_message\":null}".to_string(),
+        };
+        let w_extra = format!("\"vote_journal\":{wprobe},\"daemon_progress\":{dp},\"update_pending\":false,\"recovery_at\":{rec_at},\"balance_fresh_after_recovery\":{fresh_after}");
+        object_insert(&mut s, "wallet", &w_extra);
+        let v_extra = format!("\"vote_journal\":{vprobe}");
+        object_insert(&mut s, "voter", &v_extra);
+        object_insert(&mut s, "finality", "\"params\":{\"key_period_blocks\":2880,\"weekly_from\":60480}");
+        if vmode == "recoverable" || vmode == "done" {
+            s = s.replacen(
+                "\"voter\":{\"running\":true,\"pid\":18695,\"uptime_secs\":1465,",
+                "\"voter\":{\"running\":false,\"pid\":null,\"uptime_secs\":null,",
+                1,
+            );
+        }
+        if st.vj_last_error || st.vj_leak {
+            s = s.replacen("\"last_error\":null,", &format!("\"last_error\":{},", jstr(VJ_SYNTH_LAST_ERROR)), 1);
+        }
+        let elig = vj_eligibility_json(st);
+        let bak = vj_backup_json(st, nowu);
+        if let Some(pos) = s.rfind('}') {
+            s.insert_str(pos, &format!(",\"signing_eligibility\":{elig},\"backup\":{bak}"));
+        }
     }
     // rc11: Storage Saver state override (same state machine shapes as z0-dashboard).
     let ss_state = st.saver.clone().unwrap_or_else(|| "disabled".into());
@@ -1981,6 +2344,54 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 respond(&mut s, "200 OK", "application/json", "{\"error\":\"unknown daemon action\"}");
             }
         }
+        ("POST", "/api/wallet/vote-journal/status") => {
+            let mut g = st.lock().unwrap();
+            g.actions.push("vj:status".into());
+            let nowu = now();
+            let w = if !g.vj_wallet.is_empty() {
+                let m = g.vj_wallet.clone();
+                vj_probe_json("wallet", &m, g.vj_at, nowu, g.vj_leak)
+            } else {
+                "null".into()
+            };
+            let v = if !g.vj_voter.is_empty() {
+                let m = g.vj_voter.clone();
+                vj_probe_json("voter", &m, g.vj_at, nowu, g.vj_leak)
+            } else {
+                "null".into()
+            };
+            let b = vj_backup_json(&g, nowu);
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"wallet\":{w},\"voter\":{v},\"backup\":{b}}}"));
+        }
+        ("POST", "/api/wallet/vote-journal/prepare") => {
+            let kind = jstr_field(&body, "kind").unwrap_or_default();
+            let kind = if kind == "voter" { "voter" } else { "wallet" };
+            let mut g = st.lock().unwrap();
+            g.actions.push(format!("vj:prepare:{kind}"));
+            let out = vj_prepare_response(&g, kind);
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/wallet/vote-journal/recover") => {
+            let kind = jstr_field(&body, "kind").unwrap_or_default();
+            let kind = if kind == "voter" { "voter" } else { "wallet" };
+            let confirm = jbool_field(&body, "confirm").unwrap_or(false);
+            let expect = jstr_field(&body, "expect_digest").unwrap_or_default();
+            let mut g = st.lock().unwrap();
+            g.actions.push(format!("vj:recover:{kind}"));
+            g.actions.push(format!("vj:digest:{kind}:{expect}"));
+            let out = if !confirm {
+                format!(
+                    "{{\"ok\":false,\"result\":{{\"v\":1,\"ok\":false,\"kind\":{},\"status\":\"blocked\",\"error\":{{\"code\":\"confirmation_required\",\"message\":\"synthetic\"}},\"details\":{{\"records\":null,\"floor\":null,\"phase\":null}}}},\"kind\":{}}}",
+                    jstr(kind), jstr(kind)
+                )
+            } else {
+                vj_recover_response(&mut g, kind)
+            };
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
         ("POST", "/api/wallet/mode") => {
             let m = jstr_field(&body, "mode").unwrap_or_default();
             let mut g = st.lock().unwrap();
@@ -2275,6 +2686,16 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.stake_queue = false;
             g.stake_ambig = false;
             g.restore_pending = false;
+            g.vj_wallet.clear();
+            g.vj_voter.clear();
+            g.vj_backup.clear();
+            g.vj_prepare.clear();
+            g.vj_recover.clear();
+            g.vj_last_error = false;
+            g.vj_leak = false;
+            g.vj_daemon.clear();
+            g.vj_balance_fresh = false;
+            g.vj_at = 0;
             respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
         }
         ("GET", "/__log") => {
@@ -2404,6 +2825,76 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(d) = q.get("daemon") {
                 g.w.daemon = d == "1";
+            }
+            // v3.2.0 vote-journal recovery fixtures.
+            if let Some(v) = q.get("vj") {
+                g.vj_wallet.clear();
+                g.vj_voter.clear();
+                g.vj_at = 0;
+                match v.as_str() {
+                    "wallet" => g.vj_wallet = "recoverable".into(),
+                    "voter" => g.vj_voter = "recoverable".into(),
+                    "both" => {
+                        g.vj_wallet = "recoverable".into();
+                        g.vj_voter = "recoverable".into();
+                    }
+                    "damaged" => g.vj_wallet = "damaged".into(),
+                    "voterdamaged" => g.vj_voter = "damaged".into(),
+                    "ok" => {
+                        g.vj_wallet = "ok".into();
+                        g.vj_voter = "ok".into();
+                    }
+                    "resume" => g.vj_wallet = "resume".into(),
+                    "unconfirmed" => g.vj_wallet = "unconfirmed".into(),
+                    "inprogress" => g.vj_wallet = "in_progress".into(),
+                    "done" => {
+                        g.vj_wallet = "done".into();
+                        g.vj_at = now();
+                    }
+                    "donefresh" => {
+                        g.vj_wallet = "done".into();
+                        g.vj_at = now();
+                        g.vj_balance_fresh = true;
+                    }
+                    "voterdone" => {
+                        g.vj_voter = "done".into();
+                        g.vj_at = now();
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(v) = q.get("vjbackup") {
+                g.vj_backup = match v.as_str() {
+                    "missing" | "mismatch" | "votermismatch" | "votermissing" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjprep") {
+                g.vj_prepare = match v.as_str() {
+                    "blocked_identity" | "blocked_stale" | "blocked_archive" | "blocked_node" | "already" | "error" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjrec") {
+                g.vj_recover = match v.as_str() {
+                    "already" | "blocked_identity" | "blocked_stale" | "blocked_archive" | "blocked_untagged" | "blocked_backup" | "blocked_node" | "reauth" | "error" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjlast") {
+                g.vj_last_error = v == "1";
+            }
+            if let Some(v) = q.get("vjleak") {
+                g.vj_leak = v == "1";
+            }
+            if let Some(v) = q.get("vjdaemon") {
+                g.vj_daemon = match v.as_str() {
+                    "pending" | "attested" | "running" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjbal") {
+                g.vj_balance_fresh = v == "fresh" || v == "1";
             }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";

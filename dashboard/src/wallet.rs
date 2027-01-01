@@ -109,6 +109,8 @@ pub const FRESH_SECS: u64 = 120;
 pub const REAUTH_MSG: &str = "reauth required: confirm your wallet passphrase to continue";
 /// Consent required to start the staking daemon (it signs attestations unattended for the bonds).
 pub const CONSENT_MSG: &str = "starting automatic attestations needs explicit consent (consent:true): the daemon signs attestations for your bonds while it runs";
+/// Refusal while a guided vote-journal recovery holds the single-flight slot (`st.recovering`).
+pub const RECOVERING_MSG: &str = "a vote-journal recovery is in progress; try again shortly";
 
 /// F093: server-side throttle for the in-memory passphrase confirmations (`fresh_auth` and the
 /// already-unlocked branch of `unlock`). 5 failures are free, then each further attempt waits a
@@ -291,6 +293,22 @@ struct St {
     /// daemon (it is restarted automatically when the job completes; a manual stop or a lock
     /// clears this so no daemon is started against the user's wish).
     daemon_paused: bool,
+    /// v3.2.0 single-flight flag for a guided vote-journal recovery
+    /// (`POST /api/wallet/vote-journal/recover`): while true, wallet RPC/CLI/unlock/daemon-start
+    /// requests are refused and a concurrent recovery is answered with `writer_running`.
+    /// Always cleared on every exit path (RAII guard in `vote_journal_recover`).
+    recovering: bool,
+    /// Byte offset in `logs/wallet-daemon.log` where the current daemon's output starts
+    /// (recorded when the daemon is spawned or adopted; 0 when no daemon is tracked).
+    daemon_log_offset: u64,
+    /// Byte offset of the daemon log already parsed into `daemon_progress`.
+    daemon_progress_parsed_upto: u64,
+    /// Display-only attestation progress observed in the daemon log since that offset.
+    daemon_progress: crate::vote_journal::DaemonProgress,
+    /// Last known node parameters for the voter recovery helper (`staking.epoch_blocks`,
+    /// `finality.params.key_period_blocks`), recorded from `/api/status`.
+    staking_epoch_blocks: Option<u64>,
+    key_period_blocks: Option<u64>,
     /// Unix time until which the passphrase counts as freshly confirmed (sensitive actions).
     fresh_until: u64,
     /// F093: failure counter / lockout of the in-memory passphrase confirmations.
@@ -348,6 +366,20 @@ pub struct WalletMon {
     fresh_gate: Mutex<()>,
     jobs: Mutex<Vec<Job>>,
     next_id: AtomicU64,
+    /// v3.2.0: cached read-only vote-journal probe (`z0-wallet vote-journal-status`). The key is
+    /// both journals' size+mtime (ns) plus the daemon/voter running flags; the cached value is
+    /// reused for up to `vote_journal::PROBE_TTL_SECS` until the key changes or a forced refresh.
+    vote_probe: Mutex<Option<VoteProbeCache>>,
+}
+
+/// Raw (sanitized, contract-fields-only) probe objects from the last helper run; the
+/// dashboard-computed fields (`recoverable`, `recovery_phase`, `recovery_at`) are re-derived
+/// on every read so a state-file change shows up without waiting for the TTL.
+struct VoteProbeCache {
+    key: crate::vote_journal::ProbeKey,
+    checked: u64,
+    wallet: J,
+    voter: J,
 }
 
 fn wipe_bytes(v: &mut Vec<u8>) {
@@ -1183,13 +1215,13 @@ fn run_cli(root: &Path, args: &[String], envs: &[(String, SecretBytes)], post: P
 }
 
 #[cfg(unix)]
-fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
+pub(crate) fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
     use std::os::unix::ffi::OsStrExt;
     cmd.env(k, std::ffi::OsStr::from_bytes(v));
 }
 
 #[cfg(not(unix))]
-fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
+pub(crate) fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
     cmd.env(k, String::from_utf8_lossy(v).as_ref());
 }
 
@@ -1336,6 +1368,9 @@ impl WalletMon {
         let sstr = |k: &str| saved_sync.as_ref().and_then(|j| j.get(k)).and_then(|v| v.s()).map(|s| s.to_string()).filter(|s| !s.is_empty());
         let saved_last_ok = snum("last_ok_unix");
         let sync_saved = saved_sync.as_ref().map(|j| j.to_json()).unwrap_or_default();
+        // An adopted daemon keeps writing to logs/wallet-daemon.log: progress parsing starts at
+        // the current end of the log (lines from the previous dashboard instance are not ours).
+        let adopted_log_offset = if adopted.is_some() { fs::metadata(root.join("logs/wallet-daemon.log")).map(|m| m.len()).unwrap_or(0) } else { 0 };
         WalletMon {
             root: root.to_path_buf(),
             st: Mutex::new(St {
@@ -1351,6 +1386,12 @@ impl WalletMon {
                 daemon_starting: false,
                 daemon_cancel: false,
                 daemon_paused: false,
+                recovering: false,
+                daemon_log_offset: adopted_log_offset,
+                daemon_progress_parsed_upto: adopted_log_offset,
+                daemon_progress: crate::vote_journal::DaemonProgress::default(),
+                staking_epoch_blocks: None,
+                key_period_blocks: None,
                 fresh_until: 0,
                 fresh_throttle: fresh_throttle_load(root, now()),
                 busy: None,
@@ -1372,6 +1413,7 @@ impl WalletMon {
             fresh_gate: Mutex::new(()),
             jobs: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
+            vote_probe: Mutex::new(None),
         }
     }
 
@@ -1702,6 +1744,10 @@ impl WalletMon {
         }
         st.daemon_started = 0;
         st.daemon_paused = false;
+        // v3.2.0: the daemon progress observation belongs to one daemon run only.
+        st.daemon_progress = crate::vote_journal::DaemonProgress::default();
+        st.daemon_log_offset = 0;
+        st.daemon_progress_parsed_upto = 0;
     }
 
     /// Full stop (mode changes): stop the staking daemon as well and clear the cached balance.
@@ -1720,6 +1766,9 @@ impl WalletMon {
                     st.daemon = None;
                     st.daemon_pid = None;
                     st.daemon_started = 0;
+                    st.daemon_progress = crate::vote_journal::DaemonProgress::default();
+                    st.daemon_log_offset = 0;
+                    st.daemon_progress_parsed_upto = 0;
                 }
             }
         }
@@ -1730,6 +1779,9 @@ impl WalletMon {
             }
             st.daemon_pid = None;
             st.daemon_started = 0;
+            st.daemon_progress = crate::vote_journal::DaemonProgress::default();
+            st.daemon_log_offset = 0;
+            st.daemon_progress_parsed_upto = 0;
         }
         false
     }
@@ -1882,6 +1934,9 @@ impl WalletMon {
         if st.daemon_starting {
             return Err("the staking daemon is starting; try again shortly".into());
         }
+        if st.recovering {
+            return Err(RECOVERING_MSG.into());
+        }
         if self.rpc_alive(st) {
             // a session started while the node had no payment-air suite yet: upgrade it once the
             // node offers one, so transfers work without locking and unlocking again
@@ -1933,6 +1988,9 @@ impl WalletMon {
         if st.daemon_starting {
             return Err("the staking daemon is starting; wait for it to finish".into());
         }
+        if st.recovering {
+            return Err(RECOVERING_MSG.into());
+        }
         if st.busy.is_some() {
             return Err("a wallet operation is running; wait for it to finish".into());
         }
@@ -1967,6 +2025,9 @@ impl WalletMon {
                 self.tick_locked(&mut st);
                 if st.daemon_starting {
                     return Err("the staking daemon is starting; wait for it to finish".into());
+                }
+                if st.recovering {
+                    return Err(RECOVERING_MSG.into());
                 }
                 if st.busy.is_some() {
                     return Err("a wallet operation is running; wait for it to finish".into());
@@ -2018,6 +2079,9 @@ impl WalletMon {
     /// official restricted staking keystore key, never the spending keys or the passphrase).
     pub fn lock(&self) -> Result<String, String> {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.recovering {
+            return Err(RECOVERING_MSG.into());
+        }
         if st.busy.is_some() {
             return Err("a wallet operation is running; wait for it to finish before locking".into());
         }
@@ -2049,6 +2113,9 @@ impl WalletMon {
         self.tick_locked(&mut st);
         if st.daemon_starting {
             return Err("the staking daemon is starting; try again shortly".into());
+        }
+        if st.recovering {
+            return Err(RECOVERING_MSG.into());
         }
         if st.pass.is_none() {
             return Err("wallet is locked".into());
@@ -2388,6 +2455,11 @@ impl WalletMon {
         if update_pending(&self.root) {
             return Err(UPDATE_PENDING_MSG.into());
         }
+        // v3.2.0: no wallet CLI job (including create/restore) may run while a guided
+        // vote-journal recovery holds the single-flight slot.
+        if self.st.lock().unwrap_or_else(|e| e.into_inner()).recovering {
+            return Err(RECOVERING_MSG.into());
+        }
         let cmd = req.get("cmd").and_then(|v| v.s()).unwrap_or("").to_string();
         let a = req.get("args").cloned().unwrap_or(J::Obj(vec![]));
         let sarg = |k: &str| a.get(k).and_then(|v| v.s()).map(|s| s.to_string());
@@ -2583,6 +2655,9 @@ impl WalletMon {
         }
         if st.daemon_starting {
             return Err("the staking daemon is starting; wait for it to finish and try again".into());
+        }
+        if st.recovering {
+            return Err(RECOVERING_MSG.into());
         }
         // F066: the voter pairing code is a pairing secret: it is only shown with an unlocked
         // wallet, no running job and a fresh passphrase confirmation. The state lock is
@@ -2983,6 +3058,16 @@ impl WalletMon {
     /// has opened the wallet and its anti-double-sign journal. The daemon then keeps only the
     /// staking keystore key K_s in memory; its caller locks the spending session afterwards.
     fn start_daemon(&self, args: &[String], pass: &[u8], gen: u64, _was_rpc: bool) -> Result<String, String> {
+        let r = self.start_daemon_inner(args, pass, gen, _was_rpc);
+        // v3.2.0: a failed daemon start is a probe-cache invalidation event (the key does not
+        // change when the daemon was never running, but a refusal may have written state).
+        if r.is_err() {
+            self.invalidate_vote_probe();
+        }
+        r
+    }
+
+    fn start_daemon_inner(&self, args: &[String], pass: &[u8], gen: u64, _was_rpc: bool) -> Result<String, String> {
         if self.restore_pending() {
             // Clear the start window under the state lock: the cmd arm and the auto-resume path
             // set daemon_starting before calling here, and this refusal must not leave it set
@@ -3053,6 +3138,10 @@ impl WalletMon {
             // arrives after this point sets it again and is seen by the poll loop / final check.
             st.daemon_starting = true;
             st.last_error.clear();
+            // v3.2.0: daemon progress is parsed only from lines written after this start.
+            st.daemon_log_offset = log_start;
+            st.daemon_progress_parsed_upto = log_start;
+            st.daemon_progress = crate::vote_journal::DaemonProgress::default();
             (child, log, log_start)
         };
         // Wait for the start-up line the official CLI prints after opening the journal (ready to
@@ -3151,6 +3240,9 @@ impl WalletMon {
                 }
                 {
                     let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.recovering {
+                        return Err(RECOVERING_MSG.into());
+                    }
                     // Already running (started here or adopted after a dashboard restart):
                     // nothing to start, and the fresh-auth window is not consumed.
                     if self.daemon_alive(&mut st) {
@@ -3263,6 +3355,9 @@ impl WalletMon {
         };
         {
             let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            if st.recovering {
+                return Err(RECOVERING_MSG.into());
+            }
             if st.busy.is_some() {
                 return Err("a wallet operation is running; wait for it to finish".into());
             }
@@ -3299,8 +3394,19 @@ impl WalletMon {
         let unlocked = st.pass.is_some();
         let rpc_running = self.rpc_alive(&mut st);
         let daemon_running = self.daemon_alive(&mut st);
+        // v3.2.0: parse only the daemon-log lines written since this daemon started (a small
+        // incremental read; nothing is read while the daemon is not running).
+        if daemon_running {
+            self.poll_daemon_progress(&mut st, nowu);
+        }
         let daemon_starting = st.daemon_starting;
+        let recovering = st.recovering;
         let fresh_left = st.fresh_until.saturating_sub(nowu);
+        // v3.2.0: balance freshness after a guided vote-journal recovery. `balance_at` is the
+        // time of the last successful `get_balance` answer in this process; the cached balance
+        // stays "cached" until a scan happens at or after the recovery completion time.
+        let recovery_at = crate::vote_journal::recovery_state(&self.root, "wallet").1;
+        let balance_fresh_after_recovery = recovery_at.map_or(true, |r| st.balance_at >= r);
         let last_backup_at = fs::read_to_string(self.root.join("run/wallet.last-backup")).ok().and_then(|s| s.trim().parse::<u64>().ok()).map(|t| J::Num(t as f64)).unwrap_or(J::Null);
         let mode = self.mode();
         let parsed = st.last_balance.as_deref().and_then(|s| crate::parse_json(s).ok());
@@ -3379,6 +3485,11 @@ impl WalletMon {
             ("daemon_starting".into(), J::Bool(daemon_starting)),
             ("daemon_paused".into(), J::Bool(st.daemon_paused)),
             ("daemon_uptime_secs".into(), if daemon_running { J::Num(nowu.saturating_sub(st.daemon_started) as f64) } else { J::Null }),
+            ("daemon_progress".into(), crate::vote_journal::daemon_progress_json(&st.daemon_progress)),
+            ("recovering".into(), J::Bool(recovering)),
+            ("update_pending".into(), J::Bool(update_pending(&self.root))),
+            ("recovery_at".into(), recovery_at.map(|t| J::Num(t as f64)).unwrap_or(J::Null)),
+            ("balance_fresh_after_recovery".into(), J::Bool(balance_fresh_after_recovery)),
             ("staking_locked".into(), J::Bool(daemon_running && !unlocked)),
             ("fresh_secs_left".into(), J::Num(fresh_left as f64)),
             ("last_backup_at".into(), last_backup_at),
@@ -3455,6 +3566,397 @@ impl WalletMon {
     pub fn rpc_log_tail(&self, max: usize) -> String {
         tail_text(&self.root.join("logs/wallet-rpc.log"), max)
     }
+
+    // ---------------------------------------------------------------------------------------
+    // v3.2.0 guided vote-journal recovery: probe cache, status/prepare/recover endpoints
+    // ---------------------------------------------------------------------------------------
+
+    /// Drop the cached vote-journal probe; the next status re-runs the read-only probe.
+    fn invalidate_vote_probe(&self) {
+        *self.vote_probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Remember the node parameters the voter recovery helper needs (`staking.epoch_blocks`,
+    /// `finality.params.key_period_blocks`) from the last `/api/status` evaluation.
+    pub fn note_vote_params(&self, epoch_blocks: Option<u64>, key_period_blocks: Option<u64>) {
+        if epoch_blocks.is_none() && key_period_blocks.is_none() {
+            return;
+        }
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = epoch_blocks {
+            if v > 0 {
+                st.staking_epoch_blocks = Some(v);
+            }
+        }
+        if let Some(v) = key_period_blocks {
+            if v > 0 {
+                st.key_period_blocks = Some(v);
+            }
+        }
+    }
+
+    /// Parse the daemon log lines written since the previous poll into `st.daemon_progress`.
+    /// Incremental (only the new bytes are read) and bounded; only complete lines are consumed
+    /// so a line still being written is parsed once its newline arrives.
+    fn poll_daemon_progress(&self, st: &mut St, nowu: u64) {
+        use std::io::{Seek, SeekFrom};
+        let log = self.root.join("logs/wallet-daemon.log");
+        let len = match fs::metadata(&log) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => return,
+        };
+        if len < st.daemon_log_offset {
+            // The log was rotated/truncated below the current daemon's start offset.
+            st.daemon_log_offset = 0;
+            st.daemon_progress_parsed_upto = 0;
+        }
+        let mut from = st.daemon_progress_parsed_upto.max(st.daemon_log_offset);
+        if len <= from {
+            return;
+        }
+        const MAX_READ: u64 = 256 * 1024;
+        let mut skipped = false;
+        if len - from > MAX_READ {
+            from = len - MAX_READ;
+            skipped = true;
+        }
+        let mut f = match fs::File::open(&log) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        if f.seek(SeekFrom::Start(from)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.take(MAX_READ).read_to_end(&mut buf).is_err() {
+            return;
+        }
+        let Some(last_nl) = buf.iter().rposition(|b| *b == b'\n') else { return };
+        let mut consumed = &buf[..=last_nl];
+        if skipped {
+            // The read began mid-file: drop the partial first line.
+            if let Some(p) = consumed.iter().position(|b| *b == b'\n') {
+                consumed = &consumed[p + 1..];
+            }
+        }
+        let text = String::from_utf8_lossy(consumed);
+        crate::vote_journal::daemon_progress_apply(&mut st.daemon_progress, &text, nowu);
+        st.daemon_progress_parsed_upto = from + last_nl as u64 + 1;
+    }
+
+    /// Cached (wallet, voter) probe objects with the dashboard-computed fields. The cache key is
+    /// both journals' size+mtime, daemon_running and voter_running; a hit is reused for up to
+    /// `vote_journal::PROBE_TTL_SECS` unless `force` is set. The probe spawn happens without
+    /// holding the wallet-state lock and is bounded by the 2 s probe timeout.
+    fn vote_journal_payload(&self, node_chain: Option<&str>, voter_running: bool, force: bool) -> (J, J) {
+        use crate::vote_journal as vj;
+        let nowu = now();
+        let daemon_running = {
+            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            self.daemon_alive(&mut st)
+        };
+        let key = vj::probe_key(&self.root, daemon_running, voter_running);
+        let cached = {
+            let g = self.vote_probe.lock().unwrap_or_else(|e| e.into_inner());
+            match &*g {
+                Some(c) if vj::probe_cache_fresh(force, c.key == key, nowu.saturating_sub(c.checked)) => Some((c.wallet.clone(), c.voter.clone())),
+                _ => None,
+            }
+        };
+        let (raw_w, raw_v) = match cached {
+            Some(x) => x,
+            None => {
+                let (wc, vc) = vj::expected_chains(&self.root, node_chain);
+                let bin = exe(&self.root, "z0-wallet");
+                let (w, v) = vj::probe_journals(&self.root, &bin, wc.as_deref(), vc.as_deref(), nowu);
+                let mut g = self.vote_probe.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(VoteProbeCache { key, checked: nowu, wallet: w.clone(), voter: v.clone() });
+                (w, v)
+            }
+        };
+        (
+            vj::with_dashboard_fields("wallet", raw_w, &self.root),
+            vj::with_dashboard_fields("voter", raw_v, &self.root),
+        )
+    }
+
+    /// `POST /api/wallet/vote-journal/status` payload: `{"ok":true,"wallet":...,"voter":...,
+    /// "backup":...}`. `refresh` forces a new probe; otherwise the cache rules apply.
+    pub fn vote_journal_status(&self, node_chain: Option<&str>, voter_running: bool, refresh: bool) -> String {
+        let (wallet, voter) = self.vote_journal_payload(node_chain, voter_running, refresh);
+        J::Obj(vec![
+            ("ok".into(), J::Bool(true)),
+            ("wallet".into(), wallet),
+            ("voter".into(), voter),
+            ("backup".into(), crate::vote_journal::backup_status(&self.root)),
+        ])
+        .to_json()
+    }
+
+    /// `POST /api/wallet/vote-journal/prepare`: probe refresh for the kind, then the read-only
+    /// helper preflight (`--prepare-only`). Wallet kind needs the unlocked passphrase in memory
+    /// and the node; voter kind needs the node. Never requires the fresh-auth window.
+    pub fn vote_journal_prepare(&self, req: &J, node_up: bool, node_chain: Option<&str>, voter_running: bool) -> String {
+        use crate::vote_journal as vj;
+        let kind = req.get("kind").and_then(|v| v.s()).unwrap_or("");
+        if kind != "wallet" && kind != "voter" {
+            return refusal_json(None, "invalid_request", "kind must be wallet or voter");
+        }
+        if self.st.lock().unwrap_or_else(|e| e.into_inner()).recovering {
+            return refusal_json(Some(kind), "writer_running", "another recovery is already in progress");
+        }
+        // Probe refresh for this kind (one forced spawn covers both journals).
+        let (wj, vp) = self.vote_journal_payload(node_chain, voter_running, true);
+        let probe = if kind == "wallet" { &wj } else { &vp };
+        let Some(expect_digest) = vj::review_digest(probe) else {
+            return refusal_json(Some(kind), "digest_unavailable", "the voting history cannot be read right now; refresh the status and try again");
+        };
+        let (wallet_chain, voter_chain) = vj::expected_chains(&self.root, node_chain);
+        let chain = if kind == "wallet" { wallet_chain } else { voter_chain };
+        let Some(chain) = chain else {
+            return refusal_json(Some(kind), "chain_unavailable", "the voting chain could not be determined");
+        };
+        if !node_up {
+            return refusal_json(Some(kind), "node_unavailable", "the node is not reachable; start it and try again");
+        }
+        let journal = self.root.join(if kind == "wallet" { vj::WALLET_JOURNAL_REL } else { vj::VOTER_JOURNAL_REL });
+        let state_dir = self.root.join(vj::RECOVERY_DIR_REL);
+        let token_file = self.root.join(vj::RPC_TOKEN_REL);
+        let wallet_path = self.wallet_path();
+        let voter_dir = self.root.join("data/voter");
+        let pass: Option<SecretBytes>;
+        let (epoch_blocks, key_period_blocks) = {
+            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            if kind == "wallet" {
+                match st.pass.as_ref() {
+                    Some(p) => pass = Some(SecretBytes::new(p.as_slice().to_vec())),
+                    None => return refusal_json(Some(kind), "wallet_locked", "wallet is locked: unlock it first"),
+                }
+            } else {
+                pass = None;
+            }
+            (st.staking_epoch_blocks, st.key_period_blocks)
+        };
+        let spec = vj::MigrateSpec {
+            kind,
+            journal: &journal,
+            chain: &chain,
+            expect_digest: &expect_digest,
+            state_dir: &state_dir,
+            wallet_path: if kind == "wallet" { Some(wallet_path.as_path()) } else { None },
+            voter_dir: if kind == "voter" { Some(voter_dir.as_path()) } else { None },
+            epoch_blocks: if kind == "voter" { epoch_blocks } else { None },
+            key_period_blocks: if kind == "voter" { key_period_blocks } else { None },
+            node: Some((vj::NODE_URL, token_file.as_path())),
+            prepare_only: true,
+            confirm_previous_stopped: false,
+        };
+        let args = vj::migrate_args(&spec);
+        let bin = exe(&self.root, "z0-wallet");
+        let run = vj::run_helper_process(&bin, &args, pass.as_ref().map(|p| p.as_slice()), vj::HELPER_TIMEOUT);
+        drop(pass);
+        prepare_result_json(kind, &run)
+    }
+
+    /// `POST /api/wallet/vote-journal/recover`: the guarded write path. Every refusal happens
+    /// under the wallet-state lock before anything is spawned; a successful reservation sets
+    /// the single-flight `st.recovering` flag (cleared by an RAII guard on every exit path).
+    /// Wallet kind: unlocked full-mode wallet with a fresh confirmation window and a fresh
+    /// wallet sync; the staking daemon is stopped, then the helper runs with the passphrase in
+    /// its own child environment only. Voter kind: the Java side has quiesced the node/voter;
+    /// no passphrase and no node options are passed. The passphrase and stderr never appear in
+    /// the response.
+    pub fn vote_journal_recover(&self, req: &J, node_chain: Option<&str>, voter_running: bool) -> String {
+        use crate::vote_journal as vj;
+        let kind = req.get("kind").and_then(|v| v.s()).unwrap_or("");
+        if kind != "wallet" && kind != "voter" {
+            return refusal_json(None, "invalid_request", "kind must be wallet or voter");
+        }
+        let expect_digest = req.get("expect_digest").and_then(|v| v.s()).unwrap_or("");
+        if !vj::valid_digest_hex(expect_digest) {
+            return refusal_json(Some(kind), "invalid_request", "expect_digest must be 64 lowercase hex characters");
+        }
+        if req.get("confirm").and_then(|v| v.b()) != Some(true) {
+            return refusal_json(Some(kind), "confirmation_required", "confirm that the previous signer has stopped and cannot restart automatically");
+        }
+        let nowu = now();
+        let (chain, pass, epoch_blocks, key_period_blocks) = {
+            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            if self.restore_pending() {
+                return refusal_json(Some(kind), "restore_pending", RESTORE_PENDING_MSG);
+            }
+            if update_pending(&self.root) {
+                return refusal_json(Some(kind), "update_pending", UPDATE_PENDING_MSG);
+            }
+            if st.busy.is_some() {
+                return refusal_json(Some(kind), "busy", "a wallet operation is running; try again shortly");
+            }
+            if st.daemon_starting {
+                return refusal_json(Some(kind), "daemon_starting", "the staking daemon is starting; try again shortly");
+            }
+            if st.recovering {
+                return refusal_json(Some(kind), "writer_running", "another recovery is already in progress");
+            }
+            let (wallet_chain, voter_chain) = vj::expected_chains(&self.root, node_chain);
+            let chain = if kind == "wallet" {
+                if st.pass.is_none() {
+                    return refusal_json(Some(kind), "wallet_locked", "wallet is locked: unlock it first");
+                }
+                if self.mode() != "full" {
+                    return refusal_json(Some(kind), "wallet_not_full", "vote-journal recovery needs wallet mode full");
+                }
+                if nowu > st.fresh_until {
+                    return refusal_json(Some(kind), "reauth_required", REAUTH_MSG);
+                }
+                if !wallet_sync_fresh(&st, nowu) {
+                    return refusal_json(Some(kind), "wallet_sync_stale", "the wallet has not synced recently; wait for a successful scan and try again");
+                }
+                match wallet_chain {
+                    Some(c) => c,
+                    None => return refusal_json(Some(kind), "chain_unavailable", "the voting chain could not be determined"),
+                }
+            } else {
+                match voter_chain {
+                    Some(c) => c,
+                    None => return refusal_json(Some(kind), "chain_unavailable", "the voting chain could not be determined"),
+                }
+            };
+            // Single-flight reservation under the state lock: every check above passed.
+            st.recovering = true;
+            let pass = if kind == "wallet" { Some(SecretBytes::new(st.pass.as_ref().map(|p| p.as_slice().to_vec()).unwrap_or_default())) } else { None };
+            if kind == "wallet" {
+                // The wallet staking daemon holds the wallet's vote journal: stop it first.
+                self.stop_daemon(&mut st);
+            }
+            (chain, pass, st.staking_epoch_blocks, st.key_period_blocks)
+        };
+        let guard = RecoveringGuard { w: self };
+        let journal = self.root.join(if kind == "wallet" { vj::WALLET_JOURNAL_REL } else { vj::VOTER_JOURNAL_REL });
+        let state_dir = self.root.join(vj::RECOVERY_DIR_REL);
+        let token_file = self.root.join(vj::RPC_TOKEN_REL);
+        let wallet_path = self.wallet_path();
+        let voter_dir = self.root.join("data/voter");
+        let spec = vj::MigrateSpec {
+            kind,
+            journal: &journal,
+            chain: &chain,
+            expect_digest,
+            state_dir: &state_dir,
+            wallet_path: if kind == "wallet" { Some(wallet_path.as_path()) } else { None },
+            voter_dir: if kind == "voter" { Some(voter_dir.as_path()) } else { None },
+            epoch_blocks: if kind == "voter" { epoch_blocks } else { None },
+            key_period_blocks: if kind == "voter" { key_period_blocks } else { None },
+            node: if kind == "wallet" { Some((vj::NODE_URL, token_file.as_path())) } else { None },
+            prepare_only: false,
+            confirm_previous_stopped: true,
+        };
+        let args = vj::migrate_args(&spec);
+        let bin = exe(&self.root, "z0-wallet");
+        let mut run = vj::run_helper_process(&bin, &args, pass.as_ref().map(|p| p.as_slice()), vj::HELPER_TIMEOUT);
+        // The journal lock is released asynchronously when the stopped writer exits: retry
+        // briefly while the helper's own verdict is `writer_locked` (up to 4 retries, 250 ms).
+        if vj::helper_code(&run).as_deref() == Some("writer_locked") {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(250));
+                run = vj::run_helper_process(&bin, &args, pass.as_ref().map(|p| p.as_slice()), vj::HELPER_TIMEOUT);
+                if vj::helper_code(&run).as_deref() != Some("writer_locked") {
+                    break;
+                }
+            }
+        }
+        drop(pass);
+        // Refresh the probe cache after the attempt (the recovery_at / recovery_phase fields
+        // are derived fresh from the state file the helper wrote).
+        let (wallet_probe, voter_probe) = self.vote_journal_payload(node_chain, voter_running, true);
+        drop(guard);
+        recover_result_json(kind, &run, wallet_probe, voter_probe)
+    }
+}
+
+/// Clears the single-flight `st.recovering` flag on every exit path of `vote_journal_recover`
+/// (including an early return or a panic in the helper runner).
+struct RecoveringGuard<'a> {
+    w: &'a WalletMon,
+}
+
+impl Drop for RecoveringGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.w.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.recovering = false;
+    }
+}
+
+/// Whether the unlocked wallet's sync is fresh enough for a wallet-journal recovery: no
+/// active `sync_error` and a successful sync within `STALE_SYNC_SECS`.
+fn wallet_sync_fresh(st: &St, nowu: u64) -> bool {
+    if st.sync_error.as_ref().is_some_and(|e| !e.is_empty()) {
+        return false;
+    }
+    match st.synced_unix {
+        Some(s) if s > 0 => nowu.saturating_sub(s) <= STALE_SYNC_SECS,
+        _ => false,
+    }
+}
+
+/// Refusal shape of the vote-journal endpoints:
+/// `{"ok":false,"result":null,"error":"<short message>","code":"<code>","kind":...}`.
+fn refusal_json(kind: Option<&str>, code: &str, message: &str) -> String {
+    J::Obj(vec![
+        ("ok".into(), J::Bool(false)),
+        ("result".into(), J::Null),
+        ("error".into(), J::Str(message.to_string())),
+        ("code".into(), J::Str(code.to_string())),
+        ("kind".into(), kind.map(|k| J::Str(k.to_string())).unwrap_or(J::Null)),
+    ])
+    .to_json()
+}
+
+/// `(error, code)` of a finished helper run: null on success; the helper's own short
+/// code/message for a refusal; a fixed short message for a spawn/timeout/parse failure.
+fn helper_status_fields(run: &crate::vote_journal::HelperRun) -> (Option<String>, Option<String>) {
+    use crate::vote_journal as vj;
+    if let Some(f) = run.failure {
+        return (Some(vj::helper_failure_message(f).to_string()), Some(f.to_string()));
+    }
+    if run.ok {
+        return (None, None);
+    }
+    match vj::helper_error(run) {
+        Some((c, m)) => (if m.is_empty() { None } else { Some(m) }, if c.is_empty() { None } else { Some(c) }),
+        None => (Some(vj::helper_failure_message("invalid_output").to_string()), Some("invalid_output".into())),
+    }
+}
+
+/// `POST /api/wallet/vote-journal/prepare` response:
+/// `{"ok":<helper ok>,"result":<helper JSON or null>,"error":<short or null>,"code":...,"kind":...}`.
+fn prepare_result_json(kind: &str, run: &crate::vote_journal::HelperRun) -> String {
+    let (error, code) = helper_status_fields(run);
+    J::Obj(vec![
+        ("ok".into(), J::Bool(run.ok)),
+        ("result".into(), run.json.clone().unwrap_or(J::Null)),
+        ("error".into(), error.map(J::Str).unwrap_or(J::Null)),
+        ("code".into(), code.map(J::Str).unwrap_or(J::Null)),
+        ("kind".into(), J::Str(kind.to_string())),
+    ])
+    .to_json()
+}
+
+/// `POST /api/wallet/vote-journal/recover` response:
+/// `{"ok":<helper ok>,"result":<helper JSON or null>,"error":<short or null>,"code":...,
+/// "kind":...,"wallet":<fresh probe>,"voter":<fresh probe>}`. Never carries the passphrase or
+/// raw stderr (the helper's stdout JSON is the single source of truth).
+fn recover_result_json(kind: &str, run: &crate::vote_journal::HelperRun, wallet: J, voter: J) -> String {
+    let (error, code) = helper_status_fields(run);
+    J::Obj(vec![
+        ("ok".into(), J::Bool(run.ok)),
+        ("result".into(), run.json.clone().unwrap_or(J::Null)),
+        ("error".into(), error.map(J::Str).unwrap_or(J::Null)),
+        ("code".into(), code.map(J::Str).unwrap_or(J::Null)),
+        ("kind".into(), J::Str(kind.to_string())),
+        ("wallet".into(), wallet),
+        ("voter".into(), voter),
+    ])
+    .to_json()
 }
 
 /// The `sync` object of `/api/status`'s wallet block: wallet-rpc's last `get_height` answer
@@ -5710,6 +6212,671 @@ mod tests {
         assert!(bj.get("update_pending_id").map_or(false, |v| matches!(v, J::Null)), "marker cleared -> null pending id");
         let e = w.rpc(&crate::parse_json(r#"{"method":"transfer","params":{}}"#).unwrap()).unwrap_err();
         assert!(e.contains("wallet is locked"), "after clearing the marker the normal lock refusal applies: {e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // v3.2.0 guided vote-journal recovery (dashboard backend)
+    // ---------------------------------------------------------------------------------------
+
+    const VJ_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// `chain_id_for_network("z0-main")`: "z0-main" + 25 zero bytes.
+    #[cfg(unix)]
+    const VJ_CHAIN: &str = "7a302d6d61696e00000000000000000000000000000000000000000000000000";
+    #[cfg(unix)]
+    const VJ_VOTER_CHAIN: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+
+    fn vj_recover_body(kind: &str, digest: &str, confirm: bool) -> J {
+        crate::parse_json(&format!(r#"{{"kind":"{kind}","expect_digest":"{digest}","confirm":{confirm}}}"#)).unwrap()
+    }
+
+    fn vj_call(w: &Arc<WalletMon>, body: &str, node_chain: Option<&str>) -> J {
+        crate::parse_json(&w.vote_journal_recover(&crate::parse_json(body).unwrap(), node_chain, false)).unwrap()
+    }
+
+    fn vj_code(r: &J) -> Option<String> {
+        r.get("code").and_then(|v| v.s()).map(|s| s.to_string())
+    }
+
+    /// A full-mode unlocked wallet with a fresh passphrase window and a fresh wallet sync;
+    /// the wallet header names the z0-main network so the expected chain is determinable.
+    fn vj_ready_wallet(tag: &str) -> (Arc<WalletMon>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("z0wallet-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), r#"{"format":"z0-wallet","version":2,"network":"z0-main"}"#).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        w.set_mode("full").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.last_activity = now();
+            st.fresh_until = now() + FRESH_SECS;
+            st.synced_unix = Some(now());
+            st.sync_error = None;
+        }
+        (w, dir)
+    }
+
+    /// Every recover refusal happens under the state lock before any helper spawn: nothing is
+    /// written, the single-flight flag is never left set, and the response is the refusal shape.
+    #[test]
+    fn vote_journal_recover_request_validation_and_precondition_refusals() {
+        let (w, dir) = vj_ready_wallet("vj-refusals");
+        let refusal = |r: &J, want: &str| {
+            assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false), "{r:?}");
+            assert_eq!(r.get("result"), Some(&J::Null), "{r:?}");
+            assert!(r.get("error").and_then(|v| v.s()).is_some_and(|e| !e.is_empty()), "{r:?}");
+            assert_eq!(vj_code(r).as_deref(), Some(want), "{r:?}");
+            assert!(!w.st.lock().unwrap().recovering, "refusal must not leave the recovering flag set");
+        };
+        // Invalid kind / digest.
+        let r = vj_call(&w, r#"{"kind":"both","expect_digest":"digest","confirm":true}"#, None);
+        refusal(&r, "invalid_request");
+        assert_eq!(r.get("kind"), Some(&J::Null));
+        for bad in ["", "abc", &"A".repeat(64), &"a".repeat(63), &"g".repeat(64), &format!("{} ", "a".repeat(64))] {
+            let r = vj_call(&w, &vj_recover_body("wallet", bad, true).to_json(), None);
+            refusal(&r, "invalid_request");
+            assert_eq!(r.get("kind").and_then(|v| v.s()), Some("wallet"));
+        }
+        let r = vj_call(&w, &vj_recover_body("voter", "nothex", true).to_json(), None);
+        refusal(&r, "invalid_request");
+        // Explicit previous-signer confirmation is required.
+        let r = vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, false).to_json(), None);
+        refusal(&r, "confirmation_required");
+        let r = vj_call(&w, r#"{"kind":"voter","expect_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#, None);
+        refusal(&r, "confirmation_required");
+        let r = vj_call(&w, &format!(r#"{{"kind":"voter","expect_digest":"{VJ_DIGEST}","confirm":"yes"}}"#), None);
+        refusal(&r, "confirmation_required");
+        // Restore / update pending, busy job, daemon starting, concurrent recovery.
+        fs::write(dir.join("run/restore.pending.json"), "{}").unwrap();
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "restore_pending");
+        fs::remove_file(dir.join("run/restore.pending.json")).unwrap();
+        fs::write(dir.join("run/update.pending"), "nonce\n").unwrap();
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "update_pending");
+        refusal(&vj_call(&w, &vj_recover_body("voter", VJ_DIGEST, true).to_json(), None), "update_pending");
+        fs::remove_file(dir.join("run/update.pending")).unwrap();
+        w.st.lock().unwrap().busy = Some(7);
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "busy");
+        w.st.lock().unwrap().busy = None;
+        w.st.lock().unwrap().daemon_starting = true;
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "daemon_starting");
+        w.st.lock().unwrap().daemon_starting = false;
+        w.st.lock().unwrap().recovering = true;
+        let r = vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None);
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("result"), Some(&J::Null));
+        assert_eq!(vj_code(&r).as_deref(), Some("writer_running"));
+        assert!(w.st.lock().unwrap().recovering, "a refused concurrent call does not clear another recovery's reservation");
+        w.st.lock().unwrap().recovering = false;
+        // Wallet kind: locked, not full, reauth window expired, wallet sync stale/errored.
+        w.st.lock().unwrap().pass = None;
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "wallet_locked");
+        w.st.lock().unwrap().pass = Some(SecretBytes::new(b"password123".to_vec()));
+        w.set_mode("voting-only").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.fresh_until = now() + FRESH_SECS;
+            st.synced_unix = Some(now());
+        }
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "wallet_not_full");
+        w.set_mode("full").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.synced_unix = Some(now());
+            st.fresh_until = now() - 1;
+        }
+        let r = vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None);
+        refusal(&r, "reauth_required");
+        assert_eq!(r.get("error").and_then(|v| v.s()), Some(REAUTH_MSG), "an expired fresh window returns the REAUTH message");
+        w.st.lock().unwrap().fresh_until = now() + FRESH_SECS;
+        w.st.lock().unwrap().synced_unix = None;
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "wallet_sync_stale");
+        w.st.lock().unwrap().synced_unix = Some(now().saturating_sub(STALE_SYNC_SECS + 5));
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "wallet_sync_stale");
+        w.st.lock().unwrap().synced_unix = Some(now());
+        w.st.lock().unwrap().sync_error = Some("bad data".into());
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "wallet_sync_stale");
+        w.st.lock().unwrap().sync_error = None;
+        // No determinable chain (no node answer, no network file): fail closed.
+        fs::write(dir.join("data/wallet/z0-wallet.json"), "{}").unwrap();
+        refusal(&vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None), "chain_unavailable");
+        fs::write(dir.join("data/wallet/z0-wallet.json"), r#"{"format":"z0-wallet","version":2,"network":"z0-main"}"#).unwrap();
+        // Nothing was spawned or written by any refusal: no recovery state directory exists.
+        assert!(!dir.join("run/vote-journal-recovery").exists(), "refusals never create recovery state");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Voter kind needs no unlocked wallet, no fresh window and no wallet sync: with a locked
+    /// voting-only wallet the request reaches the helper and fails only because this fixture has
+    /// no helper binary (spawn failure), never with a wallet refusal.
+    #[test]
+    fn vote_journal_recover_voter_kind_needs_no_wallet_freshness_or_mode() {
+        let (w, dir) = vj_ready_wallet("vj-voter");
+        w.set_mode("voting-only").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = None;
+            st.fresh_until = 0;
+            st.synced_unix = None;
+            st.sync_error = Some("stale".into());
+        }
+        let resp = w.vote_journal_recover(&vj_recover_body("voter", VJ_DIGEST, true), None, false);
+        let r = crate::parse_json(&resp).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("result"), Some(&J::Null));
+        assert_eq!(vj_code(&r).as_deref(), Some("spawn_failed"), "{resp}");
+        assert_eq!(r.get("kind").and_then(|v| v.s()), Some("voter"));
+        assert!(r.get("wallet").is_some() && r.get("voter").is_some(), "the response carries the fresh probe objects");
+        assert!(!w.st.lock().unwrap().recovering);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Full wallet path with every precondition met reaches the helper spawn (missing binary
+    /// here -> spawn_failed), returns the failure shape, clears `recovering` and never leaks
+    /// the passphrase.
+    #[test]
+    fn vote_journal_recover_wallet_path_spawn_failure_shape_and_cleanup() {
+        let (w, dir) = vj_ready_wallet("vj-spawnfail");
+        let resp = w.vote_journal_recover(&vj_recover_body("wallet", VJ_DIGEST, true), None, false);
+        assert!(!resp.contains("password123"), "the passphrase must never appear in a response: {resp}");
+        let r = crate::parse_json(&resp).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("result"), Some(&J::Null));
+        assert_eq!(vj_code(&r).as_deref(), Some("spawn_failed"));
+        assert_eq!(r.get("error").and_then(|v| v.s()), Some("the recovery helper could not be started"));
+        assert_eq!(r.get("kind").and_then(|v| v.s()), Some("wallet"));
+        let wj = r.get("wallet").unwrap();
+        let vj = r.get("voter").unwrap();
+        assert_eq!(wj.get("status").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(vj.get("status").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(wj.get("recoverable").and_then(|v| v.b()), Some(false));
+        assert!(wj.get("recovery_phase").is_some() && wj.get("recovery_at").is_some());
+        assert!(!w.st.lock().unwrap().recovering, "the single-flight flag is cleared on the failure path");
+        assert!(w.st.lock().unwrap().pass.is_some(), "the unlocked passphrase is untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `st.recovering` refuses wallet RPC, CLI jobs, unlock, lock, mode changes and daemon
+    /// starts with the recovery message while the single-flight slot is held.
+    #[test]
+    fn recovering_flag_refuses_wallet_operations_while_a_recovery_is_in_flight() {
+        let (w, dir) = vj_ready_wallet("vj-guard");
+        w.st.lock().unwrap().recovering = true;
+        let e = w.rpc(&crate::parse_json(r#"{"method":"get_balance","params":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("vote-journal recovery is in progress"), "{e}");
+        let e = w.unlock("password123").unwrap_err();
+        assert!(e.contains("vote-journal recovery is in progress"), "{e}");
+        let e = w.lock().unwrap_err();
+        assert!(e.contains("vote-journal recovery is in progress"), "{e}");
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"bonds","args":{}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("vote-journal recovery is in progress"), "{e}");
+        let e = w.daemon_action(&crate::parse_json(r#"{"action":"start","consent":true}"#).unwrap()).unwrap_err();
+        assert!(e.contains("vote-journal recovery is in progress"), "{e}");
+        let e = w.set_mode("external").unwrap_err();
+        assert!(e.contains("vote-journal recovery is in progress"), "{e}");
+        // A concurrent recover call is answered with writer_running.
+        let r = vj_call(&w, &vj_recover_body("wallet", VJ_DIGEST, true).to_json(), None);
+        assert_eq!(vj_code(&r).as_deref(), Some("writer_running"));
+        // After the flag is cleared the same RPC passes the guard (and fails later only
+        // because this fixture has no wallet-rpc binary).
+        w.st.lock().unwrap().recovering = false;
+        let e = w.rpc(&crate::parse_json(r#"{"method":"get_balance","params":{}}"#).unwrap()).unwrap_err();
+        assert!(!e.contains("vote-journal recovery is in progress"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `/api/status` wallet additions: `update_pending`, the default `daemon_progress` shape,
+    /// `recovery_at` from the completed wallet state file and `balance_fresh_after_recovery`
+    /// (no recovery yet -> true; after recovery only a `get_balance` at/after `recovery_at`).
+    #[test]
+    fn summary_reports_update_pending_recovery_at_and_balance_freshness() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-vj-summary-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("update_pending").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.get("recovering").and_then(|v| v.b()), Some(false));
+        assert_eq!(j.get("recovery_at"), Some(&J::Null));
+        assert_eq!(j.get("balance_fresh_after_recovery").and_then(|v| v.b()), Some(true));
+        let dp = j.get("daemon_progress").expect("daemon_progress object");
+        assert_eq!(dp.get("last_attested_epoch"), Some(&J::Null));
+        assert_eq!(dp.get("last_attested_at"), Some(&J::Null));
+        assert_eq!(dp.get("registration_pending").and_then(|v| v.b()), Some(false));
+        assert_eq!(dp.get("last_message"), Some(&J::Null));
+        fs::write(dir.join("run/update.pending"), "nonce\n").unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("update_pending").and_then(|v| v.b()), Some(true));
+        fs::remove_file(dir.join("run/update.pending")).unwrap();
+        // Completed wallet recovery: recovery_at = completed_at; the cached balance stays
+        // "not fresh" until a get_balance at or after that time.
+        fs::create_dir_all(dir.join("run/vote-journal-recovery")).unwrap();
+        fs::write(dir.join("run/vote-journal-recovery/state-wallet.json"), r#"{"v":1,"kind":"wallet","phase":"completed","completed_at":1700000000}"#).unwrap();
+        w.st.lock().unwrap().balance_at = 0;
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("recovery_at").and_then(|v| v.f()), Some(1700000000.0));
+        assert_eq!(j.get("balance_fresh_after_recovery").and_then(|v| v.b()), Some(false));
+        w.st.lock().unwrap().balance_at = 1700000000;
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("balance_fresh_after_recovery").and_then(|v| v.b()), Some(true));
+        w.st.lock().unwrap().balance_at = 1699999999;
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("balance_fresh_after_recovery").and_then(|v| v.b()), Some(false));
+        // Only the wallet state file sets wallet.recovery_at; a voter recovery does not.
+        fs::remove_file(dir.join("run/vote-journal-recovery/state-wallet.json")).unwrap();
+        fs::write(dir.join("run/vote-journal-recovery/state-voter.json"), r#"{"v":1,"kind":"voter","phase":"completed","completed_at":1700000000}"#).unwrap();
+        let j = crate::parse_json(&w.summary_json(None, None, None, "synced")).unwrap();
+        assert_eq!(j.get("recovery_at"), Some(&J::Null));
+        assert_eq!(j.get("balance_fresh_after_recovery").and_then(|v| v.b()), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_progress_is_parsed_incrementally_from_the_current_daemon_log_only() {
+        use std::io::Write as _;
+        use crate::vote_journal::DaemonProgress;
+        let dir = std::env::temp_dir().join(format!("z0wallet-vj-progress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let log = dir.join("logs/wallet-daemon.log");
+        let append = |s: &str| {
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+            f.write_all(s.as_bytes()).unwrap();
+        };
+        // Lines from an earlier daemon run (before this run's start offset) are ignored.
+        append("height 1: attested bond #9 for epoch 1 (claim 0 Z0)\n");
+        let w = Arc::new(WalletMon::new(&dir));
+        let start = fs::metadata(&log).unwrap().len();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.daemon_log_offset = start;
+            st.daemon_progress_parsed_upto = start;
+            w.poll_daemon_progress(&mut st, 100);
+            assert_eq!(st.daemon_progress, DaemonProgress::default(), "lines before the start offset are not this daemon's");
+        }
+        // A registration note sets registration_pending and the short message.
+        append("height 50: bond #1 key period 5: node refused the registration\n");
+        let len1 = fs::metadata(&log).unwrap().len();
+        {
+            let mut st = w.st.lock().unwrap();
+            w.poll_daemon_progress(&mut st, 200);
+            assert!(st.daemon_progress.registration_pending);
+            assert_eq!(st.daemon_progress.last_message.as_deref(), Some("height 50: bond #1 key period 5: node refused the registration"));
+            assert_eq!(st.daemon_progress.last_attested_epoch, None);
+            assert_eq!(st.daemon_progress_parsed_upto, len1);
+        }
+        // A partially written line (no newline yet) is not consumed until it is complete.
+        append("height 51: attested bond #1 for epoch 2 (clai");
+        {
+            let mut st = w.st.lock().unwrap();
+            w.poll_daemon_progress(&mut st, 210);
+            assert_eq!(st.daemon_progress.last_attested_epoch, None);
+            assert_eq!(st.daemon_progress_parsed_upto, len1, "the partial line stays unread");
+        }
+        append("m 0.5 Z0)\n");
+        let len2 = fs::metadata(&log).unwrap().len();
+        {
+            let mut st = w.st.lock().unwrap();
+            w.poll_daemon_progress(&mut st, 220);
+            assert_eq!(st.daemon_progress.last_attested_epoch, Some(2));
+            assert_eq!(st.daemon_progress.last_attested_at, Some(220));
+            assert!(!st.daemon_progress.registration_pending, "an attested line clears the pending note");
+            assert_eq!(st.daemon_progress.last_message.as_deref(), Some("height 51: attested bond #1 for epoch 2 (claim 0.5 Z0)"));
+            assert_eq!(st.daemon_progress_parsed_upto, len2);
+            // Reading again with no new bytes is a no-op (same observation time kept).
+            w.poll_daemon_progress(&mut st, 999);
+            assert_eq!(st.daemon_progress.last_attested_at, Some(220));
+        }
+        // A plain progress line updates last_message only.
+        append("height 60: bond #1 vote: voted\n");
+        {
+            let mut st = w.st.lock().unwrap();
+            w.poll_daemon_progress(&mut st, 230);
+            assert_eq!(st.daemon_progress.last_message.as_deref(), Some("height 60: bond #1 vote: voted"));
+            assert_eq!(st.daemon_progress.last_attested_epoch, Some(2));
+            assert_eq!(st.daemon_progress.last_attested_at, Some(220));
+        }
+        // Long messages are truncated for display.
+        append(&format!("height 61: bond #1 epoch 9: {}\n", "x".repeat(400)));
+        {
+            let mut st = w.st.lock().unwrap();
+            w.poll_daemon_progress(&mut st, 240);
+            assert_eq!(st.daemon_progress.last_message.as_ref().map(|m| m.chars().count()), Some(160));
+            assert!(!st.daemon_progress.registration_pending);
+        }
+        // A literal "not registered by this installation" line sets registration_pending.
+        append("height 62: bond #1 vote: not registered by this installation\n");
+        {
+            let mut st = w.st.lock().unwrap();
+            w.poll_daemon_progress(&mut st, 250);
+            assert!(st.daemon_progress.registration_pending);
+            assert_eq!(st.daemon_progress.last_message.as_deref(), Some("height 62: bond #1 vote: not registered by this installation"));
+        }
+        // Stopping the daemon resets the observation and the offsets.
+        {
+            let mut st = w.st.lock().unwrap();
+            w.stop_daemon(&mut st);
+            assert_eq!(st.daemon_progress, DaemonProgress::default());
+            assert_eq!((st.daemon_log_offset, st.daemon_progress_parsed_upto), (0, 0));
+        }
+        // A truncated/rotated log restarts cleanly from the new content.
+        fs::write(&log, "height 7: attested bond #1 for epoch 3 (claim 0 Z0)\n").unwrap();
+        {
+            let mut st = w.st.lock().unwrap();
+            st.daemon_log_offset = 500;
+            st.daemon_progress_parsed_upto = 500;
+            w.poll_daemon_progress(&mut st, 300);
+            assert_eq!(st.daemon_progress.last_attested_epoch, Some(3));
+            assert_eq!(st.daemon_progress.last_attested_at, Some(300));
+            assert_eq!(st.daemon_log_offset, 0);
+            assert_eq!(st.daemon_progress_parsed_upto, fs::metadata(&log).unwrap().len());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vote_journal_helper_responses_map_results_failures_and_never_leak() {
+        use crate::vote_journal::{helper_failure_message, HelperRun};
+        let ok_json = crate::parse_json(r#"{"v":1,"ok":true,"kind":"wallet","status":"migrated","records":3,"floor":12,"old_digest":"aa","new_digest":"bb","aside":"created","resumed":false,"at":77}"#).unwrap();
+        let ok = HelperRun { json: Some(ok_json), ok: true, exit: Some(0), failure: None };
+        let r = crate::parse_json(&recover_result_json("wallet", &ok, J::Null, J::Null)).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("error"), Some(&J::Null));
+        assert_eq!(r.get("code"), Some(&J::Null));
+        assert_eq!(r.get("kind").and_then(|v| v.s()), Some("wallet"));
+        assert_eq!(r.get("result").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("migrated"));
+        assert!(r.get("wallet").is_some() && r.get("voter").is_some());
+        let p = crate::parse_json(&prepare_result_json("voter", &ok)).unwrap();
+        assert_eq!(p.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(p.get("kind").and_then(|v| v.s()), Some("voter"));
+        assert!(p.get("result").is_some() && p.get("error").is_some());
+        assert!(p.get("wallet").is_none(), "the prepare response has the contract shape only");
+        // Helper refusal: the helper's own short code/message, result kept.
+        let blocked_json = crate::parse_json(r#"{"v":1,"ok":false,"kind":"wallet","status":"blocked","error":{"code":"stale_history","message":"This voting history is behind the chain."},"details":{"records":3,"floor":12,"phase":null}}"#).unwrap();
+        let blocked = HelperRun { json: Some(blocked_json), ok: false, exit: Some(1), failure: None };
+        let r = crate::parse_json(&recover_result_json("wallet", &blocked, J::Null, J::Null)).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("code").and_then(|v| v.s()), Some("stale_history"));
+        assert_eq!(r.get("error").and_then(|v| v.s()), Some("This voting history is behind the chain."));
+        assert_eq!(r.get("result").and_then(|x| x.get("error")).and_then(|e| e.get("code")).and_then(|v| v.s()), Some("stale_history"));
+        // Spawn/timeout/parse failures: result null, fixed short error, code = failure kind.
+        for f in ["spawn_failed", "timeout", "usage_error", "invalid_output"] {
+            let run = HelperRun { json: None, ok: false, exit: None, failure: Some(f) };
+            let r = crate::parse_json(&recover_result_json("voter", &run, J::Null, J::Null)).unwrap();
+            assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+            assert_eq!(r.get("result"), Some(&J::Null));
+            assert_eq!(r.get("error").and_then(|v| v.s()), Some(helper_failure_message(f)));
+            assert_eq!(r.get("code").and_then(|v| v.s()), Some(f));
+            let p = crate::parse_json(&prepare_result_json("voter", &run)).unwrap();
+            assert_eq!(p.get("result"), Some(&J::Null));
+            assert_eq!(p.get("error").and_then(|v| v.s()), Some(helper_failure_message(f)));
+        }
+        // Refusal shape.
+        let r = crate::parse_json(&refusal_json(Some("wallet"), "confirmation_required", "confirm first")).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("result"), Some(&J::Null));
+        assert_eq!(r.get("error").and_then(|v| v.s()), Some("confirm first"));
+        assert_eq!(r.get("code").and_then(|v| v.s()), Some("confirmation_required"));
+        assert_eq!(r.get("kind").and_then(|v| v.s()), Some("wallet"));
+        assert_eq!(refusal_json(None, "invalid_request", "x").contains("\"kind\":null"), true);
+    }
+
+    #[test]
+    fn wallet_sync_fresh_requires_recent_success_and_no_error() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-vj-syncfresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let w = WalletMon::new(&dir);
+        let mut st = w.st.lock().unwrap();
+        let nowu = 1_000_000u64;
+        st.sync_error = None;
+        st.synced_unix = Some(nowu - 10);
+        assert!(wallet_sync_fresh(&st, nowu));
+        st.synced_unix = Some(nowu - STALE_SYNC_SECS);
+        assert!(wallet_sync_fresh(&st, nowu), "exactly STALE_SYNC_SECS is still fresh");
+        st.synced_unix = Some(nowu - STALE_SYNC_SECS - 1);
+        assert!(!wallet_sync_fresh(&st, nowu));
+        st.synced_unix = Some(0);
+        assert!(!wallet_sync_fresh(&st, nowu));
+        st.synced_unix = None;
+        assert!(!wallet_sync_fresh(&st, nowu));
+        st.synced_unix = Some(nowu);
+        st.sync_error = Some("bad data".into());
+        assert!(!wallet_sync_fresh(&st, nowu), "an active sync error is never fresh");
+        st.sync_error = Some(String::new());
+        assert!(wallet_sync_fresh(&st, nowu), "an empty sync_error is no error");
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vote_journal_probe_cache_spawns_once_until_forced_or_the_key_changes() {
+        let d = std::env::temp_dir().join(format!("z0wallet-vj-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("run")).unwrap();
+        fs::create_dir_all(d.join("data/wallet")).unwrap();
+        fs::create_dir_all(d.join("data/voter")).unwrap();
+        let stub = r#"#!/bin/sh
+d="@DIR@"
+echo x >> "$d/run/probe-count"
+printf '%s\n' '{"v":1,"kind":"wallet","status":"ok","confirmed":false,"reason":"","size":1,"records":0,"floor":null,"bond_tagged":0,"untagged":0,"chain_matches":true,"host_state":"matches","writer_locked":false,"digest":null,"aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":1}'
+printf '%s\n' '{"v":1,"kind":"voter","status":"ok","confirmed":false,"reason":"","size":1,"records":0,"floor":null,"bond_tagged":0,"untagged":0,"chain_matches":true,"host_state":"matches","writer_locked":false,"digest":null,"aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":1}'
+exit 0
+"#
+        .replace("@DIR@", &d.to_string_lossy());
+        write_sh_stub(&d, &stub);
+        let w = Arc::new(WalletMon::new(&d));
+        let count = || fs::read_to_string(d.join("run/probe-count")).map(|s| s.lines().count()).unwrap_or(0);
+        let chain = "a".repeat(64);
+        let a = w.vote_journal_status(Some(&chain), false, false);
+        assert_eq!(count(), 1, "first status runs the probe once");
+        let b = w.vote_journal_status(Some(&chain), false, false);
+        assert_eq!(count(), 1, "the cached probe is reused while the key and TTL hold");
+        assert_eq!(a, b);
+        let ja = crate::parse_json(&a).unwrap();
+        assert_eq!(ja.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(ja.get("wallet").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("ok"));
+        assert_eq!(ja.get("voter").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("ok"));
+        assert_eq!(ja.get("backup").and_then(|x| x.get("last")), Some(&J::Null));
+        // Forced refresh (POST status {"refresh":true}) re-probes.
+        w.vote_journal_status(Some(&chain), false, true);
+        assert_eq!(count(), 2);
+        // A journal size change alters the key -> new probe.
+        fs::write(d.join("data/wallet/z0-wallet.votes"), "journal").unwrap();
+        w.vote_journal_status(Some(&chain), false, false);
+        assert_eq!(count(), 3);
+        w.vote_journal_status(Some(&chain), false, false);
+        assert_eq!(count(), 3, "the new key is cached too");
+        // The voter_running flag is part of the key.
+        w.vote_journal_status(Some(&chain), true, false);
+        assert_eq!(count(), 4);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vote_journal_recover_unix_stub_passes_passphrase_only_to_the_child_and_parses_success() {
+        let (w, dir) = vj_ready_wallet("vj-unix-recover");
+        let stub = r#"#!/bin/sh
+d="@DIR@"
+for a in "$@"; do case "$a" in vote-journal-status|vote-journal-migrate) sub="$a";; esac; done
+if [ "$sub" = "vote-journal-status" ]; then
+  printf '%s\n' "$@" > "$d/run/status-argv.txt"
+  printf '%s\n' '{"v":1,"kind":"wallet","status":"host_mismatch","confirmed":true,"reason":"","size":9,"records":1,"floor":2,"bond_tagged":1,"untagged":0,"chain_matches":true,"host_state":"differs","writer_locked":false,"digest":"@DIGEST@","aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":99}'
+  printf '%s\n' '{"v":1,"kind":"voter","status":"ok","confirmed":false,"reason":"","size":9,"records":1,"floor":null,"bond_tagged":1,"untagged":0,"chain_matches":true,"host_state":"matches","writer_locked":false,"digest":null,"aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":99}'
+  exit 0
+fi
+printf '%s\n' "$@" > "$d/run/migrate-argv.txt"
+printf '%s' "${Z0_WALLET_PASSPHRASE-unset}" > "$d/run/migrate-pass.txt"
+echo '{"v":1,"ok":true,"kind":"wallet","status":"migrated","records":3,"floor":12,"old_digest":"@DIGEST@","new_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","new_installation":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","aside":"created","resumed":false,"at":77,"continuity":{"mode":"node","checked_periods":3,"unchecked_periods":0,"links_checked":2}}'
+exit 0
+"#
+        .replace("@DIR@", &dir.to_string_lossy())
+        .replace("@DIGEST@", VJ_DIGEST);
+        write_sh_stub(&dir, &stub);
+        let resp = w.vote_journal_recover(&vj_recover_body("wallet", VJ_DIGEST, true), Some(VJ_CHAIN), false);
+        assert!(!resp.contains("password123"), "{resp}");
+        let r = crate::parse_json(&resp).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(true), "{resp}");
+        assert_eq!(r.get("error"), Some(&J::Null));
+        assert_eq!(r.get("result").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("migrated"));
+        assert_eq!(r.get("result").and_then(|x| x.get("old_digest")).and_then(|v| v.s()), Some(VJ_DIGEST));
+        // Fresh probe after the recovery (forced): the wallet journal is now the stub's object.
+        assert_eq!(r.get("wallet").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("host_mismatch"));
+        assert_eq!(r.get("wallet").and_then(|x| x.get("recoverable")).and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("voter").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("ok"));
+        // The child received the passphrase only in its own environment.
+        assert_eq!(fs::read_to_string(dir.join("run/migrate-pass.txt")).unwrap(), "password123");
+        // Exact helper argv (wallet kind): global wallet + passphrase-env first, then the
+        // contract flags with the local node options and the confirmation.
+        let argv: Vec<String> = fs::read_to_string(dir.join("run/migrate-argv.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        let want: Vec<String> = vec![
+            "--wallet".into(),
+            dir.join("data/wallet/z0-wallet.json").to_string_lossy().to_string(),
+            "--passphrase-env".into(),
+            "Z0_WALLET_PASSPHRASE".into(),
+            "vote-journal-migrate".into(),
+            "--kind".into(),
+            "wallet".into(),
+            "--journal".into(),
+            dir.join("data/wallet/z0-wallet.votes").to_string_lossy().to_string(),
+            "--chain".into(),
+            VJ_CHAIN.into(),
+            "--expect-digest".into(),
+            VJ_DIGEST.into(),
+            "--state-dir".into(),
+            dir.join("run/vote-journal-recovery").to_string_lossy().to_string(),
+            "--confirm-previous-stopped".into(),
+            "--node".into(),
+            "http://127.0.0.1:9930".into(),
+            "--token-file".into(),
+            dir.join("data/rpc-token").to_string_lossy().to_string(),
+        ];
+        assert_eq!(argv, want);
+        assert!(!w.st.lock().unwrap().recovering);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vote_journal_recover_unix_stub_retries_writer_locked_then_accepts_the_verdict() {
+        let (w, dir) = vj_ready_wallet("vj-unix-retry");
+        let stub = r#"#!/bin/sh
+d="@DIR@"
+for a in "$@"; do case "$a" in vote-journal-status|vote-journal-migrate) sub="$a";; esac; done
+if [ "$sub" = "vote-journal-status" ]; then
+  printf '%s\n' '{"v":1,"kind":"wallet","status":"unavailable_probe_fixture","confirmed":false,"reason":"","size":1,"records":0,"floor":null,"bond_tagged":0,"untagged":0,"chain_matches":null,"host_state":null,"writer_locked":false,"digest":null,"aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":1}'
+  exit 0
+fi
+n=$(cat "$d/run/migrate-count" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$d/run/migrate-count"
+if [ "$n" -le "@LOCKED@" ]; then
+  echo '{"v":1,"ok":false,"kind":"wallet","status":"blocked","error":{"code":"writer_locked","message":"The voting service is still using this history. Stop it and try again."},"details":{"records":null,"floor":null,"phase":null}}'
+  exit 1
+fi
+echo '{"v":1,"ok":true,"kind":"wallet","status":"migrated","records":3,"floor":12,"old_digest":"@DIGEST@","new_digest":"bb","new_installation":"cc","aside":"created","resumed":false,"at":77,"continuity":{"mode":"node","checked_periods":3,"unchecked_periods":0,"links_checked":2}}'
+exit 0
+"#;
+        // Always writer_locked -> 1 attempt + 4 retries (5 invocations, 4 * 250 ms apart).
+        let stub_99 = stub.replace("@DIR@", &dir.to_string_lossy()).replace("@LOCKED@", "99").replace("@DIGEST@", VJ_DIGEST);
+        let bin_path = write_sh_stub(&dir, &stub_99);
+        let t0 = Instant::now();
+        let resp = w.vote_journal_recover(&vj_recover_body("wallet", VJ_DIGEST, true), Some(VJ_CHAIN), false);
+        let elapsed = t0.elapsed();
+        let r = crate::parse_json(&resp).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(false));
+        assert_eq!(vj_code(&r).as_deref(), Some("writer_locked"));
+        assert_eq!(r.get("error").and_then(|v| v.s()), Some("The voting service is still using this history. Stop it and try again."));
+        assert_eq!(r.get("result").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("blocked"));
+        assert_eq!(r.get("result").and_then(|x| x.get("error")).and_then(|e| e.get("code")).and_then(|v| v.s()), Some("writer_locked"));
+        assert_eq!(fs::read_to_string(dir.join("run/migrate-count")).unwrap().trim(), "5", "the helper is retried up to 4 times while writer_locked");
+        assert!(elapsed >= Duration::from_millis(950), "the retries wait about 250 ms apart: {elapsed:?}");
+        assert!(!w.st.lock().unwrap().recovering);
+        // Locks clear after two refusals: the third attempt succeeds and the retry loop stops.
+        fs::remove_file(dir.join("run/migrate-count")).unwrap();
+        fs::write(&bin_path, stub.replace("@DIR@", &dir.to_string_lossy()).replace("@LOCKED@", "2").replace("@DIGEST@", VJ_DIGEST)).unwrap();
+        let resp = w.vote_journal_recover(&vj_recover_body("wallet", VJ_DIGEST, true), Some(VJ_CHAIN), false);
+        let r = crate::parse_json(&resp).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(true), "{resp}");
+        assert_eq!(r.get("result").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("migrated"));
+        assert_eq!(fs::read_to_string(dir.join("run/migrate-count")).unwrap().trim(), "3");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vote_journal_prepare_unix_stub_runs_prepare_only_for_wallet_and_voter() {
+        let (w, dir) = vj_ready_wallet("vj-unix-prepare");
+        fs::create_dir_all(dir.join("data/voter")).unwrap();
+        fs::write(dir.join("data/voter/voter.json"), format!(r#"{{"chain_id":"{VJ_VOTER_CHAIN}"}}"#)).unwrap();
+        let stub = r#"#!/bin/sh
+d="@DIR@"
+for a in "$@"; do case "$a" in vote-journal-status|vote-journal-migrate) sub="$a";; esac; done
+if [ "$sub" = "vote-journal-status" ]; then
+  printf '%s\n' '{"v":1,"kind":"wallet","status":"host_mismatch","confirmed":true,"reason":"","size":9,"records":1,"floor":2,"bond_tagged":1,"untagged":0,"chain_matches":true,"host_state":"differs","writer_locked":false,"digest":"@DIGEST@","aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":99}'
+  printf '%s\n' '{"v":1,"kind":"voter","status":"host_mismatch","confirmed":true,"reason":"","size":9,"records":1,"floor":2,"bond_tagged":1,"untagged":0,"chain_matches":true,"host_state":"differs","writer_locked":false,"digest":"@DIGEST@","aside":{"present":false,"status":"absent","identical_to_live":null,"host_state":null,"records":null,"floor":null,"digest":null},"checked_at":99}'
+  exit 0
+fi
+n=$(cat "$d/run/prep-count" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d/run/prep-count"
+kind=""; prev=""; for a in "$@"; do [ "$prev" = "--kind" ] && kind="$a"; prev="$a"; done
+printf '%s\n' "$@" > "$d/run/prep-argv-$kind.txt"
+printf '%s' "${Z0_WALLET_PASSPHRASE-unset}" > "$d/run/prep-pass-$kind.txt"
+echo "{\"v\":1,\"ok\":true,\"kind\":\"$kind\",\"status\":\"prepared\",\"would\":\"migrate\",\"records\":3,\"floor\":12,\"digest\":\"@DIGEST@\",\"writer_locked\":false,\"continuity\":{\"mode\":\"node\"},\"at\":5}"
+exit 0
+"#
+        .replace("@DIR@", &dir.to_string_lossy())
+        .replace("@DIGEST@", VJ_DIGEST);
+        write_sh_stub(&dir, &stub);
+        // Wallet prepare: unlocked + node up; no fresh window required (fresh_until = 0).
+        w.st.lock().unwrap().fresh_until = 0;
+        let r = crate::parse_json(&w.vote_journal_prepare(&crate::parse_json(r#"{"kind":"wallet"}"#).unwrap(), true, Some(VJ_CHAIN), false)).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(true), "{r:?}");
+        assert_eq!(r.get("kind").and_then(|v| v.s()), Some("wallet"));
+        assert_eq!(r.get("error"), Some(&J::Null));
+        assert_eq!(r.get("result").and_then(|x| x.get("status")).and_then(|v| v.s()), Some("prepared"));
+        let argv: Vec<String> = fs::read_to_string(dir.join("run/prep-argv-wallet.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert!(argv.contains(&"--prepare-only".to_string()), "{argv:?}");
+        assert!(!argv.contains(&"--confirm-previous-stopped".to_string()), "prepare never needs the confirmation");
+        assert!(argv.contains(&"--wallet".to_string()) && argv.contains(&"--passphrase-env".to_string()));
+        assert!(argv.contains(&"--node".to_string()) && argv.contains(&"--token-file".to_string()));
+        assert_eq!(argv.iter().position(|x| x == "vote-journal-migrate"), Some(4));
+        assert_eq!(fs::read_to_string(dir.join("run/prep-pass-wallet.txt")).unwrap(), "password123");
+        let last = argv.iter().position(|x| x == "--expect-digest").map(|i| argv[i + 1].clone());
+        assert_eq!(last.as_deref(), Some(VJ_DIGEST), "prepare binds the reviewed live digest");
+        // Wallet prepare refusals: locked wallet, node down.
+        w.st.lock().unwrap().pass = None;
+        let r = crate::parse_json(&w.vote_journal_prepare(&crate::parse_json(r#"{"kind":"wallet"}"#).unwrap(), true, Some(VJ_CHAIN), false)).unwrap();
+        assert_eq!(vj_code(&r).as_deref(), Some("wallet_locked"));
+        w.st.lock().unwrap().pass = Some(SecretBytes::new(b"password123".to_vec()));
+        let r = crate::parse_json(&w.vote_journal_prepare(&crate::parse_json(r#"{"kind":"wallet"}"#).unwrap(), false, Some(VJ_CHAIN), false)).unwrap();
+        assert_eq!(vj_code(&r).as_deref(), Some("node_unavailable"));
+        // Voter prepare: node up, epoch parameters from the stored status values, no passphrase.
+        w.note_vote_params(Some(2880), Some(60));
+        w.st.lock().unwrap().pass = None; // voter prepare does not need the wallet passphrase
+        let r = crate::parse_json(&w.vote_journal_prepare(&crate::parse_json(r#"{"kind":"voter"}"#).unwrap(), true, Some(VJ_CHAIN), false)).unwrap();
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(true), "{r:?}");
+        assert_eq!(r.get("kind").and_then(|v| v.s()), Some("voter"));
+        let vargv: Vec<String> = fs::read_to_string(dir.join("run/prep-argv-voter.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert!(vargv.contains(&"--prepare-only".to_string()) && !vargv.contains(&"--confirm-previous-stopped".to_string()));
+        assert!(vargv.contains(&"--voter-dir".to_string()) && vargv.contains(&"--node".to_string()));
+        assert!(!vargv.contains(&"--wallet".to_string()) && !vargv.contains(&"--passphrase-env".to_string()));
+        let arg_after = |flag: &str| vargv.iter().position(|x| x == flag).map(|i| vargv[i + 1].clone());
+        assert_eq!(arg_after("--epoch-blocks").as_deref(), Some("2880"));
+        assert_eq!(arg_after("--key-period-blocks").as_deref(), Some("60"));
+        assert_eq!(arg_after("--chain").as_deref(), Some(VJ_VOTER_CHAIN), "voter.json chain_id wins for the voter helper");
+        assert_eq!(arg_after("--expect-digest").as_deref(), Some(VJ_DIGEST));
+        assert_eq!(fs::read_to_string(dir.join("run/prep-pass-voter.txt")).unwrap(), "unset", "no passphrase reaches a voter helper");
+        // Voter prepare needs the node.
+        let r = crate::parse_json(&w.vote_journal_prepare(&crate::parse_json(r#"{"kind":"voter"}"#).unwrap(), false, Some(VJ_CHAIN), false)).unwrap();
+        assert_eq!(vj_code(&r).as_deref(), Some("node_unavailable"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -41,6 +41,11 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -98,6 +103,8 @@ public class DashboardActivity extends Activity {
     private static final int REQ_BACKUP_EXPORT_CRED = 109;
     private static final int REQ_RESTORE_ACTIVATE = 110;
     private static final int REQ_SEAL = 111;
+    /** v3.2.0: device-credential confirmation for the guided vote-journal recovery. */
+    private static final int REQ_RECOVERY_CRED = 112;
     /** Intent extra: the native Node screen asks this activity to reload its WebView page. */
     public static final String EXTRA_RELOAD = "z0_reload";
     private static final int BG = 0xFF070B14;
@@ -142,6 +149,20 @@ public class DashboardActivity extends Activity {
     private static volatile boolean pendingPromptReauth = false;
     private boolean pendingUnseal = false;
     private boolean restoreActivateInFlight = false;
+    // v3.2.0 guided vote-journal recovery: single-flight guard (pre-check -> Keyguard -> POST),
+    // the kind and reviewed digest awaiting the REQ_RECOVERY_CRED result, and the lock that
+    // makes the check-and-set of recoveryInFlight atomic across the bridge/UI/worker threads.
+    // recoveryDone/recoveryResultJson hand the final result JSON back to the recoverVoteJournal
+    // bridge call (which runs on the WebView's JavaBridge thread and returns it to the page),
+    // so the page both receives it synchronously and through z0NativeCb("voteJournalRecover").
+    private final Object recoveryLock = new Object();
+    private volatile boolean recoveryInFlight = false;
+    private String pendingRecoveryKind = null;
+    private String pendingRecoveryDigest = null;
+    private java.util.concurrent.CountDownLatch recoveryDone = null;
+    private String recoveryResultJson = null;
+    /** Upper bound for recoverVoteJournal() waiting on the Keyguard result + the recovery worker. */
+    private static final long RECOVERY_WAIT_SECS = 240L;
     private String pendingScanField = null;
     private String pendingBackupPass = null;
     private String pendingSealPass = null;
@@ -1661,6 +1682,107 @@ public class DashboardActivity extends Activity {
             });
         }
 
+        /**
+         * v3.2.0 guided vote-journal recovery (RECOVERY_CONTRACT.md section 4). Runs the typed
+         * pre-check (VoteJournalRecovery.prePromptError) on a fresh authenticated /api/status,
+         * makes sure the expected digest is still the reviewed digest, then asks for the device
+         * credential (Keyguard, REQ_RECOVERY_CRED). After RESULT_OK the post-prompt re-check and
+         * the authenticated POST /api/wallet/vote-journal/recover run off the UI thread (voter
+         * kind: around NodeService.quiesceForVoterRecovery with resumeAfterRestore(true) in a
+         * finally block). The final JSON — the endpoint's reply, or a local
+         * {"ok":false,"error":<short reason>,"code":<machine code>} when refused (nothing is
+         * written) — is returned to the page, and the same JSON is also reported through
+         * z0NativeCb("voteJournalRecover", ok, <json>). The caller is the WebView's JavaBridge
+         * thread (never the UI thread), so waiting here for the Keyguard result does not block
+         * the UI; the wait is bounded by RECOVERY_WAIT_SECS.
+         */
+        @JavascriptInterface
+        public String recoverVoteJournal(String kind, String expectDigest) {
+            final String k = kind == null ? "" : kind;
+            final String d = expectDigest == null ? "" : expectDigest;
+            if (!VoteJournalRecovery.isSingleKind(k)) {
+                return VoteJournalRecovery.errorJson("invalid_kind", "Unknown recovery kind.");
+            }
+            if (!VoteJournalRecovery.isDigest(d)) {
+                return VoteJournalRecovery.errorJson("invalid_digest", "The reviewed journal digest is missing or malformed — refresh the status and review again.");
+            }
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            synchronized (recoveryLock) {
+                if (recoveryInFlight) {
+                    return VoteJournalRecovery.errorJson("recovery_running", "A vote-journal recovery is already in progress.");
+                }
+                recoveryInFlight = true; // set before the status read so a second tap is ignored
+                recoveryDone = latch;
+                recoveryResultJson = null;
+            }
+            final String token = readToken();
+            if (token.isEmpty()) {
+                finishRecoveryLaunch(VoteJournalRecovery.errorJson("dashboard_unavailable", "The local dashboard is not reachable yet — wait a moment and try again."));
+                return waitRecoveryResult(latch);
+            }
+            VoteJournalRecovery.Snapshot snap;
+            try {
+                snap = VoteJournalRecovery.snapshot(dashGet("/api/status", token, 1500, 15000));
+            } catch (Throwable t) {
+                snap = null;
+            }
+            String pre = VoteJournalRecovery.prePromptError(snap, k, WalletVault.deviceSecure(DashboardActivity.this));
+            if (pre != null) {
+                finishRecoveryLaunch(VoteJournalRecovery.errorJson("precondition", pre));
+                return waitRecoveryResult(latch);
+            }
+            String reviewed = VoteJournalRecovery.reviewDigest(snap, k);
+            if (reviewed == null || !reviewed.equals(d)) {
+                finishRecoveryLaunch(VoteJournalRecovery.errorJson("state_changed", "The voting history changed since it was reviewed — refresh the status and review again."));
+                return waitRecoveryResult(latch);
+            }
+            pendingRecoveryKind = k;
+            pendingRecoveryDigest = d;
+            runOnUiThread(() -> {
+                try {
+                    KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                    Intent i = km == null ? null : km.createConfirmDeviceCredentialIntent("Recover voting history", "Confirm your screen lock to recover the voting history of this device");
+                    if (i == null) {
+                        finishRecoveryLaunch(VoteJournalRecovery.errorJson("unavailable", "Device lock confirmation is not available on this device."));
+                        return;
+                    }
+                    startChildForResult(i, REQ_RECOVERY_CRED);
+                } catch (Throwable t) {
+                    finishRecoveryLaunch(VoteJournalRecovery.errorJson("unavailable", shortErr(t)));
+                }
+            });
+            return waitRecoveryResult(latch);
+        }
+
+        /**
+         * v3.2.0 read-only prepare preflight for one journal kind: authenticated POST
+         * /api/wallet/vote-journal/prepare {"kind":kind} (device-token cookie + per-process CSRF
+         * token). Returns the dashboard's JSON response synchronously to the page, or
+         * {"ok":false,"error":<short reason>,"code":<machine code>} when the dashboard cannot be
+         * reached. Touches no journal.
+         */
+        @JavascriptInterface
+        public String preflightVoteJournal(String kind) {
+            String k = kind == null ? "" : kind;
+            if (!VoteJournalRecovery.isSingleKind(k)) {
+                return VoteJournalRecovery.errorJson("invalid_kind", "Unknown recovery kind.");
+            }
+            String token = readToken();
+            if (token.isEmpty()) {
+                return VoteJournalRecovery.errorJson("dashboard_unavailable", "The local dashboard is not reachable yet — wait a moment and try again.");
+            }
+            String resp;
+            try {
+                resp = dashPost("/api/wallet/vote-journal/prepare", VoteJournalRecovery.prepareRequestBody(k), token, 2000, 60000);
+            } catch (Throwable t) {
+                resp = null;
+            }
+            if (resp == null) {
+                return VoteJournalRecovery.errorJson("dashboard_unavailable", "The local dashboard did not answer the prepare check — wait a moment and try again.");
+            }
+            return resp;
+        }
+
         /** Copy a one-time sensitive output with EXTRA_IS_SENSITIVE and a 45 s auto-clear. */
         @JavascriptInterface
         public void copySensitive(final String text, final String label) {
@@ -1762,7 +1884,7 @@ public class DashboardActivity extends Activity {
         // REQ_SCAN is the app's own QrScanActivity; REQ_BACKUP_EXPORT/IMPORT are SAF pickers.
         if (resultCode == RESULT_OK && (requestCode == REQ_UNLOCK || requestCode == REQ_CRED || requestCode == REQ_RECOVER
                 || requestCode == REQ_TOKEN || requestCode == REQ_BACKUP_EXPORT_CRED || requestCode == REQ_RESTORE_ACTIVATE
-                || requestCode == REQ_SEAL)) {
+                || requestCode == REQ_SEAL || requestCode == REQ_RECOVERY_CRED)) {
             promptAuthOk = true;
         }
         if (requestCode == REQ_SCAN) {
@@ -1938,7 +2060,86 @@ public class DashboardActivity extends Activity {
             } else {
                 cb("backupImport", false, "Restore cancelled");
             }
+        } else if (requestCode == REQ_RECOVERY_CRED) {
+            // v3.2.0 guided vote-journal recovery: the device credential result for
+            // recoverVoteJournal(). Cancel/failure writes nothing (onResume's RelockPolicy lock
+            // applies as for every other system prompt); RESULT_OK re-checks the post-prompt
+            // preconditions and runs the authenticated recovery off the UI thread. The outcome
+            // is handed to the waiting recoverVoteJournal() call via completeRecovery().
+            final String kind = pendingRecoveryKind;
+            final String expect = pendingRecoveryDigest;
+            pendingRecoveryKind = null;
+            pendingRecoveryDigest = null;
+            if (resultCode != RESULT_OK) {
+                finishRecoveryLaunch(VoteJournalRecovery.errorJson("cancelled", "Device lock was not confirmed — nothing was changed."));
+                return;
+            }
+            if (kind == null || expect == null) {
+                finishRecoveryLaunch(VoteJournalRecovery.errorJson("cancelled", "The recovery was interrupted — nothing was changed."));
+                return;
+            }
+            new Thread(() -> {
+                String out;
+                try {
+                    out = runVoteJournalRecovery(kind, expect);
+                } catch (Throwable t) {
+                    out = VoteJournalRecovery.errorJson("io", "The recovery could not be completed: " + shortErr(t));
+                } finally {
+                    runOnUiThread(() -> {
+                        recoveryInFlight = false;
+                    });
+                }
+                completeRecovery(out);
+            }, "z0-vote-journal-recovery").start();
         }
+    }
+
+    /** Publish the final recovery JSON to the waiting recoverVoteJournal() bridge call. */
+    private void completeRecovery(String json) {
+        synchronized (recoveryLock) {
+            recoveryResultJson = json;
+            if (recoveryDone != null) recoveryDone.countDown();
+        }
+    }
+
+    /** A recoverVoteJournal() refusal before any prompt: reset the in-flight state, publish it. */
+    private void finishRecoveryLaunch(String json) {
+        recoveryInFlight = false;
+        pendingRecoveryKind = null;
+        pendingRecoveryDigest = null;
+        completeRecovery(json);
+    }
+
+    /**
+     * Wait (bounded by RECOVERY_WAIT_SECS) for the Keyguard result and the recovery worker while
+     * on the WebView's JavaBridge thread, then report the outcome to pages listening on
+     * z0NativeCb("voteJournalRecover", ok, json) and return the same JSON to the caller.
+     */
+    private String waitRecoveryResult(java.util.concurrent.CountDownLatch latch) {
+        String out;
+        try {
+            if (!latch.await(RECOVERY_WAIT_SECS, java.util.concurrent.TimeUnit.SECONDS)) {
+                out = VoteJournalRecovery.errorJson("timeout", "The recovery did not finish in time — check the status before trying again.");
+            } else {
+                synchronized (recoveryLock) {
+                    out = recoveryResultJson;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            out = VoteJournalRecovery.errorJson("io", "The recovery was interrupted — check the status before trying again.");
+        }
+        if (out == null || out.isEmpty()) {
+            out = VoteJournalRecovery.errorJson("io", "The recovery did not return a result — check the status before trying again.");
+        }
+        boolean ok = false;
+        try {
+            Object parsed = NodeRpcJson.parse(out);
+            if (parsed instanceof java.util.Map) ok = Boolean.TRUE.equals(((java.util.Map<?, ?>) parsed).get("ok"));
+        } catch (Throwable ignored) {
+        }
+        cb("voteJournalRecover", ok, out);
+        return out;
     }
 
     private void callJsRecoverFailed(final String msg) {
@@ -1968,6 +2169,138 @@ public class DashboardActivity extends Activity {
             }
         }
         return false;
+    }
+
+    /**
+     * Bounded UTF-8 body read of a loopback dashboard reply; null when it exceeds maxBytes.
+     * The stream is always closed.
+     */
+    private static String readHttpText(HttpURLConnection c, int maxBytes) {
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                bo.write(buf, 0, r);
+                if (bo.size() > maxBytes) return null;
+            }
+            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * GET an authenticated dashboard path over loopback with the per-device token as the z0dash
+     * cookie (the same cookie the WebView uses; the token never leaves the device). Returns the
+     * body text for a 2xx reply, else null. Bounded to 4 MiB.
+     */
+    private static String dashGet(String path, String token, int connectMs, int readMs) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(ORIGIN + path).openConnection();
+            c.setConnectTimeout(connectMs);
+            c.setReadTimeout(readMs);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("Cookie", "z0dash=" + token);
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", "gabara-z0-node");
+            if (c.getResponseCode() / 100 != 2) return null;
+            return readHttpText(c, 4 * 1024 * 1024);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /**
+     * POST an authenticated JSON request to the loopback dashboard: the device-token cookie plus
+     * the per-process CSRF token (X-Z0-CSRF) read from the dashboard page's meta tag. When the
+     * dashboard restarted between the CSRF read and the POST it answers 403 {"error":"csrf"}, so
+     * the POST is retried once with a freshly read token. Returns the 2xx body text, else null;
+     * the token and the CSRF value are never logged or returned.
+     */
+    private static String dashPost(String path, String body, String token, int connectMs, int readMs) {
+        byte[] payload = (body == null ? "{}" : body).getBytes(StandardCharsets.UTF_8);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String csrf = VoteJournalRecovery.csrfTokenFromHtml(dashGet("/", token, 2000, 15000));
+            if (csrf.isEmpty()) return null;
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(ORIGIN + path).openConnection();
+                c.setConnectTimeout(connectMs);
+                c.setReadTimeout(readMs);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setRequestProperty("Cookie", "z0dash=" + token);
+                c.setRequestProperty("X-Z0-CSRF", csrf);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("Accept", "application/json");
+                c.setRequestProperty("User-Agent", "gabara-z0-node");
+                c.setFixedLengthStreamingMode(payload.length);
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(payload);
+                    os.flush();
+                }
+                int code = c.getResponseCode();
+                if (code == 403 && attempt == 0) continue; // CSRF token rotated by a dashboard restart: retry once
+                if (code / 100 != 2) return null;
+                return readHttpText(c, 4 * 1024 * 1024);
+            } catch (Throwable t) {
+                return null;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * v3.2.0: the authenticated part of the guided vote-journal recovery, run off the UI thread
+     * after the device credential was confirmed. Re-reads the fresh status and re-checks the
+     * post-prompt preconditions (the fresh passphrase window may have expired during the system
+     * prompt), verifies the reviewed digest still matches, then POSTs
+     * /api/wallet/vote-journal/recover {"kind":…,"expect_digest":…,"confirm":true} with the CSRF
+     * token and device cookie. For the voter journal the node service is quiesced first
+     * (NodeService.quiesceForVoterRecovery stops z0d + z0-voter, the dashboard keeps serving) and
+     * always resumed in a finally block (resumeAfterRestore(true), the restore pattern). Returns
+     * the dashboard's JSON text, or a local {"ok":false,"error":…,"code":…} JSON.
+     */
+    private String runVoteJournalRecovery(String kind, String expect) {
+        String token = readToken();
+        if (token.isEmpty()) {
+            return VoteJournalRecovery.errorJson("dashboard_unavailable", "The local dashboard is not reachable yet — wait a moment and try again.");
+        }
+        VoteJournalRecovery.Snapshot snap;
+        try {
+            snap = VoteJournalRecovery.snapshot(dashGet("/api/status", token, 1500, 15000));
+        } catch (Throwable t) {
+            snap = null;
+        }
+        String post = VoteJournalRecovery.postPromptError(snap, kind);
+        if (post != null) return VoteJournalRecovery.errorJson("precondition", post);
+        String reviewed = VoteJournalRecovery.reviewDigest(snap, kind);
+        if (reviewed == null || !reviewed.equals(expect)) {
+            return VoteJournalRecovery.errorJson("state_changed", "The voting history changed since it was reviewed — refresh the status and review again.");
+        }
+        String body = VoteJournalRecovery.recoverRequestBody(kind, expect);
+        String resp;
+        if (VoteJournalRecovery.KIND_VOTER.equals(kind)) {
+            String q = NodeService.quiesceForVoterRecovery();
+            if (q != null) return VoteJournalRecovery.errorJson("quiesce_failed", q);
+            try {
+                resp = dashPost("/api/wallet/vote-journal/recover", body, token, 2000, 90000);
+            } finally {
+                NodeService.resumeAfterRestore(true);
+            }
+        } else {
+            resp = dashPost("/api/wallet/vote-journal/recover", body, token, 2000, 90000);
+        }
+        if (resp == null) {
+            return VoteJournalRecovery.errorJson("dashboard_unavailable", "The local dashboard did not answer the recovery request — check the status before trying again.");
+        }
+        return resp;
     }
 
     /** Call a JS callback (window.z0NativeCb) on the UI thread; data is JSON-quoted. */

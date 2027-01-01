@@ -84,8 +84,11 @@ compare these lists with the source. Legacy routes are included; nothing is omit
 | POST | `/api/onboarding` | cookie+CSRF | complete onboarding (profile, optional wallet mode) |
 | POST | `/api/onboarding/reset` | cookie+CSRF | delete `run/onboarding.json` |
 | GET | `/api/wallet/logs` | cookie | redacted tails of the wallet daemon and wallet-rpc logs |
+| POST | `/api/wallet/vote-journal/status` | cookie+CSRF | **v3.2.0**: force (or reuse) the read-only typed vote-journal probe; `{"refresh":true}` forces — `{"ok":true,"wallet":<probe>,"voter":<probe>,"backup":<backup>}` |
+| POST | `/api/wallet/vote-journal/prepare` | cookie+CSRF | **v3.2.0**: read-only recovery preflight for one journal (`{"kind":"wallet"\|"voter"}`, helper `--prepare-only`); nothing is written |
+| POST | `/api/wallet/vote-journal/recover` | cookie+CSRF | **v3.2.0**: guided vote-journal recovery `{"kind":"wallet"\|"voter","expect_digest":"<64 hex>","confirm":true}`; wallet kind stops the staking daemon (fresh passphrase window required), voter kind needs no node (the app quiesces z0d + z0-voter around the request); returns the helper JSON and fresh probes |
 
-Count: 42 `match` arms in `handle()` (39 under `/api/`, 3 pages/assets) plus the `POST /login`
+Count: 45 `match` arms in `handle()` (42 under `/api/`, 3 pages/assets) plus the `POST /login`
 and `GET /logout` handlers above. The five previously undocumented legacy/live routes called out
 by the audit are `/api/walletjob`, `/api/wallet/logs`, `/api/settings/lock_minutes`, `/api/qr` and
 `/api/onboarding/reset`.
@@ -95,9 +98,10 @@ by the audit are `/api/walletjob`, `/api/wallet/logs`, `/api/settings/lock_minut
 `DashboardActivity` injects `window.Z0Native` only into the loopback dashboard page it loads
 (`http://127.0.0.1:8080`); navigation to any non-loopback URL is blocked. The 18 void methods
 report their result asynchronously through `window.z0NativeCb(op, ok, data)` via
-`evaluateJavascript`. The 10 boolean/String-returning methods — `secureStoreAvailable()`,
+`evaluateJavascript`. The 12 boolean/String-returning methods — `secureStoreAvailable()`,
 `hasSealed()`, `sealedFormat()`, `deviceSecure()`, `scannerAvailable()`, `permissionStatus()`,
-`appUpdateSupported()`, `appUpdatePending()`, `discardAppUpdate()` and `isFreshForRestore()` —
+`appUpdateSupported()`, `appUpdatePending()`, `discardAppUpdate()`, `isFreshForRestore()`,
+`recoverVoteJournal(kind, expectDigest)` and `preflightVoteJournal(kind)` —
 return their value synchronously to the page (for example `Z0Native.appUpdatePending()` returns
 the JSON string directly). Methods marked "uncalled" are not referenced by any shipped web page
 and are kept as compatibility helpers.
@@ -132,6 +136,8 @@ and are kept as compatibility helpers.
 | 26 | `activateRestoredSigning()` | yes | confirm the previous device is retired (device credential) and enable signing after a restore |
 | 27 | `copySensitive(text, label)` | yes | copy a one-time secret to the clipboard with `EXTRA_IS_SENSITIVE` (Android 13+) and a 45 s auto-clear |
 | 28 | `setSensitiveScreen(on)` | yes | enable/disable `FLAG_SECURE` while a one-time secret overlay is on screen |
+| 29 | `recoverVoteJournal(kind, expectDigest)` | yes (v3.2.0) | guided vote-journal recovery (`kind` `wallet` or `voter`): typed pre-check on a fresh authenticated `/api/status`, reviewed-digest match, Keyguard device-credential prompt (`REQ_RECOVERY_CRED`), post-prompt re-check, then `POST /api/wallet/vote-journal/recover` with the per-process `X-Z0-CSRF` token and the device-token cookie (voter kind: `NodeService.quiesceForVoterRecovery()` stops z0d + z0-voter around the POST and `resumeAfterRestore(true)` runs in `finally`). Called on the WebView's JavaBridge thread (never the UI thread); it waits there (bounded) for the prompt result and the recovery worker and returns the final JSON to the page — the endpoint's reply, or a local `{"ok":false,"error":<short reason>,"code":<machine code>}` when refused (nothing is written) — and also reports the same JSON through `z0NativeCb("voteJournalRecover", ok, json)` |
+| 30 | `preflightVoteJournal(kind)` | yes (v3.2.0) | read-only prepare preflight: authenticated `POST /api/wallet/vote-journal/prepare` `{"kind":"wallet"\|"voter"}` with the CSRF token and device-token cookie; returns the dashboard JSON synchronously (or `{"ok":false,"error":…,"code":…}` when the dashboard is unreachable). The forced-refresh `POST /api/wallet/vote-journal/status {"refresh":true}` is called directly by the page through `api("POST", …)` (CSRF from the page meta tag), so no extra bridge method exists for it |
 
 Method names and count are checked against `DashboardActivity.java` (the `@JavascriptInterface`
 annotations) by `tests/host/test_android_hardening.sh`; the route table is checked against the

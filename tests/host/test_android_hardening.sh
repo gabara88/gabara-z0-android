@@ -419,14 +419,14 @@ body_has "$DA" 'private boolean consumePersistedPromptPending()' 'getBoolean(PRO
 body_has "$DA" 'private boolean consumePersistedPromptPending()' 'putBoolean(PROMPT_PENDING_PREF_KEY, false)' "consumePersistedPromptPending clears the persisted marker in the same step"
 body_has "$DA" 'private void persistPromptPending(boolean on)' 'getSharedPreferences(LOCK_PREFS, MODE_PRIVATE)' "the prompt marker lives in the z0node_lock SharedPreferences file"
 ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
-# R1/RESULT code list: the promptAuthOk condition must equal EXACTLY the seven Keyguard codes —
+# R1/RESULT code list: the promptAuthOk condition must equal EXACTLY the eight Keyguard codes —
 # extract every REQ_ token from the condition and compare the sorted list (a regression adding
 # "|| requestCode == REQ_BACKUP_EXPORT" or any other code fails).
 cond_src="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f { print } f && /\)\)[[:space:]]*\{/ { exit }')"
 cond_got="$(printf '%s\n' "$cond_src" | grep -oE 'REQ_[A-Z_]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
-cond_want="REQ_BACKUP_EXPORT_CRED REQ_CRED REQ_RECOVER REQ_RESTORE_ACTIVATE REQ_SEAL REQ_TOKEN REQ_UNLOCK"
+cond_want="REQ_BACKUP_EXPORT_CRED REQ_CRED REQ_RECOVER REQ_RECOVERY_CRED REQ_RESTORE_ACTIVATE REQ_SEAL REQ_TOKEN REQ_UNLOCK"
 cond_next="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && /\)\)[[:space:]]*\{/ { getline; print; exit }')"
-if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | grep -Fq 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | grep -Fq 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | grep -Fq 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the seven Keyguard codes (condition token set equals the expected seven; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the seven Keyguard codes (condition token set equals the expected seven; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
+if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | grep -Fq 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | grep -Fq 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | grep -Fq 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
 resume_body="$(method_body "$DA" 'protected void onResume()')"
 r_pers="$(printf '%s\n' "$resume_body" | line_of 'boolean persistedPending = consumePersistedPromptPending();')"
 r_ext="$(printf '%s\n' "$resume_body" | line_of 'boolean wasExternal = externalPrompt || persistedPending;')"
@@ -1353,7 +1353,7 @@ has "$BM" 'applyLegacyConfigRules(File b, boolean v3Origin)' "applyLegacyConfigR
 has "$BM" 'AssetSync.configAction(v3Origin,' "applyLegacyConfigRules passes the origin to configAction"
 has "$MA" 'Update migration waiting: ' "MainActivity shows a migration waiting reason in the sync card"
 # F050/F060: compiled checkpoint 53,000 tied to the bundled checkpoint file.
-has "$MN" 'const MAIN_COMPILED_CHECKPOINT: u64 = 53_000;' "MAIN_COMPILED_CHECKPOINT is 53,000 (z0 3.0.1)"
+has "$MN" 'const MAIN_COMPILED_CHECKPOINT: u64 = 56_400;' "MAIN_COMPILED_CHECKPOINT is 56,400 (z0 3.0.2)"
 lacks "$MN" 'const MAIN_COMPILED_CHECKPOINT: u64 = 46_500;' "the stale 46,500 constant is gone"
 has "$MN" 'include_bytes!("../../native/z0/crates/z0-node/checkpoints/main.bin")' "a unit test ties the constant to the bundled checkpoint file"
 has "$MN" 'fn eligible_height_for(tip_h: u64, archive: bool, checkpoint_only: bool, depth: Option<u64>) -> Option<u64>' "main.rs has the pure eligible_height_for helper"
@@ -1798,7 +1798,7 @@ has "$ROOT/docs/FEATURE_INVENTORY.md" 'New subaddress' "FEATURE_INVENTORY uses t
 lacks "$ROOT/docs/FEATURE_INVENTORY.md" 'New address flow' "FEATURE_INVENTORY no longer says New address flow (F116)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'Node screen' "FEATURE_INVENTORY has the Node screen entry (F116)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'POST /api/storage/profile' "FEATURE_INVENTORY lists the retention profiles endpoint (F116)"
-has "$ROOT/docs/FEATURE_INVENTORY.md" '547 steps' "FEATURE_INVENTORY states the current selftest step count (F102/F112)"
+has "$ROOT/docs/FEATURE_INVENTORY.md" '593 steps' "FEATURE_INVENTORY states the current selftest step count (F102/F112)"
 has "$ROOT/README.md" 'ci.yml' "README states the CI status accurately (F113)"
 lacks "$ROOT/README.md" 'not yet executed' "README no longer says the workflows were never executed (F113)"
 has "$CIT" 'test_update_android.sh' "ci.yml runs tests/host/test_update_android.sh (F113)"
@@ -1812,21 +1812,21 @@ has "$ABW" 'bash scripts/secret_scan.sh' "android-build.yml runs the privacy sca
 has "$ABW" 'NOT yet executed on a CI runner' "android-build.yml status stays honest (F113)"
 has "$ROOT/tests/ui/README.md" 'POST /api/storage/profile' "tests/ui/README fixture row names POST /api/storage/profile (F112)"
 has "$ROOT/tests/ui/README.md" 'replay=' "tests/ui/README fixture row names the &replay=N progress fixture (F112)"
-has "$ROOT/tests/ui/README.md" 'ok:true, total:547, passed:547, failed:0' "tests/ui/README reports the current selftest result row (F102/F112)"
+has "$ROOT/tests/ui/README.md" 'ok:true, total:593, passed:593, failed:0' "tests/ui/README reports the current selftest result row (F102/F112)"
 lacks "$ROOT/tests/ui/README.md" 'total:301' "tests/ui/README no longer reports the 301-step v2.2.0 result as latest (F112)"
 has "$APIMD" '# Dashboard HTTP routes and native bridge reference' "docs/API.md exists with the route/bridge reference (F118)"
 has "$APIMD" 'secureStoreAvailable()` | no (uncalled)' "docs/API.md marks the uncalled bridge helpers (F118)"
 n_api_routes="$(grep -cE '^\| (GET|POST) \| `' "$APIMD")"
-if [ "$n_api_routes" -eq 44 ]; then ok "docs/API.md lists all 42 route arms + login/logout ($n_api_routes rows, F118)"; else bad "docs/API.md route row count" "expected 44 rows, found $n_api_routes"; fi
+if [ "$n_api_routes" -eq 47 ]; then ok "docs/API.md lists all 45 route arms + login/logout ($n_api_routes rows, F118)"; else bad "docs/API.md route row count" "expected 47 rows, found $n_api_routes"; fi
 n_mn_routes="$(grep -E '\("(GET|POST)", "/' "$MN" | grep -v assert_eq | wc -l | tr -d ' ')"
-if [ "$n_mn_routes" -eq 42 ]; then ok "main.rs has 42 (method, path) route arms (F118)"; else bad "main.rs route arm count" "expected 42, found $n_mn_routes"; fi
+if [ "$n_mn_routes" -eq 45 ]; then ok "main.rs has 45 (method, path) route arms (F118)"; else bad "main.rs route arm count" "expected 45, found $n_mn_routes"; fi
 missing_routes=""
 for p in $(grep -oE '\("(GET|POST)", "/[^"]*"' "$MN" | sed -E 's/.*"(\/[^"]*)"/\1/' | sort -u); do
   grep -Fq "\`$p\`" "$APIMD" || missing_routes="$missing_routes $p"
 done
 if [ -z "$missing_routes" ]; then ok "every main.rs route path appears in docs/API.md (F118)"; else bad "docs/API.md is missing routes" "$missing_routes"; fi
 n_bridge="$(awk '/@JavascriptInterface/{getline; if (match($0, /(public|void|boolean|String)[^(]*\(/)) { s=substr($0,RSTART,RLENGTH); sub(/.* /,"",s); sub(/\(.*/,"",s); print s } }' "$DA" | sort -u | wc -l | tr -d ' ')"
-if [ "$n_bridge" -eq 28 ]; then ok "DashboardActivity exposes 28 @JavascriptInterface bridge methods (F118)"; else bad "bridge method count" "expected 28, found $n_bridge"; fi
+if [ "$n_bridge" -eq 30 ]; then ok "DashboardActivity exposes 30 @JavascriptInterface bridge methods (F118)"; else bad "bridge method count" "expected 30, found $n_bridge"; fi
 missing_bridge=""
 for m in $(awk '/@JavascriptInterface/{getline; if (match($0, /(public|void|boolean|String)[^(]*\(/)) { s=substr($0,RSTART,RLENGTH); sub(/.* /,"",s); sub(/\(.*/,"",s); print s } }' "$DA" | sort -u); do
   grep -Fq "\`$m(" "$APIMD" || missing_bridge="$missing_bridge $m"
@@ -1975,7 +1975,7 @@ has "$ROOT/tests/host/run_java_tests.sh" 'AssetSyncTest/ReplayLog (126 checks' "
 
 # -------------------------------------------------------------------------------------------------
 # Phase 1 extension (2027-01-01): Phase 1B reconciliation remediation (G1-G11 gap pins, the
-# Windows-runnable F073/F128 + F130 tests, the tests/ui/README checked-in 547-step report row).
+# Windows-runnable F073/F128 + F130 tests, the tests/ui/README checked-in 593-step v3.2.0 report row).
 echo "== Phase 1 extension: Phase 1B reconciliation pins (G1-G11, F073/F128, F130, G9)"
 # G1: USER_GUIDE 45 C clamp wording (WP3 review #9).
 has "$UG" 'saving clamps it to the 45 °C hard ceiling, so the saved value is the effective one' "G1: USER_GUIDE says saving clamps the battery temperature limit to the 45 °C hard ceiling"
@@ -2014,11 +2014,11 @@ has "$ROOT/patches/android-lock-fallbacks.patch" 'fn stale_or_forged_sidecar_can
 has "$RN" 'android-lock-fallbacks' "G8: run_native_tests.sh applies android-lock-fallbacks.patch"
 has "$AR" 'flock(2)`, kernel-released; no owner file' "G8: ARCHITECTURE describes the vote-journal lock as kernel flock(2) with no owner file"
 has "$MG" 'No owner files; leftover `*.owner` files from 3.0.3 or older are ignored' "G8: MIGRATION_V3 says no owner files exist and leftover *.owner files are ignored"
-# G9: tests/ui/README checked-in self-test row names the tracked 547-step report and the JSON agrees.
-has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 547-step v3.1.0 report**' "G9: tests/ui/README.md names the checked-in report as the 547-step v3.1.0 report"
+# G9: tests/ui/README checked-in self-test row names the tracked 593-step v3.2.0 report and the JSON agrees.
+has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 593-step v3.2.0 report**' "G9: tests/ui/README.md names the checked-in report as the 593-step v3.2.0 report"
 lacks "$ROOT/tests/ui/README.md" 'the 527-step WP3 report**' "G9: the stale '527-step WP3 report' checked-in claim is gone"
 lacks "$ROOT/tests/ui/README.md" 'is the 478-step C4 report' "G9: the stale 'is the 478-step C4 report' checked-in claim is gone"
-if grep -aq '"total":547,"passed":547,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 547-step v3.1.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 547/547/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 547/547/0 report the README row names" "tracked JSON or README mismatch"; fi
+if grep -aq '"total":593,"passed":593,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 593-step v3.2.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 547/547/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 547/547/0 report the README row names" "tracked JSON or README mismatch"; fi
 # G10: sensitive clipboard (F095): EXTRA_IS_SENSITIVE on API 33+ and the 45 s clear timer.
 has "$DA" 'ClipDescription.EXTRA_IS_SENSITIVE' "G10: copySensitive marks the clip EXTRA_IS_SENSITIVE (API 33+)"
 has "$DA" 'private static final long CLIP_CLEAR_MS = 45_000L;' "G10: the sensitive clipboard clear timer is 45 s"

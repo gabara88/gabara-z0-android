@@ -3366,6 +3366,536 @@
     click(nav("Overview"));
     await sleep(400);
 
+    // ---------------------------------------------------------------- v3.2.0 vote-journal recovery UI
+    z.stopPolling();
+    await sleep(120);
+    const vjDigestWallet = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const vjDigestVoter = "b2c3d4e5f60718293a4b5c6d7e8f90b2c3d4e5f60718293a4b5c6d7e8f90b2c3";
+    const vjDigestAside = "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2";
+    const vjTitle = "Automatic attestations stopped";
+    const vjBody = "This wallet's voting history belongs to another device. Confirm the previous signer has stopped before reviewing recovery.";
+    const vjPrevNative = window.Z0Native;
+    window.__vjPrep = [];
+    window.__vjRec = [];
+    window.__vjBackup = [];
+    window.Z0Native = Object.assign({}, vjPrevNative || {}, {
+      deviceSecure: () => true,
+      preflightVoteJournal: (kind) => {
+        window.__vjPrep.push(kind);
+        return fetch("/api/wallet/vote-journal/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind }) }).then((r) => r.text());
+      },
+      recoverVoteJournal: (kind, digest) => {
+        window.__vjRec.push([kind, digest]);
+        return fetch("/api/wallet/vote-journal/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, expect_digest: digest, confirm: true }) }).then((r) => r.text());
+      },
+      exportAppBackup: (pass) => {
+        window.__vjBackup.push(pass);
+      },
+    });
+    const vjState = async (qs) => {
+      await fetch("/__state?" + qs);
+      await z.refreshStatus(true);
+      await sleep(220);
+    };
+    const vjOpenWallet = async () => {
+      z.openTab("wallet");
+      await until(() => S.extra.balance && S.extra.transfers && S.extra.addr, 6000);
+      await sleep(220);
+    };
+    const vjModalIs = () => {
+      const m = modal();
+      return !!m && m.getAttribute("role") === "dialog" && m.getAttribute("aria-modal") === "true";
+    };
+    const vjWaitReview = () =>
+      until(() => {
+        const pf = q("#vjPreflight");
+        return !!pf && txt(pf).length > 0 && !/Checking the recovery preflight/.test(txt(pf));
+      }, 5000);
+    const vjTick = async () => {
+      const c = q("#vjConfirm");
+      if (c && !c.checked) c.click();
+      await sleep(60);
+    };
+    const vjPre = (k) => {
+      const m = modal();
+      const r = m && m.querySelector('[data-vj-pre="' + k + '"]');
+      return r ? txt(r.querySelector(".kv")) : "";
+    };
+    const vjReviewReopen = async (kind) => {
+      if (modal()) await closeTop();
+      const b = q(kind === "voter" ? "#vjBannerVoter" : "#vjBannerWallet");
+      const rb = b && btn(b, "Review recovery", true);
+      if (!rb) return false;
+      rb.click();
+      await until(() => modal() && /Review recovery/.test(mtext()), 3000);
+      await vjWaitReview();
+      return !!modal() && /Review recovery/.test(mtext());
+    };
+
+    // (1) wallet recoverable + typed status only + banner copy/placement + cached hero + status lines
+    await reset();
+    await vjState("vj=wallet&vjleak=1&vjlast=1&fresh=92");
+    await vjOpenWallet();
+    const vb = q("#vjBannerWallet");
+    const vbBtns = vb ? Array.from(vb.querySelectorAll("button")) : [];
+    const vbBtnTxt = vbBtns.map((b) => b.textContent.replace(/\s+/g, " ").trim());
+    step("recovery: wallet screen shows the blocker banner from typed status with the exact copy and three real buttons",
+      !!vb && visible(vb) && !!vb.querySelector("b") && txt(vb.querySelector("b")) === vjTitle && txt(vb.querySelector(".vj-banner-body")) === vjBody && vbBtns.length === 3 && vbBtns.every((b) => b.tagName === "BUTTON" && b.type === "button") && vbBtnTxt.join("|") === "Review recovery|View redacted details|Cancel" && vb.getAttribute("role") === "alert" && !!vb.getAttribute("aria-labelledby") && !!q("#" + vb.getAttribute("aria-labelledby")),
+      vb ? vbBtnTxt.join("|") + " :: " + txt(vb).slice(0, 200) : "no banner");
+    const vjViewTxt = txt("#view");
+    const vjPosBanner = vjViewTxt.indexOf(vjTitle);
+    const vjPosHero = vjViewTxt.indexOf("Total Holdings");
+    step("recovery: banner comes before any diagnostic output and the raw Wallet service error is not shown for the typed blocker",
+      vjPosBanner >= 0 && vjPosHero > vjPosBanner && !/Wallet service:/.test(vjViewTxt) && !/move it aside/.test(vjViewTxt) && !/another machine/.test(vjViewTxt),
+      JSON.stringify({ bannerAt: vjPosBanner, heroAt: vjPosHero }));
+    const vjHero = q("#view .hero");
+    step("recovery: the hero shows the cached balance while the voting history is recoverable (even unlocked)",
+      !!vjHero && /cached/.test(txt(vjHero.querySelector(".hero-label"))) && /Balance shown as cached — automatic attestations are stopped and the voting history needs review/.test(txt(vjHero)) && /513\.4600 Z0/.test(txt(vjHero)),
+      vjHero ? txt(vjHero).slice(0, 220) : "no hero");
+    const vjStat = q("#vjStatusWallet");
+    const vjStatTxt = txt(vjStat);
+    step("recovery: independent status lines render on the wallet screen (bonds, spending, node, voter, daemon, eligibility)",
+      !!vjStat && /Recovery & signing status/.test(vjStatTxt) && /Wallet voting history/.test(vjStatTxt) && /needs review — belongs to another device/.test(vjStatTxt) && /active \/ 5 total/.test(rowIn(vjStat, "Bonds")) && /unlocked — sending allowed/.test(rowIn(vjStat, "Spending")) && /synced · height 47,611/.test(rowIn(vjStat, "Node")) && /running · voting history: ok/.test(rowIn(vjStat, "Finality voter")) && /running — no attestation recorded this epoch yet/.test(rowIn(vjStat, "Staking daemon")) && /blocked: wallet voting history belongs to another device/.test(rowIn(vjStat, "Signing eligibility")) && !/attesting now|is attesting|attested this epoch/.test(vjStatTxt),
+      vjStatTxt.slice(0, 480));
+
+    // (2) daemon progress: running vs registration pending vs attested this epoch
+    await fetch("/__state?vjdaemon=pending"); await z.refreshStatus(true); await sleep(200);
+    const vjD1 = txt(q("#vjStatusWallet"));
+    await fetch("/__state?vjdaemon=attested"); await z.refreshStatus(true); await sleep(200);
+    const vjD2 = txt(q("#vjStatusWallet"));
+    await fetch("/__state?vjdaemon=running"); await z.refreshStatus(true); await sleep(200);
+    const vjD3 = txt(q("#vjStatusWallet"));
+    step("recovery: daemon health distinguishes process running, registration pending and attested this epoch from wallet.daemon_progress (never attesting from the process alone)",
+      /registration pending — the new installation can vote from the next registration window/.test(vjD1) && !/attested this epoch/.test(vjD1) && /attested this epoch \(16\)/.test(vjD2) && /running — last attested epoch 15 \(current epoch 16\) — not yet attested this epoch/.test(vjD3),
+      JSON.stringify([rowIn(q("#vjStatusWallet"), "Staking daemon")]));
+    await fetch("/__state?vjdaemon="); await z.refreshStatus(true); await sleep(180);
+
+    // (3) signing eligibility reason labels
+    const vjLabels = {
+      wallet_locked: "wallet locked", wallet_not_full: "wallet mode is not full", restore_pending: "restore pending", update_pending: "update pending",
+      busy_job: "wallet operation running", daemon_starting: "staking daemon starting", daemon_running: "staking daemon running",
+      journal_host_mismatch_wallet: "wallet voting history belongs to another device", journal_host_mismatch_voter: "voter voting history belongs to another device",
+      journal_not_verified: "voting history not verified", node_not_synced: "node not synced", node_offline: "node offline",
+      wallet_sync_stale: "wallet scan stale", keystore_missing: "staking keystore missing", archive_pre_existing: "a different preserved archive exists",
+      backup_not_current: "backup not current", recovery_running: "recovery in progress",
+    };
+    const vjBadLabels = Object.keys(vjLabels).filter((k) => vjSignReasonLabel(k) !== vjLabels[k]);
+    step("recovery: signing_eligibility.reasons map to short readable labels (unknown codes sanitized)",
+      vjBadLabels.length === 0 && vjSignReasonLabel("weird Reason!") === "weird_reason" && vjSignReasonLabel("x") === "x",
+      JSON.stringify(vjBadLabels));
+
+    // (4) redacted details modal: whitelisted fields only, no digest/path/log/error, accessible, Esc, focus trap, narrow wrap
+    const vbNow = q("#vjBannerWallet");
+    const vjDetailOpen = vbNow && btn(vbNow, "View redacted details", true);
+    if (vjDetailOpen) vjDetailOpen.click();
+    await until(() => modal() && /View redacted details/.test(mtext()), 2500);
+    const vjDetail = modal();
+    const vjDetailTxt = mtext();
+    const vjDRow = (k) => rowIn("#overlay .modal", k);
+    step("recovery: View redacted details opens an accessible modal (role=dialog, aria-modal, labelled title, focusable dialog)",
+      vjModalIs() && !!vjDetail && !!vjDetail.querySelector(".modal-h h2") && vjDetail.getAttribute("aria-labelledby") === vjDetail.querySelector(".modal-h h2").id && txt(vjDetail.querySelector(".modal-h h2")) === "View redacted details" && vjDetail.getAttribute("tabindex") === "-1",
+      vjDetail ? JSON.stringify({ role: vjDetail.getAttribute("role"), modal: vjDetail.getAttribute("aria-modal"), lbl: vjDetail.getAttribute("aria-labelledby") }) : "no modal");
+    step("recovery: redacted details list the whitelisted probe fields only (no digest, path, raw log, last_error or unrelated extra fields)",
+      /Written on a different device\/installation \(host_mismatch\)/.test(vjDRow("Status")) && vjDRow("Confirmed") === "yes" && /written on a different device/.test(vjDRow("Reason")) && /\[redacted\]/.test(vjDRow("Reason")) && /different device\/installation/.test(vjDRow("This device's binding")) && /matches this wallet's chain/.test(vjDRow("Chain")) && /^7 \(bond-tagged: 7, untagged: 0\)/.test(vjDRow("Records")) && vjDRow("Finality floor") === "slot 420" && vjDRow("History consistency") === "consistent" && vjDRow("Writer") === "stopped" && /no preserved archive yet/.test(vjDRow("Preserved archive")) && vjDRow("Archive status") === "absent" && vjDRow("Recovery") === "not started" && /verified current/.test(vjDRow("Last app backup")) && !new RegExp(vjDigestWallet).test(vjDetailTxt) && !new RegExp(vjDigestAside).test(vjDetailTxt) && !/[0-9a-f]{64}/.test(vjDetailTxt) && !/\/data\//.test(vjDetailTxt) && !/raw helper error/.test(vjDetailTxt) && !/synthetic raw helper log/.test(vjDetailTxt) && !/another machine/.test(vjDetailTxt) && !/move it aside/.test(vjDetailTxt) && /The full diary, file names and hashes are not shown here; the redacted daemon log is under Staking & Voting → Advanced\./.test(vjDetailTxt),
+      vjDetailTxt.slice(0, 420));
+    const vjNarrowOk = await (async () => {
+      const m = modal();
+      if (!m) return false;
+      const prev = m.style.width, prevMax = m.style.maxWidth;
+      m.style.width = "320px"; m.style.maxWidth = "320px";
+      void m.offsetWidth;
+      const fits = m.scrollWidth <= m.clientWidth + 1;
+      m.style.width = prev; m.style.maxWidth = prevMax;
+      return fits;
+    })();
+    step("recovery: redacted details wrap the long reason text at phone width (320 px) without horizontal overflow", vjNarrowOk, "");
+    const vjForbidden = /\b(mv|adb|rm|sed|cp|rename)\b|move it aside|shell command|command line/i;
+    const vjScanDet = vjDetailTxt + " " + txt(vjDetail);
+    step("recovery: redacted details contain no generic rename button, shell command or manual-file-move hint",
+      !vjForbidden.test(vjScanDet) && !anyBtn(modal(), "Rename"), (vjScanDet.match(vjForbidden) || [""])[0]);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(140);
+    step("recovery: Esc closes the redacted details modal", !modal() && !q("#overlay .modal"), txt(q("#overlay")).slice(0, 60));
+    const vb2 = q("#vjBannerWallet");
+    if (vb2) { const db = btn(vb2, "View redacted details", true); if (db) db.click(); }
+    await until(() => modal() && /View redacted details/.test(mtext()), 2500);
+    const vjTrapM = modal();
+    const vjTrapF = vjTrapM ? Array.from(vjTrapM.querySelectorAll("button")).filter((b) => !b.disabled) : [];
+    let vjTrapOk = false;
+    if (vjTrapF.length >= 2) {
+      vjTrapF[vjTrapF.length - 1].focus();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      const a1 = document.activeElement === vjTrapF[0];
+      vjTrapF[0].focus();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+      const a2 = document.activeElement === vjTrapF[vjTrapF.length - 1];
+      vjTrapOk = a1 && a2;
+    }
+    step("recovery: the modal traps keyboard focus (Tab wraps last→first, Shift+Tab wraps first→last)", vjTrapOk, "buttons=" + vjTrapF.length);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(120);
+
+    // (5) Review recovery modal: structure, copy, checkbox gate, preflight, precondition rows, health rows, export backup flow
+    const vjRevOpen = await vjReviewReopen("wallet");
+    const vjRev = modal();
+    const vjRevTxt = mtext();
+    const vjIdx = (s) => vjRevTxt.indexOf(s);
+    step("recovery: Review recovery opens on the blocker first, then confirmation, changes, preconditions, preflight and health",
+      vjRevOpen && vjModalIs() && txt(vjRev.querySelector(".modal-h h2")) === "Review recovery" && vjIdx(vjTitle) >= 0 && vjIdx(vjTitle) < vjIdx("Owner confirmation") && vjIdx("Owner confirmation") < vjIdx("What will change") && vjIdx("What will change") < vjIdx("What does not change") && vjIdx("What does not change") < vjIdx("Preconditions") && vjIdx("Preconditions") < vjIdx("Preflight check") && vjIdx("Preflight check") < vjIdx("Current health"),
+      JSON.stringify({ open: vjRevOpen, iTitle: vjIdx(vjTitle), iOwner: vjIdx("Owner confirmation"), iPre: vjIdx("Preconditions"), iPf: vjIdx("Preflight check"), iHealth: vjIdx("Current health") }));
+    step("recovery: Review explains what changes and what does not (new installation id, records + floor, .old kept, nothing started automatically, current-period key, no reward promise)",
+      /new installation id/i.test(vjRevTxt) && /Every vote record and the finality floor are carried over unchanged/.test(vjRevTxt) && /kept byte-for-byte under its z0-wallet\.votes\.old name/.test(vjRevTxt) && /Automatic attestations stay stopped/.test(vjRevTxt) && /current-period key remains the old registration until the next registration window/.test(vjRevTxt) && /No reward is promised/.test(vjRevTxt) && /Epochs without an attestation or vote earn nothing/.test(vjRevTxt) && /The wallet, staking keystore, staking journal \(\.stakesign\), registrations, staking log, voter key and journal/.test(vjRevTxt) && /Recovery never unlocks spending and never moves funds/.test(vjRevTxt),
+      vjRevTxt.slice(1000, 1700));
+    const vjCb = q("#vjConfirm");
+    step("recovery: the previous-signer confirmation checkbox states closing the window is not enough and Recover stays disabled until ticked",
+      !!vjCb && vjCb.type === "checkbox" && !!vjCb.closest("label") && vjCb.closest("label").htmlFor === "vjConfirm" && /The previous signer has stopped and automatic restart mechanisms are retired/.test(txt(vjCb.closest("label"))) && /closing its window only is not enough/i.test(txt(vjCb.closest("label"))) && /autostart, service, scheduled task or auto-launch/.test(txt(vjCb.closest("label"))) && q("#vjRecoverBtn").disabled === true,
+      txt(vjCb && vjCb.closest("label")).slice(0, 240));
+    step("recovery: Review runs the prepare preflight on open (bridge preflightVoteJournal) and shows the would result",
+      window.__vjPrep.length === 1 && window.__vjPrep[0] === "wallet" && /Preflight passed: ready to migrate/.test(txt(q("#vjPreflight"))) && /7 record\(s\), floor slot 420/.test(txt(q("#vjPreflight"))) && /6 period\(s\) checked/.test(txt(q("#vjPreflight"))) && (await hasAction("vj:prepare:wallet")),
+      txt(q("#vjPreflight")).slice(0, 220));
+    step("recovery: Review precondition rows show device credential, wallet + fresh passphrase, verified backup with Export app backup, node synced, writers, storage and the spending-lock note",
+      /ready — device lock confirmed when you tap Recover/.test(vjPre("device")) && /unlocked/.test(vjPre("wallet")) && /fresh — \d+ s left/.test(vjPre("fresh")) && /verified for this journal/.test(vjPre("backup")) && !!btn(vjRev.querySelector('[data-vj-pre="backup"]'), "Export app backup", true) && /synced · height 47,611/.test(vjPre("node")) && /running — it will be stopped before recovery/.test(vjPre("writers")) && /none running/.test(vjPre("busy")) && /none pending/.test(vjPre("pending")) && /enough free space/.test(vjPre("storage")) && /Starting automatic attestations locks spending and blocks sends while restricted attestation continues/.test(vjRevTxt),
+      ["device:" + vjPre("device"), "backup:" + vjPre("backup"), "node:" + vjPre("node"), "storage:" + vjPre("storage")].join(" | "));
+    const vjHR = q("#vjHealthRows");
+    step("recovery: Review shows independent health rows (bonds, spending, node, finality voter, staking daemon, signing eligibility)",
+      !!vjHR && /active \/ 5 total/.test(rowIn(vjHR, "Bonds")) && /unlocked — sending allowed/.test(rowIn(vjHR, "Spending")) && /synced · height 47,611/.test(rowIn(vjHR, "Node")) && /running · voting history: ok/.test(rowIn(vjHR, "Finality voter")) && /running — no attestation recorded this epoch yet/.test(rowIn(vjHR, "Staking daemon")) && /blocked: wallet voting history belongs to another device/.test(rowIn(vjHR, "Signing eligibility")),
+      vjHR ? ["Bonds:" + rowIn(vjHR, "Bonds"), "Daemon:" + rowIn(vjHR, "Staking daemon"), "Elig:" + rowIn(vjHR, "Signing eligibility")].join(" | ") : "no health rows");
+    const vjDis0 = q("#vjRecoverBtn").disabled;
+    vjCb.click(); await sleep(60);
+    const vjEn1 = !q("#vjRecoverBtn").disabled;
+    q("#vjConfirm").click(); await sleep(60);
+    const vjDis2 = q("#vjRecoverBtn").disabled;
+    q("#vjConfirm").click(); await sleep(60);
+    const vjEn3 = !q("#vjRecoverBtn").disabled;
+    step("recovery: Recover stays disabled until the confirmation is ticked and preflight is ok (tick enables, untick disables)",
+      vjDis0 && vjEn1 && vjDis2 && vjEn3, JSON.stringify([vjDis0, vjEn1, vjDis2, vjEn3]));
+    step("recovery: no generic rename button, shell command or manual-file-move hint appears in the Review dialog",
+      !vjForbidden.test(vjRevTxt) && !anyBtn(vjRev, "Rename") && !anyBtn(vjRev, "Move"), (vjRevTxt.match(vjForbidden) || [""])[0]);
+    // Export app backup reuses the existing app backup flow (modal -> Z0Native.exportAppBackup)
+    const vjExpBtn = btn(vjRev.querySelector('[data-vj-pre="backup"]'), "Export app backup", true);
+    if (vjExpBtn) vjExpBtn.click();
+    await until(() => modal() && !!q("#bkPass"), 2500);
+    const vjExpModal = modal();
+    const vjExpOk = !!vjExpModal && !!vjExpModal.querySelector(".modal-h h2") && txt(vjExpModal.querySelector(".modal-h h2")) === "Export app backup" && !!q("#bkPass") && !!btn(vjExpModal, "Choose location & export", true);
+    setVal("bkPass", "correct-horse-battery");
+    const vjExpGo = btn(modal(), "Choose location & export", true);
+    if (vjExpGo) vjExpGo.click();
+    await until(() => !modal() && window.__vjBackup.length === 1, 2500);
+    step("recovery: Export app backup reuses the existing app backup flow (Export app backup modal → Z0Native.exportAppBackup with the passphrase)",
+      vjExpOk && window.__vjBackup.length === 1 && window.__vjBackup[0] === "correct-horse-battery" && !modal(),
+      JSON.stringify(window.__vjBackup));
+
+    // (6) backup manifest missing / not current vs matching gates Recover
+    await vjState("vjbackup=missing");
+    await vjReviewReopen("wallet");
+    const vjBkMissRow = vjPre("backup");
+    await vjTick();
+    const vjMissDisabled = q("#vjRecoverBtn").disabled && /missing — export an app backup/.test(vjBkMissRow) && !!btn(modal().querySelector('[data-vj-pre="backup"]'), "Export app backup", true);
+    await vjState("vjbackup=mismatch");
+    await vjReviewReopen("wallet");
+    const vjMisRow = vjPre("backup");
+    await vjTick();
+    const vjMisDisabled = q("#vjRecoverBtn").disabled && /not current — export an app backup/.test(vjMisRow);
+    await vjState("vjbackup=");
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjMatchEnabled = !q("#vjRecoverBtn").disabled && /verified for this journal/.test(vjPre("backup"));
+    step("recovery: Recover is disabled while the backup manifest is missing or not current and enabled once the backup is verified current",
+      vjMissDisabled && vjMisDisabled && vjMatchEnabled, JSON.stringify({ miss: vjBkMissRow, mis: vjMisRow, enabled: vjMatchEnabled }));
+    await closeTop();
+
+    // (7) blocked preflight: code + short safe message + next safe action, never the raw helper message/path
+    await vjState("vjprep=blocked_identity");
+    await vjReviewReopen("wallet");
+    const vjPf1 = txt(q("#vjPreflight"));
+    await vjTick();
+    const vjPf1Dis = q("#vjRecoverBtn").disabled;
+    await vjState("vjprep=blocked_stale");
+    await vjReviewReopen("wallet");
+    const vjPf2 = txt(q("#vjPreflight"));
+    await vjTick();
+    const vjPf2Dis = q("#vjRecoverBtn").disabled;
+    await vjState("vjprep=error");
+    await vjReviewReopen("wallet");
+    const vjPf3 = txt(q("#vjPreflight"));
+    await vjTick();
+    const vjPf3Dis = q("#vjRecoverBtn").disabled;
+    step("recovery: blocked preflight shows the code, short safe message and next safe action (never the raw helper message/path) and keeps Recover disabled",
+      /Preflight blocked \(identity_unavailable\)/.test(vjPf1) && /staking keys needed to verify/.test(vjPf1) && /Run Recover bonds \(Staking → My Bonds\) first, then retry/.test(vjPf1) && !/\/data\//.test(vjPf1) && !/synthetic raw helper message/.test(vjPf1) && vjPf1Dis &&
+      /Preflight blocked \(stale_history\)/.test(vjPf2) && /older than what the network has already counted/.test(vjPf2) && /Keep the device as it is and seek help/.test(vjPf2) && !/\/data\//.test(vjPf2) && vjPf2Dis &&
+      /Preflight blocked \(preflight_failed\)/.test(vjPf3) && /Preflight could not run: prepare did not answer \(synthetic\)/.test(vjPf3) && vjPf3Dis,
+      JSON.stringify([vjPf1.slice(0, 150), vjPf2.slice(0, 150), vjPf3.slice(0, 150)]));
+    await vjState("vjprep=");
+    await closeTop();
+
+    // (8) wallet path: fresh passphrase re-auth first when fresh_secs_left is 0, then the native recover call, success state
+    window.__vjRec.length = 0; window.__vjPrep.length = 0;
+    S.freshUntil = 0;
+    await reset();
+    await vjState("vj=wallet&fresh=0&vjleak=1");
+    await vjOpenWallet();
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjFreshRow = vjPre("fresh");
+    q("#vjRecoverBtn").click();
+    await until(() => q("#reauthPass") && /Confirm it's you/.test(mtext()), 3000);
+    const vjReauthShown = !!q("#reauthPass") && /Confirm your wallet passphrase to recover the voting history/.test(mtext());
+    setVal("reauthPass", "wrongpass");
+    click(q("#reauthGo"));
+    await sleep(320);
+    const vjReauthErr = /passphrase is incorrect/.test(txt(q("#reauthErr")));
+    const vjNoCallYet = window.__vjRec.length === 0;
+    setVal("reauthPass", "correct-horse-battery");
+    click(q("#reauthGo"));
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 6000);
+    step("recovery: wallet path asks for the fresh passphrase first when fresh_secs_left is 0 (wrong passphrase refused, native bridge not called early)",
+      /needs confirmation/.test(vjFreshRow) && vjReauthShown && vjReauthErr && vjNoCallYet, JSON.stringify({ fresh: vjFreshRow, shown: vjReauthShown, err: vjReauthErr, early: vjNoCallYet }));
+    const vjSuccTxt = mtext();
+    const vjCall = window.__vjRec[0] || [];
+    step("recovery: Recover calls Z0Native.recoverVoteJournal once with wallet and the reviewed live digest (fixture receives it)",
+      window.__vjRec.length === 1 && vjCall[0] === "wallet" && vjCall[1] === vjDigestWallet && (await hasAction("vj:recover:wallet")) && (await hasAction("vj:digest:wallet:" + vjDigestWallet)) && (await hasAction("auth:fresh")),
+      JSON.stringify(window.__vjRec));
+    step("recovery: success state shows the exact reminder, preserved .old name, records and floor, not started, no reward promise, and no daemon start",
+      /Recovered\. Start automatic attestations from Staking & Voting when ready\./.test(vjSuccTxt) && /kept byte-for-byte as z0-wallet\.votes\.old/.test(vjSuccTxt) && /7/.test(rowIn(modal(), "Records carried")) && /slot 420/.test(rowIn(modal(), "Finality floor carried")) && /not started — start them from Staking & Voting when ready/.test(vjSuccTxt) && /No reward is promised/.test(vjSuccTxt) && !/already recovered/.test(vjSuccTxt) && !(await hasAction("daemon:start")) && !/guaranteed|will earn|earning rewards/i.test(vjSuccTxt),
+      vjSuccTxt.slice(0, 420));
+    await closeTop();
+    await z.refreshStatus(true); await sleep(240);
+    const vjPostW = (S.status.wallet.vote_journal || {});
+    step("recovery: after success the refreshed status is recovered (phase done, recoverable false, no banner) and the status block shows recovered + eligible",
+      vjPostW.recovery_phase === "done" && vjPostW.recoverable === false && !q("#vjBannerWallet") && !/Automatic attestations stopped/.test(txt("#view")) && !!q("#vjStatusWallet") && /recovered at/.test(txt(q("#vjStatusWallet"))) && /^eligible$/.test(rowIn(q("#vjStatusWallet"), "Signing eligibility")),
+      JSON.stringify({ phase: vjPostW.recovery_phase, rec: vjPostW.recoverable, elig: rowIn(q("#vjStatusWallet"), "Signing eligibility"), block: txt(q("#vjStatusWallet")).slice(0, 140) }));
+    const vjHeroPost = q("#view .hero");
+    const vjHeroPostTxt = txt(vjHeroPost);
+    step("recovery: after recovery the balance stays marked cached (cached — refreshes at the next scan) until a successful scan",
+      !!vjHeroPost && /cached/.test(txt(vjHeroPost.querySelector(".hero-label"))) && /Balance cached — refreshes at the next scan/.test(vjHeroPostTxt) && /Balance cached — refreshes at the next scan/.test(txt(q("#view"))) && /513\.4600 Z0/.test(vjHeroPostTxt),
+      vjHeroPostTxt.slice(0, 220));
+    await fetch("/__state?vjbal=fresh"); await z.refreshStatus(true); await sleep(240);
+    const vjHeroFresh = txt(q("#view .hero"));
+    step("recovery: after a successful scan newer than recovery_at the hero shows verified on chain — scanned after recovery (no cached chip)",
+      /Verified on chain \(height 47,611\) — scanned after recovery/.test(vjHeroFresh) && !/cached/.test(txt(q("#view .hero .hero-label"))) && !/refreshes at the next scan/.test(vjHeroFresh),
+      vjHeroFresh.slice(0, 220));
+
+    // (9) blocked helper results: short safe message + next safe action, never a success claim or raw helper text
+    window.__vjRec.length = 0;
+    await reset();
+    await vjState("vj=wallet&vjleak=1&vjrec=blocked_identity&fresh=92");
+    await vjOpenWallet();
+    await vjReviewReopen("wallet");
+    await vjTick();
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Recovery not completed/.test(mtext()), 5000);
+    const vjFail1 = mtext();
+    step("recovery: blocked helper result (identity_unavailable) shows the short safe message and next safe action (Recover bonds → retry), no success claim, no raw helper text/path",
+      /Recovery not completed/.test(vjFail1) && /staking keys needed to verify this voting history are not available on this device/.test(vjFail1) && /Run Recover bonds \(Staking → My Bonds\) first, then retry\./.test(vjFail1) && /Nothing was changed/.test(vjFail1) && /identity_unavailable/.test(vjFail1) && !/Recovered\./.test(vjFail1) && !/\/data\//.test(vjFail1) && !/synthetic raw helper message/.test(vjFail1) && window.__vjRec.length === 1 && window.__vjRec[0][0] === "wallet",
+      vjFail1.slice(0, 360));
+    const vjCodeCases = [
+      ["blocked_stale", "stale_history", "older than what the network has already counted", "Keep the device as it is and seek help"],
+      ["blocked_archive", "pre_existing_archive", "A different preserved copy already exists", "Nothing was changed. Seek help before trying again."],
+      ["blocked_untagged", "untagged_history", "older records that cannot be verified", "Keep the device as it is and seek help"],
+      ["blocked_backup", "backup_not_current", "The current backup is missing or out of date", "Tap Export app backup on the Review recovery screen, then retry."],
+      ["blocked_node", "node_not_synced", "The node is not synced yet", "Wait for the node to finish syncing, then retry."],
+    ];
+    let vjCodeOk = true;
+    const vjCodeBad = [];
+    for (const [vjMode, vjCode, vjMsg, vjNext] of vjCodeCases) {
+      if (modal()) await closeTop();
+      await fetch("/__state?vj=wallet&vjrec=" + vjMode + "&fresh=92"); await z.refreshStatus(true); await sleep(160);
+      await vjReviewReopen("wallet");
+      await vjTick();
+      const vjBefore = window.__vjRec.length;
+      q("#vjRecoverBtn").click();
+      await until(() => modal() && /Recovery not completed/.test(mtext()) && window.__vjRec.length > vjBefore, 5000);
+      const t = mtext();
+      const okCase = t.includes(vjCode) && t.includes(vjMsg) && t.includes(vjNext) && !/Recovered\./.test(t) && !/raw hidden message/.test(t) && !/\/data\//.test(t) && !/\b(rename|reset|delete|mv|rm|cp|adb|move)\b|move it aside|shell command|command line/i.test(t);
+      if (!okCase) { vjCodeOk = false; vjCodeBad.push(vjCode + " :: " + t.slice(0, 160)); }
+    }
+    step("recovery: stale_history, pre_existing_archive, untagged_history, backup_not_current and node_not_synced each show their code, safe message and next action (no manual file moves)",
+      vjCodeOk, vjCodeBad.join(" | ") || ("cases=" + vjCodeCases.length));
+
+    // (10) reauth-required bridge error opens the passphrase confirmation; cancelling returns to Review
+    if (modal()) await closeTop();
+    await fetch("/__state?vj=wallet&vjrec=reauth&fresh=92"); await z.refreshStatus(true); await sleep(180);
+    await vjReviewReopen("wallet");
+    await vjTick();
+    q("#vjRecoverBtn").click();
+    await until(() => q("#reauthPass") && /Confirm it's you/.test(mtext()), 4000);
+    const vjReauth2 = !!q("#reauthPass");
+    await closeTop();
+    await sleep(320);
+    const vjAfterCancel = !!modal() && /Review recovery/.test(mtext());
+    step("recovery: a reauth-required bridge error opens the passphrase confirmation; cancelling returns to Review recovery",
+      vjReauth2 && vjAfterCancel, JSON.stringify({ shown: vjReauth2, back: vjAfterCancel }));
+
+    // (11) voter path: banner on Staking & Voting, voter Review + direct native recover without passphrase prompt
+    if (modal()) await closeTop();
+    window.__vjRec.length = 0; window.__vjPrep.length = 0;
+    await reset();
+    await fetch("/__state?vj=voter&vjleak=1&fresh=92"); await z.refreshStatus(true); await sleep(220);
+    z.openTab("staking", "overview"); await sleep(360);
+    const vjOvVoter = q("#vjBannerVoter");
+    const vjOvTxt = txt("#view");
+    step("recovery: voter recoverable shows the exact-copy banner on Staking & Voting → Overview before the card content (no wallet banner on Overview)",
+      !!vjOvVoter && visible(vjOvVoter) && txt(vjOvVoter.querySelector("b")) === vjTitle && txt(vjOvVoter.querySelector(".vj-banner-body")) === vjBody && ["Review recovery", "View redacted details", "Cancel"].every((t) => !!btn(vjOvVoter, t, true)) && vjOvTxt.indexOf(vjTitle) >= 0 && vjOvTxt.indexOf(vjTitle) < vjOvTxt.indexOf("Epoch & Attestation Window") && !q("#vjBannerWallet"),
+      vjOvVoter ? txt(vjOvVoter).slice(0, 200) : "no voter banner");
+    z.openSub("voting"); await sleep(320);
+    const vjVoteBanner = q("#vjBannerVoter");
+    const vjVoteTxt = txt("#view");
+    const vjVoteJournalRow = rowIn(cardEl("Voter Process"), "Vote journal");
+    step("recovery: Voting tab shows the voter banner above the Voter Process card and marks the vote journal blocked — written on another device",
+      !!vjVoteBanner && visible(vjVoteBanner) && vjVoteTxt.indexOf(vjTitle) >= 0 && vjVoteTxt.indexOf(vjTitle) < vjVoteTxt.indexOf("Voter Process") && /blocked — written on another device/.test(vjVoteJournalRow) && !/journal lock held by the voter/.test(vjVoteJournalRow),
+      vjVoteJournalRow);
+    const vjVoterReview = await vjReviewReopen("voter");
+    const vjVoterModal = mtext();
+    step("recovery: voter Review marks the wallet passphrase as not applicable and runs preflight for the voter kind",
+      vjVoterReview && /not applicable \(no wallet passphrase needed for the voter path\)/.test(vjVoterModal) && window.__vjPrep.includes("voter") && /Preflight passed: ready to migrate — 5 record\(s\), floor slot 410/.test(txt(q("#vjPreflight"))) && (await hasAction("vj:prepare:voter")),
+      txt(q("#vjPreflight")).slice(0, 180));
+    await vjTick();
+    const vjVoterEn = !q("#vjRecoverBtn").disabled;
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    const vjVoterCall = window.__vjRec[0] || [];
+    const vjVoterTxt = mtext();
+    step("recovery: voter path calls Z0Native.recoverVoteJournal(voter, digest) directly without a passphrase prompt and shows the voter completion (votes.old, 5 records, floor 410)",
+      vjVoterEn && window.__vjRec.length === 1 && vjVoterCall[0] === "voter" && vjVoterCall[1] === vjDigestVoter && !/reauthPass/.test(vjVoterTxt) && (await hasAction("vj:recover:voter")) && /Recovered\. Start automatic attestations from Staking & Voting when ready\./.test(vjVoterTxt) && /kept byte-for-byte as votes\.old/.test(vjVoterTxt) && /slot 410/.test(rowIn(modal(), "Finality floor carried")) && /5/.test(rowIn(modal(), "Records carried")),
+      JSON.stringify({ calls: window.__vjRec, txt: vjVoterTxt.slice(0, 200) }));
+    await closeTop();
+    await z.refreshStatus(true); await sleep(240);
+    const vjVPost = S.status.voter.vote_journal || {};
+    step("recovery: after voter recovery the refreshed status is done, the Voting tab banner disappears and the voter status block shows recovered",
+      vjVPost.recovery_phase === "done" && vjVPost.recoverable === false && !q("#vjBannerVoter") && !!q("#vjStatusVoter") && /recovered at/.test(txt(q("#vjStatusVoter"))) && !/blocked — written on another device/.test(rowIn(cardEl("Voter Process"), "Vote journal")),
+      JSON.stringify({ phase: vjVPost.recovery_phase, rec: vjVPost.recoverable, row: rowIn(cardEl("Voter Process"), "Vote journal") }));
+
+    // (12) both journals recoverable: each screen shows its own banner
+    await reset();
+    await fetch("/__state?vj=both&vjleak=1&fresh=92"); await z.refreshStatus(true); await sleep(220);
+    z.openTab("wallet"); await sleep(320);
+    const vjBothW = q("#vjBannerWallet");
+    const vjBothWNoV = !q("#vjBannerVoter");
+    z.openTab("staking", "overview"); await sleep(340);
+    const vjBothOvW = q("#vjBannerWallet");
+    const vjBothOvV = q("#vjBannerVoter");
+    const vjBothAlso = !!vjBothOvV && /Also: the finality voter's history belongs to another device\./.test(txt(vjBothOvV));
+    z.openSub("voting"); await sleep(300);
+    const vjBothVotingV = q("#vjBannerVoter");
+    const vjBothVotingW = q("#vjBannerWallet");
+    step("recovery: with both journals recoverable each screen shows its own banner (wallet screen → wallet only; Overview → both with the Also line; Voting → voter only)",
+      !!vjBothW && vjBothWNoV && !!vjBothOvW && !!vjBothOvV && vjBothAlso && !!vjBothVotingV && !vjBothVotingW,
+      JSON.stringify({ w: !!vjBothW, wNoV: vjBothWNoV, ovW: !!vjBothOvW, ovV: !!vjBothOvV, also: vjBothAlso, votingV: !!vjBothVotingV, votingW: !!vjBothVotingW }));
+
+    // (13) damaged / unconfirmed never-recoverable: no banner, no Review, no status block
+    await fetch("/__state?vj=damaged&fresh=92"); await z.refreshStatus(true); await sleep(200);
+    z.openTab("wallet"); await sleep(280);
+    const vjDamTxt = txt("#view");
+    const vjDamNoBanner = !q(".vj-banner") && !/Automatic attestations stopped/.test(vjDamTxt) && !anyBtn(q("#view"), "Review recovery") && !q("#vjStatusWallet") && !anyBtn(q("#view"), "View redacted details");
+    await fetch("/__state?vj=unconfirmed&fresh=92"); await z.refreshStatus(true); await sleep(200);
+    const vjUncNo = !q(".vj-banner") && !/Automatic attestations stopped/.test(txt("#view")) && !anyBtn(q("#view"), "Review recovery");
+    step("recovery: damaged and unconfirmed (host_mismatch not confirmed) journals are never recoverable: no banner, no Review button, no status block",
+      vjDamNoBanner && vjUncNo, JSON.stringify({ damaged: vjDamNoBanner, unconfirmed: vjUncNo, head: vjDamTxt.slice(0, 120) }));
+
+    // (14) last_error mentioning another machine with typed status ok: no banner, existing wallet error banner kept
+    await fetch("/__state?vj=ok&vjlast=1&fresh=92"); await z.refreshStatus(true); await sleep(240);
+    const vjOkTxt = txt("#view");
+    step("recovery: a wallet last_error containing 'another machine' does NOT trigger the banner when the typed vote_journal status is ok, and the existing Wallet service error banner stays",
+      !q(".vj-banner") && !/Automatic attestations stopped/.test(vjOkTxt) && !anyBtn(q("#view"), "Review recovery") && /Wallet service:/.test(vjOkTxt) && /another machine/.test(vjOkTxt) && !!q("#view .banner.bad"),
+      vjOkTxt.slice(0, 220));
+
+    // (15) Staking Overview with the wallet journal blocked: daemon card + Start automatic attestations routes to Review
+    await reset();
+    await fetch("/__state?vj=wallet&vjlast=1&fresh=92&daemon=0"); await z.refreshStatus(true); await sleep(220);
+    z.openTab("staking", "overview"); await sleep(360);
+    const vjOvTxt2 = txt("#view");
+    const vjDaemonCardTxt = cardText("Staking Daemon");
+    step("recovery: Staking & Voting → Overview shows the wallet banner and the Staking Daemon card reads Stopped — voting history belongs to another device with Review recovery (no raw Wallet service text)",
+      !!q("#vjBannerWallet") && !q("#vjBannerVoter") && /Stopped — voting history belongs to another device/.test(vjDaemonCardTxt) && !!btn(cardEl("Staking Daemon"), "Review recovery", true) && !/Wallet service:/.test(vjOvTxt2) && !/move it aside/.test(vjOvTxt2) && /Stopped — voting history belongs to another device/.test(rowIn(cardEl("Staking Daemon"), "Status")),
+      vjDaemonCardTxt.slice(0, 240));
+    const vjStartBtn = btn(cardEl("Staking Daemon"), "Start automatic attestations", true);
+    if (vjStartBtn) vjStartBtn.click();
+    await until(() => modal() && /Review recovery/.test(mtext()), 3000);
+    await sleep(220);
+    const vjStartOpenedReview = !!modal() && /Review recovery/.test(mtext()) && !/Explicit opt-in/.test(mtext()) && !(await hasAction("daemon:start"));
+    step("recovery: Start automatic attestations with a typed wallet blocker opens Review recovery instead of the consent dialog or POST /api/wallet/daemon",
+      !!vjStartBtn && vjStartOpenedReview, JSON.stringify({ btn: !!vjStartBtn, actions: (await actions()).slice(-5) }));
+    if (modal()) await closeTop();
+
+    // (16) Cancel dismisses the banner for this session only
+    const vjB0 = q("#vjBannerWallet");
+    const vjCancelBtn = vjB0 && btn(vjB0, "Cancel", true);
+    if (vjCancelBtn) vjCancelBtn.click();
+    await sleep(180);
+    await z.refreshStatus(true); await sleep(180);
+    const vjDismissedNow = !q("#vjBannerWallet") && !/Automatic attestations stopped/.test(txt("#view")) && !!S.vjDismissed && S.vjDismissed.wallet === true;
+    const vjNoRecoverAction = !(await hasAction("vj:recover"));
+    step("recovery: Cancel dismisses the banner for this session only (no recovery call, nothing renamed, stays dismissed across a status refresh)",
+      !!vjCancelBtn && vjDismissedNow && vjNoRecoverAction && !/rename/i.test(txt("#view")),
+      JSON.stringify({ dismissed: S.vjDismissed, last: (await actions()).slice(-4) }));
+    S.vjDismissed = {};
+    await z.refreshStatus(true); await sleep(160);
+
+    // (17) resume variant: preserved archive fields + preserved archive digest passed to recoverVoteJournal
+    window.__vjRec.length = 0;
+    await reset();
+    await fetch("/__state?vj=resume&vjleak=1&fresh=92"); await z.refreshStatus(true); await sleep(220);
+    await vjOpenWallet();
+    const vjResB = q("#vjBannerWallet");
+    const vjResDetailsBtn = vjResB && btn(vjResB, "View redacted details", true);
+    if (vjResDetailsBtn) vjResDetailsBtn.click();
+    await until(() => modal() && /View redacted details/.test(mtext()), 2500);
+    const vjResDet = mtext();
+    const vjResDtOk = /Missing \(missing\)/.test(vjDRow("Status")) && /a preserved archive exists \(ok\)/.test(vjDRow("Preserved archive")) && vjDRow("Archive status") === "ok" && /different device\/installation/.test(vjDRow("Archive host binding")) && vjDRow("Archive records") === "7" && vjDRow("Archive floor") === "slot 420" && !new RegExp(vjDigestAside).test(vjResDet) && !/[0-9a-f]{64}/.test(vjResDet) && !/\/data\//.test(vjResDet);
+    await closeTop();
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjResPre = txt(q("#vjPreflight"));
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    const vjResCall = window.__vjRec[0] || [];
+    step("recovery: resume variant (live journal missing, preserved archive present) lists the archive fields and passes the preserved archive digest to recoverVoteJournal",
+      vjResDtOk && /Preflight passed: ready to migrate/.test(vjResPre) && window.__vjRec.length === 1 && vjResCall[0] === "wallet" && vjResCall[1] === vjDigestAside && /kept byte-for-byte as z0-wallet\.votes\.old/.test(mtext()) && !new RegExp(vjDigestAside).test(mtext()),
+      JSON.stringify({ dt: vjResDtOk, pre: vjResPre.slice(0, 120), calls: window.__vjRec }));
+    await closeTop();
+
+    // (18) repeated taps: one native call
+    window.__vjRec.length = 0;
+    await fetch("/__state?vj=wallet&fresh=92"); await z.refreshStatus(true); await sleep(200);
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjRB = q("#vjRecoverBtn");
+    vjRB.click(); vjRB.click();
+    const vjRB2 = q("#vjRecoverBtn");
+    if (vjRB2) vjRB2.click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    step("recovery: repeated taps on Recover call the native bridge once (button disabled on first click, single flight)",
+      window.__vjRec.length === 1 && (await hasAction("vj:recover:wallet")), JSON.stringify(window.__vjRec));
+    await closeTop();
+
+    // (19) already_migrated wording (preflight would + helper result)
+    window.__vjRec.length = 0;
+    await fetch("/__state?vj=wallet&fresh=92&vjprep=already"); await z.refreshStatus(true); await sleep(200);
+    await vjReviewReopen("wallet");
+    const vjPrepAlready = txt(q("#vjPreflight"));
+    await closeTop();
+    await fetch("/__state?vjprep=&vjrec=already"); await z.refreshStatus(true); await sleep(200);
+    await vjReviewReopen("wallet");
+    await vjTick();
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    const vjAlreadyTxt = mtext();
+    step("recovery: already_migrated (preflight would + helper result) says it was already recovered and still shows the start reminder (no reward promise)",
+      /already recovered on this device — no changes are needed/.test(vjPrepAlready) && /already recovered on this device — no changes were needed/.test(vjAlreadyTxt) && /Recovered\. Start automatic attestations from Staking & Voting when ready\./.test(vjAlreadyTxt) && /No reward is promised/.test(vjAlreadyTxt),
+      JSON.stringify({ prep: vjPrepAlready.slice(0, 100), txt: vjAlreadyTxt.slice(0, 200) }));
+    await closeTop();
+
+    // restore the fixture and native bridge for the final report steps
+    window.__vjRec.length = 0; window.__vjPrep.length = 0; window.__vjBackup.length = 0;
+    S.vj = null;
+    S.vjDismissed = {};
+    if (vjPrevNative) window.Z0Native = vjPrevNative;
+    else { try { delete window.Z0Native; } catch (e) {} }
+    await setState("full");
+    z.startPolling();
+    click(nav("Overview"));
+    await sleep(400);
+
     // final: report
     R.ok = R.errors.length === 0;
     R.total = R.steps.length;

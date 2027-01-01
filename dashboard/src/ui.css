@@ -813,3 +813,34 @@ body.reduce-anim *,body.reduce-anim *::before,body.reduce-anim *::after{animatio
   .subtabs.settings-nav .subtab .ic{width:19px;height:19px;margin:0}
   .subtabs.settings-nav .subtab.on{box-shadow:none}
 }
+
+/* ---------- v3.2.0: guided vote-journal recovery (banner, review, redacted details) ---------- */
+.vj-banner-wrap{margin-bottom:12px}
+.vj-banner .bn-body{min-width:0}
+.vj-banner-body{margin-top:3px;overflow-wrap:anywhere;line-height:1.5}
+.vj-banner .vj-actions{margin-top:10px;gap:8px}
+.vj-banner .btn{min-height:44px;white-space:normal;text-align:left;max-width:100%}
+.vj-also{color:var(--amber);overflow-wrap:anywhere}
+.vj-status-card .card-h h2{font-size:14px}
+.vj-status-card .krow .kv{overflow-wrap:anywhere}
+.modal.vj-modal{overflow-wrap:anywhere}
+.modal.vj-modal .modal-body{overflow-wrap:anywhere}
+.modal.vj-modal .modal-foot .btn{min-height:44px;white-space:normal;text-align:left;max-width:100%}
+.modal.vj-modal .kv{overflow-wrap:anywhere;word-break:break-word}
+.vj-h{font-size:13px;font-weight:700;margin:16px 0 6px;color:var(--fg)}
+.vj-check{display:flex;align-items:flex-start;gap:9px;min-height:44px;line-height:1.5;cursor:pointer}
+.vj-check input{flex:0 0 auto;margin-top:3px}
+.vj-check span{min-width:0;overflow-wrap:anywhere}
+.vj-pre .kk{flex:0 1 auto}
+.vj-pre .kv{flex:1 1 auto;max-width:62%}
+.vj-pre .btn{min-height:44px;white-space:normal;text-align:left}
+.vj-review .krow .kk{max-width:44%}
+.vj-details .krow .kk{max-width:42%}
+.vj-preflight{margin-top:4px}
+@media (max-width:640px){
+  .modal.vj-modal{padding:16px 14px}
+  .vj-pre .krow{flex-direction:column;align-items:flex-start;gap:3px}
+  .vj-pre .kv{max-width:100%;text-align:left}
+  .vj-review .krow .kk,.vj-details .krow .kk{max-width:100%}
+  .vj-banner .vj-actions .btn{flex:1 1 auto}
+}
