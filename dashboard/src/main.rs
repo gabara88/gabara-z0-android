@@ -3990,6 +3990,11 @@ fn acc_route_autostake_prepare_with(b: &Arc<Base>, body: &str, fresh: bool, unlo
     if dry_exit != Some(0) {
         return Err(format!("the stake preview failed: {}", redacted_tail));
     }
+    // The fingerprint comparison is over: closing the hold restarts the hot wallet RPC that
+    // this route stopped, so the approval inputs below are evaluated against live wallet facts
+    // again (a wallet without a live-balances watch snapshot would otherwise read rpc_running
+    // as false and refuse every preparation as stale).
+    drop(_preview_hold);
     let plan_sha256 = sha256::sha256_hex(plan_raw.as_bytes());
     let result_sha256 = fs::read(b.root.join(ACC_AUTOSTAKE_RESULT_FILE)).map(|bytes| sha256::sha256_hex(&bytes)).unwrap_or_else(|_| "absent".to_string());
     let dry_json = AJ::obj(vec![
@@ -4286,6 +4291,10 @@ fn acc_commit_prepare(
     if replan.plan.node_height != sidecar.plan_node_height || replan.plan.tip_height != sidecar.terms.tip_height || replan.plan.reference_height != sidecar.terms.reference_height {
         return Err(acc_commit_fail_changed("the chain tip moved since the prepared preview"));
     }
+    // The re-plan fingerprint comparison is over: closing the hold restarts the hot wallet RPC
+    // stopped for it, so Phase C evaluates the approval inputs against live wallet facts (and
+    // the unlocked session is left in its normal state if the commit is refused).
+    drop(_preview_hold);
     let commit_plan_sha256 = sha256::sha256_hex(replan_raw.as_bytes());
     // Fee disclosure: the owner must explicitly confirm a plan that pays any fee (or a
     // remainder below 10 Z0 disclosed by the engine).

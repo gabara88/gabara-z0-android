@@ -338,8 +338,12 @@ struct St {
     sync_saved: String,
     /// Count of active read-only preview fingerprints (automatic staking prepare/re-plan). While
     /// non-zero the hot wallet RPC is not restarted (its start-up sync could rewrite the wallet
-    /// file inside the fingerprint window); it restarts on demand when the hold ends.
+    /// file inside the fingerprint window); when the last hold ends the RPC is restarted if this
+    /// route stopped it.
     preview_hold: u32,
+    /// True when [`stop_rpc_for_preview`] stopped a running hot wallet RPC inside the current
+    /// preview window, so [`preview_fingerprint_end`] restores the unlocked session's RPC.
+    preview_rpc_was_running: bool,
 }
 
 struct Job {
@@ -2113,6 +2117,7 @@ impl WalletMon {
                 last_sync_error_at: snum("error_unix"),
                 sync_saved,
                 preview_hold: 0,
+                preview_rpc_was_running: false,
             }),
             fresh_gate: Mutex::new(()),
             jobs: Mutex::new(Vec::new()),
@@ -2517,13 +2522,30 @@ impl WalletMon {
     /// request, so nothing can rewrite the wallet files inside the fingerprint comparison.
     pub fn preview_fingerprint_begin(&self) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.preview_hold == 0 {
+            st.preview_rpc_was_running = false;
+        }
         st.preview_hold = st.preview_hold.saturating_add(1);
     }
 
-    /// Close one preview fingerprint window (see [`preview_fingerprint_begin`]).
+    /// Close one preview fingerprint window (see [`preview_fingerprint_begin`]). When the last
+    /// window closes, restore the hot wallet RPC that [`stop_rpc_for_preview`] stopped so the
+    /// unlocked session is back in its normal state: the approval route re-evaluates the wallet
+    /// facts right after the comparison window, and without a live RPC every preparation on a
+    /// wallet without a live-balances watch snapshot was refused as stale (`rpc_running=false`).
+    /// Best effort: if the RPC cannot start, the facts stay stale and the route fails closed.
     pub fn preview_fingerprint_end(&self) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         st.preview_hold = st.preview_hold.saturating_sub(1);
+        if st.preview_hold == 0 && st.preview_rpc_was_running {
+            st.preview_rpc_was_running = false;
+            if st.rpc.is_none() && st.pass.is_some() && !st.daemon_starting && !st.recovering {
+                if let Some(p) = st.pass.as_ref() {
+                    let pass = SecretBytes::new(p.as_slice().to_vec());
+                    let _ = self.start_rpc(&mut st, pass.as_slice());
+                }
+            }
+        }
     }
 
     /// Flush the hot wallet-rpc's synced state to disk and stop it (without a second
@@ -2540,6 +2562,7 @@ impl WalletMon {
             let tok = self.rpc_token();
             let _ = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"refresh\",\"params\":{}}", 8000);
         }
+        st.preview_rpc_was_running = true;
         self.stop_rpc_mode(&mut st, false);
     }
 
@@ -6441,6 +6464,96 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(7900), "the refresh request times out after 8 s ({elapsed:?})");
         assert!(elapsed < Duration::from_millis(11_000), "stop_rpc is bounded by the read timeout + terminate ({elapsed:?})");
         assert!(!pid_alive(pid), "the child is terminated after the timeout");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Automatic staking prepare/commit: the read-only preview fingerprint window stops the hot
+    /// wallet RPC and closing the last hold restarts it, so the approval route right after the
+    /// window evaluates live wallet facts again. Without the restart, a wallet without a
+    /// live-balances watch snapshot read `rpc_running=false` after the window and refused every
+    /// preparation as stale (prepare returned approval_required=false / can_commit=false).
+    #[cfg(unix)]
+    #[test]
+    fn preview_hold_restores_the_hot_rpc_that_it_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("z0wallet-previewhold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), b"{}").unwrap();
+        // A stand-in z0-wallet-rpc that only has to exist and stay alive: this test process
+        // answers the refresh POST and accepts the readiness probe on RPC_ADDR.
+        let bin = dir.join("bin/z0-wallet-rpc");
+        fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        let _guard = RPC_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = std::net::TcpListener::bind(RPC_ADDR).expect("bind wallet RPC stub");
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let mut held: Vec<std::net::TcpStream> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop2.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        if let Ok(n) = s.read(&mut buf) {
+                            if n > 0 {
+                                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                                let _ = s.flush();
+                            }
+                        }
+                        held.push(s);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        // 1) A hold that never stopped an RPC starts nothing when it ends.
+        w.preview_fingerprint_begin();
+        w.stop_rpc_for_preview();
+        w.preview_fingerprint_end();
+        assert!(w.st.lock().unwrap().rpc.is_none(), "no RPC is started for a hold that stopped none");
+        // 2) Nested holds: the RPC comes back only when the LAST hold closes.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+            st.rpc = Some(dummy_child());
+        }
+        w.preview_fingerprint_begin();
+        w.preview_fingerprint_begin();
+        w.stop_rpc_for_preview();
+        {
+            let st = w.st.lock().unwrap();
+            assert!(st.rpc.is_none(), "the hot RPC is stopped inside the fingerprint window");
+            assert!(st.preview_rpc_was_running, "the hold remembers that it stopped a running RPC");
+        }
+        w.preview_fingerprint_end();
+        assert!(w.st.lock().unwrap().rpc.is_none(), "still held: the RPC is not restarted yet");
+        w.preview_fingerprint_end();
+        let restarted = {
+            let mut st = w.st.lock().unwrap();
+            assert!(!st.preview_rpc_was_running, "the restore flag is cleared once the hold ends");
+            assert!(w.rpc_alive(&mut st), "the hot RPC is restarted when the last preview hold ends");
+            st.rpc.is_some()
+        };
+        assert!(restarted, "the hot RPC is restarted when the last preview hold ends");
+        {
+            let mut st = w.st.lock().unwrap();
+            if let Some(c) = st.rpc.take() {
+                kill_child(c);
+            }
+            let _ = st.pass.take();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(RPC_ADDR);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
