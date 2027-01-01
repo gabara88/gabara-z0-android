@@ -120,7 +120,7 @@ rm -rf "$APP/build"/* "$APP/gen"/*
 # into place; a stale file in app/assets/bin would otherwise be packaged).
 for b in $BUNDLE_BINS; do cp "$BINS/$b" "$APP/assets/bin/$b"; done
 cp "$ROOT/config/installed-releases.json" "$APP/assets/bin/installed-releases.json"
-printf '%s\n' "${Z0_CORE_VERSION:-3.0.1 (gdb20455)}" > "$APP/assets/bin/core-version.txt"
+printf '%s\n' "${Z0_CORE_VERSION:-3.0.2 (g634501b)}" > "$APP/assets/bin/core-version.txt"
 (cd "$APP/assets/bin" && sha256sum $BUNDLE_BINS installed-releases.json core-version.txt > SHA256SUMS)
 # v3.0.0 network manifests: the shipped bundle's checksums (network-manifest.txt) and the 2.2.0
 # bundle's checksums (network-legacy.txt, to recognise unmodified legacy app-managed files).

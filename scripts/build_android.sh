@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible Android ARM64 build of every native binary the app bundles or ships with:
-#   z0d            official z0 node (z0 v3.0.1, commit db20455) + patches/android-v3-storage.patch
+#   z0d            official z0 node (z0 v3.0.2, commit 634501b) + patches/android-v3-storage.patch
 #                  (Android fallocate hole punching on whole file-system blocks, hole-punch
 #                  probe gate, actually-released byte counting, legacy z0d.json keys
 #                  prune_without_finality / statements_cache_mb and --prune-checkpoint-only)
@@ -72,10 +72,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/android_env.sh"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10 CARGO_HTTP_MULTIPLEXING=false
 Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-3.1.0}"
-# Embedded core version: the upstream commit this snapshot came from (z0 v3.0.1, commit
-# db20455). Without this, z0-node/build.rs would run `git describe` in this checkout and print
+# Embedded core version: the upstream commit this snapshot came from (z0 v3.0.2, commit
+# 634501b). Without this, z0-node/build.rs would run `git describe` in this checkout and print
 # an unrelated tag of this repository in `z0d version` / getinfo.
-export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-gdb20455}"
+export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-g634501b}"
 export Z0_BUILD_VERSION
 # Privacy hardening: no personal build paths in binaries; strip symbols, debug info and compiler
 # comments from every output binary. CARGO_PROFILE_RELEASE_DEBUG=0 also overrides the upstream
@@ -138,8 +138,8 @@ echo "== patches"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-owner-binder.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-dry-run-safety.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-flush-save.patch"
-# Android storage stack, rebased on z0 v3.0.0 (commit 0647314) and re-checked on z0 v3.0.1
-# (commit db20455, applied unchanged): the v2.0.0 prune-punch and
+# Android storage stack, rebased on z0 v3.0.0 (commit 0647314), re-checked on z0 v3.0.1
+# (commit db20455) and on z0 v3.0.2 (commit 634501b), applied unchanged: the v2.0.0 prune-punch and
 # prune-hardening patches are superseded by upstream's v3 proof pruning plus
 # android-v3-storage.patch (Android hole punching, probe gate, released-byte counting, legacy
 # z0d.json keys), android-statements-cache.patch and the punching-gate regression test.
@@ -189,7 +189,7 @@ apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-claim-binding-pairi
 # is unchanged. Companion: patches/miner-parent-watch.md.
 apply_patch "$ROOT/native/z0-Miner" "$ROOT/patches/miner-parent-watch.patch"
 
-echo "== z0d (z0 node v3.0.1, with the Android storage patch)"
+echo "== z0d (z0 node v3.0.2, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2
 
 echo "== z0-voter, z0-wallet, z0-wallet-rpc"

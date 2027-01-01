@@ -75,7 +75,7 @@ for p in "${PATCHES[@]}"; do
 done
 
 # The z0-node build script reads the version tag from git; the extracted copy has no repository.
-export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-gdb20455}"
+export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-g634501b}"
 CARGO="${CARGO:-cargo}"
 TOOLCHAIN="${Z0_RUST_TOOLCHAIN:-1.96.0}"
 if "$CARGO" "+$TOOLCHAIN" --version >/dev/null 2>&1; then
