@@ -1,5 +1,7 @@
 # Recovery Guide
 
+> **v3.2.0 note (production-signed release candidate, awaiting publication approval):** guided recovery for a vote journal made on another device — the **Automatic attestations stopped** banner on Wallet and Staking & Voting, **Review recovery** / **View redacted details** / **Cancel**, the verified-current-backup record `run/backup.last.json` written by every app export, and the history-preserving migration that keeps the original journal byte-for-byte as `<journal>.old` and binds a new installation to this device (section 5c below). The embedded core moves to official Z0 v3.0.2 (compiled checkpoint 56,400, reads v3.0.1 restart data without a replay). The v3.2.0 additional-scope opt-ins (Automatic Staking, live balances, wallet notifications) are off by default, are not exported in backups, and fail closed after restore, recovery or a wallet identity change until re-authorised with fresh authentication (section 5d below). See `docs/RELEASE_NOTES-v3.2.0.md`.
+>
 > **v3.1.0 note (versionCode 34, published 2027-01-01, production-signed):** the backup export and restore flow is stricter. Export needs a passphrase of at least 12 characters, the confirmed device credential (Keyguard) and — for a full-mode signing wallet — an unlocked wallet with a fresh passphrase confirmation; the archive leaves out the dashboard/RPC tokens, the P2P identity, `run/voter.addr`, `run/app-lock.json` and `run/machine-id`. Restore is offered on a fresh installation only, refuses an existing/used voter identity, stops the services first, quarantines the restored journals, staking keystore and pairing under `run/previous-device/restore-<stamp>/`, stays signing-locked until the owner confirms activation with the device credential, and only then carries the previous vote journals to `votes.old` / `z0-wallet.votes.old` (never deleting or rolling back a live journal; a damaged or other-chain `.old` makes the voter refuse to start). A restored installation cannot sign until recovery is verified. See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and the backup sections in [SECURITY.md](SECURITY.md).
 >
 > **v3.0.0 note:** updating from 2.2.0 never touches wallet files, the voter key or vote journal, `blocks.z0`, backups or tokens. Back up before updating. The first start (and any start after an unclean stop) reopens the stored chain from the last usable checkpoint (or the whole store when none is usable); proofs already verified are not re-checked. The dashboard shows **First replay after the core update N%** once after a core update (`run/replay-pending.json`) and **Replaying saved blocks N%** otherwise. Never roll back a vote journal. See [MIGRATION_V3.md](MIGRATION_V3.md).
@@ -254,6 +256,140 @@ journals. After activation, if a wallet was restored, run **Recover bonds** (Sta
 to rebuild the staking keystore — it is rebuilt with `created_here=false`, keeping the restore
 barrier at the current epoch — then **Start automatic attestations**.
 
+## 5c. Guided recovery when a voting history belongs to another device (v3.2.0)
+
+Since v3.1.0 the vote journals (`data/wallet/z0-wallet.votes` of the staking daemon and
+`data/voter/votes` of the finality voter) carry the hash of the device that wrote them. A journal
+copied from another device or installation — for example a desktop `z0-wallet.votes` copied into
+the Android data directory — is refused by the writer with *"was made on another machine; a copy
+must not vote"*, and the staking daemon or voter stops. v3.2.0 turns that dead end into a guided,
+history-preserving recovery. It never edits the host binding, never copies a machine id, never
+bypasses registration and never starts an empty journal.
+
+**What the screens show.** The Wallet screen (for the wallet journal) and Staking & Voting (for
+the voter journal) show **"Automatic attestations stopped"** with: *"This wallet's voting history
+belongs to another device. Confirm the previous signer has stopped before reviewing recovery."*
+Buttons: **Review recovery**, **View redacted details**, **Cancel**. This banner comes from a
+read-only typed probe of the journal (status, records, floor, bond labels, host relation,
+archive) — never from log or error text. *View redacted details* lists those whitelisted facts
+only (no paths, digests, keys or logs). *Cancel* dismisses the banner for the session only; it
+changes nothing by itself. Never rename or delete a journal by hand, and never copy `run/machine-id`
+from another device.
+
+**Preconditions before anything is written** (the Review recovery window checks each one):
+
+1. Device credential (screen lock) confirmed; for the wallet journal the wallet must be unlocked
+   and the passphrase freshly confirmed (within the 2-minute window, asked again if needed).
+2. The owner ticks the confirmation that the previous signer has stopped **and** automatic
+   restart mechanisms are retired (closing its window is not enough: stop its wallet/daemon and
+   disable autostart, a service, a scheduled task or auto-launch on that device).
+3. A **verified current backup**: the app export from **Settings → Backup & recovery → Export app
+   backup** after v3.2.0 writes `run/backup.last.json` (SHA-256 of every exported file). Recovery
+   needs that record to match the live journal byte-for-byte. Backups exported by older versions
+   have no record, so export once first; re-export if the journal changed since.
+4. The node is synced and its chain id matches the wallet/journal; no restore or update is
+   pending and no other wallet job is running.
+5. All writers of the journal are stopped. For the wallet journal the app stops the staking
+   daemon; for the voter journal the app briefly stops `z0d` and `z0-voter` (the dashboard stays
+   up) and resumes them afterwards. The helper itself also takes the journal's own lock, so a
+   live writer is always refused (`writer_locked`).
+6. The journal is intact and consistent: a valid v1 journal of this chain whose records carry
+   bond labels, made by *this* wallet's staking bonds (or this voter's key) and on the old
+   installation's keys, and not behind the chain. Damage, double or surround votes, a record at
+   or below the floor, missing bond labels, a wrong wallet/voter, or a valid older copy whose
+   counted votes are missing are all **refused** with a short code and a safe next step
+   (diagnosis only; no manual file moves are suggested).
+
+**What recovery does.** Under the recovery lock and the journal lock it re-reads the journal and
+requires the exact bytes the owner reviewed (a changed file is refused as `state_changed`). It
+keeps the original journal byte-for-byte as `<journal>.old` (exclusive create, mode 0600, never
+overwriting a different existing archive), then builds the new journal with the shared writer:
+a fresh random installation id, this device's host hash, the same chain, the same floor and
+every record in its original order. The new file is staged, re-validated, renamed over the live
+file in one step, read back and verified, and only then recorded as complete
+(`run/vote-journal-recovery/state-<kind>.json`, plus an append-only `result-<kind>-<unix>.json`).
+A crash between any two steps resumes from the recorded phase without rewriting the live file or
+the archive; repeated taps return *already migrated* and write nothing. The wallet is opened
+read-only and a legacy format-1 wallet file is refused rather than rewritten; the helper signs
+nothing and holds no spending keys.
+
+**What it never does.** It never overwrites or deletes `.old`, never drops a record or lowers the
+floor, never migrates untagged, conflicting, stale, damaged or unconfirmed histories, never
+touches wallet files, the staking keystore, staking journals, registrations or `voter.json`, and
+never starts the staking daemon or the voter. Recovery itself leaves spending as it was; starting
+automatic attestations afterwards locks spending and blocks sends while restricted attestation
+continues.
+
+**After recovery.** The new installation gets new voting session keys. The previous
+installation's key for the current key period is still the one registered on chain, so the
+daemon reports *not registered by this installation* for that period and votes nothing there; in
+the next registration window it registers its new keys and can vote and attest again. Carried
+bond-tagged records keep refusing a double or surround vote of the same bond across
+installations. No reward is promised: epochs without an attestation or vote earn nothing, and
+the current period may be missed. The wallet balance shown after recovery is marked cached until
+the next successful scan. The status card separates bond status, spending lock, node health,
+voter status, daemon health (process running, registration pending, attested this epoch) and
+signing eligibility, so a running process is never shown as a successful attestation. Use
+**Start automatic attestations** in Staking & Voting when ready (fresh passphrase required).
+
+**Advanced / desktop use.** The same checks are available from the command line of the bundled
+`z0-wallet`:
+
+```
+z0-wallet vote-journal-status --wallet-journal <path> --voter-journal <path> --chain <hex64>
+z0-wallet vote-journal-migrate --kind wallet|voter --journal <path> --chain <hex64> \
+    --expect-digest <sha3-256 of the reviewed journal> --state-dir <dir> \
+    --confirm-previous-stopped [--prepare-only] [--voter-dir <dir>] [--wallet <file> ...]
+```
+
+`vote-journal-status` is strictly read-only and prints one JSON object per journal. The migrate
+helper prints one JSON document (`{"ok":true,...}` or `{"ok":false,"error":{"code":...}}`) and
+exits 0 only on success. Codes include `not_host_mismatch`, `missing`, `damaged`,
+`wrong_format`, `wrong_chain`, `inconsistent_history`, `untagged_history`, `target_below_floor`,
+`identity_unavailable`, `identity_mismatch`, `stale_history`, `pre_existing_archive`,
+`writer_locked`, `writer_running`, `state_changed`, `confirmation_required`,
+`wallet_upgrade_required`, `node_unavailable`, `chain_mismatch`, `node_not_synced` and `io`.
+`run/vote-journal-recovery/` holds only counts, digests, phase names and timestamps; it is not
+part of any backup.
+
+## 5d. v3.2.0 opt-in authorisations after restore, recovery or an identity change
+
+The v3.2.0 additional-scope features are **off by default** and bind their authorisation to the
+wallet's stable identity (`run/wallet.identity`, a SHA-256 prefix of the wallet's public v2
+header salt written on first unlock). They fail closed when the wallet is restored, recovered or
+replaced:
+
+- **Automatic Staking** (Settings → Staking automation) pauses / fails closed when a restore is
+  pending, after a completed wallet journal recovery, when the wallet identity differs from the
+  one recorded with the authorisation, or when `run/wallet.identity` is missing or unreadable. A
+  corrupt `run/autostake.json` is kept as `run/autostake.json.corrupt` and the engine starts
+  failed-closed. Re-enable it with fresh authentication and a new owner decision — a queued or
+  partially executed proposal is never treated as a bond. Disabling/revoking is immediate and
+  needs no fresh authentication; broadcast intents are kept only for reconciliation.
+- **Live balances while locked** (Settings → Wallet security) fail closed on an identity mismatch
+  or missing identity; revoking wipes `run/watch.snapshot.json` and records
+  `secret_accessible:false`. On Android `ViewVault.wipe()` deletes `run/watch.sealed` and its
+  Keystore key alias on opt-out or identity change, and `open()` returns nothing for missing,
+  corrupt, tampered or invalidated material. After a restore the scanner material no longer
+  matches the restored wallet identity: `WatchMonitor.java` stops its watch-only `z0-wallet-rpc`,
+  wipes the seal + `data/watch/z0-wallet.json` + `run/watch-rpc-token` + `run/watch.scan.json` +
+  `run/watch.snapshot.json` and POSTs `/api/watch/disable`, so live balances must be enrolled
+  again (fresh authentication) for the restored wallet. Restore quiesce stops the watch-only rpc
+  first and excludes it from the hot-wallet process check, so an enabled monitor never blocks a
+  backup restore; `resumeAfterRestore(true)` wakes it again. The view key never leaves the device
+  and the dashboard never receives it.
+- **Wallet notifications** (Settings → Alerts) start off after a restore or on a new
+  installation; the in-app alert history is per installation.
+- **Backups never carry these files.** `run/autostake.json`, `run/watch.json`,
+  `run/watch.snapshot.json`, `run/watch.sealed`, `run/alerts.json` and `run/wallet.identity` are
+  not in the `BackupZip` allowlist: export omits them, restore never writes them, and the
+  features simply start off / fail closed until the owner opts in again. That is intentional —
+  a restored or moved installation must not inherit a spending authorisation or view material
+  from another device.
+- **Nothing else changes for recovery:** the guided vote-journal recovery (§5c) and the
+  v3.1.0 backup/restore/activation flow (§5b) are unchanged, and the v3.2.0 release candidate keeps the
+  guided recovery from the private v3.1.1 hotfix (versionCode 36 > 35).
+
 ## 5a. Wallet backup, restore and recovery (v2.1.0-rc1; UI updated in v2.2.0-rc1)
 
 Only relevant if you chose a wallet mode on the tablet (default is voting-only — no wallet file
@@ -265,8 +401,9 @@ exists).
 > sidecars from a PC wallet, keep them together with
 > `z0-wallet.json`: `.staking`, `.stakesign`, `.staking-log`, `.votes` (and `.registrations`) are
 > part of the official wallet state and the anti-double-sign journal protects against
-> double-attestation. Do **not** copy `run/wallet.bonds.json`, `run/addressbook.json` or
-> `run/history.jsonl` between devices — they are convenience caches only. Installing an update
+> double-attestation. Do **not** copy `run/wallet.bonds.json`, `run/wallet.staking.json`,
+> `run/addressbook.json` or `run/history.jsonl` between devices — they are convenience caches
+> only (the staking cache holds public claim heights/amounts, no keys). Installing an update
 > stops the running staking daemon and locks the wallet; after the update re-unlock and start the
 > daemon again (consent + fresh-auth).
 

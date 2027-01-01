@@ -159,7 +159,7 @@ public class AssetSyncTest {
         eq("core version skips noise lines", "3.0.0", AssetSync.parseCoreVersion("warning: x\nz0d 3.0.0\n"));
         eq("core version null for other output", null, AssetSync.parseCoreVersion("not a version\n"));
         eq("core version null for null", null, AssetSync.parseCoreVersion(null));
-        eq("bundled core version line", "3.0.1 (gdb20455)", AssetSync.bundledCoreVersion());
+        eq("bundled core version line", "3.0.2 (g634501b)", AssetSync.bundledCoreVersion());
         check("nine bundled binaries listed", AssetSync.BINARIES.length == 9 && AssetSync.BINARIES[0].equals("z0d"));
     }
 

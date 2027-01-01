@@ -1,18 +1,28 @@
-# Android journal-safety patch: per-install host id, never-aged voter marker, atomic barrier journal, moved-aside journal carry-over
+# Android journal-safety patch: per-install host id, never-aged voter marker, atomic barrier journal, moved-aside journal carry-over, guided vote-journal recovery
 
-Patch: [`android-journal-safety.patch`](android-journal-safety.patch) (1049 lines, sha256
-`19497fcf6dca153547d75f40f2f33f08cd4364fde395c263a5fcea44c865b0e0`, applies with
+Patch: [`android-journal-safety.patch`](android-journal-safety.patch) (3723 lines, sha256
+`c70318c2b30a6aa35315c0df6a06fab2927b086cbbe2da6214ffcd813f1d515c`, applies with
 `git apply -p1` at the root of the z0 source tree). It touches only the `z0-wallet` crate:
 
 - `crates/z0-wallet/src/vote_duty.rs` — `machine_id()` reads `Z0_MACHINE_ID` first; shared
-  journal parse, new-installation start carries over a moved-aside `<votes>.old` journal
-  (records + floor, fail closed when unreadable/damaged/other chain) (+ unit tests)
+  journal parse (`parse_journal_opt`, `WrongChain`, crate-visible pieces), shared serializer
+  `journal_bytes` and `new_installation_from_aside`, new-installation start carries over a
+  moved-aside `<votes>.old` journal (records + floor, fail closed when unreadable/damaged/other
+  chain) (+ unit tests)
 - `crates/z0-wallet/src/voter.rs` — `VoterState`/`Voter` `ever_issued` marker (+ unit test)
 - `crates/z0-wallet/src/stake_history.rs` — new `create_new_with_barrier`
 - `crates/z0-wallet/src/stake_daemon.rs` — creation branch and barrier-on-reopen
+- `crates/z0-wallet/src/vote_recovery.rs` (new) — read-only probe (`inspect`) and guided,
+  history-preserving migration (`migrate`) for a vote journal made on another device (+ 14
+  unit tests)
+- `crates/z0-wallet/src/lib.rs` — `pub mod vote_recovery;`
+- `crates/z0-wallet/src/bin/z0-wallet.rs` — `vote-journal-status` and `vote-journal-migrate`
+  subcommands (the helper exit codes 0/1/2 and single JSON document on stdout)
 - `crates/z0-wallet/tests/vote_duty.rs` — `z0-voter` process tests with `Z0_MACHINE_ID` and
   with a moved-aside journal (carry-over, damaged `.old` refused)
 - `crates/z0-wallet/tests/stake_journal.rs` — barrier-on-reopen and single-write first journal
+- `crates/z0-wallet/tests/vote_journal_recovery.rs` (new) — process tests of the real binary:
+  probe JSON, no identifier leaks, refusal exit codes, journal lock held by a writer
 
 No secrets, tablet paths or app-specific values are in it. Consensus, ledger, network, RPC and
 prover rules are untouched: only local journal metadata, local state serialization and local
@@ -212,14 +222,167 @@ Tests (all synthetic keys/bonds/hosts):
   - `a_journal_copied_to_another_machine_does_not_vote` (existing, updated): after the rename
     to `w.votes.old` the new installation now carries the old record (was: empty records).
 
+## 5. Guided recovery for a journal made on another device (v3.2.0)
+
+The host binding of section 1 turns a journal copied from another device (typically the desktop
+wallet's `z0-wallet.votes` in an Android data directory) into a hard refusal: the staking
+daemon or voter will not open it, and `open_on` would otherwise only recover by starting an
+empty installation (losing the double/surround-vote history). `vote_recovery.rs` adds the
+conservative path the app drives:
+
+### 5.1 `z0-wallet vote-journal-status` (read-only probe)
+
+`vote-journal-status [--wallet-journal P] [--voter-journal P] [--chain hex64]` prints one JSON
+object per journal (product design Appendix A):
+
+- Read-only: opens the journal and `<journal>.old` for reading only, caps reads at
+  `ASIDE_MAX_BYTES` (8 MiB; larger is `too_large`, not read), probes `<journal>.lock` with a
+  non-blocking `os_lock::try_lock` without creating it (`writer_locked`, a lock error counts as
+  held), never opens the wallet, keystore, voter key or node, never creates or modifies a file.
+- `status` with strict precedence: `missing` → `unreadable` → `too_large` → `damaged`
+  (`reason`: `not_utf8`, `trailing_newline`, `header_json`, `record_json`, `bad_installation`,
+  `bad_host`, `bad_record_fields`, `target_below_floor`, `double_vote`, `surround_vote`) →
+  `wrong_format` → `wrong_chain` → `host_mismatch` / `unbound` / `host_unverifiable` / `ok`.
+  `validate_structure` mirrors `VoteJournal::reserve_link` (double = same target and another
+  message; surround = `s1 < s2 < t2 < t1` or mirror; identical duplicates tolerated; per
+  `(key_id, period)` and per `bond` tag when present; `source < target`; `target > floor`; 128
+  lowercase hex key id and message, 64 lowercase hex bond; host exactly 64 lowercase hex).
+  `confirmed` is true only for a clean, structurally valid journal whose header names another
+  host **and** whose chain was confirmed (`chain_matches == true`, so `--chain` must be given):
+  damaged, inconsistent, floor-violating, wrong-chain, unbound or unverifiable journals are
+  never offered recovery. A malformed `host` is `damaged` (`bad_host`), not a mismatch.
+- `aside` is classified with the same parser (`absent|ok|damaged|wrong_format|wrong_chain|
+  too_large|unreadable`) with `identical_to_live`, `host_state`, `records`, `floor`, `digest`.
+- No raw host hash, installation id, chain id or file path is emitted, and the content digest
+  is SHA3-256 (`digest`, hex), not a second hash family; the old writer's refusal message
+  text (`another machine`) is never parsed or emitted.
+
+### 5.2 `z0-wallet vote-journal-migrate` (history-preserving helper)
+
+`vote-journal-migrate --kind wallet|voter --journal P --chain hex64 --expect-digest H
+--state-dir DIR [--confirm-previous-stopped] [--prepare-only] [--voter-dir DIR]
+[--epoch-blocks E --key-period-blocks K] [--wallet W --passphrase-env VAR] [node options]`.
+Prints one JSON document on stdout; exit 0 only on success (`ok:true`), 1 on refusal (`ok:false`,
+`status:"blocked"`, `error.code`/`message`, `details`), 2 on a usage error. `--expect-digest`
+binds the run to the exact bytes the owner reviewed (the live journal, or `<journal>.old` in the
+resume variant below); any change is `state_changed`, nothing written.
+
+Order (every check happens under the recovery lock `DIR/recovery.lock` and, except in
+`--prepare-only`, the journal's own `<journal>.lock`, non-blocking; busy → `writer_running` /
+`writer_locked`; the kernel releases both on process death):
+
+1. Source: a live journal that is a confirmed `host_mismatch` whose digest equals
+   `--expect-digest`; else the resume variant where the live file is missing and `<journal>.old`
+   is valid, of another host and matches `--expect-digest`. `damaged`, `wrong_format`,
+   `wrong_chain`, `too_large`, `unbound`, `host_unverifiable`, `ok` and unconfirmed mismatches
+   are refused with their code (`not_host_mismatch` for the benign ones; `inconsistent_history`
+   for double/surround; `target_below_floor`). Untagged legacy records are refused
+   (`untagged_history`): identity and continuity across installations cannot be proven for them.
+2. Archive precondition: `<journal>.old` absent → it will be created; present with the same
+   bytes → reused (resume); present with different bytes or unreadable → `pre_existing_archive`,
+   both files untouched. The archive is never overwritten or deleted.
+3. Identity: wallet path opens the wallet **read-only** with `Wallet::open` after checking the
+   file is format version 2 (`wallet_upgrade_required` for a v1 file, which is never rewritten),
+   requires the wallet chain to equal `--chain` (`chain_mismatch`), reads `stored_keystore_key`
+   (never creates one) and `read_keystore` (`identity_unavailable` when absent or unreadable:
+   run Recover bonds first); every record's `bond` must equal `bond_id` of a keystore bond and
+   its `key_id` must equal `key_id(VoteSigner::from_seed(candidate))` for that bond with the old
+   installation's `session_seed(period)` or `week_session_seed(week)` (week from
+   `getvotekeys(period).week`, else `period * K / (7 * E)`), otherwise `identity_mismatch`.
+   Voter path opens `voter.key` read-only, checks `voter.json`'s `chain_id` when present, and
+   requires each record's `key_id` to equal `key_id(VoteSigner::from_seed(VoterKey::session_seed(
+   chain, bond_ref, week)))` (`identity_mismatch` otherwise). The wallet passphrase comes from
+   `--passphrase-env` (set by the dashboard for the child only) and is zeroized after the call.
+4. Continuity: the node must answer `getinfo` with the same `chain_id` and height > 0
+   (`node_unavailable`, `chain_mismatch`, `node_not_synced`); for every record period and the
+   node's current period and the two before it, every `getvotekeys` entry that is a record's key
+   or a key the old installation could derive for this wallet's bonds / this voter's bond refs
+   must have every counted link (target above the floor) in the journal, else `stale_history`
+   (a valid older copy cannot be shown current). Record keys the node does not list make their
+   period count as unchecked (`continuity.unchecked_periods`). The voter path may run after the
+   node and voter are stopped only when `--prepare-only` previously recorded a clean, identical-
+   digest preflight in `state-voter.json` (`continuity.mode == "preflight"`); otherwise
+   `node_unavailable`.
+5. `--prepare-only` runs 1–4 and writes nothing of the journal or archive (the wallet path
+   writes no state file at all; the voter path records the digest-bound `preflight` state so the
+   write can run offline). No confirmation is required in this mode.
+6. Execution (`--confirm-previous-stopped` required, else `confirmation_required`): state
+   `validated` → archive written with `create_new` + mode 0600 + fsync of file and directory
+   (exact source bytes) → state `aside_written` → new journal built by
+   `new_installation_from_aside` through the shared `journal_bytes` (fresh random installation
+   id, never the old one; `host` = this machine; same chain, floor and records in their
+   original order), staged as `<journal>.recovery.<pid>.<rand>.tmp` (0600, exclusive create),
+   re-parsed and compared, state `staged` → one `rename` over the live file + directory fsync →
+   live file and archive re-read and verified (digest, host, installation, floor, records) →
+   state `completed`, append-only `result-<kind>-<unix>.json` (`via:"guided"`), success JSON.
+   Any I/O failure before the rename leaves the live journal untouched; a failure after the
+   rename leaves the archive intact and the `staged` state lets the next run finish the
+   verification without rewriting the live file or the archive.
+7. Resume: a state `staged` whose `new_digest` equals the live file's digest (crash between the
+   rename and the state write) is verified against the archive and finished (`aside:"resumed"`,
+   `resumed:true`); a `completed` state whose `new_digest` equals the live digest and whose
+   archive digest matches returns `already_migrated` (exit 0, no writes), as does a live journal
+   that is `ok` with an archive carrying the same records and floor. Repeated taps are
+   idempotent. A `staged` state that does not match the live bytes is never completed
+   (`state_changed`).
+
+Error codes: `not_host_mismatch`, `missing`, `damaged`, `wrong_format`, `wrong_chain`,
+`inconsistent_history`, `untagged_history`, `target_below_floor`, `identity_unavailable`,
+`identity_mismatch`, `stale_history`, `pre_existing_archive`, `writer_locked`, `writer_running`
+(another recovery holds `recovery.lock`), `state_changed`, `confirmation_required`,
+`wallet_upgrade_required`, `node_unavailable`, `chain_mismatch`, `node_not_synced`, `io`
+(plus `already_migrated` as a success status). Free space (3× journal + 4 MiB) is enforced by
+the dashboard before spawning the helper.
+
+What the helper never does: edit a host in place, regenerate or copy `run/machine-id`, change
+`Z0_MACHINE_ID` or the `open_on` comparison, bypass registration, start a fresh empty journal,
+drop a record, lower a floor, migrate untagged/conflicting/stale/damaged history, overwrite or
+delete `.old`, touch the wallet file, keystore, staking journal, registrations or `voter.json`,
+sign anything or hold spending keys (`Wallet::open` leaves the spending bundle sealed), or start
+the daemon/voter. The new installation derives new session keys; the old installation's current
+period key stays the registered one until the next registration window (the daemon reports
+`not registered by this installation` for it and votes nothing), while carried bond-tagged
+records keep refusing double/surround votes across installations through `reserve_link`.
+
+Deviations from the v3.2.0 design note, recorded here for review: the helper is folded into this
+eighth patch (no eleventh patch, so the documented ten-patch stack, build scripts, CI loops and
+pins are unchanged); the reviewed-bytes digest is SHA3-256 named `digest`/`--expect-digest`
+(`old_digest`, `new_digest`, `aside_digest` in helper JSON) instead of SHA-256; the wallet is
+opened with `Wallet::open` (read-only, spending bundle sealed) after a version-2 check rather
+than `Wallet::open_with_keys` (which upgrades v1 files); `--prepare-only` writes the voter
+preflight state under `--state-dir` and never any journal/archive/wallet/voter file; the staged
+temp name carries a random suffix; the free-space check is left to the dashboard.
+
+Tests (synthetic keys/bonds/hosts/chains only; no real wallet, keystore or journal):
+
+- `vote_recovery.rs` unit tests (14): confirmed mismatch and no identifier leak in the report;
+  damaged/inconsistent/floor/host-form cases never a mismatch; precedence (format, chain,
+  unbound, ok); missing live + foreign aside and `too_large`; full wallet migration (fresh
+  installation id, this host, same records and floor, `.old` byte-identical and 0600, new
+  journal refuses the old host and double votes across installations, repeated run
+  `already_migrated` without writes); writer lock refusal then success; stale history, node
+  chain mismatch, node down, height 0, no node; pre-existing different archive; wrong wallet,
+  bad/missing passphrase, v1 wallet untouched, missing confirmation, wrong digest, usage exit 2,
+  untagged history, journal wrong chain; double/surround/below-floor refusals with live
+  untouched; resume from `aside_written` and from `staged` after the rename (live not rewritten)
+  and a mismatching `staged` state; live-missing resume variant from a foreign `.old`, and
+  missing with no archive; weekly keys and registration rollover (per-period key in a weekly
+  week) accepted, unrelated key id refused; voter migration online, offline after the recorded
+  preflight, offline without preflight refused, wrong voter key refused.
+- `tests/vote_journal_recovery.rs` process tests (3, real `z0-wallet` binary with
+  `Z0_MACHINE_ID`): probe JSON for wallet/voter journals and no leaked host, installation id,
+  chain id, path or refusal text; confirmation / digest / usage / same-device refusals with exit
+  codes 1 and 2 and nothing written; writer-held lock reported by the probe and refused by the
+  helper, then accepted after the lock is released.
+
 ## Running the native tests
 
 On a Linux host (or any environment with Rust 1.96.0 and the `native/z0` corpus), on a copy of
 the tree with all ten patches applied in the CI order:
 
 ```
-cargo test --locked -p z0-wallet --lib vote_duty:: -- --test-threads=1
-cargo test --locked -p z0-wallet --test vote_duty --test stake_journal -- --test-threads=1
+cargo test --locked -p z0-wallet --lib vote_duty:: vote_recovery:: -- --test-threads=1
+cargo test --locked -p z0-wallet --test vote_duty --test stake_journal --test vote_journal_recovery -- --test-threads=1
 cargo test --locked -p z0-wallet --lib voter:: stake_daemon:: -- --test-threads=1
 ```
 
@@ -229,10 +392,14 @@ Existing tests `earlier_staking_files_open_without_a_new_journal`,
 `stake_daemon::tests::a_public_node_cannot_move_the_epochs_past_the_chain` limit test and the
 `a_new_journal_skips_its_barrier_epochs_with_a_third_party_node` barrier test too). On the
 Windows host `cargo test --locked -p z0-wallet --lib vote_duty::` runs 10 tests (6 existing +
-4 new) and `--test vote_duty` 8 tests (6 existing + 2 new); `tests/host/run_native_tests.sh`
-runs the whole ten-patch stack. `cargo check -p z0-wallet --all-targets --target
-aarch64-linux-android` and `cargo test --no-run -p z0-wallet --test vote_duty --test
-stake_journal --target aarch64-linux-android` compile with the full stack for Android.
+4 new), `--lib vote_recovery::` 14 tests, `--test vote_duty` 8 tests (6 existing + 2 new) and
+`--test vote_journal_recovery` 3 tests; on Linux in Docker rust:1.96 the same targets plus the
+rest of the ten-patch list pass (see the v3.2.0 engineering report for the captured counts).
+`tests/host/run_native_tests.sh` must add `--test vote_journal_recovery` to its `cargo test`
+line (done in the v3.2.0 commit that updates the runner) to run it in CI. `cargo check -p
+z0-wallet --all-targets --target aarch64-linux-android` and `cargo test --no-run -p z0-wallet
+--test vote_duty --test stake_journal --test vote_journal_recovery --target
+aarch64-linux-android` compile with the full stack for Android.
 
 Limitations: records written by older versions without a `bond` tag are only matched by key
 id + period, so across installations only the old installation's own key's records are

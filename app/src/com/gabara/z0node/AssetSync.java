@@ -30,9 +30,9 @@ final class AssetSync {
 
     /** SHA-256 of the official z0-main genesis.json (identical in the 2.2.0 and 3.0.0 bundles). */
     static final String MAINNET_GENESIS_SHA256 = "95d115908a1cda0940fb70a28b786b5a6bf9014ecbb8621c3ce7471e02ee618c";
-    /** Embedded core of this app release: z0 v3.0.1, upstream commit db20455. */
-    static final String CORE_VERSION = "3.0.1";
-    static final String CORE_BUILD = "db20455";
+    /** Embedded core of this app release: z0 v3.0.2, upstream commit 634501b. */
+    static final String CORE_VERSION = "3.0.2";
+    static final String CORE_BUILD = "634501b";
     /** Two-week stock depth of z0 2.2.0 (40,320 blocks at 30 s), kept for checkpoint-only configs. */
     static final long LEGACY_STOCK_DEPTH = 40_320;
     /** Proof retention of the storage profiles (blocks): Storage Saver 7 days and the one-day profile. */
@@ -254,7 +254,7 @@ final class AssetSync {
     static final String[] LEGACY_KEYS = {"prune_depth", "prune_without_finality", "statements_cache_mb"};
 
     /**
-     * "z0d 3.0.1 (gdb20455)" (the output of {@code z0d version}) to "3.0.1 (gdb20455)"; null when
+     * "z0d 3.0.2 (g634501b)" (the output of {@code z0d version}) to "3.0.2 (g634501b)"; null when
      * the text carries no z0d version.
      */
     static String parseCoreVersion(String z0dVersionOutput) {
@@ -274,7 +274,7 @@ final class AssetSync {
         return null;
     }
 
-    /** The core version line written to run/core-version, e.g. "3.0.1 (gdb20455)". */
+    /** The core version line written to run/core-version, e.g. "3.0.2 (g634501b)". */
     static String bundledCoreVersion() {
         return CORE_VERSION + " (g" + CORE_BUILD + ")";
     }

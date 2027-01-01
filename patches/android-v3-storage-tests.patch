@@ -55,7 +55,7 @@ diff --git a/crates/z0-node/tests/prune.rs b/crates/z0-node/tests/prune.rs
 index 2ec3771..c900d9c 100644
 --- a/crates/z0-node/tests/prune.rs
 +++ b/crates/z0-node/tests/prune.rs
-@@ -300,3 +300,28 @@ fn a_shallow_node_reorganizes_only_as_deep_as_it_keeps_proofs() {
+@@ -300,3 +300,31 @@ fn a_shallow_node_reorganizes_only_as_deep_as_it_keeps_proofs() {
          let _ = std::fs::remove_dir_all(d);
      }
  }
@@ -78,10 +78,13 @@ index 2ec3771..c900d9c 100644
 +    let done = prune::with_punch(false, || prune::with_floor(12, || prune::run(&node))).unwrap();
 +    assert_eq!(done, prune::Pruned::default(), "no record is rewritten when punching releases nothing");
 +    assert_eq!(store_state(&d), (stripped0, bytes0), "the store is left untouched");
++    // Depth 4 at tip 12: heights 1..=8 are old enough to prune (8 records, one payment each).
++    // The floor only pins the reorg base and the assume-valid checkpoint at 12, as in
++    // `an_archive_node_on_a_pruned_store_knows_where_it_is_whole`.
 +    let done = prune::with_punch(true, || prune::with_floor(12, || prune::run(&node))).unwrap();
-+    assert_eq!(done.records, 12);
++    assert_eq!(done.records, 8);
 +    assert!(done.freed > 0, "the rewritten records report the bytes the file system released: {}", done.freed);
-+    assert_eq!(store_state(&d).0, 12);
++    assert_eq!(store_state(&d).0, 8);
 +    let _ = std::fs::remove_dir_all(&d);
 +}
 diff --git a/crates/z0-node/tests/pruning_staking.rs b/crates/z0-node/tests/pruning_staking.rs

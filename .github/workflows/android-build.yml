@@ -41,7 +41,7 @@ jobs:
       ANDROID_API_LEVEL: "36"
       ANDROID_BUILD_TOOLS: "37.0.0"
       Z0_BUILD_VERSION: ${{ inputs.build_version || '3.1.0' }}
-      Z0D_GIT_DESCRIBE: "gdb20455"
+      Z0D_GIT_DESCRIBE: "g634501b"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

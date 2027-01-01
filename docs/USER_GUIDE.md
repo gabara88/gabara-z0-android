@@ -3,14 +3,277 @@
 > **v3.1.0 (versionCode 34, published 2027-01-01, production-signed with the same key as v3.0.3):** the embedded Z0 core is unchanged at official Z0 v3.0.1 (commit `db20455`; no consensus change). App 3.1.0 adds the v3.1.0 remediation — wallet auto-lock tied to user actions, Keystore auth-bound saved passphrase v2 (older v1 saves still open and upgrade on the next device-lock unseal or save), export/restore gates, Storage Saver storage-key ownership, honest synchronisation states and watchdog reliability, updater version selection, one-shot miner control, bond statuses, the Android Back button and accessibility fixes — and the illustrated Eclipse wallet status eye. See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md).
 >
 > **v3.0.3 (Z0 core v3.0.1):** the app embeds official Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in 3.0.0–3.0.2). After installing over 2.2.0 the node stops once, the app migrates its bundled files safely and the core reopens the stored chain from the last usable checkpoint (or the whole store when no checkpoint is usable): **First replay after the core update N%** once after an update that bundles a new core (such as 3.0.2 → 3.0.3), and **Replaying saved blocks N%** after an unclean stop. Proofs already verified are not re-checked, RPC resumes when the replay finishes and restarts are paused while progress is logged. Storage profiles: Storage Saver ON = seven days (20,160 blocks + 256 MiB cache), OFF = 2.2.0 stock retention (40,320 blocks, checkpoint only, unbounded cache), and the optional **one-day** profile (2,880 blocks, upstream default; fresh installs arm it after the first caught-up sync) — see Node & Storage → Storage. App and embedded core versions are shown separately. Full details: [MIGRATION_V3.md](MIGRATION_V3.md), [RELEASE_NOTES-v3.0.3.md](RELEASE_NOTES-v3.0.3.md), [RELEASE_NOTES-v3.0.0.md](RELEASE_NOTES-v3.0.0.md).
+>
+> **v3.2.0 additional scope (production-signed release candidate, awaiting publication approval):** app 3.2.0 (versionCode 36) keeps the guided vote-journal recovery from the private v3.1.1 hotfix and adds **Automatic Staking (owner-approval mode)**, **Live balances while locked** (read-only full view key, opt-in), **private wallet alerts** and the **Storage Saver forecast contract view**. All three new switches are off by default and need fresh authentication to enable. Read the section [v3.2.0 additional scope](#v320-additional-scope--automatic-staking-live-balances-alerts-and-forecast-verification) below: the Android live-balance scanner is wired and emulator-validated in Phase 4 (physical device not accessed — see the limitation box), the dashboard-to-Android wallet-notification delivery is wired and emulator-validated in Phase 4 (an Android `z0-alerts` poller inside the foreground service posts the alerts), and no bond is ever signed while spending is locked.
 
 Applies to the **v3.1.0** line (app 3.1.0 = versionCode 34, published 2027-01-01, production-signed with the same production key as v3.0.3; the v3.1.0 remediation is recorded in CHANGELOG `[3.1.0]` and [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md)): automatic Gabara Storage Saver for fresh installs (one-day 2,880-block profile by default after the first full synchronisation; the seven-day 20,160-block profile is the opt-in in Node & Storage → Storage → Storage retention profiles), permanent ON/OFF switch with five statuses, honest measured storage figures, Gabara launcher icon and "Gabara Z0" launcher name, redesigned native startup screen, mobile Settings list and flicker-free first-install wizard. Includes the wallet-operation progress card, Gabara Storage Saver naming/status and the illustrated Eclipse wallet status eye; older features remain described in the sections below.
+
+## v3.2.0 additional scope — Automatic Staking, live balances, alerts and forecast verification
+
+> **Production-signed release candidate (app 3.2.0, versionCode 36; awaiting publication approval — not yet published).** These cards are integrated into
+> Settings, Overview, Wallet, Staking & Voting, Rewards and Notifications and use the five-theme
+> tokens, so they follow the selected theme (Original Dark, Original Light, Eclipse, Nineveh or
+> Kyoto). The feature set is deliberately limited in this candidate: Automatic Staking is
+> **approval mode only**, the Android live-balance scanner and dashboard-event delivery to
+> Android system notifications are wired and emulator-validated on a local synthetic devnet
+> (physical device not accessed; see the limitation boxes below). See also
+> [RELEASE_NOTES-v3.2.0.md](RELEASE_NOTES-v3.2.0.md#what-is-not-enabled--unverified-in-this-candidate).
+
+### Automatic Staking (Settings → Staking automation; Staking & Voting → Overview)
+
+Automatic Staking proposes **one 100 Z0 bond** when confirmed spendable funds reach **110 Z0**. It
+is opt-in, **off by default for each wallet**, and it never signs while spending is locked.
+
+- **Settings → Staking automation → Automatic Staking** (`#autoStakeCard`): the switch
+  `#setAutoStake` asks for fresh authentication (a cancelled or failed confirmation leaves the
+  setting unchanged); the card shows the approved term, the fee limit in Z0 (`#asFeeLimit`, **Save**
+  `#asFeeSave`, default **0**, capped at 10 Z0), the approved wallet binding, the background
+  permission line — *"Background signing: not available — every bond needs your approval while
+  spending is locked"* — and **Revoke automatic staking** (`#asRevoke`). The state chip
+  (`#asSettingsState`) shows Off, Waiting, Paused, Approval required, Pending, Confirmed or
+  Failed. When a proposal is waiting, a banner (`#asApprovalNeeded`) shows **Approval required**
+  with **Review bond proposal** (`#asReviewBtnSettings`).
+- **Staking & Voting → Overview → Automatic Staking** (`#asCard`): the read-only auto switch
+  `#asAutoSwitch`, the state chip `#asState`, the reason `#asReason`, the next action `#asNext`,
+  the confirmed count `#asConfirmedCount` (for example *"Confirmed new bonds: 1"*), **Review bond
+  proposal** (`#asReviewBtn`) and the automatic bond history `#asHistory` (amount, fee, state,
+  confirmation height and next action for every entry). The spending-lock text
+  (`#spendLockState`) and eye state (`#eyeStateText`) stay on the card.
+- **Approval dialog** (`#asApprovalModal`): shows the 100 Z0 bond preview (amount, estimated fee,
+  remaining spendable and any fee disclosure). **Approve with fresh authentication**
+  (`#asApproveBtn`) refreshes the preview with a read-only dry run; only then does **Confirm &
+  create bond** (`#asConfirmBondBtn`) appear, and it is enabled only when the refreshed preview
+  still matches. If the balance, fee limit, term, wallet identity or chain tip changed in the
+  meantime, the backend refuses with *"inputs changed; fresh authentication and confirmation
+  required"* and you must authenticate and confirm again.
+- **What triggers a proposal.** Confirmed spendable funds of 110 Z0 or more (exact integer
+  atoms; 110 Z0 = 11,000,000,000 atoms) trigger exactly one 100 Z0 bond (10,000,000,000 atoms)
+  owned by this wallet. Immature, bonded, pending, reserved and otherwise unavailable notes are
+  excluded once. Rounded display text, incoming-only scans and cached snapshots are never used to
+  authorise a bond.
+- **Fees.** The fee limit defaults to zero (capped at 10 Z0). The approval dialog and the final
+  confirmation show the bond fee, the preparation payment fee (including the chain fee floor),
+  any merge fees, the **total fee**, the fee limit and the remaining spendable after; the native
+  stake CLI enforces `--max-fee-atoms` before every proof. Any nonzero total fee requires your
+  explicit confirmation (`owner_confirmed_fee`), and the bond amount is never changed to absorb a
+  fee. A plan over your fee limit is refused — raise the limit with fresh authentication first.
+- **Same-wallet preparation.** If no exact 100 Z0 note exists the plan may include a
+  **self-payment to the same wallet only** (and consolidation merges) to build one; the dialog
+  shows the input notes, the amount moved to yourself, the floor, change, fees and remaining
+  after. It never pays an external address, makes an ordinary send, adds a beneficiary or changes
+  limits. `run/autostake.prepared.json` records the full plan, fee cap and `run_id`; the commit
+  re-plans read-only and refuses if anything changed.
+- **While spending is locked nothing is signed.** The engine queues one durable proposal and the
+  cards show **Approval required**. No password is saved, no unlock timer is extended and no
+  background service receives the spending key.
+- **After you confirm.** The 100 Z0 bond is created only while the wallet is unlocked with the
+  fresh-authentication window, through the normal wallet job path (`z0-wallet stake --amount 100
+  --max-bonds 1 --fee 0 --send-fee 0 --max-fee-atoms <approved total> --plan-json … --result-json
+  …`); the wallet relocks when the job ends. A durable intent, the bonds baseline and a starting
+  marker are saved before signing starts, and the result JSON is written through after each
+  submission. On a lost response, service death or reboot the original transaction is reconciled
+  first — a timeout never starts a replacement. Only one pending bond exists at a time. A queued
+  proposal is never counted as a bond: **Confirmed** appears only after the chain result is seen
+  in the wallet's bond list.
+- **Unresolved outcomes, preparation paid and Dismiss.** If a submission's outcome is unclear the
+  card shows **Outcome unknown — reconcile** (or **preparation paid — bond missing** with the
+  payment ids, fees and deadline) and offers **Reconcile** (checks the chain/wallet state, never
+  broadcasts). **Dismiss** is enabled only when backend evidence proves no bond can exist (fresh
+  bonds list with zero new 100 Z0 indices plus a clean refusal result or an expired unconfirmed
+  deadline); it needs your fresh authentication, records any fees already paid and payment ids in
+  history, and a later matching bond is surfaced as `late_bond` rather than counted twice. The app
+  never auto-dismisses or auto-retries.
+- **Revoke.** Turning Automatic Staking off (or **Revoke automatic staking**) is immediate and
+  needs no fresh authentication. It cancels a waiting proposal, stops approved-but-not-sent
+  intents and keeps only already-broadcast intents for reconciliation. It never removes a bond
+  that already exists.
+- **After restore, recovery or a wallet change.** The authorisation is bound to the wallet's
+  stable identity; a restore pending, a wallet journal recovery, a different wallet or missing
+  identity makes it **fail closed** (Paused) until you enable it again with fresh
+  authentication. See [RECOVERY.md §5d](RECOVERY.md#5d-v320-opt-in-authorisations-after-restore-recovery-or-an-identity-change).
+
+> **Limitation (disclosed):** unattended bond-only signing while spending is locked is **not
+> supported** by the native wallet today. Creating a bond needs the owner keys, the restricted
+> attestation keys cannot spend and `z0-wallet-rpc` has no bond method or scoped capability.
+> `background_permission` and `locked_capability` are always `false`, restricted mode stays
+> disabled and **every bond needs per-bond owner approval**.
+
+### Live balances while locked (Settings → Wallet security; Overview, Wallet, Rewards, Staking)
+
+**Settings → Wallet security → Live balances while locked** (`#liveBalancesCard`) is an opt-in,
+read-only monitor. It is **off by default**; enabling (`#setWatch`) asks for fresh authentication,
+and the fallback scan interval (`#setWatchFallback`, default **60 s**, allowed **30–600 s**) is
+saved with **Save interval** (`#setWatchFallbackSave`; changing it while watching is enabled asks
+for fresh authentication, otherwise the value is kept locally and applies when live balances are
+enabled). **Revoke live-balance access** (`#watchRevoke`) is immediate.
+
+- **Read-only, official full view key only.** The design uses the official full view key
+  (`z0-wallet export-view-key --full`) with an isolated watch-only wallet: no spending keys, no
+  spending RPC and no public RPC fallback. A full view gives exact spendable (through nullifiers),
+  immature funds, incoming deposits and mining rewards. An incoming-only view is only an upper
+  bound and is reported **Unavailable**. Bonds and staking claim rewards come from separately
+  verified read-only sources or are marked unavailable. Pending change and pending outgoing are
+  kept separate from confirmed funds, and reward counters are subsets that are never added to the
+  total again.
+- **Balance snapshot cards.** Overview (`#ovSnapshot`: `#ovSpendableExact`, `#ovTotalExact`,
+  `#ovBalanceState`, `#ovIndicator`, `#ovWatchStatus`), Wallet (`#wSnapshot`: `#wSpendableExact`,
+  `#wImmatureExact`, `#wBondedExact`, `#wTotalExact`, `#wPendingChangeExact`, `#wPendingOutExact`,
+  `#wBondCount`, deposits, mining rewards, staking rewards, scan height, node height,
+  `#wBalanceState`, `#wIndicator`, `#wStatusText` and the per-field source list) and Rewards
+  (`#rwSnapshot`) show the same consistent snapshot. Exact amounts are displayed as exact decimal
+  Z0 (trailing zeros trimmed, up to 8 decimals) followed by "Z0"; they are never rounded for
+  these fields.
+- **States in text and colour.** Balance state: **Live**, **Stale**, **Unavailable** or
+  **Cached**. Indicator: **Green — Live** (healthy synced node and a fresh canonical full-view
+  scan), **Yellow — Catching up or cached**, **Red — Failed or disconnected**. A fresh partial
+  scan never turns stale totals green. The spending lock is shown as text (`#spendLockState`,
+  "Spending: Locked/Unlocked") and the eye state as `#eyeStateText` ("Eye closed — spending
+  locked" / "Eye open"). The eye stays closed while spending is locked, disconnected, unknown or
+  backgrounded.
+- **Enrolment in the app.** Toggling **Live balances while locked** on in the Android app confirms
+  your wallet passphrase (if spending is locked, the app unlocks it for this gesture only and
+  locks it again right afterwards). The app generates a separate passphrase for a new watch-only
+  wallet, the dashboard exports the full view key into an isolated watch-only wallet
+  (`data/watch/z0-wallet.json`, read-only: no spending keys) and the app seals the watch-wallet
+  passphrase with the device Keystore in `run/watch.sealed`. The passphrase and the view key are
+  never shown in the page, logged or sent anywhere except the app's own loopback connection.
+- **Isolated scanner.** `WatchMonitor.java` runs an isolated watch-only `z0-wallet-rpc` on
+  `127.0.0.1:9941` (never the signing wallet's RPC; no prover, no auto-attestation, `--sync-every
+  0`) and writes `run/watch.snapshot.json` and `run/watch.scan.json` atomically. The card shows
+  **Read-only scanner: ready / not ready** honestly: "Scanner not ready — no full-view snapshot
+  yet" until the first full scan from the wallet's birthday finishes (the first catch-up can take
+  a while), "Scanner ready — live full-view snapshot" when Live, or catching-up/stale when the
+  snapshot ages or the scan is behind the node. No hidden fallback to a public RPC or to
+  stale/incoming-only data exists.
+- **Live details in the card.** While monitoring is enabled the card also lists bonded Z0, bond
+  count and claimed staking rewards from the separately verified bond cache
+  (`run/wallet.bonds.json`), the bond-cache source/age, the unclaimed reward-account diagnostics
+  and the recent incoming transactions from the live snapshot (direction, kind, exact amount,
+  height, confirmations, final/spent; spent notes stay flagged; no addresses are included). When
+  the bond cache is absent or stale those figures read **Unavailable** (never zero); refreshing
+  bonds in Staking while unlocked updates them. The card refreshes the bond cache once right
+  after a successful enrolment.
+- **Revoking.** Revoke (or turning the switch off) disables monitoring immediately, stops the
+  watch-only scanner, wipes the sealed material and deletes the watch-only wallet, token,
+  snapshot, checkpoint and temp files. An identity mismatch (a different wallet) does the same
+  automatically.
+- **Sealing.** The watch-wallet passphrase is sealed by `ViewVault.java` with an AndroidKeystore
+  AES-256-GCM key (`gabara_z0_watch_v1`) in `run/watch.sealed`; it is never exported, logged,
+  shown in the WebView or placed in a notification, and is wiped on opt-out or identity change.
+
+> **Verification status (Phase 4):** host tests cover the scanner state machine, parsers, ledger
+> cross-checks, snapshot builder and golden fixture. The local isolated Android 16 emulator
+> (actual ARM64 APK through NDK translation, synthetic devnet) exercised the Keystore seal/open
+> round-trip across restarts, Live snapshots while spending is locked, block-driven, screen-off
+> and forced-Doze refresh, and recovery after app restart, bridge loss and reboot (after the
+> first unlock). Physical-device behaviour, first-scan latency and large-wallet history remain
+> unexercised. If the scanner has not produced a snapshot yet the dashboard shows **Unavailable**
+> (red) — *"read-only scanner is not running (no full-view snapshot yet)"*.
+
+### Wallet notifications (Settings → Alerts)
+
+**Settings → Alerts → Notifications & In-app Alerts → Wallet notifications** (`#setAlerts`) is an
+opt-in switch for private Android wallet notifications. Enabling needs fresh authentication;
+disabling is immediate. There are ten alert categories, each with its own switch
+(`#alertCat_<kind>`, grouped under **Notify me about** → Payments, Rewards, Automatic staking,
+Monitoring; every category starts on):
+
+| Category switch | Kind | Raised when |
+|---|---|---|
+| Incoming payments | `deposit` | A new deposit reaches the wallet (Live watch snapshot) |
+| Mining rewards | `mining_reward` | A new mining reward is received (immature) |
+| Matured mining rewards | `mining_mature` | A mining reward becomes spendable |
+| Staking rewards | `staking_reward` | A new staking reward is received |
+| Matured staking rewards | `staking_mature` | A staking reward becomes spendable |
+| Automatic staking proposals | `autostake_proposal` | A 100 Z0 bond proposal is waiting for your approval |
+| Successful bond creation | `bond_confirmed` | An automatic bond was confirmed |
+| Failed staking attempts | `bond_failed` | An automatic bond attempt failed |
+| Monitoring interruptions | `monitor_failed` | Live-balance monitoring stopped or is failing (red immediately, yellow after 10 minutes) |
+| Monitoring recovery | `monitor_recovered` | Live-balance monitoring is live again after a notified interruption |
+
+- **How delivery works.** As long as the Android app's foreground service runs, a `z0-alerts`
+  poller asks the local dashboard for new events (`GET /api/alerts/outbox`, about every 10 s, 2 s
+  while busy), posts them through `WalletAlerts.java` and acknowledges what it delivered
+  (`POST /api/alerts/ack`). This happens even when no dashboard UI is open, so a waiting bond
+  proposal is detected and notified. Tapping a notification opens the app on **Settings →
+  Alerts** (the dashboard lock still applies first if the app is locked). Ledger-derived
+  categories need the read-only live-balance scanner (opt-in in Settings → Wallet security) to be
+  Live; automatic-staking categories come from the durable staking engine history.
+- **Category switches.** With notifications on, tap a switch to stop or resume that category.
+  Turning a category off only stops its system notifications — the event still appears in the
+  in-app history — and events skipped while it was off are never delivered later. Category
+  changes do not need the wallet passphrase again.
+- **Private by default.** Lock-screen notification text is generic — it never contains amounts,
+  addresses, txids, heights or identifiers. Every notification is posted with
+  `VISIBILITY_SECRET` and a generic public version ("Z0 wallet activity" + a kind-only sentence),
+  and the text itself is generic whenever the device is locked at post time; the kind and amount
+  appear only while the device is unlocked. The Android channel is `z0-wallet-alerts`
+  (`IMPORTANCE_DEFAULT`, `VISIBILITY_SECRET`).
+- **Dedupe and blocked permission.** A replayed event is not alerted or recorded twice (the
+  cursor and delivered event ids survive service and app restarts); lifecycle markers (restart,
+  replay of the same events) are not alerts. Only the newest event of a kind is kept in the
+  notification tray, while `#alertsHistory` keeps every event. When Android blocks notifications
+  (POST_NOTIFICATIONS denied, app notifications off, or the channel blocked), the card shows
+  `#alertsBlocked` — *"System notifications are blocked — alerts stay in the in-app history."* —
+  with **Allow notifications** (asks Android for the permission) and **Android settings**
+  buttons; events stay in the in-app history `#alertsHistory`, which shows only the generic title
+  and body per kind, and nothing is counted as a delivered system alert.
+
+> **Verification status (Phase 4) — emulator-validated.** The delivery pipeline is wired:
+> `WalletAlertsPolicy.java` (pure Java: outbox parsing, cursor + delivered-id dedupe,
+> category toggles, ack body; 886 host checks across `WalletAlertsPolicyTest` and
+> `WalletAlertsDeliveryTest`), `WalletAlerts.java` (channel, public version, PendingIntent),
+> the `NodeService` `z0-alerts` poller and the UI card. On the local isolated Android 16
+> emulator, notifications were delivered and acknowledged for deposit, mining_reward,
+> autostake_proposal, bond_confirmed, bond_failed, monitor_failed and monitor_recovered
+> (`vis=SECRET` + generic public version, no duplicates after restart, no content shown on a
+> secure keyguard); the ten category toggles rendered and persisted. The 2027-01-02 remediation
+> run triggered the remaining reward kinds on a local one-day synthetic devnet: `staking_reward`
+> (height 2940, 11,553.47012742 Z0), `mining_mature` (heights 2881 and 2962, 8.02602997 Z0 each;
+> no spurious mature alert when the staking claim cache arrived) and `staking_mature` (height
+> 5820, 11,553.47012742 Z0), all with the generic public version. The physical tablet was not
+> accessed.
+
+### Storage Saver forecast verification (Node & Storage → Storage / Pruning)
+
+The Storage and Pruning screens include the `#saverForecastV2` verification section fed by
+`GET /api/storage/forecast` (the same values as `status.storage_saver.forecast.contract`):
+
+| Row | Meaning |
+|---|---|
+| `#fcPhase` | retention phase (off, paused/blocked, saver enabled, insufficient data, filling, eligible, reclaiming, steady growth) |
+| `#fcMeasured` | measured **physical allocated** growth in GB/day (two decimals) — or "—" when unavailable |
+| `#fcEligible` | first eligible block = first retained full-proof block + prune depth |
+| `#fcRemaining` | blocks to eligibility = max(0, eligibility − tip) |
+| `#fcDays` | time to eligibility in days (two decimals) |
+| `#fcExtra` | additional growth before eligibility in GB |
+| `#fcFreeAfter` | free space after that growth in GB |
+| `#fcModel` | model label ("projected") |
+| `#fcProjMb` | projected model rate in MB/day (conditional) |
+| `#fcProj30` | 30-day projection in GB (conditional) |
+| `#fcReserveWarn` | banner when projected free space would fall below the stop reserve |
+| `#fcReclaimWarn` | banner when space is not being reclaimed (allocated space still rising after failed passes) |
+| extra lines | measured (physical allocation), logical growth, actual reclamation and projection kept separate |
+
+- **Rules.** Rates are exact two-decimal decimal strings. Measured physical growth is never
+  substituted by the model; `unconditional_days_left` and `assumes_reclaimed` are always `false`.
+  With insufficient samples the values are absent ("—" / "Insufficient samples") rather than a
+  guess. Reserve and reclamation warnings are separate.
+- **Owner fixture numbers (synthetic regression input, not a claim about your device).** Fill
+  trend 6.63 GB/day; first eligible block 73,161; from tip 57,793 → 15,368 blocks, 5.34 days,
+  35.38 GB extra growth and 39.62 GB free after growth; projected model 219.15 MB/day and
+  6.57 GB/30 days; capped model 104.00 MB/day and 3.12 GB/30 days. The earlier 209 MiB/day model
+  is 219.15 MB/day; the pre-cap recalculation (≈ 196–211 MB/day) and the capped model
+  (≈ 104 MB/day) are separate estimates. The 6.63 GB/day fill trend is **not** a monthly forecast
+  (do not multiply it by 30).
+- **Unverified on device.** Physical reclamation on Android is covered only by the existing Linux
+  hole-punch tests; on-device physical measurement remains unverified. See [PRUNING.md](PRUNING.md).
 
 ## Dashboard v7 (v2.2.0-rc1)
 
 Loopback-only (`127.0.0.1:8080`; from a PC `adb forward tcp:18080 tcp:8080`). The page loads no
 external fonts, scripts or images. On desktop the left sidebar can be collapsed to an icon rail
-(Settings → Appearance also switches dark/light theme); on narrower tablet and phone layouts
+(Settings → Appearance offers five themes — Original Dark, Original Light, Eclipse, Nineveh and Kyoto — with illustrated preview cards and the classic Dark/Light toggles; the top-bar sun/moon button switches between the base Light and Dark themes); on narrower tablet and phone layouts
 the sidebar is hidden and a fixed bottom navigation bar shows all eight sections (each tab's
 sub-pages stay reachable from the sub-tab row at the top of the page). The Android **Back**
 button or back gesture closes an open dialog or menu, steps the setup wizard back, returns from
@@ -20,14 +283,14 @@ a sub-page to its tab and from any tab to Overview, and only leaves the app at O
 
 | Section | What you do there |
 |---|---|
-| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the **wallet status eye** (the illustrated Eclipse eye) beside the balance shows the spending state (open only while the spending session is confirmed unlocked; closed when locked, disconnected or attestation-only); quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
-| **Wallet** | Unlock / Lock; balance; Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New subaddress |
-| **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring. **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
-| **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting |
+| **Overview** | **Verified Holdings** = wallet balance (available + immature) + bonded, with the breakdown; the **wallet status eye** beside the balance shows the spending state (open only while the spending session is confirmed unlocked; closed when locked, disconnected or attestation-only) — the large illustrated Eclipse eye in the Eclipse theme, the smaller classic eye in Dark, Light, Nineveh and Kyoto; the **v3.2.0 balance snapshot** (`#ovSnapshot`, exact spendable/total, balance state and text indicator); quick actions (Receive Z0, Send Z0, Stake Z0, Manage Voting); storage warnings; node sync, staking daemon, voting/finality status; charts for rewards per epoch, physical/logical data growth and system health; recent activity |
+| **Wallet** | Unlock / Lock; balance; **v3.2.0 balance snapshot** (`#wSnapshot`, exact amounts, state/indicator, field sources); Receive (QR + `z0:` request QR); Send (preview → confirm → re-authenticate → proof job); Transactions (filters, search, detail); Address book; address Copy/Expand; Backup, Show recovery phrase, Export view key, Create/Restore/Import; New subaddress |
+| **Staking & Voting** | **Overview**: composition donut, epoch window, daemon card, voting readiness, why voting may not be occurring, and the **v3.2.0 Automatic Staking card** (`#asCard`, approval-mode 100 Z0 bond proposal, state, history, Review bond proposal). **My Bonds**: per-bond cards, Unbond, Stake, Manage bonds. **Voting**: voter, finality, key registration, pairing. **Network**: parameters, tallies, keys. **Advanced**: raw JSON and daemon log |
+| **Rewards** | Staking rewards (by epoch, immature/mature), mining credits, reward account and Claim, history, explanation of attestation rewards vs finality voting, and the **v3.2.0 shared balance snapshot** (`#rwSnapshot`) |
 | **Mining** | Off by default. Hashrate chart, pool status, config, accepted/rejected, thermal protection, Start/Stop/Restart |
 | **Node & Storage** | **Node**: sync progress, height, peers, uptime. **Storage**: permanent **Gabara Storage Saver ON/OFF switch** (v2.2.0; also in Settings → Storage and Node & Storage → Pruning) with five statuses — 🟢 Active, 🔵 Waiting for initial sync, 🟡 Activation pending, ⚪ Disabled, 🔴 Error — and the irreversible-removal warning; the Storage Saver card shows Available storage, Physical blockchain size, Actual space reclaimed, Measured daily growth, Estimated remaining lifespan ("Calculating after synchronisation" during the initial sync), Storage Saver status, Statements cache, Prune passes reported, Logical growth (blocks.z0) and Optimised growth (labelled projection, not measured), with **Network finality** reported separately, expandable **How pruning affects recovery**, capacity bar, historical charts, forecast, filesystem and external storage status. **Pruning**: the switch and the same Storage Saver card with technical details and recovery notes. **Updates** |
 | **System** | **Resources**: CPU, RAM, available memory, battery temperature/charge, storage usage, service uptime, network interruptions, restarts — charts + values; the CPU card and chart label the source: on Android the app measures the **z0d CPU (one core = 100 %)**, on a desktop the device CPU (all cores), and "source not reported" when neither reading exists right now; values above 100 % are shown and the chart axis scales from the plotted history values, never clipped (even when the live source is not reported). Android-unavailable metrics are labelled. **Services**: centralised controls. **Diagnostics & Logs**: searchable log viewer (file, level, text, limit). **Device**: detected hardware, per-feature compatibility verdicts, storage sizing and the manufacturer background-reliability guide |
-| **Settings** | Wallet security (wallet mode, auto-lock, Device Lock & Saved Passphrase), Access & security (token, device-lock dashboard protection, Stop all services), Staking automation, Node, Storage, Mining, Appearance, Alerts, Updates, Backup & recovery, Advanced (setup wizard), Performance, About |
+| **Settings** | Wallet security (wallet mode, auto-lock, Device Lock & Saved Passphrase, **v3.2.0 Live balances while locked**), Access & security (token, device-lock dashboard protection, Stop all services), Staking automation (**v3.2.0 Automatic Staking**), Node, Storage, Mining, Appearance, Alerts (**v3.2.0 Wallet notifications**), Updates, Backup & recovery, Advanced (setup wizard), Performance, About |
 
 **Wallet status eye (Eclipse eye, v3.1.0):** the Verified Holdings and Wallet cards show the
 illustrated Eclipse eye in the wallet badge slot, replacing the earlier circular ring and "G"
@@ -43,6 +306,37 @@ animates only on a genuine lock/unlock change — no frames run while idle — a
 loads and returns from the background show the confirmed state without replaying an old
 animation. The standalone preview/demo page and captured frames are local developer artefacts
 only and are not shipped in the APK.
+
+**Themes (v3.2.0 theme pack):** Settings → Appearance offers **five themes**: **Original Dark**
+(the default), **Original Light**, and the three illustrated themes **Eclipse** (Turquoise iris),
+**Nineveh** (Lapis and gold) and **Kyoto** (Ink and blossom). Each illustrated card shows a
+locally painted preview (a CSS gradient is shown if Canvas painting is unavailable); the classic
+**Dark** and **Light** toggles stay underneath. The picker is a labelled Theme fieldset of native
+toggle buttons: exactly one choice is marked `aria-pressed="true"`, selecting a theme applies it
+immediately, re-renders the screen being viewed and returns keyboard focus to the chosen button.
+The selection is saved on this device in the dashboard's existing `z0ui` preferences cookie and
+survives restarts and app updates; existing Dark/Light choices keep working unchanged, an
+invalid or missing stored value falls back to Dark, and the sidebar-collapsed and alert toggles
+are independent of the theme. Older app builds do not know the custom theme names and fall back
+to Dark. The top-bar sun/moon button keeps alternating the base Light and Dark themes: from
+Eclipse or Nineveh it switches to Light, from Kyoto it switches to Dark. The `?theme=<name>` page
+parameter (for screen captures and testing) accepts any of the five names in memory only and
+never rewrites the saved preference.
+
+Custom themes change the colour tokens (surfaces, text, lines, accents, gradients) and the hero
+cards: an illustrated scene drawn locally on a canvas behind the holdings text, with serif
+headings in Nineveh and Kyoto. All artwork is procedural canvas drawing — no image files,
+external fonts, network requests or new browser storage — and switching themes does not send any
+request or change balances, lock state, staking data or previews. Dark and Light keep their
+existing look. Per-theme eye sizes: **Eclipse shows the large high-resolution eye** filling the
+right side of the hero card (on phones it is a centred wide eye above the text); **Dark, Light,
+Nineveh and Kyoto keep the small classic eye** in the wallet badge slot (104 px in Dark/Light,
+a round 55 px accent badge in Nineveh/Kyoto). The same status rules apply in every theme: the
+eye opens only after the dashboard confirms `wallet.unlocked` for a full spending session and
+stays closed for locked, attestation-only, unknown, disconnected and background states; reduced
+motion and Performance → Reduce animations make it snap without animation. Key text, chips,
+status labels, pickers and buttons meet WCAG AA contrast (>= 4.5:1) in all five themes, and the
+guided-recovery banner/modals and Storage Saver panel use the theme tokens.
 
 **Gabara Storage Saver:** the product name for this app's storage optimisation (proof pruning
 plus the bounded statements cache). It is Gabara's own feature layered on the official z0 node's
@@ -119,7 +413,11 @@ throttled.
 **Fresh authentication:** before a transfer, consolidation of small notes, stake/unstake/withdraw,
 reward claim, address registration, backup, phrase/view-key export, voter pairing change,
 showing the voter pairing code or daemon start, the panel asks you to re-enter the wallet
-passphrase (or use the device-lock unseal) — the confirmation lasts 2 minutes. Wrong
+passphrase (or use the device-lock unseal) — the confirmation lasts 2 minutes. In v3.2.0
+draft the same window also covers enabling Automatic Staking, changing its fee limit,
+approving/confirming a bond proposal, enabling live balances, changing their fallback interval
+and enabling wallet notifications; revoking or disabling any of them is immediate and needs no
+fresh confirmation. Wrong
 confirmations are throttled: 5 free tries, then 1/2/4/8 s delays, and a 300 s lockout after 10
 failures (persisted across dashboard restarts in `run/wallet.authguard.json`); a correct
 confirmation or a full wallet unlock clears the counter. This is in addition to the normal unlock. Dry-run previews
@@ -635,6 +933,19 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/wallet-rpc-token` | random token for the loopback hot-wallet RPC (0600, regenerated by the dashboard). |
 | `run/wallet.sealed` | optional Keystore-sealed passphrase (ciphertext only; 0600). New saves are `v2:` — sealed by an Android Keystore key bound to the device lock (usable 30 s after a device-credential confirmation) and unsealed only right after confirming the device lock in the app; legacy `v1:` saves still open and migrate. A screen-lock change invalidates and removes it (enter the passphrase and save again). |
 | `run/wallet.authguard.json` | failed passphrase-confirmation throttle counters (never a passphrase; 0600). |
+| `run/autostake.json` | **v3.2.0** Automatic Staking state and owner authorisation (0600): enabled/authorised flags, approved term, fee limit in atoms, the wallet-identity binding, the single durable proposal/intent and the confirmed bond history. Never exported or restored. A corrupt file is kept as `run/autostake.json.corrupt` and the engine fails closed (Off/Paused) until re-authorised. |
+| `run/watch.json` | **v3.2.0** live-balances settings (0600): opted-in flag, fallback interval (default 60 s, 30–600), alerts preference, the wallet-identity binding. Never exported or restored. |
+| `run/watch.snapshot.json` | **v3.2.0** read-only live snapshot written atomically by the app's `WatchMonitor.java` from the isolated watch-only scanner (ledger atoms, heights, bond provenance, unclaimed reward-account diagnostics and up to 100 sanitized history rows; never the view key, addresses or txids). Without a snapshot the dashboard reports Unavailable (red). Not exported or restored; wiped on revoke. |
+| `run/watch.scan.json` | **v3.2.0** scanner checkpoint ring (wallet identity, last good height/hash and up to 32 verified checkpoints within 2048 blocks, with their ledgers; no secrets) written atomically by `WatchMonitor.java`. Not exported or restored; wiped on revoke. |
+| `data/watch/z0-wallet.json` | **v3.2.0** isolated read-only watch-only wallet created at enrolment from the full view key (`z0-wallet create-watch`): no spending keys, no staking state. Opened only by the scanner's watch-only `z0-wallet-rpc` on 127.0.0.1:9941. Wiped on revoke or identity change; never exported or restored. |
+| `run/watch-rpc-token` | **v3.2.0** random bearer token for the scanner's watch-only `z0-wallet-rpc` (0600; never logged or shown in the page). Wiped on revoke. |
+| `run/secrets/watchrpc-*.txt` | **v3.2.0** short-lived 0600 passphrase file handed to the watch-only `z0-wallet-rpc` at start (`--passphrase-file`); deleted as soon as the port accepts and on every failure path. |
+| `run/watch.sealed` | **v3.2.0** Android `ViewVault` sealed watch-wallet passphrase envelope (`w1:<nonce>:<ciphertext>`, 0600; AES-256-GCM with the AndroidKeystore key `gabara_z0_watch_v1`; `{"v":1,"kind":"watch-wallet-passphrase","pass","identity","fingerprint"}` — decrypts only the read-only watch-only wallet). Never exported, logged or notified; wiped on opt-out or identity change. Its contents cannot be exercised on a host JDK (device verification item). |
+| `run/wallet.birthday` | **v3.2.0** scan start height recorded when the wallet was created/restored; the watch-only wallet starts from the same height. Not a secret; not exported. |
+| `run/wallet.bonds.json` | **v3.2.0** cached last successful `bonds` output, the separately verified source of the bonded / bond-count / staking-reward figures shown with the live snapshot. Not exported. |
+| `run/wallet.staking.json` | **v3.2.0** public staking-claim metadata cache written by the signing wallet's bond refresh (`bonds --staking-json`: claim heights and amounts only — no keys, addresses or commitments), used to compute the immature staking-reward bucket. A present but unreadable, oversized or mismatched cache keeps the previous snapshot rather than guessing zeros. Not exported; do not copy between devices. |
+| `run/alerts.json` | **v3.2.0** wallet alert settings, system-notification permission state and the deduplicated in-app alert history (generic kind/title/body/at; no amounts, addresses or txids; 0600). Never exported or restored. |
+| `run/wallet.identity` | **v3.2.0** stable public wallet identity used to bind Automatic Staking and live-balances authorisations: a domain-separated SHA-256 prefix of the wallet file's public v2 header salt, written on the first successful unlock. Not a secret and not backed up; a different wallet, a missing/corrupt identity or a pending restore fails the authorisations closed. |
 | `run/miner.json` / `run/miner.want` | optional miner config (address, pool_site, rig, cpu_workers, temp_limit_c, charging_only) and enable flag. `miner.want` absent = miner off. |
 | `run/onboarding.json` | `{"done":true,"profile":"…","at":…}` after the setup wizard; `{"done":true,"profile":"existing","seeded":true}` is seeded once for an existing installation that has none (so the first-run wizard is not shown after an upgrade). |
 | `run/voter-pairing-<time>.txt`, `run/voter-request-<time>.txt`, `run/voter-answer-<time>.txt`, `data/voter/new-voter-setup.txt` | temporary pairing files created by the pairing buttons (the `run/` ones are cleaned up by the dashboard). |

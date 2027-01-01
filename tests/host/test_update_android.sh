@@ -14,6 +14,9 @@
 # The F028 replay tests are deterministic: the replay stub only prints valid progress (< 100%)
 # and the fake clock advances 1 s per `sleep`, so the simulated wait passes the nominal timeout
 # on any host (removing the deadline-extension lines makes them fail; see WP4-fix-notes.txt).
+# The simulated clock is also frozen (`unset SECONDS` after the fake sleep): bash's SECONDS is a
+# real-time clock, so a live one let host load (e.g. two clean Rust builds) eat a whole timeout
+# inside a single poll iteration and fail the rollback health wait intermittently.
 # Usage: bash tests/host/test_update_android.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -132,6 +135,13 @@ date() { command date "$@"; }
 # Fake clock: no real sleeping; simulated time (bash SECONDS, 1 s granularity) advances by the
 # requested number of seconds so the F028 deadline tests are deterministic on any host speed.
 sleep() { local d="${1:-1}"; case "$d" in ''|*[!0-9]*) d=1 ;; esac; SECONDS=$((SECONDS + d)); }
+# Freeze bash's real-time clock: a live SECONDS also counts real elapsed time, so under host load
+# (e.g. two clean Rust builds) one poll iteration can eat the whole timeout and a healthy candidate
+# fails its rollback verification (2 s budget = HEALTH_TIMEOUT 3 minus one fake sleep). After
+# `unset`, SECONDS loses its special auto-advancing property and is a plain counter advanced ONLY
+# by the fake sleep() above; deadlines then depend on iteration counts, not on host speed.
+unset SECONDS
+SECONDS=0
 log() { echo "[log] $*"; }
 
 install_apk_from() {
@@ -264,6 +274,10 @@ FORCE=0
 GRACEFUL=0
 STOP_MODE=""
 DID_GRACEFUL_STOP=0
+
+# Frozen simulated clock guard (intermittent rollback-flake root cause): real elapsed time must not
+# move the fixture clock; SECONDS is a plain counter advanced only by the fake sleep() above.
+_sec0=$SECONDS; command sleep 0.2; check "fixture: the simulated clock does not advance with real time" "$_sec0" "$SECONDS"
 
 reset_device() { # <code> <ver> <z0dsha> <debug>
   rm -rf "$ST"; mkdir -p "$ST/files/z0/run" "$ST/files/z0/logs" "$ST/files/z0/data/voter" "$ST/files/z0/bin" "$ST/tmp" "$ST/proc" "$BACKUPS"
@@ -416,6 +430,14 @@ out=$(wait_healthy_running 50000 CHAIN 1 z0dsha-33 3.0.3 1 2>&1); rc=$?
 if [ "$rc" -ne 0 ]; then ok "wait_healthy_running: height regression still rejected"; else bad "wait_healthy_running: regression should fail"; fi
 has "wait_healthy_running: height regression reason" "$out" "height 49878 < pre-install 50000 - 30"
 
+# deadline edge (A.4.2 hardening): the first fully-healthy sample lands in the last poll interval
+# before the deadline (SECONDS == deadline - 1, timeout 1); the loop must still take the second
+# confirmation sample after that fake sleep instead of reporting "unhealthy after 1s: " with an
+# empty reason. Deterministic with the frozen clock: exactly 1 fake second, no host-speed dependence.
+reset_device 33 3.0.3 z0dsha-33 1; running_node; RPC_MODE=healthy; LOG_AGE=999; HEALTH_SLEEP=1
+out=$(wait_healthy_running 49877 CHAIN 1 z0dsha-33 3.0.3 1 2>&1); rc=$?
+check "deadline edge: the confirmation poll after a first healthy sample at the deadline still succeeds" "0" "$rc"
+
 # review #5: progress is written to stderr by the script's own log(); the stdout verdict stays clean
 (
   eval "$SCRIPT_LOG_DEF"
@@ -462,6 +484,13 @@ out=$(wait_healthy_stopped z0dsha-34 3.1.0 34 3); rc=$?
 check "F041: user-stopped (all services stopped) verifies version+hash only, nothing started" "0" "$rc"
 has "F041: user-stopped message" "$out" "services stopped on purpose"
 STOP_MODE=""
+
+# deadline edge (A.4.2 hardening, stopped-node loop): same boundary for wait_healthy_stopped — a
+# first healthy sample at SECONDS == deadline - 1 (timeout 1) must still get its second
+# confirmation sample after the fake sleep instead of failing with an empty reason.
+reset_device 34 3.1.0 z0dsha-34 1; echo 777 > "$ST/pid_dash"; printf '{"complete":true,"code":34}\n' > "$ST/files/z0/run/migration-v3.json"; STOP_MODE="node"; HEALTH_SLEEP=1
+out=$(wait_healthy_stopped z0dsha-34 3.1.0 34 1 2>&1); rc=$?
+check "deadline edge: the stopped-node confirmation poll after a first healthy sample at the deadline still succeeds" "0" "$rc"
 
 # ---------------------------------------------------------------- wallet_busy_probe unit tests (review #1 / #6 / #7)
 probe() { wallet_busy_probe; local r=$?; PROBE_OUT="$WALLET_BUSY_WHY"; return $r; }

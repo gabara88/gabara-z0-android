@@ -57,3 +57,11 @@ tests/ui/update_mock_server.pdb
 dist/apk/*.apk
 dist/apk/*.apk.sha256
 
+
+# Acceptance harness runtime outputs (test-only; see tests/acceptance/README.md)
+tests/acceptance/run/
+tests/acceptance/out/
+tests/acceptance/*.exe
+tests/acceptance/*.pdb
+tests/acceptance/screenshots/
+tests/ui/fixture_server_test.pdb

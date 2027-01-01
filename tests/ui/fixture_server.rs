@@ -36,6 +36,19 @@
 //!        mirrors the dashboard validation (the synthetic fixtures/address-valid*.txt
 //!        addresses only, https:// pool site only; a rejected save logs
 //!        "miner_config:rejected" and stores nothing).
+//!        v3.2.0 additional-scope synthetic fixtures (also query parameters of GET /__state,
+//!        reset by &set=; normal mode only — ACC_MODE=1 keeps its own routes):
+//!        &auto=off|waiting|approval|pending|prep_paid|unknown|confirmed|failed selects the
+//!        deterministic synthetic /api/autostake/status object (approval: one queued 100 Z0 bond
+//!        proposal with a 60 + 50 Z0 same-wallet preparing plan; prep_paid/unknown: unresolved
+//!        intent with Reconcile/Dismiss evidence) and the fixed /api/autostake/approve/prepare
+//!        preview used by the approval dialog; &watch=off|live|locked selects /api/watch/status
+//!        (live/locked: Live/Green full-view snapshot, locked adds spending_locked +
+//!        screen_locked); &alerts=off|on|blocked selects /api/alerts/status (on: notifications
+//!        enabled with category toggles + a small synthetic history; blocked: permission denied
+//!        + system_blocked); &contract=1 adds storage_saver.forecast.contract to /api/status
+//!        (the real forecast::contract_eval over the same forecast inputs) and serves
+//!        /api/storage/forecast. Without the parameter the route answers 404 (legacy fallback).
 //!   GET  /__log            -> {"actions":[...]}  what the page asked the backend to do
 //!   POST /__reset          -> clear the action log and jobs
 
@@ -45,6 +58,19 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// v3.2.0: the fixture serves the REAL Storage Saver forecast model (dashboard/src/forecast.rs,
+// pure std) for every status payload, so the UI self-test exercises the production model.
+#[path = "../../dashboard/src/forecast.rs"]
+#[allow(dead_code)]
+mod forecast;
+
+// v3.2.0 release-checks acceptance harness (TEST-ONLY synthetic-chain adapter; the adapter
+// includes the frozen production modules autobond/viewwatch/alerts/forecast). It is only
+// reachable when the server is started with ACC_MODE=1; every other run is unchanged.
+#[path = "../acceptance/acc_adapter.rs"]
+#[allow(dead_code)]
+mod acc;
+
 const CSRF: &str = "fixture-csrf-0123456789abcdef0123456789";
 
 const UI_HTML: &str = include_str!("../../dashboard/src/ui.html");
@@ -53,6 +79,7 @@ const UI_JS: &str = include_str!("../../dashboard/src/ui.js");
 const UI_EYE: &str = include_str!("../../dashboard/src/gabara-wallet-eye.js");
 const UI_ICONS: &str = include_str!("../../dashboard/src/ui_icons.svg");
 const SELFTEST_JS: &str = include_str!("selftest.js");
+const ACCEPTANCE_JS: &str = include_str!("../acceptance/acceptance.js");
 
 const STATUS_BASE: &str = include_str!("fixtures/status.json");
 const HISTORY_JSON: &str = include_str!("fixtures/history.json");
@@ -310,6 +337,11 @@ struct St {
     // tri-state hole-punch probe (&punch=unknown|false).
     phys: &'static str,
     punch: u8,
+    // v3.2.0 Storage Saver forecast fixtures (&phase=filling|eligible|reclaiming|steady|
+    // postfillcollect|paused|pruneerror|unsupported|pending|replaying|syncing|nodeoffline|
+    // saver_enabled|insufficient|truncated|stale|norate|reservefirst|reservefirstunknown|
+    // cachesat|projection|archive|checkpointbound). "" = derived from the saver/sync fixtures.
+    phase: &'static str,
     // WP1: an unfinished stake queue in the wallet (`&stakequeue=1`): `bonds` lists it, a new
     // stake without `resume` is refused, and a real resume job clears it.
     stake_queue: bool,
@@ -321,6 +353,40 @@ struct St {
     /// WP1 D5: a restored installation waiting for activation (run/restore.pending.json):
     /// status reports restore_pending true and the staking daemon start is refused.
     restore_pending: bool,
+    // v3.2.0 vote-journal recovery fixtures (synthetic): typed vote_journal status objects for
+    // the wallet and the voter journal, backup manifest state, preflight/recover responses.
+    //   vj_wallet / vj_voter: "" (absent fields) | "recoverable" | "ok" | "damaged" | "resume" |
+    //     "unconfirmed" | "in_progress" | "done"
+    //   vj_backup: "" (manifest matches both) | "missing" | "mismatch" | "votermismatch" | "votermissing"
+    //   vj_prepare: "" (prepared/migrate) | "already" | "blocked_identity" | "blocked_stale" |
+    //     "blocked_archive" | "blocked_node" | "error"
+    //   vj_recover: "" (migrated) | "already" | "blocked_identity" | "blocked_stale" |
+    //     "blocked_archive" | "blocked_untagged" | "blocked_backup" | "blocked_node" | "reauth" | "error"
+    //   vj_last_error: wallet.last_error carries the synthetic "another machine" text (never a
+    //     detection source). vj_leak: probe carries extra digest/path/raw-log fields and a reason
+    //     with a 64-hex token and a /data/ path that the UI must never render.
+    vj_wallet: String,
+    vj_voter: String,
+    vj_backup: String,
+    vj_prepare: String,
+    vj_recover: String,
+    vj_last_error: bool,
+    vj_leak: bool,
+    vj_daemon: String,
+    vj_balance_fresh: bool,
+    vj_at: u64,
+    // v3.2.0 additional-scope synthetic fixtures (normal mode only; reset by &set=):
+    //   auto:    "" (no /api/autostake/status route, legacy fallback) | "off" | "waiting" |
+    //            "approval" | "pending" | "prep_paid" | "unknown" | "confirmed" | "failed"
+    //   watch:   "" (route absent) | "off" | "live" | "locked" (Live/Green watch snapshot with
+    //            spending_locked + screen_locked true)
+    //   alerts:  "" (route absent) | "off" | "on" | "blocked" (permission denied + system_blocked)
+    //   contract: true = inject storage_saver.forecast.contract into /api/status and serve
+    //            GET /api/storage/forecast (real forecast::contract_eval over the same inputs).
+    auto: String,
+    watch: String,
+    alerts: String,
+    contract: bool,
 }
 fn fixture_token(n: u8) -> String {
     // 64 hex chars (256-bit shape) — clearly a test value, never the real device token.
@@ -447,9 +513,24 @@ impl St {
             migration: None,
             phys: "",
             punch: 0,
+            phase: "",
             stake_queue: false,
             stake_ambig: false,
             restore_pending: false,
+            vj_wallet: String::new(),
+            vj_voter: String::new(),
+            vj_backup: String::new(),
+            vj_prepare: String::new(),
+            vj_recover: String::new(),
+            vj_last_error: false,
+            vj_leak: false,
+            vj_daemon: String::new(),
+            vj_balance_fresh: false,
+            vj_at: 0,
+            auto: String::new(),
+            watch: String::new(),
+            alerts: String::new(),
+            contract: false,
         }
     }
     fn apply_state(&mut self, name: &str) {
@@ -482,9 +563,24 @@ impl St {
         self.migration = None;
         self.phys = "";
         self.punch = 0;
+        self.phase = "";
         self.stake_queue = false;
         self.stake_ambig = false;
         self.restore_pending = false;
+        self.vj_wallet.clear();
+        self.vj_voter.clear();
+        self.vj_backup.clear();
+        self.vj_prepare.clear();
+        self.vj_recover.clear();
+        self.vj_last_error = false;
+        self.vj_leak = false;
+        self.vj_daemon.clear();
+        self.vj_balance_fresh = false;
+        self.vj_at = 0;
+        self.auto.clear();
+        self.watch.clear();
+        self.alerts.clear();
+        self.contract = false;
         self.addr_contacts = ADDR_DEFAULT.into();
         self.miner_cfg = "{}".into();
         self.perf = PERF_DEFAULT_VALUE.into();
@@ -584,6 +680,10 @@ fn saver_fixture_json(name: &str) -> String {
         // node confirms the fallback to the unbounded index; statements_cache_running_mb is null).
         "cachefail" => ("active", "Active", "active", true, true, "auto", true, true, 0, "One-day profile (upstream z0 3.0.0 default): full proofs are kept for the latest 2,880 blocks (about one day). Older proofs are removed; a reorganisation deeper than that is not followed. Statements cache is unbounded: compaction failed at startup and the node continues with the stock index (it retries at the next node start)."),
         "error" => ("error", "Error", "error", true, true, "auto", true, true, 2, "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log"),
+        // v3.2.0 forecast fixtures: a confirmed profile with a stop/block (forecast paused_blocked)
+        "pruneerror" => ("error", "Error", "failing", true, true, "auto", true, true, 1, "z0d: proof pruning: disk error (synthetic fixture)"),
+        "unsupported" => ("error", "Error", "unsupported", true, true, "auto", true, true, 0, "The data filesystem does not support hole punching, so pruning cannot release space on this volume."),
+        "paused-low" => ("pending", "Activation pending", "pending-restart", true, true, "auto", true, true, 0, "Low-storage stop is active — the node is paused to protect your data; Storage Saver applies when it resumes."),
         "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
         "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
         // Owner-managed custom policy (F003/F075): Storage Saver stood down, no rewrite, no restart.
@@ -592,7 +692,7 @@ fn saver_fixture_json(name: &str) -> String {
     };
     let err = if state == "error" { jstr(detail) } else { "null".into() };
     let profile = match name {
-        "active" | "waiting" | "pending" | "error" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
+        "active" | "waiting" | "pending" | "error" | "pruneerror" | "unsupported" | "paused-low" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "pending-unconfirmed" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "cachefail" => "{\"prune_depth\":2880,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "custom" | "custom-diff" => "{\"prune_depth\":10080,\"prune_without_finality\":true,\"statements_cache_mb\":0}",
@@ -604,6 +704,2199 @@ fn saver_fixture_json(name: &str) -> String {
         jstr(detail),
         !custom
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 vote-journal recovery fixtures (synthetic; 64-hex values are test tokens, never real).
+// ---------------------------------------------------------------------------------------------
+const VJ_DIGEST_WALLET: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const VJ_DIGEST_VOTER: &str = "b2c3d4e5f60718293a4b5c6d7e8f90b2c3d4e5f60718293a4b5c6d7e8f90b2c3";
+const VJ_DIGEST_ASIDE: &str = "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2";
+const VJ_DIGEST_NEW: &str = "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3";
+const VJ_SYNTH_LAST_ERROR: &str = "staking daemon refused vote journal data/wallet/z0-wallet.votes: it was made on another machine; move it aside to continue (synthetic fixture)";
+const VJ_SYNTH_PATH: &str = "/data/user/0/com.gabara.z0node/files/z0-wallet.votes";
+const VJ_SYNTH_LONG: &str = "synthetic-long-reason-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+/// End byte index (the closing brace) of the JSON object whose opening brace is at `start`.
+fn json_object_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Insert `extra` (an object member list without the leading comma) just before the closing brace
+/// of the top-level-ish object `"key":{...}`.
+fn object_insert(s: &mut String, key: &str, extra: &str) -> bool {
+    let needle = format!("\"{key}\":{{");
+    let Some(pos) = s.find(&needle) else { return false };
+    let start = pos + needle.len() - 1;
+    let Some(end) = json_object_end(s.as_bytes(), start) else { return false };
+    if end == start + 1 {
+        s.insert_str(end, extra);
+    } else {
+        s.insert_str(end, &format!(",{extra}"));
+    }
+    true
+}
+
+fn vj_aside_json(present: bool, status: &str, identical: Option<bool>, host_state: Option<&str>, records: Option<u64>, floor: Option<u64>, digest: Option<&str>) -> String {
+    let b = |v: Option<bool>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+    let n = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+    let d = |v: Option<&str>| v.map(jstr).unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"present\":{present},\"status\":{},\"identical_to_live\":{},\"host_state\":{},\"records\":{},\"floor\":{},\"digest\":{}}}",
+        jstr(status), b(identical), d(host_state), n(records), n(floor), d(digest)
+    )
+}
+
+/// Synthetic probe object (+ dashboard fields recoverable / recovery_phase / recovery_at) for one
+/// journal. `mode`: "ok" | "recoverable" | "resume" | "damaged" | "unconfirmed" | "in_progress" | "done".
+fn vj_probe_json(kind: &str, mode: &str, at: u64, nowu: u64, leak: bool) -> String {
+    let voter = kind == "voter";
+    let digest = if voter { VJ_DIGEST_VOTER } else { VJ_DIGEST_WALLET };
+    let (records, floor): (u64, u64) = if voter { (5, 410) } else { (7, 420) };
+    let mut status = "ok";
+    let mut confirmed = false;
+    let mut reason = String::new();
+    let mut host_state = "matches";
+    let mut chain_matches = "true";
+    let mut size = "4096".to_string();
+    let mut live_digest: Option<&str> = Some(digest);
+    let mut aside = vj_aside_json(false, "absent", None, None, None, None, None);
+    let mut recoverable = false;
+    let mut phase = "null";
+    let mut recovery_at = "null".to_string();
+    match mode {
+        "recoverable" => {
+            status = "host_mismatch";
+            confirmed = true;
+            reason = "written on a different device".into();
+            host_state = "differs";
+            recoverable = true;
+        }
+        "resume" => {
+            status = "missing";
+            reason = "live journal missing; preserved archive from another device".into();
+            host_state = "unbound";
+            chain_matches = "null";
+            size = "null".into();
+            live_digest = None;
+            aside = vj_aside_json(true, "ok", None, Some("differs"), Some(records), Some(floor), Some(VJ_DIGEST_ASIDE));
+            recoverable = true;
+        }
+        "damaged" => {
+            status = "damaged";
+            reason = "internal double vote in record 3".into();
+            host_state = "differs";
+            chain_matches = "null";
+            live_digest = None;
+        }
+        "unconfirmed" => {
+            status = "host_mismatch";
+            reason = "written on a different device; chain not verified".into();
+            host_state = "differs";
+            chain_matches = "null";
+        }
+        "in_progress" => {
+            status = "host_mismatch";
+            confirmed = true;
+            reason = "written on a different device".into();
+            host_state = "differs";
+            recoverable = true;
+            phase = "\"in_progress\"";
+        }
+        "done" => {
+            status = "ok";
+            reason = "recovered for this device".into();
+            live_digest = Some(VJ_DIGEST_NEW);
+            aside = vj_aside_json(true, "ok", Some(false), Some("differs"), Some(records), Some(floor), Some(digest));
+            phase = "\"done\"";
+            recovery_at = format!("{}", if at > 0 { at } else { nowu });
+        }
+        _ => {}
+    }
+    let reason_val = if leak {
+        format!("{reason} {VJ_SYNTH_PATH} {VJ_DIGEST_ASIDE} {VJ_SYNTH_LONG}")
+    } else {
+        reason
+    };
+    let leak_fields = if leak {
+        format!(
+            ",\"path\":{},\"raw_log\":{},\"last_error\":{}",
+            jstr(VJ_SYNTH_PATH),
+            jstr("synthetic raw helper log line /data/user/0/keystore/secret"),
+            jstr("raw helper error at /data/wallet/z0-wallet.votes")
+        )
+    } else {
+        String::new()
+    };
+    let digest_val = live_digest.map(jstr).unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"v\":1,\"kind\":{},\"status\":{},\"confirmed\":{},\"reason\":{},\"size\":{},\"records\":{},\"floor\":{},\"bond_tagged\":{},\"untagged\":0,\"chain_matches\":{},\"host_state\":{},\"writer_locked\":false,\"digest\":{},\"aside\":{},\"checked_at\":{nowu},\"recoverable\":{recoverable},\"recovery_phase\":{phase},\"recovery_at\":{recovery_at}{leak_fields}}}",
+        jstr(kind), jstr(status), confirmed, jstr(&reason_val), size, records, floor, records, chain_matches, jstr(host_state), digest_val, aside
+    )
+}
+
+fn vj_backup_json(st: &St, nowu: u64) -> String {
+    let at = nowu.saturating_sub(600);
+    match st.vj_backup.as_str() {
+        "missing" => "{\"last\":null}".into(),
+        "mismatch" => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":false,\"voter\":true}}}}}}"),
+        "votermismatch" => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":true,\"voter\":false}}}}}}"),
+        "votermissing" => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":true,\"voter\":null}}}}}}"),
+        _ => format!("{{\"last\":{{\"at\":{at},\"files\":12,\"bytes\":345678,\"manifest_journal_match\":{{\"wallet\":true,\"voter\":true}}}}}}"),
+    }
+}
+
+fn vj_eligibility_json(st: &St) -> String {
+    let w = st.vj_wallet.as_str();
+    let v = st.vj_voter.as_str();
+    let mut r: Vec<&str> = Vec::new();
+    if w == "recoverable" || w == "resume" || w == "in_progress" {
+        r.push("journal_host_mismatch_wallet");
+    }
+    if w == "damaged" || w == "unconfirmed" {
+        r.push("journal_not_verified");
+    }
+    if v == "recoverable" {
+        r.push("journal_host_mismatch_voter");
+    }
+    if v == "damaged" {
+        r.push("journal_not_verified");
+    }
+    if r.is_empty() {
+        return format!("{{\"eligible\":true,\"reasons\":[],\"computed_at\":{}}}", now());
+    }
+    let items: Vec<String> = r.iter().map(|x| jstr(x)).collect();
+    format!("{{\"eligible\":false,\"reasons\":[{}],\"computed_at\":{}}}", items.join(","), now())
+}
+
+fn vj_prepare_response(st: &St, kind: &str) -> String {
+    let digest = if kind == "voter" {
+        VJ_DIGEST_VOTER
+    } else if st.vj_wallet == "resume" {
+        VJ_DIGEST_ASIDE
+    } else {
+        VJ_DIGEST_WALLET
+    };
+    let (records, floor): (u64, u64) = if kind == "voter" { (5, 410) } else { (7, 420) };
+    let at = now();
+    let blocked = |code: &str, msg: &str| {
+        format!(
+            "{{\"ok\":false,\"result\":{{\"v\":1,\"ok\":false,\"kind\":{},\"status\":\"blocked\",\"error\":{{\"code\":{},\"message\":{}}},\"details\":{{\"records\":null,\"floor\":null,\"phase\":null}}}},\"error\":null,\"kind\":{}}}",
+            jstr(kind), jstr(code), jstr(msg), jstr(kind)
+        )
+    };
+    match st.vj_prepare.as_str() {
+        "blocked_identity" => blocked("identity_unavailable", "keystore missing: /data/user/0/com.gabara.z0node/files/secret (synthetic raw helper message)"),
+        "blocked_stale" => blocked("stale_history", "synthetic raw helper message /data/wallet/z0-wallet.votes"),
+        "blocked_archive" => blocked("pre_existing_archive", "synthetic raw helper message"),
+        "blocked_node" => blocked("node_not_synced", "synthetic raw helper message"),
+        "error" => format!("{{\"ok\":false,\"result\":null,\"error\":\"prepare did not answer (synthetic)\",\"kind\":{}}}", jstr(kind)),
+        "already" => format!(
+            "{{\"ok\":true,\"result\":{{\"v\":1,\"ok\":true,\"kind\":{},\"status\":\"prepared\",\"would\":\"already_migrated\",\"records\":{records},\"floor\":{floor},\"digest\":{},\"writer_locked\":false,\"continuity\":{{\"mode\":\"node\",\"checked_periods\":6,\"unchecked_periods\":0,\"links_checked\":3}},\"at\":{at}}},\"error\":null,\"kind\":{}}}",
+            jstr(kind), jstr(digest), jstr(kind)
+        ),
+        _ => format!(
+            "{{\"ok\":true,\"result\":{{\"v\":1,\"ok\":true,\"kind\":{},\"status\":\"prepared\",\"would\":\"migrate\",\"records\":{records},\"floor\":{floor},\"digest\":{},\"writer_locked\":false,\"continuity\":{{\"mode\":\"node\",\"checked_periods\":6,\"unchecked_periods\":0,\"links_checked\":3}},\"at\":{at}}},\"error\":null,\"kind\":{}}}",
+            jstr(kind), jstr(digest), jstr(kind)
+        ),
+    }
+}
+
+/// Synthetic recover response; "ok"/"already" flip the journal to its recovered ("done") state.
+fn vj_recover_response(g: &mut St, kind: &str) -> String {
+    let v = kind == "voter";
+    let digest = if v { VJ_DIGEST_VOTER } else if g.vj_wallet == "resume" { VJ_DIGEST_ASIDE } else { VJ_DIGEST_WALLET };
+    let (records, floor): (u64, u64) = if v { (5, 410) } else { (7, 420) };
+    let at = now();
+    let mode = g.vj_recover.clone();
+    let blocked = |code: &str, msg: &str| {
+        format!(
+            "{{\"ok\":false,\"result\":{{\"v\":1,\"ok\":false,\"kind\":{},\"status\":\"blocked\",\"error\":{{\"code\":{},\"message\":{}}},\"details\":{{\"records\":null,\"floor\":null,\"phase\":null}}}},\"kind\":{}}}",
+            jstr(kind), jstr(code), jstr(msg), jstr(kind)
+        )
+    };
+    match mode.as_str() {
+        "blocked_identity" => blocked("identity_unavailable", "keystore missing at /data/user/0/secret (synthetic raw helper message)"),
+        "blocked_stale" => blocked("stale_history", "raw /data/wallet/z0-wallet.votes"),
+        "blocked_archive" => blocked("pre_existing_archive", "raw hidden message"),
+        "blocked_untagged" => blocked("untagged_history", "raw hidden message"),
+        "blocked_backup" => blocked("backup_not_current", "raw hidden message"),
+        "blocked_node" => blocked("node_not_synced", "raw hidden message"),
+        "reauth" => format!("{{\"ok\":false,\"result\":null,\"error\":\"reauth required: confirm your wallet passphrase\",\"kind\":{}}}", jstr(kind)),
+        "error" => format!("{{\"ok\":false,\"result\":null,\"error\":\"bridge failure (synthetic)\",\"kind\":{}}}", jstr(kind)),
+        "already" | "" | "ok" => {
+            let already = mode == "already";
+            let status = if already { "already_migrated" } else { "migrated" };
+            g.vj_at = at;
+            if v {
+                g.vj_voter = "done".into();
+            } else {
+                g.vj_wallet = "done".into();
+                if g.w.daemon {
+                    g.w.daemon = false;
+                    g.w.staking_locked = false;
+                }
+            }
+            format!(
+                "{{\"ok\":true,\"result\":{{\"v\":1,\"ok\":true,\"kind\":{},\"status\":\"{status}\",\"records\":{records},\"floor\":{floor},\"old_digest\":{},\"new_digest\":{},\"new_installation\":{},\"aside\":\"created\",\"resumed\":false,\"at\":{at},\"continuity\":{{\"mode\":\"node\",\"checked_periods\":6,\"unchecked_periods\":0,\"links_checked\":3}}}},\"kind\":{}}}",
+                jstr(kind), jstr(digest), jstr(VJ_DIGEST_NEW), jstr(VJ_DIGEST_NEW), jstr(kind)
+            )
+        }
+        _ => blocked("io", "raw hidden message"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 Storage Saver forecast fixture: real model (dashboard/src/forecast.rs) over test inputs
+// ---------------------------------------------------------------------------------------------
+
+/// Store scan for the owner-device regression fixture (whole records from `first_whole` up to
+/// the tip, digest records below; recent whole mean 2,303,487 B ≈ 2.3035 MB per block).
+fn fc_scan(tip: u64, first_whole: Option<u64>, age_secs: u64) -> forecast::ScanInfo {
+    let (whole, digest, max_digest) = match first_whole {
+        Some(fw) => (tip.saturating_sub(fw) + 1, fw.saturating_sub(1), Some(fw.saturating_sub(1))),
+        None => (0, tip, Some(tip)),
+    };
+    forecast::ScanInfo::Complete(forecast::ScanComplete {
+        age_secs,
+        first_whole,
+        whole_blocks: whole,
+        digest_blocks: digest,
+        max_digest_height: max_digest,
+        recent_whole_count: whole.min(2_880),
+        recent_whole_mean_bytes: Some(2_303_487.0),
+        recent_digest_count: 0,
+        recent_digest_mean_bytes: None,
+        recent_digest_seal_mean_bytes: None,
+        all_digest_mean_bytes: Some(39_549.5),
+        all_digest_seal_mean_bytes: Some(2_925.6),
+    })
+}
+
+/// Owner-device inputs (REPRO_NOTES A2 / STORAGE_FORECAST_DESIGN §2.6): tip 57,793, depth 20,160,
+/// first full proof 53,001, free 75.0 GB, reserve 5 GiB, 6.63 GB/day over 355 min, 0 B prune log.
+fn fc_owner(nowu: u64) -> forecast::Inputs {
+    forecast::Inputs {
+        now: nowu,
+        node_running: true,
+        rpc_ok: true,
+        replaying: false,
+        caught_up: true,
+        low_storage_stop: false,
+        pending_restart: false,
+        policy_known: true,
+        running_archive: false,
+        checkpoint_only: false,
+        depth: Some(20_160),
+        cache_mb: Some(256),
+        cache_failed: false,
+        configured_archive: false,
+        configured_checkpoint_only: false,
+        configured_depth: Some(20_160),
+        saver_active: true,
+        tip: 57_793,
+        finalized: 0,
+        block_target_secs: 30.0,
+        blocks_per_day_measured: None,
+        checkpoint_h: Some(56_400),
+        reorg_rpc_horizon: Some(20_160),
+        reorg_beyond_horizon: Some(0),
+        reorg_deepest: Some(0),
+        scan: fc_scan(57_793, Some(53_001), 25),
+        free_bytes: 75_000_000_000,
+        reserve_bytes: forecast::STOP_RESERVE_BYTES,
+        phys_state: "estimate".into(),
+        phys_mib_per_day: Some(6_630_000_000.0 / 1_048_576.0),
+        phys_window_min: 355,
+        phys_samples: 36,
+        phys_low_mib_per_day: None,
+        phys_high_mib_per_day: None,
+        post_fill_state: "insufficient".into(),
+        post_fill_mib_per_day: None,
+        post_fill_window_min: 0,
+        post_fill_samples: 0,
+        post_fill_low_mib_per_day: None,
+        post_fill_high_mib_per_day: None,
+        last_prune_error: String::new(),
+        last_prune_event: String::new(),
+        punch_supported: Some(true),
+        reclaimed_logged_bytes: 0,
+        reclaimed_bytes: 0,
+        prune_events_in_log: 0,
+        last_success_at: None,
+        last_reclaim_at: None,
+        reclaim_ever: false,
+        fill_complete_at: None,
+        post_fill_since: None,
+        statements_bytes: 235_700_000,
+    }
+}
+
+/// Base fixture inputs: stock checkpoint-only 40,320 at tip 47,611 (old whole records from 1).
+fn fc_base(nowu: u64) -> forecast::Inputs {
+    forecast::Inputs {
+        now: nowu,
+        node_running: true,
+        rpc_ok: true,
+        replaying: false,
+        caught_up: true,
+        low_storage_stop: false,
+        pending_restart: false,
+        policy_known: true,
+        running_archive: false,
+        checkpoint_only: true,
+        depth: Some(40_320),
+        cache_mb: None,
+        cache_failed: false,
+        configured_archive: false,
+        configured_checkpoint_only: true,
+        configured_depth: Some(40_320),
+        saver_active: false,
+        tip: 47_611,
+        finalized: 0,
+        block_target_secs: 30.0,
+        blocks_per_day_measured: None,
+        checkpoint_h: Some(56_400),
+        reorg_rpc_horizon: Some(20_160),
+        reorg_beyond_horizon: Some(0),
+        reorg_deepest: Some(0),
+        scan: forecast::ScanInfo::Complete(forecast::ScanComplete {
+            age_secs: 20,
+            first_whole: Some(1),
+            whole_blocks: 43_451,
+            digest_blocks: 4_188,
+            max_digest_height: Some(28_698),
+            recent_whole_count: 2_880,
+            recent_whole_mean_bytes: Some(2_371_661.0),
+            recent_digest_count: 0,
+            recent_digest_mean_bytes: None,
+            recent_digest_seal_mean_bytes: None,
+            all_digest_mean_bytes: Some(27_198.0),
+            all_digest_seal_mean_bytes: Some(2_925.6),
+        }),
+        free_bytes: 49_567_464u64 * 1024,
+        reserve_bytes: forecast::STOP_RESERVE_BYTES,
+        phys_state: "estimate".into(),
+        phys_mib_per_day: Some(7680.0),
+        phys_window_min: 60,
+        phys_samples: 7,
+        phys_low_mib_per_day: None,
+        phys_high_mib_per_day: None,
+        post_fill_state: "insufficient".into(),
+        post_fill_mib_per_day: None,
+        post_fill_window_min: 0,
+        post_fill_samples: 0,
+        post_fill_low_mib_per_day: None,
+        post_fill_high_mib_per_day: None,
+        last_prune_error: String::new(),
+        last_prune_event: String::new(),
+        punch_supported: Some(true),
+        reclaimed_logged_bytes: 0,
+        reclaimed_bytes: 0,
+        prune_events_in_log: 0,
+        last_success_at: None,
+        last_reclaim_at: None,
+        reclaim_ever: false,
+        fill_complete_at: Some(nowu - 86_400),
+        post_fill_since: None,
+        statements_bytes: 1_273_570_330,
+    }
+}
+
+/// The "active" Storage Saver seven-day fixture at tip 47,611: eligible window (cutoff 27,451),
+/// measured app-wide rate 7680 MiB/day, 192 MiB of 256 MiB cache, 488 MB punched, 600 MB logged.
+fn fc_active(nowu: u64) -> forecast::Inputs {
+    let mut i = fc_owner(nowu);
+    i.tip = 47_611;
+    i.free_bytes = 49_567_464u64 * 1024;
+    i.phys_mib_per_day = Some(7680.0);
+    i.phys_window_min = 60;
+    i.phys_samples = 7;
+    i.statements_bytes = 201_378_221;
+    i.scan = forecast::ScanInfo::Complete(forecast::ScanComplete {
+        age_secs: 20,
+        first_whole: Some(1),
+        whole_blocks: 43_451,
+        digest_blocks: 4_188,
+        max_digest_height: Some(28_698),
+        recent_whole_count: 2_880,
+        recent_whole_mean_bytes: Some(2_371_661.0),
+        recent_digest_count: 2_880,
+        recent_digest_mean_bytes: Some(39_549.5),
+        recent_digest_seal_mean_bytes: Some(2_925.6),
+        all_digest_mean_bytes: Some(27_198.0),
+        all_digest_seal_mean_bytes: Some(2_925.6),
+    });
+    i.fill_complete_at = Some(nowu - 86_400);
+    i.last_prune_event = "z0d: dropped the proofs of 12 stored blocks (572 MiB reclaimed)".into();
+    i.reclaimed_logged_bytes = 600_000_000;
+    i.reclaimed_bytes = 487_628_800;
+    i.prune_events_in_log = 1;
+    i.last_reclaim_at = Some(nowu - 3_600);
+    i.last_success_at = Some(nowu - 3_600);
+    i.reclaim_ever = true;
+    i
+}
+
+/// The exact forecast inputs of the current fixture state (shared by `forecast_fixture` and the
+/// v3.2.0 Storage Saver contract view, exactly as the production status builder passes its final
+/// `fin_i` to both `forecast::evaluate` and `forecast::contract_eval`).
+fn forecast_inputs(st: &St, nowu: u64) -> forecast::Inputs {
+    let mut phys = |i: &mut forecast::Inputs| match st.phys {
+        "tiny" => {
+            i.phys_mib_per_day = Some(0.05);
+            i.phys_window_min = 60;
+            i.phys_samples = 7;
+        }
+        "flat" => {
+            i.phys_state = "flat or shrinking".into();
+            i.phys_mib_per_day = None;
+        }
+        "small" => {
+            i.phys_mib_per_day = Some(2.0);
+        }
+        _ => {}
+    };
+    let mut i = match st.phase {
+        "filling" => {
+            let mut x = fc_owner(nowu);
+            phys(&mut x);
+            x
+        }
+        "eligible" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 73_161;
+            x.fill_complete_at = Some(nowu - 60);
+            phys(&mut x);
+            x
+        }
+        "reclaiming" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 73_200;
+            x.scan = fc_scan(73_200, Some(53_002), 20);
+            x.fill_complete_at = Some(nowu - 600);
+            x.last_reclaim_at = Some(nowu - 120);
+            x.last_success_at = Some(nowu - 120);
+            x.reclaim_ever = true;
+            x.last_prune_event = "z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)".into();
+            x.reclaimed_logged_bytes = 2_097_152;
+            x.prune_events_in_log = 1;
+            x
+        }
+        "steady" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 80_000;
+            x.scan = fc_scan(80_000, Some(59_841), 20);
+            x.fill_complete_at = Some(nowu - 3_600);
+            x.last_reclaim_at = Some(nowu - 2_400);
+            x.last_success_at = Some(nowu - 2_400);
+            x.reclaim_ever = true;
+            x.free_bytes = 60_000_000_000;
+            x.post_fill_state = "estimate".into();
+            x.post_fill_mib_per_day = Some(0.25e9 / 1_048_576.0);
+            x.post_fill_window_min = 45;
+            x.post_fill_samples = 5;
+            x.post_fill_low_mib_per_day = Some(0.2e9 / 1_048_576.0);
+            x.post_fill_high_mib_per_day = Some(0.3e9 / 1_048_576.0);
+            x.post_fill_since = Some(nowu - 3_400);
+            x
+        }
+        "postfillcollect" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 73_300;
+            x.scan = fc_scan(73_300, Some(53_002), 20);
+            x.fill_complete_at = Some(nowu - 3_600);
+            x.last_reclaim_at = Some(nowu - 2_000);
+            x.last_success_at = Some(nowu - 2_000);
+            x.reclaim_ever = true;
+            x.last_prune_event = "z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)".into();
+            x.reclaimed_logged_bytes = 2_097_152;
+            x.prune_events_in_log = 1;
+            x.post_fill_state = "insufficient".into();
+            x.post_fill_since = Some(nowu - 1_900);
+            x
+        }
+        "paused" => {
+            let mut x = fc_owner(nowu);
+            x.low_storage_stop = true;
+            x.free_bytes = 4_000_000_000;
+            x
+        }
+        "pruneerror" => {
+            let mut x = fc_owner(nowu);
+            x.last_prune_error = "z0d: proof pruning: disk error (synthetic fixture)".into();
+            x
+        }
+        "unsupported" => {
+            let mut x = fc_owner(nowu);
+            x.punch_supported = Some(false);
+            x
+        }
+        "pending" => {
+            let mut x = fc_owner(nowu);
+            x.pending_restart = true;
+            x
+        }
+        "replaying" => {
+            let mut x = fc_owner(nowu);
+            x.replaying = true;
+            x
+        }
+        "syncing" => {
+            let mut x = fc_owner(nowu);
+            x.caught_up = false;
+            x
+        }
+        "nodeoffline" => {
+            let mut x = fc_owner(nowu);
+            x.node_running = false;
+            x
+        }
+        "saver_enabled" => {
+            let mut x = fc_owner(nowu);
+            x.scan = forecast::ScanInfo::Pending;
+            x
+        }
+        "insufficient" => {
+            let mut x = fc_owner(nowu);
+            x.scan = fc_scan(57_793, None, 10);
+            x
+        }
+        "truncated" => {
+            let mut x = fc_owner(nowu);
+            x.scan = forecast::ScanInfo::Truncated;
+            x
+        }
+        "stale" => {
+            let mut x = fc_owner(nowu);
+            x.scan = fc_scan(57_793, Some(53_001), 1_200);
+            x
+        }
+        "norate" => {
+            let mut x = fc_owner(nowu);
+            x.phys_state = "insufficient".into();
+            x.phys_mib_per_day = None;
+            x.phys_window_min = 0;
+            x.phys_samples = 2;
+            x
+        }
+        "reservefirst" => {
+            let mut x = fc_owner(nowu);
+            x.free_bytes = 30_000_000_000;
+            x
+        }
+        "reservefirstunknown" => {
+            let mut x = fc_owner(nowu);
+            x.free_bytes = 30_000_000_000;
+            x.phys_state = "variable".into();
+            x.phys_mib_per_day = None;
+            x
+        }
+        "cachesat" => {
+            let mut x = fc_owner(nowu);
+            x.statements_bytes = 250_000_000;
+            x
+        }
+        "projection" => {
+            let mut x = fc_owner(nowu);
+            x.scan = forecast::ScanInfo::Complete(forecast::ScanComplete {
+                age_secs: 25,
+                first_whole: Some(53_001),
+                whole_blocks: 4_793,
+                digest_blocks: 2_880,
+                max_digest_height: Some(53_000),
+                recent_whole_count: 2_880,
+                recent_whole_mean_bytes: Some(2_303_487.0),
+                recent_digest_count: 2_880,
+                recent_digest_mean_bytes: Some(39_549.5),
+                recent_digest_seal_mean_bytes: Some(2_925.6),
+                all_digest_mean_bytes: Some(39_549.5),
+                all_digest_seal_mean_bytes: Some(2_925.6),
+            });
+            x
+        }
+        "archive" => {
+            let mut x = fc_owner(nowu);
+            x.running_archive = true;
+            x.configured_archive = true;
+            x.checkpoint_only = false;
+            x.depth = None;
+            x.saver_active = false;
+            x
+        }
+        "checkpointbound" => {
+            let mut x = fc_base(nowu);
+            x.scan = forecast::ScanInfo::Complete(forecast::ScanComplete {
+                age_secs: 20,
+                first_whole: Some(57_000),
+                whole_blocks: 793,
+                digest_blocks: 56_999,
+                max_digest_height: Some(56_999),
+                recent_whole_count: 793,
+                recent_whole_mean_bytes: Some(2_303_487.0),
+                recent_digest_count: 0,
+                recent_digest_mean_bytes: None,
+                recent_digest_seal_mean_bytes: None,
+                all_digest_mean_bytes: Some(27_198.0),
+                all_digest_seal_mean_bytes: Some(2_925.6),
+            });
+            x
+        }
+        _ => {
+            let saver = st.saver.as_deref().unwrap_or("");
+            let sync = st.sync.as_deref().unwrap_or("");
+            if st.replay.is_some() || sync == "replaying" {
+                let mut x = fc_active(nowu);
+                x.replaying = true;
+                x
+            } else if sync == "paused" {
+                let mut x = fc_owner(nowu);
+                x.low_storage_stop = true;
+                x.free_bytes = 4_000_000_000;
+                x
+            } else if sync == "offline" {
+                let mut x = fc_owner(nowu);
+                x.node_running = false;
+                x
+            } else if !sync.is_empty() && sync != "base" {
+                let mut x = fc_owner(nowu);
+                x.caught_up = false;
+                x
+            } else {
+                match saver {
+                    "active" => {
+                        let mut x = fc_active(nowu);
+                        phys(&mut x);
+                        x
+                    }
+                    "cachefail" => {
+                        let mut x = fc_active(nowu);
+                        x.depth = Some(2_880);
+                        x.configured_depth = Some(2_880);
+                        x.cache_mb = None;
+                        x.cache_failed = true;
+                        x.statements_bytes = 1_273_570_330;
+                        x.recent_digest_clear();
+                        x
+                    }
+                    "disabled-user" => fc_base(nowu),
+                    "waiting" => {
+                        // fresh install after update: saved one-day profile (2,880 + 256 MiB cache),
+                        // node not caught up yet
+                        let mut x = fc_owner(nowu);
+                        x.depth = Some(2_880);
+                        x.configured_depth = Some(2_880);
+                        x.caught_up = false;
+                        x
+                    }
+                    "pending" => {
+                        let mut x = fc_base(nowu);
+                        x.pending_restart = true;
+                        x
+                    }
+                    "pending-unconfirmed" => {
+                        let mut x = fc_base(nowu);
+                        x.policy_known = false;
+                        x
+                    }
+                    "error" => {
+                        let mut x = fc_base(nowu);
+                        x.last_prune_error = "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log".into();
+                        x
+                    }
+                    "custom" => {
+                        let mut x = fc_base(nowu);
+                        x.checkpoint_only = false;
+                        x.depth = Some(10_080);
+                        x.configured_checkpoint_only = false;
+                        x.configured_depth = Some(10_080);
+                        x.saver_active = false;
+                        x
+                    }
+                    "custom-diff" => fc_base(nowu),
+                    _ => fc_base(nowu),
+                }
+            }
+        }
+    };
+    // Tri-state hole-punch and app-rate fixtures apply to every scenario that did not set its own.
+    if st.punch == 1 && i.punch_supported == Some(true) {
+        i.punch_supported = None;
+    }
+    if st.punch == 2 && i.punch_supported == Some(true) && st.phase.is_empty() {
+        // punch=false with &saver=error keeps the prune error (error precedence in the model)
+        i.punch_supported = Some(false);
+    }
+    if st.phys == "flat" && st.phase == "filling" {
+        i.phys_state = "flat or shrinking".into();
+        i.phys_mib_per_day = None;
+    }
+    if st.phys == "tiny" && st.phase.is_empty() && i.phys_mib_per_day == Some(7680.0) {
+        i.phys_mib_per_day = Some(0.05);
+    }
+    i
+}
+
+fn forecast_fixture(st: &St, nowu: u64) -> forecast::Forecast {
+    forecast::evaluate(&forecast_inputs(st, nowu))
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 Storage Saver contract view fixture: mirrors dashboard/src/main.rs
+// (acc_gb_cents_from_bytes / acc_gb2_from_mib_per_day / measured_physical_growth /
+// acc_storage_contract_input / acc_storage_forecast_json) over the same forecast inputs the
+// status forecast evaluates, so the embedded storage_saver.forecast.contract and the normal-mode
+// GET /api/storage/forecast endpoint always agree with storage.forecast. Synthetic inputs only.
+// ---------------------------------------------------------------------------------------------
+
+/// Bytes -> decimal GB (1 GB = 1e9 B) with 2 decimals, half-up, as an exact string.
+fn fc_gb_cents_from_bytes(bytes: u64) -> String {
+    let cents = ((bytes as u128) * 100 + 500_000_000) / 1_000_000_000;
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
+/// MiB/day -> decimal GB/day (`mib * 1.048576 / 1000`) with 2 decimals, half-up.
+fn fc_gb2_from_mib_per_day(mib: f64) -> Option<String> {
+    if !mib.is_finite() || mib <= 0.0 {
+        return None;
+    }
+    let gb = mib * 1_048_576.0 / 1_000_000_000.0;
+    let cents = (gb * 100.0).round() as u128;
+    Some(format!("{}.{:02}", cents / 100, cents % 100))
+}
+
+/// Measured physical growth only for the measured "estimate" state (never a model projection).
+fn fc_measured_physical_growth(phys_state: &str, rate_mb_day: Option<f64>) -> Option<f64> {
+    if phys_state == "estimate" {
+        rate_mb_day.filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    }
+}
+
+fn contract_input_fixture(fin: &forecast::Inputs, blocks_per_day: f64) -> forecast::ContractInput {
+    let first_full = match &fin.scan {
+        forecast::ScanInfo::Complete(c) => c.first_whole,
+        _ => None,
+    };
+    let rate = fin.blocks_per_day_measured.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(blocks_per_day);
+    let secs = if rate.is_finite() && rate > 0.0 { (86_400.0 / rate).round().max(1.0) as u64 } else { 30 };
+    let allocated_gb_day = fc_measured_physical_growth(&fin.phys_state, fin.phys_mib_per_day).and_then(fc_gb2_from_mib_per_day);
+    let healthy = fin.last_prune_error.trim().is_empty() && fin.punch_supported != Some(false);
+    forecast::ContractInput {
+        depth: fin.depth,
+        first_full,
+        tip: fin.tip,
+        seconds_per_block: secs,
+        allocated_gb_day,
+        logical_gb_day: None,
+        free_gb: fc_gb_cents_from_bytes(fin.free_bytes),
+        reserve_gb: fc_gb_cents_from_bytes(fin.reserve_bytes),
+        observed_seconds: fin.phys_window_min.saturating_mul(60),
+        healthy,
+        projected_bytes_day: None,
+        failed_passes: 0,
+        allocated_still_rising: false,
+    }
+}
+
+fn contract_fixture(st: &St, nowu: u64) -> forecast::ContractView {
+    let i = forecast_inputs(st, nowu);
+    let bps = i.block_target_secs;
+    let blocks_per_day = if bps.is_finite() && bps > 0.0 { 86_400.0 / bps } else { 2_880.0 };
+    forecast::contract_eval(&contract_input_fixture(&i, blocks_per_day))
+}
+
+trait FcExt {
+    fn recent_digest_clear(&mut self);
+}
+impl FcExt for forecast::Inputs {
+    fn recent_digest_clear(&mut self) {
+        if let forecast::ScanInfo::Complete(c) = &mut self.scan {
+            c.recent_digest_count = 0;
+            c.recent_digest_mean_bytes = None;
+            c.recent_digest_seal_mean_bytes = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 additional-scope synthetic fixtures (normal mode only; fixture-only values, no real
+// wallet, address, key, token or device identifier). Two layers:
+//   * Automatic Staking approval mode: GET /api/autostake/status + POST /api/autostake/approve/
+//     prepare (the same field names the production dashboard emits: autobond status_json + the
+//     Phase 3 `approval` evidence object, and the validated prepare summary with the exact fee /
+//     preparing breakdown). One 100 Z0 bond proposal triggered by confirmed spendable >= 110 Z0,
+//     prepared from two same-wallet input notes of 60 Z0 + 50 Z0 (preparing fee 0.005 Z0, change
+//     9.995 Z0, fee limit 0.01 Z0).
+//   * Live balances watch snapshot: GET /api/watch/status (Live/Green full view; synthetic small
+//     ledger matching the fixture bonds; recent incoming transfers with no addresses; unclaimed
+//     reward-account diagnostics; per-field sources).
+//   * Wallet notification settings: GET /api/alerts/status (categories, small synthetic history,
+//     granted permission or the blocked variant).
+// ---------------------------------------------------------------------------------------------
+
+fn jb(b: bool) -> String {
+    if b {
+        "true".to_string()
+    } else {
+        "false".to_string()
+    }
+}
+fn jn<T: ToString>(n: T) -> String {
+    n.to_string()
+}
+fn jnull() -> String {
+    "null".to_string()
+}
+fn jopt<T: ToString>(v: Option<T>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(jnull)
+}
+fn jopt_str(v: Option<&str>) -> String {
+    v.map(jstr).unwrap_or_else(jnull)
+}
+fn jopt_bool(v: Option<bool>) -> String {
+    v.map(jb).unwrap_or_else(jnull)
+}
+fn jnum_arr(v: &[u64]) -> String {
+    jarr(&v.iter().map(|x| jn(*x)).collect::<Vec<_>>())
+}
+fn jstr_arr(v: &[&str]) -> String {
+    jarr(&v.iter().map(|x| jstr(x)).collect::<Vec<_>>())
+}
+fn jobj(pairs: &[(&str, String)]) -> String {
+    let mut o = String::from("{");
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        o.push('"');
+        o.push_str(k);
+        o.push_str("\":");
+        o.push_str(v);
+    }
+    o.push('}');
+    o
+}
+fn jarr(items: &[String]) -> String {
+    let mut o = String::from("[");
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        o.push_str(it);
+    }
+    o.push(']');
+    o
+}
+
+const AS_BOND_ATOMS: u64 = 10_000_000_000; // 100 Z0 bond
+const AS_THRESHOLD_ATOMS: u64 = 11_000_000_000; // 110 Z0 confirmed spendable trigger
+const AS_PREP_IN_1: u64 = 6_000_000_000; // 60 Z0 preparing input note
+const AS_PREP_IN_2: u64 = 5_000_000_000; // 50 Z0 preparing input note
+const AS_PREP_IN_TOTAL: u64 = 11_000_000_000; // 110 Z0 total inputs
+const AS_PREP_TO_SELF: u64 = 10_000_000_000; // 100 Z0 same-wallet to-self payment
+const AS_PREP_FEE: u64 = 500_000; // 0.005 Z0 preparation fee (= total fee)
+const AS_PREP_FLOOR: u64 = 500_000; // 0.005 Z0 chain fee floor
+const AS_PREP_CHANGE: u64 = 999_500_000; // 9.995 Z0 change
+const AS_FEE_LIMIT: u64 = 1_000_000; // 0.01 Z0 approved fee limit
+const AS_REMAINING_AFTER: u64 = 1_049_500_000; // 10.495 Z0 spendable after the bond
+const AS_TIP_HEIGHT: u64 = 47_611;
+const AS_REF_HEIGHT: u64 = 47_300;
+const AS_PREP_IN_1_HEIGHT: u64 = 47_210;
+const AS_PREP_IN_2_HEIGHT: u64 = 47_488;
+const AS_PREP_FINAL_HEIGHT: u64 = 47_625;
+const AS_BOND_REF_HEIGHT: u64 = 47_620;
+const AS_PAYMENT_WINDOW: u64 = 10_080;
+const AS_DEADLINE_HEIGHT: u64 = 57_700; // 47_620 + 10_080
+const AS_PREP_VALID_UNTIL: u64 = 57_705; // 47_625 + 10_080
+// Visibly synthetic placeholder identifiers (never hex tokens, hashes, addresses or txids).
+const AS_PLAN_DIGEST: &str = "fixture-plan-digest-0001";
+const AS_PLAN_DIGEST_OLD: &str = "fixture-plan-digest-0000";
+const AS_INPUT_DIGEST: &str = "fixture-input-digest-0001";
+const AS_PREP_HASH: &str = "fixture-prep-inputs-hash-0001";
+const AS_TIP_HASH: &str = "fixture-tip-hash-47611";
+const AS_PREP_PAYMENT_ID: &str = "fixture-prep-payment-0001";
+const AS_BOND_ID: &str = "fixture-bond-0005";
+const AS_BOND_ID_OLD: &str = "fixture-bond-0002";
+const AS_BOND_COMMITMENT: &str = "fixture-bond-commitment-0005";
+const AS_RUN_ID: &str = "2:fixture-run-0001";
+const AS_IDENTITY: &str = "fixture-wallet-01";
+
+/// Z0 decimal text with trailing zeros trimmed (same rules as autobond::fmt_z0_atoms).
+fn z0_trim(a: u128) -> String {
+    let whole = a / 100_000_000;
+    let frac = a % 100_000_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let mut f = format!("{:08}", frac);
+    while f.ends_with('0') {
+        f.pop();
+    }
+    format!("{}.{}", whole, f)
+}
+
+/// Disclosure text of the approval plan (autostake_plan::approval_disclosure wording with the
+/// fixture's 60 + 50 Z0 preparing plan).
+fn as_disclosure_text() -> String {
+    format!(
+        "This approval includes a same-wallet preparing payment: 2 input note(s) totalling {} Z0 are spent to send {} Z0 to this same wallet, paying a preparation fee of {} Z0 (send fee {} + chain fee floor {}) with {} Z0 change. The total fee of this 100 Z0 bond is {} Z0 (bond fee {} Z0 + preparation fee {} Z0 + merge fees {} Z0), within the approved fee limit of {} Z0; about {} Z0 remains after the bond.",
+        z0_trim(AS_PREP_IN_TOTAL as u128),
+        z0_trim(AS_PREP_TO_SELF as u128),
+        z0_trim(AS_PREP_FEE as u128),
+        z0_trim(0),
+        z0_trim(AS_PREP_FLOOR as u128),
+        z0_trim(AS_PREP_CHANGE as u128),
+        z0_trim(AS_PREP_FEE as u128),
+        z0_trim(0),
+        z0_trim(AS_PREP_FEE as u128),
+        z0_trim(0),
+        z0_trim(AS_FEE_LIMIT as u128),
+        z0_trim(AS_REMAINING_AFTER as u128)
+    )
+}
+
+fn as_recorded_payment_json(id: &str, kind: &str, amount_atoms: u64, fee_atoms: u64, change_atoms: u64, reference_height: u64, valid_until_height: u64, unconfirmed: bool) -> String {
+    jobj(&[
+        ("id", jstr(id)),
+        ("kind", jstr(kind)),
+        ("amount_atoms", jn(amount_atoms)),
+        ("fee_atoms", jn(fee_atoms)),
+        ("change_atoms", jn(change_atoms)),
+        ("reference_height", jn(reference_height)),
+        ("valid_until_height", jn(valid_until_height)),
+        ("unconfirmed", jb(unconfirmed)),
+    ])
+}
+
+fn as_prep_payment_json() -> String {
+    as_recorded_payment_json(
+        AS_PREP_PAYMENT_ID,
+        "preparing_payment",
+        AS_PREP_TO_SELF,
+        AS_PREP_FEE,
+        AS_PREP_CHANGE,
+        AS_PREP_FINAL_HEIGHT,
+        AS_PREP_VALID_UNTIL,
+        false,
+    )
+}
+
+fn as_recorded_bond_json(index: u64, id: &str, commitment: &str, reference_height: u64, amount_atoms: u64, fee_atoms: u64, unconfirmed: bool) -> String {
+    jobj(&[
+        ("index", jn(index)),
+        ("id", jstr(id)),
+        ("commitment", jstr(commitment)),
+        ("reference_height", jn(reference_height)),
+        ("amount_atoms", jn(amount_atoms)),
+        ("fee_atoms", jn(fee_atoms)),
+        ("unconfirmed", jb(unconfirmed)),
+    ])
+}
+
+/// OutcomeRecord JSON (autobond::outcome_to_j shape).
+#[allow(clippy::too_many_arguments)]
+fn as_outcome_json(
+    ok: bool,
+    phase: &str,
+    submitted: bool,
+    complete: bool,
+    error: Option<&str>,
+    fees_paid_atoms: u64,
+    bonds: Vec<String>,
+    prep_payments: Vec<String>,
+    merges: Vec<String>,
+    bond_deadline_height: Option<u64>,
+    prep_final: bool,
+    prep_final_height: Option<u64>,
+    recorded_at: u64,
+    source: &str,
+) -> String {
+    jobj(&[
+        ("ok", jb(ok)),
+        ("phase", jstr(phase)),
+        ("submitted", jb(submitted)),
+        ("complete", jb(complete)),
+        ("error", jopt_str(error)),
+        ("plan_digest", jopt_str(Some(AS_PLAN_DIGEST))),
+        ("fees_paid_atoms", jn(fees_paid_atoms)),
+        ("bonds", jarr(&bonds)),
+        ("prep_payments", jarr(&prep_payments)),
+        ("merges", jarr(&merges)),
+        ("bond_deadline_height", jopt(bond_deadline_height)),
+        ("prep_final", jb(prep_final)),
+        ("prep_final_height", jopt(prep_final_height)),
+        ("prep_checked_at", jn(recorded_at)),
+        ("recorded_at", jn(recorded_at)),
+        ("source", jstr(source)),
+        ("conflict", jnull()),
+    ])
+}
+
+/// BondPlan JSON (autobond::plan_to_j shape) of the 60 + 50 Z0 -> 100 Z0 same-wallet preparing
+/// plan with its validated ApprovalTerms.
+fn as_plan_json() -> String {
+    let inputs = jnum_arr(&[AS_PREP_IN_1, AS_PREP_IN_2]);
+    let approval = jobj(&[
+        ("chain", jstr("z0-main")),
+        ("bond_fee_atoms", jn(0)),
+        ("send_fee_atoms", jn(0)),
+        ("prep_required", jb(true)),
+        ("prep_input_count", jn(2)),
+        ("prep_input_atoms", inputs.clone()),
+        ("prep_inputs_hash", jstr(AS_PREP_HASH)),
+        ("prep_to_self_atoms", jn(AS_PREP_TO_SELF)),
+        ("prep_fee_floor_atoms", jn(AS_PREP_FLOOR)),
+        ("prep_payment_fee_atoms", jn(AS_PREP_FEE)),
+        ("prep_change_atoms", jn(AS_PREP_CHANGE)),
+        ("merge_count", jn(0)),
+        ("merge_input_count", jn(0)),
+        ("merge_fee_atoms", jn(0)),
+        ("merge_fee_floor_atoms", jn(0)),
+        ("merge_input_total_atoms", jn(0)),
+        ("total_fee_atoms", jn(AS_PREP_FEE)),
+        ("notes_after_atoms", jnum_arr(&[AS_REMAINING_AFTER])),
+        ("remaining_after_atoms", jn(AS_REMAINING_AFTER)),
+        ("plan_digest", jstr(AS_PLAN_DIGEST)),
+        ("fee_limit_atoms", jn(AS_FEE_LIMIT)),
+        ("tip_height", jn(AS_TIP_HEIGHT)),
+        ("reference_height", jn(AS_REF_HEIGHT)),
+    ]);
+    let prep = jobj(&[
+        ("input_atoms", inputs),
+        ("to_self_atoms", jn(AS_PREP_TO_SELF)),
+        ("change_atoms", jn(AS_PREP_CHANGE)),
+        ("destination", jstr("same_wallet_only")),
+        ("fee_atoms", jn(AS_PREP_FEE)),
+        ("fee_floor_atoms", jn(AS_PREP_FLOOR)),
+        ("merge_count", jn(0)),
+        ("merge_fee_atoms", jn(0)),
+        ("merge_input_total_atoms", jn(0)),
+        ("inputs_hash", jstr(AS_PREP_HASH)),
+    ]);
+    jobj(&[
+        ("bond_atoms", jn(AS_BOND_ATOMS)),
+        ("fee_atoms", jn(0)),
+        ("prep", prep),
+        ("remaining_after_atoms", jn(AS_REMAINING_AFTER)),
+        ("notes_after", jnum_arr(&[AS_REMAINING_AFTER])),
+        ("total_fee_atoms", jn(AS_PREP_FEE)),
+        ("prep_required", jb(true)),
+        ("plan_digest", jstr(AS_PLAN_DIGEST)),
+        ("chain", jstr("z0-main")),
+        ("approval", approval),
+    ])
+}
+
+/// The additive `approval` evidence object of GET /api/autostake/status (main.rs
+/// acc_approval_aj shape). Default = the no-pending object (acc_no_pending_approval_aj).
+#[derive(Default)]
+struct AsApproval<'a> {
+    intent_id: Option<u64>,
+    state: &'a str,
+    phase: &'a str,
+    reason: &'a str,
+    status: &'a str,
+    run_id: &'a str,
+    approved_at: Option<u64>,
+    conflict: Option<&'a str>,
+    prep_paid_bond_missing: bool,
+    result_present: bool,
+    result_valid: bool,
+    result_ok: Option<bool>,
+    result_phase: Option<&'a str>,
+    result_complete: Option<bool>,
+    result_submitted: Option<bool>,
+    result_plan_digest: Option<&'a str>,
+    result_plan_digest_matches: bool,
+    result_error: Option<&'a str>,
+    result_fees_paid_atoms: Option<u64>,
+    prep_payments: Vec<String>,
+    prep_payment_ids: Vec<String>,
+    prep_fee_atoms: u64,
+    merge_fee_atoms: u64,
+    fees_paid_atoms: u64,
+    prep_to_self_atoms: u64,
+    prep_final: bool,
+    prep_final_height: Option<u64>,
+    prep_status: Vec<String>,
+    bond_ids: Vec<String>,
+    bond_index: Option<u64>,
+    bond_commitment: Option<&'a str>,
+    bond_reference_height: Option<u64>,
+    bond_unconfirmed: bool,
+    bond_deadline_height: Option<u64>,
+    node_tip_height: Option<u64>,
+    node_payment_window: Option<u64>,
+    deadline_passed: bool,
+    cache_at: Option<u64>,
+    cache_fresh: bool,
+    baseline_known: bool,
+    baseline_idx: Vec<u64>,
+    cache_idx_100: Vec<u64>,
+    new_bond_indices: Vec<u64>,
+    zero_new_bonds: bool,
+    can_reconcile: bool,
+    can_dismiss: bool,
+    dismiss_state: Option<&'a str>,
+    dismiss_reason: Option<&'a str>,
+    allowed_actions: Vec<&'a str>,
+}
+impl<'a> AsApproval<'a> {
+    fn to_json(&self) -> String {
+        jobj(&[
+            ("intent_id", jopt(self.intent_id)),
+            ("state", jstr(self.state)),
+            ("phase", jstr(self.phase)),
+            ("reason", jstr(self.reason)),
+            ("status", jstr(self.status)),
+            ("plan_digest", jopt_str(Some(AS_PLAN_DIGEST).filter(|_| self.intent_id.is_some()))),
+            ("run_id", jstr(self.run_id)),
+            ("approved_at", jopt(self.approved_at)),
+            ("conflict", jopt_str(self.conflict)),
+            ("prep_paid_bond_missing", jb(self.prep_paid_bond_missing)),
+            ("result_present", jb(self.result_present)),
+            ("result_valid", jb(self.result_valid)),
+            ("result_ok", jopt_bool(self.result_ok)),
+            ("result_phase", jopt_str(self.result_phase)),
+            ("result_complete", jopt_bool(self.result_complete)),
+            ("result_submitted", jopt_bool(self.result_submitted)),
+            ("result_plan_digest", jopt_str(self.result_plan_digest)),
+            ("result_plan_digest_matches", jb(self.result_plan_digest_matches)),
+            ("result_error", jopt_str(self.result_error)),
+            ("result_fees_paid_atoms", jopt(self.result_fees_paid_atoms)),
+            ("prep_payment_ids", jstr_arr(&self.prep_payment_ids.iter().map(|s| s.as_str()).collect::<Vec<_>>())),
+            ("merge_payment_ids", jstr_arr(&[])),
+            ("prep_payments", jarr(&self.prep_payments)),
+            ("merges", jstr_arr(&[])),
+            ("prep_fee_atoms", jn(self.prep_fee_atoms)),
+            ("merge_fee_atoms", jn(self.merge_fee_atoms)),
+            ("fees_paid_atoms", jn(self.fees_paid_atoms)),
+            ("prep_to_self_atoms", jn(self.prep_to_self_atoms)),
+            ("prep_final", jb(self.prep_final)),
+            ("prep_final_height", jopt(self.prep_final_height)),
+            ("prep_status", jarr(&self.prep_status)),
+            ("bond_ids", jstr_arr(&self.bond_ids.iter().map(|s| s.as_str()).collect::<Vec<_>>())),
+            ("bond_index", jopt(self.bond_index)),
+            ("bond_commitment", jopt_str(self.bond_commitment)),
+            ("bond_reference_height", jopt(self.bond_reference_height)),
+            ("bond_unconfirmed", jb(self.bond_unconfirmed)),
+            ("bond_deadline_height", jopt(self.bond_deadline_height)),
+            ("node_tip_height", jopt(self.node_tip_height)),
+            ("node_payment_window", jopt(self.node_payment_window)),
+            ("deadline_passed", jb(self.deadline_passed)),
+            ("cache_at", jopt(self.cache_at)),
+            ("cache_fresh", jb(self.cache_fresh)),
+            ("baseline_known", jb(self.baseline_known)),
+            ("baseline_idx", jnum_arr(&self.baseline_idx)),
+            ("cache_idx_100", jnum_arr(&self.cache_idx_100)),
+            ("new_bond_indices", jnum_arr(&self.new_bond_indices)),
+            ("zero_new_bonds", jb(self.zero_new_bonds)),
+            ("can_reconcile", jb(self.can_reconcile)),
+            ("can_dismiss", jb(self.can_dismiss)),
+            ("dismiss_state", jopt_str(self.dismiss_state)),
+            ("dismiss_reason", jopt_str(self.dismiss_reason)),
+            ("allowed_actions", jstr_arr(&self.allowed_actions)),
+        ])
+    }
+}
+
+fn as_prep_status_entry_json(id: &str, found: bool, finalized: bool, in_mempool: bool, height: Option<u64>) -> String {
+    jobj(&[
+        ("id", jstr(id)),
+        ("found", jb(found)),
+        ("final", jb(finalized)),
+        ("in_mempool", jb(in_mempool)),
+        ("height", jopt(height)),
+    ])
+}
+
+/// Proposed pending intent (autobond::intent_to_j shape) with the 60 + 50 Z0 preparing plan.
+fn as_pending_proposed_json(nowu: u64) -> String {
+    jobj(&[
+        ("id", jn(1)),
+        ("created_at", jn(nowu.saturating_sub(180))),
+        ("state", jstr("proposed")),
+        ("label", jstr("Waiting for approval")),
+        ("input_digest", jstr(AS_INPUT_DIGEST)),
+        ("tip_hash", jstr(AS_TIP_HASH)),
+        ("plan", as_plan_json()),
+        ("approved_at", jnull()),
+        ("fresh_auth_at_approval", jb(false)),
+        ("preview_matches_original", jb(true)),
+        ("broadcast_txid", jnull()),
+        ("broadcast_at", jnull()),
+        ("broadcast_count", jn(0)),
+        ("confirmed_at", jnull()),
+        ("confirmed_height", jnull()),
+        ("failure", jnull()),
+        ("next_action", jstr("Review the proposal and approve it with fresh authentication.")),
+        ("prep_included", jb(true)),
+        ("prep_self_payment_atoms", jn(AS_PREP_TO_SELF)),
+        ("run_id", jstr("")),
+        ("outcome", jnull()),
+        ("conflict", jnull()),
+        ("prep_paid_at", jn(0)),
+    ])
+}
+
+/// In-flight / unresolved pending intent (pending, prep_paid, unknown).
+fn as_pending_inflight_json(state: &str, label: &str, approved_at: u64, next_action: &str, outcome: String, prep_paid_at: u64) -> String {
+    jobj(&[
+        ("id", jn(2)),
+        ("created_at", jn(approved_at.saturating_sub(60))),
+        ("state", jstr(state)),
+        ("label", jstr(label)),
+        ("input_digest", jstr(AS_INPUT_DIGEST)),
+        ("tip_hash", jstr(AS_TIP_HASH)),
+        ("plan", as_plan_json()),
+        ("approved_at", jn(approved_at)),
+        ("fresh_auth_at_approval", jb(true)),
+        ("preview_matches_original", jb(true)),
+        ("broadcast_txid", jnull()),
+        ("broadcast_at", jnull()),
+        ("broadcast_count", jn(1)),
+        ("confirmed_at", jnull()),
+        ("confirmed_height", jnull()),
+        ("failure", jnull()),
+        ("next_action", jstr(next_action)),
+        ("prep_included", jb(true)),
+        ("prep_self_payment_atoms", jn(AS_PREP_TO_SELF)),
+        ("run_id", jstr(AS_RUN_ID)),
+        ("outcome", outcome),
+        ("conflict", jnull()),
+        ("prep_paid_at", jn(prep_paid_at)),
+    ])
+}
+
+fn as_history_entry_json(entry: &AsHistory) -> String {
+    jobj(&[
+        ("id", jn(entry.id)),
+        ("at", jn(entry.at)),
+        ("state", jstr(entry.state)),
+        ("amount_atoms", jn(entry.amount_atoms)),
+        ("fee_atoms", jn(entry.fee_atoms)),
+        ("prep_atoms", jn(entry.prep_atoms)),
+        ("confirmed_height", jopt(entry.confirmed_height)),
+        ("next_action", jstr(entry.next_action)),
+        ("note", jstr(entry.note)),
+        ("total_fee_atoms", jn(entry.total_fee_atoms)),
+        ("prep_fee_atoms", jn(entry.prep_fee_atoms)),
+        ("merge_fee_atoms", jn(entry.merge_fee_atoms)),
+        ("bond_index", jopt(entry.bond_index)),
+        ("bond_id", jopt_str(entry.bond_id)),
+        ("bond_reference", jopt(entry.bond_reference)),
+        ("plan_digest", jstr(entry.plan_digest)),
+        ("prep_payment_ids", jstr_arr(&[])),
+        ("merge_payment_ids", jstr_arr(&[])),
+    ])
+}
+
+struct AsHistory<'a> {
+    id: u64,
+    at: u64,
+    state: &'a str,
+    amount_atoms: u64,
+    fee_atoms: u64,
+    prep_atoms: u64,
+    confirmed_height: Option<u64>,
+    next_action: &'a str,
+    note: &'a str,
+    total_fee_atoms: u64,
+    prep_fee_atoms: u64,
+    merge_fee_atoms: u64,
+    bond_index: Option<u64>,
+    bond_id: Option<&'a str>,
+    bond_reference: Option<u64>,
+    plan_digest: &'a str,
+}
+
+fn as_history_confirmed_json(nowu: u64) -> String {
+    as_history_entry_json(&AsHistory {
+        id: 1,
+        at: nowu.saturating_sub(86_400),
+        state: "confirmed",
+        amount_atoms: AS_BOND_ATOMS,
+        fee_atoms: 0,
+        prep_atoms: 0,
+        confirmed_height: Some(47_120),
+        next_action: "",
+        note: "",
+        total_fee_atoms: 0,
+        prep_fee_atoms: 0,
+        merge_fee_atoms: 0,
+        bond_index: Some(2),
+        bond_id: Some(AS_BOND_ID_OLD),
+        bond_reference: Some(47_040),
+        plan_digest: AS_PLAN_DIGEST_OLD,
+    })
+}
+
+fn as_history_failed_json(nowu: u64) -> String {
+    as_history_entry_json(&AsHistory {
+        id: 2,
+        at: nowu.saturating_sub(3_600),
+        state: "failed",
+        amount_atoms: AS_BOND_ATOMS,
+        fee_atoms: 0,
+        prep_atoms: 0,
+        confirmed_height: None,
+        next_action: "A new proposal is queued when confirmed spendable reaches 110 Z0 and fees are within the limit.",
+        note: "stake command failed before broadcast: fee cap exceeded the approved fee limit",
+        total_fee_atoms: 0,
+        prep_fee_atoms: 0,
+        merge_fee_atoms: 0,
+        bond_index: None,
+        bond_id: None,
+        bond_reference: None,
+        plan_digest: AS_PLAN_DIGEST,
+    })
+}
+
+/// GET /api/autostake/status synthetic object for the selected &auto= state.
+fn autostake_status_fixture(state: &str, nowu: u64) -> String {
+    let disclosure = as_disclosure_text();
+    let base_common = |s: &mut Vec<(&'static str, String)>| {
+        s.push(("threshold_atoms", jn(AS_THRESHOLD_ATOMS)));
+        s.push(("bond_atoms", jn(AS_BOND_ATOMS)));
+        s.push(("background_permission", jb(false)));
+        s.push(("locked_capability", jb(false)));
+        s.push(("seen_manual_conflict", jb(false)));
+        s.push(("dismissed_count", jn(0)));
+    };
+    let (mut f, extra): (Vec<(&'static str, String)>, Vec<(&'static str, String)>) = match state {
+        "off" => {
+            let mut f: Vec<(&'static str, String)> = vec![
+                ("auto", jb(false)),
+                ("auto_state", jstr("off")),
+                ("state_label", jstr("Off")),
+                ("reason", jstr("disabled")),
+                ("message", jstr("Automatic staking is off.")),
+                ("next_action", jstr("Enable automatic staking in Settings → Staking automation.")),
+                ("spending_locked", jb(false)),
+                ("confirmed_new_bonds", jn(0)),
+                ("confirmed_bond_values_atoms", jstr_arr(&[])),
+                ("history", jstr_arr(&[])),
+                ("pending", jnull()),
+                ("approval_required", jb(false)),
+                ("fee_atoms", jn(0)),
+                ("max_fee_atoms", jn(0)),
+                ("remaining_after_atoms", jnull()),
+                ("prep_required", jb(false)),
+                ("prep_self_payment_atoms", jn(0)),
+                ("authorised", jb(false)),
+                ("term_approved", jb(false)),
+                ("eligible", jb(false)),
+                ("fee_exceeds_limit", jb(false)),
+                ("remainder_below_ten", jb(false)),
+                ("disclosure_required", jb(false)),
+                ("total_fee_atoms", jn(0)),
+                ("term", jstr("")),
+                ("identity_bound", jb(false)),
+                ("prep_paid_bond_missing", jb(false)),
+                ("pending_state", jstr("none")),
+                ("dismissable", jb(false)),
+                ("conflict", jnull()),
+            ];
+            base_common(&mut f);
+            let extra: Vec<(&'static str, String)> = vec![
+                ("fee_limit_z0", jstr("0")),
+                ("wallet_identity", jstr("")),
+                ("identity", jstr("")),
+                ("approval", AsApproval::default().to_json()),
+                ("can_dismiss", jb(false)),
+                ("can_reconcile", jb(false)),
+                ("approval_phase", jstr("none")),
+                ("disclosure_text", jstr("")),
+            ];
+            (f, extra)
+        }
+        "waiting" | "confirmed" | "failed" => {
+            let (auto_state, state_label, reason, message, next_action, confirmed_new, hist): (&str, &str, &str, &str, &str, u64, Vec<String>) = match state {
+                "waiting" => (
+                    "waiting",
+                    "Waiting",
+                    "below_threshold",
+                    "Confirmed spendable funds are below the 110 Z0 trigger threshold.",
+                    "No action needed — one proposal is queued automatically when confirmed spendable reaches 110 Z0.",
+                    1,
+                    vec![as_history_confirmed_json(nowu)],
+                ),
+                "confirmed" => (
+                    "confirmed",
+                    "Confirmed",
+                    "bond_confirmed",
+                    "The automatic bond was confirmed at height 47,120.",
+                    "No action needed — automatic staking keeps watching confirmed spendable funds.",
+                    2,
+                    vec![as_history_confirmed_json(nowu)],
+                ),
+                _ => (
+                    "failed",
+                    "Failed",
+                    "stake_failed",
+                    "The last automatic bond attempt failed before any funds moved.",
+                    "Review the history; a new proposal is queued when confirmed spendable reaches 110 Z0.",
+                    1,
+                    vec![as_history_confirmed_json(nowu), as_history_failed_json(nowu)],
+                ),
+            };
+            let mut f: Vec<(&'static str, String)> = vec![
+                ("auto", jb(true)),
+                ("auto_state", jstr(auto_state)),
+                ("state_label", jstr(state_label)),
+                ("reason", jstr(reason)),
+                ("message", jstr(message)),
+                ("next_action", jstr(next_action)),
+                ("spending_locked", jb(false)),
+                ("confirmed_new_bonds", jn(confirmed_new)),
+                ("confirmed_bond_values_atoms", jnum_arr(&[AS_BOND_ATOMS])),
+                ("history", jarr(&hist)),
+                ("pending", jnull()),
+                ("approval_required", jb(false)),
+                ("fee_atoms", jn(0)),
+                ("max_fee_atoms", jn(AS_FEE_LIMIT)),
+                ("remaining_after_atoms", jnull()),
+                ("prep_required", jb(false)),
+                ("prep_self_payment_atoms", jn(0)),
+                ("authorised", jb(true)),
+                ("term_approved", jb(true)),
+                ("eligible", jb(false)),
+                ("fee_exceeds_limit", jb(false)),
+                ("remainder_below_ten", jb(false)),
+                ("disclosure_required", jb(false)),
+                ("total_fee_atoms", jn(0)),
+                ("term", jstr("open")),
+                ("identity_bound", jb(true)),
+                ("prep_paid_bond_missing", jb(false)),
+                ("pending_state", jstr("none")),
+                ("dismissable", jb(false)),
+                ("conflict", jnull()),
+            ];
+            base_common(&mut f);
+            let extra: Vec<(&'static str, String)> = vec![
+                ("fee_limit_z0", jstr("0.01")),
+                ("wallet_identity", jstr(AS_IDENTITY)),
+                ("identity", jstr(AS_IDENTITY)),
+                ("approval", AsApproval::default().to_json()),
+                ("can_dismiss", jb(false)),
+                ("can_reconcile", jb(false)),
+                ("approval_phase", jstr("none")),
+                ("disclosure_text", jstr("")),
+            ];
+            (f, extra)
+        }
+        "approval" => {
+            let mut f: Vec<(&'static str, String)> = vec![
+                ("auto", jb(true)),
+                ("auto_state", jstr("approval")),
+                ("state_label", jstr("Approval required")),
+                ("reason", jstr("threshold_reached")),
+                ("message", jstr("Confirmed spendable funds reached 110 Z0 — one 100 Z0 bond proposal is waiting for your approval.")),
+                ("next_action", jstr("Review the proposal and approve it with fresh authentication.")),
+                ("spending_locked", jb(false)),
+                ("confirmed_new_bonds", jn(1)),
+                ("confirmed_bond_values_atoms", jnum_arr(&[AS_BOND_ATOMS])),
+                ("history", jarr(&[as_history_confirmed_json(nowu)])),
+                ("pending", as_pending_proposed_json(nowu)),
+                ("approval_required", jb(true)),
+                ("fee_atoms", jn(0)),
+                ("max_fee_atoms", jn(AS_FEE_LIMIT)),
+                ("remaining_after_atoms", jn(AS_REMAINING_AFTER)),
+                ("prep_required", jb(true)),
+                ("prep_self_payment_atoms", jn(AS_PREP_TO_SELF)),
+                ("authorised", jb(true)),
+                ("term_approved", jb(true)),
+                ("eligible", jb(true)),
+                ("fee_exceeds_limit", jb(false)),
+                ("remainder_below_ten", jb(false)),
+                ("disclosure_required", jb(true)),
+                ("total_fee_atoms", jn(AS_PREP_FEE)),
+                ("term", jstr("open")),
+                ("identity_bound", jb(true)),
+                ("prep_paid_bond_missing", jb(false)),
+                ("pending_state", jstr("proposed")),
+                ("dismissable", jb(false)),
+                ("conflict", jnull()),
+            ];
+            base_common(&mut f);
+            let ap = AsApproval {
+                intent_id: Some(1),
+                state: "proposed",
+                phase: "proposed",
+                reason: "proposed",
+                status: "proposed",
+                run_id: "",
+                prep_payment_ids: vec![],
+                prep_fee_atoms: AS_PREP_FEE,
+                prep_to_self_atoms: AS_PREP_TO_SELF,
+                node_tip_height: Some(AS_TIP_HEIGHT),
+                node_payment_window: Some(AS_PAYMENT_WINDOW),
+                allowed_actions: vec!["approve", "cancel"],
+                ..Default::default()
+            };
+            let extra: Vec<(&'static str, String)> = vec![
+                ("fee_limit_z0", jstr("0.01")),
+                ("wallet_identity", jstr(AS_IDENTITY)),
+                ("identity", jstr(AS_IDENTITY)),
+                ("approval", ap.to_json()),
+                ("can_dismiss", jb(false)),
+                ("can_reconcile", jb(false)),
+                ("approval_phase", jstr("proposed")),
+                ("disclosure_text", jstr(&disclosure)),
+            ];
+            (f, extra)
+        }
+        "pending" | "prep_paid" | "unknown" => {
+            let approved_at = nowu.saturating_sub(900);
+            let (intent_state, intent_label, phase, reason, message, next_action, outcome, ap): (&str, &str, &str, &str, &str, &str, String, AsApproval) = match state {
+                "pending" => {
+                    let outcome = as_outcome_json(
+                        true,
+                        "done",
+                        true,
+                        true,
+                        None,
+                        AS_PREP_FEE,
+                        vec![as_recorded_bond_json(5, AS_BOND_ID, AS_BOND_COMMITMENT, AS_BOND_REF_HEIGHT, AS_BOND_ATOMS, 0, true)],
+                        vec![as_prep_payment_json()],
+                        vec![],
+                        Some(AS_DEADLINE_HEIGHT),
+                        true,
+                        Some(AS_PREP_FINAL_HEIGHT),
+                        nowu.saturating_sub(90),
+                        "commit",
+                    );
+                    let ap = AsApproval {
+                        intent_id: Some(2),
+                        state: "pending",
+                        phase: "pending",
+                        reason: "pending",
+                        status: "pending",
+                        run_id: AS_RUN_ID,
+                        approved_at: Some(approved_at),
+                        result_present: true,
+                        result_valid: true,
+                        result_ok: Some(true),
+                        result_phase: Some("done"),
+                        result_complete: Some(true),
+                        result_submitted: Some(true),
+                        result_plan_digest: Some(AS_PLAN_DIGEST),
+                        result_plan_digest_matches: true,
+                        result_fees_paid_atoms: Some(AS_PREP_FEE),
+                        prep_payments: vec![as_prep_payment_json()],
+                        prep_payment_ids: vec![AS_PREP_PAYMENT_ID.to_string()],
+                        prep_fee_atoms: AS_PREP_FEE,
+                        fees_paid_atoms: AS_PREP_FEE,
+                        prep_to_self_atoms: AS_PREP_TO_SELF,
+                        prep_final: true,
+                        prep_final_height: Some(AS_PREP_FINAL_HEIGHT),
+                        prep_status: vec![as_prep_status_entry_json(AS_PREP_PAYMENT_ID, true, true, false, Some(AS_PREP_FINAL_HEIGHT))],
+                        bond_ids: vec![AS_BOND_ID.to_string()],
+                        bond_index: Some(5),
+                        bond_commitment: Some(AS_BOND_COMMITMENT),
+                        bond_reference_height: Some(AS_BOND_REF_HEIGHT),
+                        bond_unconfirmed: true,
+                        bond_deadline_height: Some(AS_DEADLINE_HEIGHT),
+                        node_tip_height: Some(AS_TIP_HEIGHT),
+                        node_payment_window: Some(AS_PAYMENT_WINDOW),
+                        cache_at: Some(nowu.saturating_sub(600)),
+                        cache_fresh: false,
+                        baseline_known: true,
+                        baseline_idx: vec![0, 1, 2, 3, 4],
+                        cache_idx_100: vec![0, 1, 2, 3, 4],
+                        new_bond_indices: vec![],
+                        zero_new_bonds: false,
+                        can_reconcile: true,
+                        can_dismiss: false,
+                        dismiss_state: None,
+                        dismiss_reason: Some("no verified evidence that no bond was created: the result does not say submitted:false and no creation deadline has passed"),
+                        allowed_actions: vec!["reconcile"],
+                        ..Default::default()
+                    };
+                    (
+                        "pending",
+                        "Pending confirmation",
+                        "pending",
+                        "pending",
+                        "The automatic bond was submitted and is awaiting confirmation.",
+                        "No action needed — confirmation is read from the verified bond cache; reconcile if it stays unresolved.",
+                        outcome,
+                        ap,
+                    )
+                }
+                "prep_paid" => {
+                    let outcome = as_outcome_json(
+                        true,
+                        "done",
+                        false,
+                        true,
+                        None,
+                        AS_PREP_FEE,
+                        vec![],
+                        vec![as_prep_payment_json()],
+                        vec![],
+                        None,
+                        true,
+                        Some(AS_PREP_FINAL_HEIGHT),
+                        nowu.saturating_sub(840),
+                        "commit",
+                    );
+                    let ap = AsApproval {
+                        intent_id: Some(2),
+                        state: "prep_paid",
+                        phase: "prep_paid_bond_missing",
+                        reason: "prep_paid_bond_missing",
+                        status: "prep_paid_bond_missing",
+                        run_id: AS_RUN_ID,
+                        approved_at: Some(approved_at),
+                        prep_paid_bond_missing: true,
+                        result_present: true,
+                        result_valid: true,
+                        result_ok: Some(true),
+                        result_phase: Some("done"),
+                        result_complete: Some(true),
+                        result_submitted: Some(false),
+                        result_plan_digest: Some(AS_PLAN_DIGEST),
+                        result_plan_digest_matches: true,
+                        result_fees_paid_atoms: Some(AS_PREP_FEE),
+                        prep_payments: vec![as_prep_payment_json()],
+                        prep_payment_ids: vec![AS_PREP_PAYMENT_ID.to_string()],
+                        prep_fee_atoms: AS_PREP_FEE,
+                        fees_paid_atoms: AS_PREP_FEE,
+                        prep_to_self_atoms: AS_PREP_TO_SELF,
+                        prep_final: true,
+                        prep_final_height: Some(AS_PREP_FINAL_HEIGHT),
+                        prep_status: vec![as_prep_status_entry_json(AS_PREP_PAYMENT_ID, true, true, false, Some(AS_PREP_FINAL_HEIGHT))],
+                        bond_ids: vec![],
+                        bond_deadline_height: None,
+                        node_tip_height: Some(AS_TIP_HEIGHT),
+                        node_payment_window: Some(AS_PAYMENT_WINDOW),
+                        cache_at: Some(nowu.saturating_sub(60)),
+                        cache_fresh: true,
+                        baseline_known: true,
+                        baseline_idx: vec![0, 1, 2, 3, 4],
+                        cache_idx_100: vec![0, 1, 2, 3, 4],
+                        new_bond_indices: vec![],
+                        zero_new_bonds: true,
+                        can_reconcile: true,
+                        can_dismiss: true,
+                        dismiss_state: Some("dismissed"),
+                        dismiss_reason: Some("the stake result recorded no bond; preparing/merge payments (funds returned to this wallet minus burned fees) are disclosed"),
+                        allowed_actions: vec!["reconcile", "dismiss"],
+                        ..Default::default()
+                    };
+                    (
+                        "prep_paid",
+                        "Prep paid — bond missing",
+                        "prep_paid_bond_missing",
+                        "prep_paid_bond_missing",
+                        "The preparing payment was paid but no bond was recorded yet.",
+                        "Reconcile after the node has the bond list; dismiss only with verified evidence that no bond was created.",
+                        outcome,
+                        ap,
+                    )
+                }
+                _ => {
+                    let outcome = as_outcome_json(
+                        false,
+                        "result_missing_or_malformed",
+                        false,
+                        false,
+                        Some("the stake result file is missing"),
+                        0,
+                        vec![],
+                        vec![],
+                        vec![],
+                        None,
+                        false,
+                        None,
+                        nowu.saturating_sub(840),
+                        "commit",
+                    );
+                    let ap = AsApproval {
+                        intent_id: Some(2),
+                        state: "unknown",
+                        phase: "unknown",
+                        reason: "unknown",
+                        status: "unknown",
+                        run_id: AS_RUN_ID,
+                        approved_at: Some(approved_at),
+                        result_present: false,
+                        result_valid: false,
+                        bond_ids: vec![],
+                        node_tip_height: Some(AS_TIP_HEIGHT),
+                        node_payment_window: Some(AS_PAYMENT_WINDOW),
+                        cache_at: Some(nowu.saturating_sub(60)),
+                        cache_fresh: true,
+                        baseline_known: true,
+                        baseline_idx: vec![0, 1, 2, 3, 4],
+                        cache_idx_100: vec![0, 1, 2, 3, 4],
+                        new_bond_indices: vec![],
+                        zero_new_bonds: true,
+                        can_reconcile: true,
+                        can_dismiss: false,
+                        dismiss_state: None,
+                        dismiss_reason: Some("no verified evidence that no bond was created: the result does not say submitted:false and no creation deadline has passed"),
+                        allowed_actions: vec!["reconcile"],
+                        ..Default::default()
+                    };
+                    (
+                        "unknown",
+                        "Outcome unknown",
+                        "unknown",
+                        "unknown",
+                        "The automatic bond submission outcome is unknown.",
+                        "Reconcile after the node has the bond list; never retry a replacement bond.",
+                        outcome,
+                        ap,
+                    )
+                }
+            };
+            let prep_paid_at = if state == "prep_paid" { nowu.saturating_sub(600) } else { 0 };
+            let mut f: Vec<(&'static str, String)> = vec![
+                ("auto", jb(true)),
+                ("auto_state", jstr("pending")),
+                ("state_label", jstr("Pending")),
+                ("reason", jstr(reason)),
+                ("message", jstr(message)),
+                ("next_action", jstr(next_action)),
+                ("spending_locked", jb(false)),
+                ("confirmed_new_bonds", jn(1)),
+                ("confirmed_bond_values_atoms", jnum_arr(&[AS_BOND_ATOMS])),
+                ("history", jarr(&[as_history_confirmed_json(nowu)])),
+                ("pending", as_pending_inflight_json(intent_state, intent_label, approved_at, next_action, outcome, prep_paid_at)),
+                ("approval_required", jb(false)),
+                ("fee_atoms", jn(0)),
+                ("max_fee_atoms", jn(AS_FEE_LIMIT)),
+                ("remaining_after_atoms", jn(AS_REMAINING_AFTER)),
+                ("prep_required", jb(true)),
+                ("prep_self_payment_atoms", jn(AS_PREP_TO_SELF)),
+                ("authorised", jb(true)),
+                ("term_approved", jb(true)),
+                ("eligible", jb(state == "pending")),
+                ("fee_exceeds_limit", jb(false)),
+                ("remainder_below_ten", jb(false)),
+                ("disclosure_required", jb(true)),
+                ("total_fee_atoms", jn(AS_PREP_FEE)),
+                ("term", jstr("open")),
+                ("identity_bound", jb(true)),
+                ("prep_paid_bond_missing", jb(state == "prep_paid")),
+                ("pending_state", jstr(intent_state)),
+                ("dismissable", jb(ap.can_dismiss)),
+                ("conflict", jnull()),
+            ];
+            base_common(&mut f);
+            let extra: Vec<(&'static str, String)> = vec![
+                ("fee_limit_z0", jstr("0.01")),
+                ("wallet_identity", jstr(AS_IDENTITY)),
+                ("identity", jstr(AS_IDENTITY)),
+                ("approval", ap.to_json()),
+                ("can_dismiss", jb(ap.can_dismiss)),
+                ("can_reconcile", jb(ap.can_reconcile)),
+                ("approval_phase", jstr(phase)),
+                ("disclosure_text", jstr(&disclosure)),
+            ];
+            (f, extra)
+        }
+        _ => return autostake_status_fixture("off", nowu),
+    };
+    f.extend(extra);
+    jobj(&f)
+}
+
+/// POST /api/autostake/approve/prepare synthetic response for the queued proposal: the validated
+/// Phase 3 prepare summary with the exact fee and preparing breakdown (main.rs
+/// acc_route_autostake_prepare_with / acc_plan_detail_aj field names). Only a Proposed proposal
+/// (auto=approval) can be prepared; every other state answers a JSON error like the backend.
+fn autostake_prepare_fixture_json(state: &str, nowu: u64) -> String {
+    if state != "approval" {
+        let why = match state {
+            "prep_paid" => "this bond intent is unresolved (prep_paid_bond_missing) — reconcile or dismiss it from the Staking card",
+            "pending" => "this bond intent is already awaiting confirmation — it cannot be approved again",
+            "unknown" => "this bond intent is unresolved (unknown) — reconcile it from the Staking card",
+            _ => "no bond proposal available: no proposal is waiting for approval",
+        };
+        return jobj(&[("error", jstr(why))]);
+    }
+    let disclosure = as_disclosure_text();
+    let prep_inputs = jarr(&[
+        jobj(&[("commitment", jnull()), ("amount_atoms", jn(AS_PREP_IN_1)), ("height", jn(AS_PREP_IN_1_HEIGHT))]),
+        jobj(&[("commitment", jnull()), ("amount_atoms", jn(AS_PREP_IN_2)), ("height", jn(AS_PREP_IN_2_HEIGHT))]),
+    ]);
+    let dry_run = jobj(&[
+        ("ok", jb(true)),
+        ("dry_run", jb(true)),
+        ("phase", jstr("dry_run")),
+        ("submitted", jb(false)),
+        ("plan_digest", jstr(AS_PLAN_DIGEST)),
+    ]);
+    let obj = jobj(&[
+        ("ok", jb(true)),
+        ("intent_id", jn(1)),
+        ("run_id", jstr(AS_RUN_ID)),
+        ("plan", as_plan_json()),
+        ("preview_changed", jb(false)),
+        ("fee_disclosure", jb(true)),
+        ("disclosure_text", jstr(&disclosure)),
+        ("approval_required", jb(true)),
+        ("fresh_auth_required", jb(true)),
+        ("prepared", jb(true)),
+        ("can_commit", jb(true)),
+        ("preparation_allowed", jb(true)),
+        ("allow_preparation_acknowledged", jb(true)),
+        ("prepared_note", jb(false)),
+        ("preparation_permitted", jb(true)),
+        ("max_fee_atoms", jn(AS_FEE_LIMIT)),
+        ("next_action", jstr("Review the proposal and approve it with fresh authentication.")),
+        ("dry_run", dry_run),
+        ("plan_digest", jstr(AS_PLAN_DIGEST)),
+        ("chain", jstr("z0-main")),
+        ("bond_atoms", jn(AS_BOND_ATOMS)),
+        ("bond_fee_atoms", jn(0)),
+        ("send_fee_atoms", jn(0)),
+        ("total_fee_atoms", jn(AS_PREP_FEE)),
+        ("total_fee_z0", jstr("0.005")),
+        ("fee_limit_atoms", jn(AS_FEE_LIMIT)),
+        ("fee_limit_z0", jstr("0.01")),
+        ("max_total_fee_atoms", jn(AS_FEE_LIMIT)),
+        ("prep_required", jb(true)),
+        ("prep_input_count", jn(2)),
+        ("prep_input_atoms", jnum_arr(&[AS_PREP_IN_1, AS_PREP_IN_2])),
+        ("prep_inputs", prep_inputs),
+        ("prep_input_total_atoms", jn(AS_PREP_IN_TOTAL)),
+        ("prep_to_self_atoms", jn(AS_PREP_TO_SELF)),
+        ("prep_payment_fee_atoms", jn(AS_PREP_FEE)),
+        ("prep_payment_fee_z0", jstr("0.005")),
+        ("prep_fee_floor_atoms", jn(AS_PREP_FLOOR)),
+        ("prep_change_atoms", jn(AS_PREP_CHANGE)),
+        ("merge_count", jn(0)),
+        ("merge_input_count", jn(0)),
+        ("merge_fee_atoms", jn(0)),
+        ("merge_fee_floor_atoms", jn(0)),
+        ("merge_input_total_atoms", jn(0)),
+        ("fee_floor_base_atoms", jn(AS_PREP_FLOOR)),
+        ("fee_floor_per_item_atoms", jn(0)),
+        ("remaining_after_atoms", jn(AS_REMAINING_AFTER)),
+        ("notes_after_atoms", jnum_arr(&[AS_REMAINING_AFTER])),
+        ("node_height", jn(AS_TIP_HEIGHT)),
+        ("tip_height", jn(AS_TIP_HEIGHT)),
+        ("reference_height", jn(AS_REF_HEIGHT)),
+        ("owner_confirmed_fee_required", jb(true)),
+    ]);
+    let _ = nowu;
+    obj
+}
+
+/// GET /api/watch/status synthetic Live/Green read-only full-view snapshot (small synthetic
+/// ledger: 10 Z0 spendable, 5.4321 Z0 immature, 500 Z0 bonded in 5 bonds, 515.4321 Z0 total;
+/// recent incoming transfers and unclaimed reward-account diagnostics without any address).
+fn watch_fixture_json(st: &St, nowu: u64) -> String {
+    let spendable: u64 = 1_000_000_000;
+    let immature: u64 = 543_210_000;
+    let bonded: u64 = 50_000_000_000;
+    let total: u64 = spendable + immature + bonded;
+    let fields = jarr(&[
+        jobj(&[("field", jstr("spendable")), ("source", jstr("full_view"))]),
+        jobj(&[("field", jstr("immature")), ("source", jstr("full_view"))]),
+        jobj(&[("field", jstr("deposits")), ("source", jstr("full_view"))]),
+        jobj(&[("field", jstr("mining_rewards")), ("source", jstr("full_view"))]),
+        jobj(&[("field", jstr("bonded")), ("source", jstr("read_only_verified"))]),
+        jobj(&[("field", jstr("bond_count")), ("source", jstr("read_only_verified"))]),
+        jobj(&[("field", jstr("staking_rewards")), ("source", jstr("read_only_verified"))]),
+        jobj(&[("field", jstr("pending_change")), ("source", jstr("separate"))]),
+        jobj(&[("field", jstr("pending_out")), ("source", jstr("separate"))]),
+    ]);
+    let transfers = jarr(&[
+        jobj(&[
+            ("type", jstr("in")),
+            ("direction", jstr("in")),
+            ("kind", jstr("mining_reward")),
+            ("amount_atoms", jn(25_000_000u64)),
+            ("fee_atoms", jn(0)),
+            ("height", jn(47_602u64)),
+            ("confirmations", jn(9)),
+            ("final", jb(false)),
+            ("spent", jb(false)),
+        ]),
+        jobj(&[
+            ("type", jstr("in")),
+            ("direction", jstr("in")),
+            ("kind", jstr("deposit")),
+            ("amount_atoms", jn(250_000_000u64)),
+            ("fee_atoms", jn(0)),
+            ("height", jn(47_560u64)),
+            ("confirmations", jn(51)),
+            ("final", jb(true)),
+            ("spent", jb(false)),
+        ]),
+        jobj(&[
+            ("type", jstr("in")),
+            ("direction", jstr("in")),
+            ("kind", jstr("staking_reward")),
+            ("amount_atoms", jn(426_000_000u64)),
+            ("fee_atoms", jn(0)),
+            ("height", jn(47_488u64)),
+            ("confirmations", jn(123)),
+            ("final", jb(true)),
+            ("spent", jb(false)),
+        ]),
+        jobj(&[
+            ("type", jstr("in")),
+            ("direction", jstr("in")),
+            ("kind", jstr("deposit")),
+            ("amount_atoms", jn(500_000_000u64)),
+            ("fee_atoms", jn(0)),
+            ("height", jn(47_310u64)),
+            ("confirmations", jn(301)),
+            ("final", jb(true)),
+            ("spent", jb(false)),
+        ]),
+        jobj(&[
+            ("type", jstr("in")),
+            ("direction", jstr("in")),
+            ("kind", jstr("deposit")),
+            ("amount_atoms", jn(750_000_000u64)),
+            ("fee_atoms", jn(0)),
+            ("height", jn(47_200u64)),
+            ("confirmations", jn(411)),
+            ("final", jb(true)),
+            ("spent", jb(true)),
+        ]),
+    ]);
+    let rewards = jobj(&[
+        ("supported", jb(true)),
+        ("registered", jb(true)),
+        ("claimable_atoms", jn(120_000_000u64)),
+        ("total_atoms", jn(426_000_000u64)),
+    ]);
+    let on = st.watch == "live" || st.watch == "locked";
+    if !on {
+        let wl_locked = !(st.w.mode == "full" && st.w.exists && st.w.unlocked);
+        return jobj(&[
+            ("ok", jb(true)),
+            ("watch", jb(false)),
+            ("auto", jb(false)),
+            ("fallback_seconds", jn(60)),
+            ("alerts", jb(st.alerts == "on" || st.alerts == "blocked")),
+            ("spending_locked", jb(wl_locked)),
+            ("screen_locked", jb(false)),
+            ("balance_state", jstr("unavailable")),
+            ("indicator", jstr("red")),
+            ("status_text", jstr("Monitoring off — live balances while locked are disabled")),
+            ("eye_open", jb(false)),
+            ("balance_eligible", jb(false)),
+            ("stale", jb(false)),
+            ("spendable_atoms", jnull()),
+            ("immature_atoms", jnull()),
+            ("bonded_atoms", jnull()),
+            ("total_atoms", jnull()),
+            ("bond_count", jnull()),
+            ("pending_change_atoms", jnull()),
+            ("pending_out_atoms", jnull()),
+            ("deposits_atoms", jnull()),
+            ("mining_rewards_atoms", jnull()),
+            ("staking_rewards_atoms", jnull()),
+            ("scan_height", jnull()),
+            ("node_height", jnull()),
+            ("last_success_at", jnull()),
+            ("stale_reason", jnull()),
+            ("view_level", jstr("full")),
+            ("snapshot_missing", jb(true)),
+            ("fields", fields),
+            ("permission", jstr("granted")),
+            ("background_permission", jb(true)),
+            ("secret_accessible", jb(true)),
+            ("reference_matches", jb(true)),
+            ("bonds_known", jb(false)),
+            ("bonds_source", jstr("unavailable")),
+            ("bond_cache_at", jnull()),
+            ("bond_cache_height", jnull()),
+            ("transfers", jstr_arr(&[])),
+            ("rewards", jnull()),
+        ]);
+    }
+    let locked = st.watch == "locked";
+    jobj(&[
+        ("ok", jb(true)),
+        ("watch", jb(true)),
+        ("auto", jb(false)),
+        ("fallback_seconds", jn(60)),
+        ("alerts", jb(st.alerts == "on" || st.alerts == "blocked")),
+        ("spending_locked", jb(locked)),
+        ("screen_locked", jb(locked)),
+        ("balance_state", jstr("live")),
+        ("indicator", jstr("green")),
+        ("status_text", jstr("Live — Green — synced node, fresh canonical full-view scan")),
+        ("eye_open", jb(!locked)),
+        ("balance_eligible", jb(true)),
+        ("stale", jb(false)),
+        ("spendable_atoms", jn(spendable)),
+        ("immature_atoms", jn(immature)),
+        ("bonded_atoms", jn(bonded)),
+        ("total_atoms", jn(total)),
+        ("bond_count", jn(5)),
+        ("pending_change_atoms", jn(0)),
+        ("pending_out_atoms", jn(0)),
+        ("deposits_atoms", jn(2_500_000_000u64)),
+        ("mining_rewards_atoms", jn(25_000_000u64)),
+        ("staking_rewards_atoms", jn(426_000_000u64)),
+        ("scan_height", jn(AS_TIP_HEIGHT)),
+        ("node_height", jn(AS_TIP_HEIGHT)),
+        ("last_success_at", jn(nowu.saturating_sub(12))),
+        ("stale_reason", jnull()),
+        ("view_level", jstr("full")),
+        ("snapshot_missing", jb(false)),
+        ("fields", fields),
+        ("permission", jstr("granted")),
+        ("background_permission", jb(true)),
+        ("secret_accessible", jb(true)),
+        ("reference_matches", jb(true)),
+        ("bonds_known", jb(true)),
+        ("bonds_source", jstr("verified_cache")),
+        ("bond_cache_at", jn(nowu.saturating_sub(40))),
+        ("bond_cache_height", jn(AS_TIP_HEIGHT)),
+        ("transfers", transfers),
+        ("rewards", rewards),
+    ])
+}
+
+/// GET /api/alerts/status synthetic object (wallet notification settings + small history).
+fn alerts_fixture_json(state: &str, nowu: u64) -> String {
+    let cats = |on: bool| {
+        jobj(&[
+            ("deposit", jb(on)),
+            ("mining_reward", jb(on)),
+            ("mining_mature", jb(on)),
+            ("staking_reward", jb(on)),
+            ("staking_mature", jb(on)),
+            ("autostake_proposal", jb(on)),
+            ("bond_confirmed", jb(on)),
+            ("bond_failed", jb(false)),
+            ("monitor_failed", jb(on)),
+            ("monitor_recovered", jb(false)),
+        ])
+    };
+    let hist_entry = |id: &str, kind: &str, title: &str, at: u64| {
+        jobj(&[
+            ("id", jstr(id)),
+            ("kind", jstr(kind)),
+            ("title", jstr(title)),
+            ("body", jstr(title)),
+            ("at", jn(at)),
+        ])
+    };
+    match state {
+        "off" => jobj(&[
+            ("ok", jb(true)),
+            ("notifications", jb(false)),
+            ("permission", jstr("granted")),
+            ("system_blocked", jb(false)),
+            ("system_notifications_blocked", jb(false)),
+            ("unique_event_count", jn(0)),
+            ("duplicates", jn(0)),
+            ("duplicate_attempts", jn(0)),
+            ("history", jstr_arr(&[])),
+            ("system_alerts", jn(0)),
+            ("channel_id", jstr("z0-wallet-alerts")),
+            ("categories", cats(true)),
+            ("acked_seq", jn(0)),
+            ("outbox_seq", jn(0)),
+            ("pending", jn(0)),
+            ("last_event_at", jnull()),
+            ("baseline_pending", jb(false)),
+            ("monitor_state", jstr("off")),
+            ("permission_at", jn(nowu.saturating_sub(86_400))),
+        ]),
+        "blocked" => {
+            let history = jarr(&[
+                hist_entry("fixture-alert-101", "mining_reward", "Mining reward received", nowu.saturating_sub(1_200)),
+                hist_entry("fixture-alert-102", "autostake_proposal", "Automatic staking proposal ready", nowu.saturating_sub(3_600)),
+                hist_entry("fixture-alert-103", "staking_reward", "Staking reward received", nowu.saturating_sub(9_000)),
+            ]);
+            jobj(&[
+                ("ok", jb(true)),
+                ("notifications", jb(true)),
+                ("permission", jstr("denied")),
+                ("system_blocked", jb(true)),
+                ("system_notifications_blocked", jb(true)),
+                ("unique_event_count", jn(3)),
+                ("duplicates", jn(0)),
+                ("duplicate_attempts", jn(0)),
+                ("history", history),
+                ("system_alerts", jn(0)),
+                ("channel_id", jstr("z0-wallet-alerts")),
+                ("categories", cats(true)),
+                ("acked_seq", jn(3)),
+                ("outbox_seq", jn(3)),
+                ("pending", jn(3)),
+                ("last_event_at", jn(nowu.saturating_sub(1_200))),
+                ("baseline_pending", jb(false)),
+                ("monitor_state", jstr("live")),
+                ("permission_at", jn(nowu.saturating_sub(600))),
+            ])
+        }
+        _ => {
+            let history = jarr(&[
+                hist_entry("fixture-alert-001", "mining_reward", "Mining reward received", nowu.saturating_sub(600)),
+                hist_entry("fixture-alert-002", "autostake_proposal", "Automatic staking proposal ready", nowu.saturating_sub(900)),
+                hist_entry("fixture-alert-003", "staking_reward", "Staking reward received", nowu.saturating_sub(3_600)),
+                hist_entry("fixture-alert-004", "mining_mature", "Mining reward matured", nowu.saturating_sub(7_200)),
+                hist_entry("fixture-alert-005", "staking_mature", "Staking reward matured", nowu.saturating_sub(14_400)),
+            ]);
+            jobj(&[
+                ("ok", jb(true)),
+                ("notifications", jb(true)),
+                ("permission", jstr("granted")),
+                ("system_blocked", jb(false)),
+                ("system_notifications_blocked", jb(false)),
+                ("unique_event_count", jn(5)),
+                ("duplicates", jn(0)),
+                ("duplicate_attempts", jn(0)),
+                ("history", history),
+                ("system_alerts", jn(5)),
+                ("channel_id", jstr("z0-wallet-alerts")),
+                ("categories", cats(true)),
+                ("acked_seq", jn(5)),
+                ("outbox_seq", jn(5)),
+                ("pending", jn(0)),
+                ("last_event_at", jn(nowu.saturating_sub(600))),
+                ("baseline_pending", jb(false)),
+                ("monitor_state", jstr("live")),
+                ("permission_at", jn(nowu.saturating_sub(86_400))),
+            ])
+        }
+    }
 }
 
 fn status_json(st: &St) -> String {
@@ -856,8 +3149,75 @@ fn status_json(st: &St) -> String {
         );
         s = s.replacen("\"busy_job\":null,", &busy, 1);
     }
+    // v3.2.0 vote-journal recovery fixtures: the typed vote_journal status objects (wallet and
+    // voter), wallet.daemon_progress / update_pending / recovery_at / balance_fresh_after_recovery,
+    // finality.params, signing_eligibility and backup — injected only while a vj fixture is set,
+    // so the base status for all existing steps is unchanged.
+    let vj_on = !st.vj_wallet.is_empty()
+        || !st.vj_voter.is_empty()
+        || st.vj_last_error
+        || st.vj_leak
+        || !st.vj_backup.is_empty()
+        || !st.vj_prepare.is_empty()
+        || !st.vj_recover.is_empty()
+        || !st.vj_daemon.is_empty();
+    if vj_on {
+        let wmode = if st.vj_wallet.is_empty() { "ok" } else { st.vj_wallet.as_str() };
+        let vmode = if st.vj_voter.is_empty() { "ok" } else { st.vj_voter.as_str() };
+        let wprobe = vj_probe_json("wallet", wmode, st.vj_at, nowu, st.vj_leak);
+        let vprobe = vj_probe_json("voter", vmode, st.vj_at, nowu, st.vj_leak);
+        let w_done = wmode == "done";
+        let v_done = vmode == "done";
+        let rec_at = if w_done || v_done {
+            format!("{}", if st.vj_at > 0 { st.vj_at } else { nowu })
+        } else {
+            "null".into()
+        };
+        let fresh_after = if !w_done || st.vj_balance_fresh { "true" } else { "false" };
+        let dp = match st.vj_daemon.as_str() {
+            "pending" => "{\"last_attested_epoch\":null,\"last_attested_at\":null,\"registration_pending\":true,\"last_message\":null}".to_string(),
+            "attested" => format!("{{\"last_attested_epoch\":16,\"last_attested_at\":{nowu},\"registration_pending\":false,\"last_message\":null}}"),
+            "running" => format!("{{\"last_attested_epoch\":15,\"last_attested_at\":{},\"registration_pending\":false,\"last_message\":null}}", nowu.saturating_sub(3600)),
+            _ => "{\"last_attested_epoch\":null,\"last_attested_at\":null,\"registration_pending\":false,\"last_message\":null}".to_string(),
+        };
+        let w_extra = format!("\"vote_journal\":{wprobe},\"daemon_progress\":{dp},\"update_pending\":false,\"recovery_at\":{rec_at},\"balance_fresh_after_recovery\":{fresh_after}");
+        object_insert(&mut s, "wallet", &w_extra);
+        let v_extra = format!("\"vote_journal\":{vprobe}");
+        object_insert(&mut s, "voter", &v_extra);
+        object_insert(&mut s, "finality", "\"params\":{\"key_period_blocks\":2880,\"weekly_from\":60480}");
+        if vmode == "recoverable" || vmode == "done" {
+            s = s.replacen(
+                "\"voter\":{\"running\":true,\"pid\":18695,\"uptime_secs\":1465,",
+                "\"voter\":{\"running\":false,\"pid\":null,\"uptime_secs\":null,",
+                1,
+            );
+        }
+        if st.vj_last_error || st.vj_leak {
+            s = s.replacen("\"last_error\":null,", &format!("\"last_error\":{},", jstr(VJ_SYNTH_LAST_ERROR)), 1);
+        }
+        let elig = vj_eligibility_json(st);
+        let bak = vj_backup_json(st, nowu);
+        if let Some(pos) = s.rfind('}') {
+            s.insert_str(pos, &format!(",\"signing_eligibility\":{elig},\"backup\":{bak}"));
+        }
+    }
     // rc11: Storage Saver state override (same state machine shapes as z0-dashboard).
-    let ss_state = st.saver.clone().unwrap_or_else(|| "disabled".into());
+    // v3.2.0: a &phase= forecast fixture implies a confirmed Storage Saver profile unless the
+    // scenario is an archive / stock checkpoint-only / paused fixture, so the setup chip and the
+    // forecast phase chip stay consistent.
+    let ss_state: String = match &st.saver {
+        Some(s) => s.clone(),
+        None => match st.phase {
+            "paused" => "paused-low".into(),
+            "pruneerror" => "pruneerror".into(),
+            "unsupported" => "unsupported".into(),
+            "pending" => "pending".into(),
+            "syncing" => "waiting".into(),
+            "filling" | "eligible" | "reclaiming" | "steady" | "postfillcollect" | "norate" | "reservefirst" | "reservefirstunknown"
+            | "cachesat" | "projection" | "saver_enabled" | "insufficient" | "stale" | "truncated" | "replaying" | "nodeoffline" => "active".into(),
+            _ => "disabled".into(),
+        },
+    };
     // Replace the `storage_saver` object first: the field replacements below then hit the real
     // `storage` object (whose `prune_depth`/`prune_without_finality` are the first remaining
     // occurrences) instead of the old saver object's `profile`.
@@ -883,7 +3243,7 @@ fn status_json(st: &St) -> String {
             s.replace_range(obj_start..e, &saver_fixture_json(&ss_state));
         }
     }
-    if ss_state == "active" || ss_state == "error" {
+    if ss_state == "active" || ss_state == "error" || ss_state == "pruneerror" || ss_state == "unsupported" {
         for (a, b) in [
             ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
             ("\"prune_checkpoint_only\":true", "\"prune_checkpoint_only\":false"),
@@ -982,6 +3342,50 @@ fn status_json(st: &St) -> String {
         }
         for (a, b) in pairs {
             s = s.replacen(a, b, 1);
+        }
+    }
+    // v3.2.0 &phase= fixtures: align the legacy storage fields (statements cache, prune counters,
+    // tip/cutoff/whole-record summary, punch) with the forecast fixture inputs so the card,
+    // details and Database card agree with the model output.
+    if st.saver.is_none() {
+        match st.phase {
+            "filling" | "eligible" | "reclaiming" | "steady" | "postfillcollect" | "norate" | "reservefirst" | "reservefirstunknown"
+            | "cachesat" | "projection" | "saver_enabled" | "insufficient" | "stale" | "truncated" => {
+                let stmts: u64 = match st.phase {
+                    "cachesat" => 250_000_000,
+                    _ => 235_700_000,
+                };
+                let (recl, logged, ev, events): (u64, u64, &str, u64) = match st.phase {
+                    "reclaiming" | "steady" | "postfillcollect" => (0, 2_097_152, "\"z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)\"", 1),
+                    _ => (0, 0, "null", 0),
+                };
+                s = s.replacen("\"statements_bytes\":201378221", &format!("\"statements_bytes\":{stmts}"), 1);
+                s = s.replacen("\"reclaimed_bytes\":487628800", &format!("\"reclaimed_bytes\":{recl}"), 1);
+                s = s.replacen("\"reclaimed_logged_bytes\":600000000", &format!("\"reclaimed_logged_bytes\":{logged}"), 1);
+                s = s.replacen("\"last_prune_event\":null", &format!("\"last_prune_event\":{ev}"), 1);
+                s = s.replacen("\"prune_events_in_log\":0", &format!("\"prune_events_in_log\":{events}"), 1);
+                let (tip, fw, cutoff): (u64, u64, u64) = match st.phase {
+                    "filling" | "norate" | "reservefirst" | "reservefirstunknown" | "cachesat" | "projection" => (57_793, 53_001, 37_633),
+                    "eligible" => (73_161, 53_001, 53_001),
+                    "reclaiming" | "postfillcollect" => (73_200, 53_002, 53_040),
+                    "steady" => (80_000, 59_841, 59_840),
+                    "insufficient" | "truncated" => (57_793, 0, 37_633),
+                    _ => (47_611, 1, 27_451),
+                };
+                s = s.replacen("\"tip_height\":47611", &format!("\"tip_height\":{tip}"), 1);
+                s = s.replacen("\"eligible_height\":7291", &format!("\"eligible_height\":{cutoff}"), 1);
+                if fw > 0 {
+                    s = s.replacen("\"min_whole_height\":1,", &format!("\"min_whole_height\":{fw},"), 1);
+                    s = s.replacen("\"whole_blocks\":43451,\"digest_blocks\":4188,\"max_digest_height\":28698", &format!("\"whole_blocks\":{},\"digest_blocks\":{},\"max_digest_height\":{}", tip.saturating_sub(fw) + 1, fw.saturating_sub(1), fw.saturating_sub(1)), 1);
+                } else {
+                    s = s.replacen("\"min_whole_height\":1,", "\"min_whole_height\":null,", 1);
+                    s = s.replacen("\"whole_blocks\":43451,\"digest_blocks\":4188,\"max_digest_height\":28698", &format!("\"whole_blocks\":0,\"digest_blocks\":{tip},\"max_digest_height\":{tip}"), 1);
+                }
+            }
+            "unsupported" => {
+                s = s.replacen("\"punch_supported\":true", "\"punch_supported\":false", 1);
+            }
+            _ => {}
         }
     }
     if let Some(p) = st.replay {
@@ -1097,6 +3501,29 @@ fn status_json(st: &St) -> String {
         let start = i + 6;
         let end = s[start..].find(|c: char| !c.is_ascii_digit()).map(|x| start + x).unwrap_or(s.len());
         s.replace_range(start..end, &nowu.to_string());
+    }
+    // v3.2.0: inject the real forecast model's output (storage.forecast + storage_saver phase and
+    // summary) into every status payload, after all other fixture mutations.
+    let fc = forecast_fixture(st, nowu);
+    object_insert(&mut s, "storage", &format!("\"forecast\":{}", fc.to_json()));
+    object_insert(
+        &mut s,
+        "storage_saver",
+        &format!(
+            "\"phase\":{},\"phase_label\":{},\"summary\":{},\"forecast_headline\":{},\"reserve_first\":{}",
+            jstr(fc.phase),
+            jstr(&fc.phase_label),
+            jstr(&fc.summary),
+            jstr(&fc.headline),
+            fc.reserve_first
+        ),
+    );
+    if st.contract {
+        // v3.2.0 Storage Saver contract view (&contract=1): the same
+        // storage_saver.forecast.contract object the production status embeds and
+        // GET /api/storage/forecast returns.
+        let cv = contract_fixture(st, nowu);
+        object_insert(&mut s, "storage_saver", &format!("\"forecast\":{{\"contract\":{}}}", cv.to_json()));
     }
     s
 }
@@ -1618,14 +4045,290 @@ fn respond_bytes(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let _ = s.flush();
 }
 
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 release-checks acceptance harness (TEST-ONLY; active only when ACC_MODE=1).
+// Routes below are guarded by acc_on() so non-acceptance runs (selftest, screenshots) behave
+// exactly as before. The synthetic adapter never touches live keys, wallets, devices or network.
+// ---------------------------------------------------------------------------------------------
+
+fn acc_on() -> bool {
+    matches!(std::env::var("ACC_MODE"), Ok(v) if v == "1")
+}
+fn acc_env(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(v) => {
+            let t = v.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        Err(_) => None,
+    }
+}
+fn acc_evidence_dir() -> String {
+    acc_env("ACC_EVIDENCE_DIR").unwrap_or_else(|| "tests/acceptance/out".to_string())
+}
+fn acc_safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+fn acc_write_atomic(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {}", e))?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let tmp = path.with_file_name(format!(".{}.tmp-{}", file_name, std::process::id()));
+    std::fs::write(&tmp, content.as_bytes()).map_err(|e| format!("write tmp: {}", e))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename: {}", e)
+    })
+}
+fn acc_num_text(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{}", v)
+    }
+}
+fn acc_autostake_params(body: &str) -> Vec<(String, String)> {
+    let mut p: Vec<(String, String)> = Vec::new();
+    if let Some(t) = jstr_field(body, "term") {
+        p.push(("term".to_string(), t));
+    }
+    if let Some(v) = jnum_field(body, "max_fee_atoms") {
+        p.push(("max_fee_atoms".to_string(), acc_num_text(v)));
+    } else if let Some(v) = jstr_field(body, "max_fee_atoms") {
+        p.push(("max_fee_atoms".to_string(), v));
+    }
+    if let Some(v) = jstr_field(body, "max_fee_z0") {
+        p.push(("max_fee_z0".to_string(), v));
+    } else if let Some(v) = jnum_field(body, "max_fee_z0") {
+        p.push(("max_fee_z0".to_string(), acc_num_text(v)));
+    }
+    p
+}
+fn acc_fallback_params(body: &str) -> Vec<(String, String)> {
+    let mut p: Vec<(String, String)> = Vec::new();
+    for k in ["fallback_seconds", "fallback"] {
+        if let Some(v) = jnum_field(body, k) {
+            p.push((k.to_string(), acc_num_text(v)));
+            break;
+        }
+        if let Some(v) = jstr_field(body, k) {
+            p.push((k.to_string(), v));
+            break;
+        }
+    }
+    p
+}
+fn acc_alerts_params(body: &str) -> Vec<(String, String)> {
+    let mut p: Vec<(String, String)> = Vec::new();
+    if let Some(b) = jbool_field(body, "notifications") {
+        p.push(("notifications".to_string(), if b { "true".to_string() } else { "false".to_string() }));
+    } else if let Some(v) = jstr_field(body, "notifications") {
+        p.push(("notifications".to_string(), v));
+    }
+    p
+}
+fn acc_meta_json() -> String {
+    format!(
+        "{{\"package\":\"com.gabara.z0node\",\"version\":\"3.2.0\",\"versionCode\":36,\"apk_sha256\":{},\"commit\":{},\"mode\":\"approval\",\"synth_passphrase\":{},\"versions\":\"62\"}}",
+        jstr(&acc_env("ACC_APK_SHA256").unwrap_or_default().to_ascii_lowercase()),
+        jstr(&acc_env("ACC_COMMIT").unwrap_or_default().to_ascii_lowercase()),
+        jstr(acc::SYNTH_PASSPHRASE),
+    )
+}
+/// Acceptance-mode `/api/status`: the fixture status with the wallet's `unlocked` flag reflecting
+/// the adapter's spending lock (only when a scenario is seeded and reports locked spending). The
+/// non-acceptance status payload is byte-identical to before.
+fn acc_status_json(st: &Arc<Mutex<St>>) -> String {
+    let mut base = status_json(&st.lock().unwrap());
+    let patch = acc::status_patch_json();
+    if patch.contains("\"spending_locked\":true") && !patch.contains("\"error\"") {
+        if let Some(w) = base.find("\"wallet\":{") {
+            if let Some(rel) = base[w..].find("\"unlocked\":true") {
+                let pos = w + rel;
+                base.replace_range(pos..pos + "\"unlocked\":true".len(), "\"unlocked\":false");
+            }
+        }
+    }
+    base
+}
+fn acc_form_pairs(form: &HashMap<String, String>, skip: &[&str]) -> Vec<(String, String)> {
+    let mut keys: Vec<&String> = form.keys().filter(|k| !skip.iter().any(|s| *s == k.as_str())).collect();
+    keys.sort();
+    keys.into_iter().map(|k| (k.clone(), form[k].clone())).collect()
+}
+
 fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
     let Some((method, path, query, body)) = read_req(&mut s) else { return };
     let q = parse_query(&query);
     match (method.as_str(), path.as_str()) {
+        // ---- v3.2.0 release-checks acceptance harness routes (TEST-ONLY; ACC_MODE=1 only) ----
+        ("GET", "/acceptance.js") if acc_on() => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", ACCEPTANCE_JS),
+        ("GET", "/__acc/inputs") if acc_on() => match acc_env("ACC_INPUTS").and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(raw) => respond(&mut s, "200 OK", "application/json; charset=utf-8", &raw),
+            None => respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"inputs file not configured or missing\"}"),
+        },
+        ("GET", "/__acc/meta") if acc_on() => respond(&mut s, "200 OK", "application/json", &acc_meta_json()),
+        ("POST", "/__acc/seed") if acc_on() => {
+            let form = parse_query(&body);
+            let case = form.get("case").cloned().unwrap_or_default();
+            let params = acc_form_pairs(&form, &["case"]);
+            let out = acc::seed(&case, &params);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/__acc/event") if acc_on() => {
+            let form = parse_query(&body);
+            let ev = form.get("event").cloned().unwrap_or_default();
+            let out = acc::event(&ev);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/__acc/restart") if acc_on() => {
+            let form = parse_query(&body);
+            let mode = form
+                .get("mode")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "state".to_string());
+            let out = acc::restart(&mode);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/__acc/runtime") if acc_on() => {
+            let out = acc::runtime_json();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/__acc/evidence") if acc_on() => {
+            let form = parse_query(&body);
+            let case = form.get("case").cloned().unwrap_or_default();
+            let name = form.get("name").cloned().unwrap_or_default();
+            let content = form.get("content").cloned().unwrap_or_default();
+            if !acc_safe_name(&case) || !acc_safe_name(&name) {
+                respond(&mut s, "400 Bad Request", "application/json", "{\"error\":\"invalid case or evidence name\"}");
+            } else {
+                let path = std::path::Path::new(&acc_evidence_dir()).join(&case).join(&name);
+                match acc_write_atomic(&path, &content) {
+                    Ok(_) => {
+                        let rel = format!("{}/{}", case, name);
+                        respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"path\":{}}}", jstr(&rel)));
+                    }
+                    Err(e) => respond(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}", jstr(&e))),
+                }
+            }
+        }
+        ("POST", "/__acc/observations") if acc_on() => {
+            let form = parse_query(&body);
+            let content = form.get("content").cloned().unwrap_or_default();
+            let path = std::path::Path::new(&acc_evidence_dir()).join("observations.json");
+            match acc_write_atomic(&path, &content) {
+                Ok(_) => respond(&mut s, "200 OK", "application/json", "{\"ok\":true}"),
+                Err(e) => respond(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}", jstr(&e))),
+            }
+        }
+        ("POST", "/__acc/report") if acc_on() => {
+            let form = parse_query(&body);
+            let content = form.get("content").cloned().unwrap_or_default();
+            let path = std::path::Path::new(&acc_evidence_dir()).join("acceptance-report.json");
+            match acc_write_atomic(&path, &content) {
+                Ok(_) => respond(&mut s, "200 OK", "application/json", "{\"ok\":true}"),
+                Err(e) => respond(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}", jstr(&e))),
+            }
+        }
+        ("POST", "/api/auth/fresh") if acc_on() => {
+            let pass = jstr_field(&body, "passphrase").unwrap_or_default();
+            let out = acc::auth_fresh(&pass);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/auth/cancel") if acc_on() => {
+            let out = acc::auth_cancel();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/autostake/status") if acc_on() => {
+            let out = acc::autostake_status();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/enable") if acc_on() => {
+            let pairs = acc_autostake_params(&body);
+            let out = acc::autostake_enable(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/fee") if acc_on() => {
+            let pairs = acc_autostake_params(&body);
+            let out = acc::autostake_fee(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/disable") if acc_on() => {
+            let out = acc::autostake_disable();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/approve/prepare") if acc_on() => {
+            let out = acc::autostake_prepare();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/approve/commit") if acc_on() => {
+            let confirmed = jbool_field(&body, "owner_confirmed_fee").unwrap_or(false);
+            let out = acc::autostake_commit(confirmed);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/cancel") if acc_on() => {
+            let out = acc::autostake_cancel();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/reconcile") if acc_on() => {
+            let out = acc::autostake_reconcile();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/watch/status") if acc_on() => {
+            let out = acc::watch_status();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/watch/enable") if acc_on() => {
+            let pairs = acc_fallback_params(&body);
+            let out = acc::watch_enable(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/watch/fallback") if acc_on() => {
+            let pairs = acc_fallback_params(&body);
+            let out = acc::watch_fallback(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/watch/disable") if acc_on() => {
+            let out = acc::watch_disable();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/alerts/status") if acc_on() => {
+            let out = acc::alerts_status();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/alerts/settings") if acc_on() => {
+            let pairs = acc_alerts_params(&body);
+            let out = acc::alerts_settings(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/storage/forecast") if acc_on() => {
+            let out = acc::storage_forecast();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/status") if acc_on() => {
+            let j = acc_status_json(st);
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        // ---- end acceptance harness routes ----
         ("GET", "/") => {
             let mut page = ui.to_string();
             if q.contains_key("selftest") {
                 page = page.replace("</body>", "<script src=\"/selftest.js\"></script></body>");
+            }
+            if acc_on() && q.contains_key("acceptance") {
+                page = page.replace("</body>", "<script src=\"/acceptance.js\"></script></body>");
             }
             respond(&mut s, "200 OK", "text/html; charset=utf-8", &page);
         }
@@ -1746,6 +4449,59 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 g.actions.push(format!("perf:{}", prof));
             }
             respond(&mut s, "200 OK", "application/json", &out);
+        }
+        // ---- v3.2.0 additional-scope synthetic fixtures (normal mode, NOT ACC_MODE=1: the ACC
+        // route arms guarded by acc_on() above take precedence). Each route answers only while
+        // its &auto= / &watch= / &alerts= / &contract=1 state is selected; otherwise 404 (the
+        // unchanged legacy fixture behaviour the self-test and older captures rely on).
+        ("GET", "/api/autostake/status") => {
+            let g = st.lock().unwrap();
+            if g.auto.is_empty() {
+                respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+            } else {
+                let body = autostake_status_fixture(&g.auto, now());
+                respond(&mut s, "200 OK", "application/json", &body);
+            }
+        }
+        ("POST", "/api/autostake/approve/prepare") => {
+            let mut g = st.lock().unwrap();
+            if g.auto.is_empty() {
+                drop(g);
+                respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+            } else {
+                let state = g.auto.clone();
+                g.actions.push("autostake:approve:prepare".into());
+                let body = autostake_prepare_fixture_json(&state, now());
+                drop(g);
+                respond(&mut s, "200 OK", "application/json", &body);
+            }
+        }
+        ("GET", "/api/watch/status") => {
+            let g = st.lock().unwrap();
+            if g.watch.is_empty() {
+                respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+            } else {
+                let body = watch_fixture_json(&g, now());
+                respond(&mut s, "200 OK", "application/json", &body);
+            }
+        }
+        ("GET", "/api/alerts/status") => {
+            let g = st.lock().unwrap();
+            if g.alerts.is_empty() {
+                respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+            } else {
+                let body = alerts_fixture_json(&g.alerts, now());
+                respond(&mut s, "200 OK", "application/json", &body);
+            }
+        }
+        ("GET", "/api/storage/forecast") => {
+            let g = st.lock().unwrap();
+            if !g.contract {
+                respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+            } else {
+                let body = contract_fixture(&g, now()).to_json();
+                respond(&mut s, "200 OK", "application/json", &body);
+            }
         }
         ("GET", "/api/status") => {
             let j = status_json(&st.lock().unwrap());
@@ -1980,6 +4736,54 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             } else {
                 respond(&mut s, "200 OK", "application/json", "{\"error\":\"unknown daemon action\"}");
             }
+        }
+        ("POST", "/api/wallet/vote-journal/status") => {
+            let mut g = st.lock().unwrap();
+            g.actions.push("vj:status".into());
+            let nowu = now();
+            let w = if !g.vj_wallet.is_empty() {
+                let m = g.vj_wallet.clone();
+                vj_probe_json("wallet", &m, g.vj_at, nowu, g.vj_leak)
+            } else {
+                "null".into()
+            };
+            let v = if !g.vj_voter.is_empty() {
+                let m = g.vj_voter.clone();
+                vj_probe_json("voter", &m, g.vj_at, nowu, g.vj_leak)
+            } else {
+                "null".into()
+            };
+            let b = vj_backup_json(&g, nowu);
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"wallet\":{w},\"voter\":{v},\"backup\":{b}}}"));
+        }
+        ("POST", "/api/wallet/vote-journal/prepare") => {
+            let kind = jstr_field(&body, "kind").unwrap_or_default();
+            let kind = if kind == "voter" { "voter" } else { "wallet" };
+            let mut g = st.lock().unwrap();
+            g.actions.push(format!("vj:prepare:{kind}"));
+            let out = vj_prepare_response(&g, kind);
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/wallet/vote-journal/recover") => {
+            let kind = jstr_field(&body, "kind").unwrap_or_default();
+            let kind = if kind == "voter" { "voter" } else { "wallet" };
+            let confirm = jbool_field(&body, "confirm").unwrap_or(false);
+            let expect = jstr_field(&body, "expect_digest").unwrap_or_default();
+            let mut g = st.lock().unwrap();
+            g.actions.push(format!("vj:recover:{kind}"));
+            g.actions.push(format!("vj:digest:{kind}:{expect}"));
+            let out = if !confirm {
+                format!(
+                    "{{\"ok\":false,\"result\":{{\"v\":1,\"ok\":false,\"kind\":{},\"status\":\"blocked\",\"error\":{{\"code\":\"confirmation_required\",\"message\":\"synthetic\"}},\"details\":{{\"records\":null,\"floor\":null,\"phase\":null}}}},\"kind\":{}}}",
+                    jstr(kind), jstr(kind)
+                )
+            } else {
+                vj_recover_response(&mut g, kind)
+            };
+            drop(g);
+            respond(&mut s, "200 OK", "application/json", &out);
         }
         ("POST", "/api/wallet/mode") => {
             let m = jstr_field(&body, "mode").unwrap_or_default();
@@ -2275,6 +5079,16 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             g.stake_queue = false;
             g.stake_ambig = false;
             g.restore_pending = false;
+            g.vj_wallet.clear();
+            g.vj_voter.clear();
+            g.vj_backup.clear();
+            g.vj_prepare.clear();
+            g.vj_recover.clear();
+            g.vj_last_error = false;
+            g.vj_leak = false;
+            g.vj_daemon.clear();
+            g.vj_balance_fresh = false;
+            g.vj_at = 0;
             respond(&mut s, "200 OK", "application/json", "{\"ok\":true}");
         }
         ("GET", "/__log") => {
@@ -2382,6 +5196,34 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             if let Some(p) = q.get("punch") {
                 g.punch = match p.as_str() { "unknown" => 1, "false" => 2, _ => 0 };
             }
+            if let Some(p) = q.get("phase") {
+                g.phase = match p.as_str() {
+                    "filling" => "filling",
+                    "eligible" => "eligible",
+                    "reclaiming" => "reclaiming",
+                    "steady" => "steady",
+                    "postfillcollect" => "postfillcollect",
+                    "paused" => "paused",
+                    "pruneerror" => "pruneerror",
+                    "unsupported" => "unsupported",
+                    "pending" => "pending",
+                    "replaying" => "replaying",
+                    "syncing" => "syncing",
+                    "nodeoffline" => "nodeoffline",
+                    "saver_enabled" | "warming" => "saver_enabled",
+                    "insufficient" => "insufficient",
+                    "truncated" => "truncated",
+                    "stale" => "stale",
+                    "norate" => "norate",
+                    "reservefirst" => "reservefirst",
+                    "reservefirstunknown" => "reservefirstunknown",
+                    "cachesat" => "cachesat",
+                    "projection" => "projection",
+                    "archive" => "archive",
+                    "checkpointbound" => "checkpointbound",
+                    _ => "",
+                };
+            }
             if let Some(v) = q.get("stakequeue") {
                 g.stake_queue = v == "1";
             }
@@ -2405,6 +5247,76 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             if let Some(d) = q.get("daemon") {
                 g.w.daemon = d == "1";
             }
+            // v3.2.0 vote-journal recovery fixtures.
+            if let Some(v) = q.get("vj") {
+                g.vj_wallet.clear();
+                g.vj_voter.clear();
+                g.vj_at = 0;
+                match v.as_str() {
+                    "wallet" => g.vj_wallet = "recoverable".into(),
+                    "voter" => g.vj_voter = "recoverable".into(),
+                    "both" => {
+                        g.vj_wallet = "recoverable".into();
+                        g.vj_voter = "recoverable".into();
+                    }
+                    "damaged" => g.vj_wallet = "damaged".into(),
+                    "voterdamaged" => g.vj_voter = "damaged".into(),
+                    "ok" => {
+                        g.vj_wallet = "ok".into();
+                        g.vj_voter = "ok".into();
+                    }
+                    "resume" => g.vj_wallet = "resume".into(),
+                    "unconfirmed" => g.vj_wallet = "unconfirmed".into(),
+                    "inprogress" => g.vj_wallet = "in_progress".into(),
+                    "done" => {
+                        g.vj_wallet = "done".into();
+                        g.vj_at = now();
+                    }
+                    "donefresh" => {
+                        g.vj_wallet = "done".into();
+                        g.vj_at = now();
+                        g.vj_balance_fresh = true;
+                    }
+                    "voterdone" => {
+                        g.vj_voter = "done".into();
+                        g.vj_at = now();
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(v) = q.get("vjbackup") {
+                g.vj_backup = match v.as_str() {
+                    "missing" | "mismatch" | "votermismatch" | "votermissing" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjprep") {
+                g.vj_prepare = match v.as_str() {
+                    "blocked_identity" | "blocked_stale" | "blocked_archive" | "blocked_node" | "already" | "error" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjrec") {
+                g.vj_recover = match v.as_str() {
+                    "already" | "blocked_identity" | "blocked_stale" | "blocked_archive" | "blocked_untagged" | "blocked_backup" | "blocked_node" | "reauth" | "error" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjlast") {
+                g.vj_last_error = v == "1";
+            }
+            if let Some(v) = q.get("vjleak") {
+                g.vj_leak = v == "1";
+            }
+            if let Some(v) = q.get("vjdaemon") {
+                g.vj_daemon = match v.as_str() {
+                    "pending" | "attested" | "running" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("vjbal") {
+                g.vj_balance_fresh = v == "fresh" || v == "1";
+            }
             if let Some(sl) = q.get("slow") {
                 g.slow_job = sl == "1";
                 g.job_polls.clear();
@@ -2412,6 +5324,29 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
                 if g.slow_job {
                     g.slow_started = now();
                 }
+            }
+            // v3.2.0 additional-scope synthetic fixtures (&auto=..., &watch=..., &alerts=...,
+            // &contract=1): see the St fields and the normal-mode /api routes below.
+            if let Some(v) = q.get("auto") {
+                g.auto = match v.as_str() {
+                    "off" | "waiting" | "approval" | "pending" | "prep_paid" | "unknown" | "confirmed" | "failed" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("watch") {
+                g.watch = match v.as_str() {
+                    "off" | "live" | "locked" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("alerts") {
+                g.alerts = match v.as_str() {
+                    "off" | "on" | "blocked" => v.clone(),
+                    _ => String::new(),
+                };
+            }
+            if let Some(v) = q.get("contract") {
+                g.contract = v == "1" || v == "true" || v == "on";
             }
             let out = format!("{{\"ok\":true,\"state\":{},\"history_empty\":{}}}", jstr(&g.w.mode), g.history_empty);
             drop(g);
@@ -2432,6 +5367,19 @@ fn compose_ui() -> String {
 
 fn main() {
     let port: u16 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(18120);
+    if acc_on() {
+        let rd = acc_env("ACC_RUN_DIR").unwrap_or_else(|| "tests/acceptance/run".to_string());
+        let abs = if std::path::Path::new(&rd).is_absolute() {
+            rd
+        } else {
+            match std::env::current_dir() {
+                Ok(c) => c.join(&rd).to_string_lossy().to_string(),
+                Err(_) => rd,
+            }
+        };
+        acc::set_run_dir(&abs);
+        eprintln!("acceptance mode: run dir {}", acc::run_dir_path());
+    }
     let ui = Arc::new(compose_ui());
     let st = Arc::new(Mutex::new(St::new()));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind fixture server");

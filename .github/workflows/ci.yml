@@ -95,7 +95,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/z0-patchcheck"
           cp -R native/z0 "$RUNNER_TEMP/z0-patchcheck"
           cd "$RUNNER_TEMP/z0-patchcheck"
-          for p in android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy upstream-wallet-claim-binding-pairing; do
+          for p in android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy upstream-wallet-claim-binding-pairing upstream-wallet-stake-json; do
             git apply --check "$GITHUB_WORKSPACE/patches/$p.patch"
             git apply "$GITHUB_WORKSPACE/patches/$p.patch"
             echo "ok $p"
@@ -158,7 +158,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      Z0D_GIT_DESCRIBE: gdb20455
+      Z0D_GIT_DESCRIBE: g634501b
     steps:
       - uses: actions/checkout@v4
 

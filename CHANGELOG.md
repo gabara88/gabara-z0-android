@@ -7,6 +7,527 @@ with the same production key as v3.0.3, listed under `[3.1.0]`. Earlier `v2.x.0-
 pre-release history; dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0`
 progression mentioned in older entries below was superseded by the v3.0.0 release.
 
+## [3.2.0] — production-signed release candidate, awaiting publication approval (branch `feat/v3.2.0`)
+
+- **v3.2.0 production signing and final release-candidate verification (2027-01-02) — awaiting GitHub publication approval.** Clean LF clone of documentation HEAD `8355da5430e7600eb241a70a9370a76a3a0b9740` (verified markdown-only over approved source `e459b254cba0bad7b0a36a3ab239171920699a83`: CHANGELOG, README, release notes only) built the nine ARM64 binaries with all 11 patches; `Z0_RELEASE=1 scripts/build_apk.sh` with the original production signing key produced `GabaraZ0Node-v3.2.0-release.apk`: **49,414,667 bytes, SHA-256 `c33ae9c409bff33565589b93b74e67a8dec7dcfc892fd164967b9ab592831ca3`**, non-debuggable, versionCode 36, versionName 3.2.0, embedded core `3.0.2 (g634501b)`, APK Signature Scheme v3 only, one signer, certificate SHA-256 `12b961d3097c5ab4d56207d88b7d741c2223ceb2e4de2056c119974dae3c0f02` (identical to the production v3.1.0 and the private v3.1.1 hotfix). A second build with the same clean tree, binaries and key was byte-identical. Production binaries: z0d `f349c0c4…`, z0-voter `b3cd4d27…`, z0-wallet `993d8508…`, z0-wallet-rpc `a56b97f8…`, z0-miner `49e94371…`, z0-dashboard `d8ed761f…`, z0-updater `75afd107…`, sa2-prover `7d4d9ac2…`, pa2-prover `25a55cb7…` (the seven non-prover binaries match the test-signed candidate; the two upstream provers are rebuilt fresh and are not bit-for-bit reproducible). Verified on the actual production-signed APK on the isolated x86_64 Android 16 emulator with a synthetic wallet and fresh one-day devnet only (physical tablet, live wallet and funds not accessed): installed APK bytes equal the release APK and the app is non-debuggable (`run-as` refused); synthetic wallet unlock and balance; live-balances enrolment and Live/Green full-view snapshot at height 81; automatic-staking bond `f0c2e413…57bb` created with the bundled `sa2-prover` present (`prover_sa2_ready:true`) on a `verifier:"dev-native"` node and reconciled confirmed at height 81; actual Android notifications on channel `z0-wallet-alerts` (`VISIBILITY_SECRET`, generic public version) for `mining_reward` (id 23006, height 82), `mining_mature` (id 23001, heights 2881 and 2962), `staking_reward` (id 23007, height 2940) and `staking_mature` (id 23002, height 5820), delivered to the alert outbox and acknowledged by the poller (the final event captured immediately before its ack tick), with no spurious mature alert before maturity; production-signed private v3.1.1 (35) → v3.2.0 (36) in-place upgrade `PROD_UPGRADE_OK` with marker/settings hashes preserved; acceptance harness 62/62 with the owner comparator exit 0 on the production-signed APK; in-app updater recognises the prepared release metadata in an isolated loopback test; privacy/secret scan of the clean source, production APK and production binaries 0 hits. Nothing pushed, merged, tagged, published or installed on a personal device; release stopped pending the owner's separate GitHub publication approval.
+- **v3.2.0 pre-signing remediation phase (2027-01-02) — pre-production test-signed candidate.** Local commits
+  `087cba72`, `a32e9959`, `0715b36` and `e459b25` on `feat/v3.2.0`; at that phase nothing was
+  pushed, merged, tagged, published or installed, and the owner's tablet, live wallet and funds
+  were not touched (production signing followed in the entry above).
+  **(1) Stale staking queue after a confirmed pre-submission failure.** Patch 11
+  (`patches/upstream-wallet-stake-json.patch`, 5,414 lines, sha256 `122905c7…c2c6`) adds
+  `StakeRunReport.submission_attempted`, `restore_stake_queue_after_clean_failure` and the
+  `error_before_submit` / `partial` result phases: a clean pre-submission failure restores and
+  persists the pre-run queue (only `queue_left` after a successful save); any accepted or lost
+  submission keeps the queue and is never retried or discarded automatically. Verified on a real
+  devnet (payment-refused failure: `phase:"error_before_submit"`, `queue_left:[]`, next dry run
+  `queue_before:[]`, balance unchanged) and by native tests (lib 224, stake_preview 20,
+  stake_dry_run 25, stake_run 2, stake_timing 2, CI lock list 61/0, clippy allowed clean).
+  **(2) Automatic bond preparation and input merging on an isolated real devnet.** With real
+  upstream PA2-V1 payment proofs (host upstream `z0d` with two test-only devnet profile patches:
+  payment suite beside dev-native staking; upstream-suite proof limits — no product code
+  patched) and the candidate host dashboard: wallet A (60 + 50 Z0) — a 0.001 Z0 fee limit
+  refused the 0.005 Z0 plan and a commit without owner fee confirmation was refused with the
+  disclosure; preparing payment `2aaf550a…e11` (fee 0.005 Z0, change 9.995 Z0) created the exact
+  100 Z0 note and bond `536c01be…bc1d6b` was confirmed at height 151; wallet B (14 × 8 Z0) — a
+  0.001 Z0 limit refused the 0.028 Z0 plan, then 3 consolidation merges (4 × 8 Z0 → 31.993 Z0
+  each, 0.007 Z0 each; merge fees 0.021 Z0) plus a 4-input preparing payment (100 Z0 to self,
+  3.972 Z0 change, 0.007 Z0) created bond `cc664ba7…7586`, confirmed at height 437. Both left
+  balances below 110 Z0 with no second proposal or bond. Observed limitation: a block mined
+  between the commit route's re-plan and the real run's planning snapshot made the outcome
+  Unknown until reconcile confirmed the recorded bond index (no duplicate or replacement).
+  The preview-hold fix restores the hot wallet RPC that the automatic-staking preview
+  fingerprint hold stopped (`preview_rpc_was_running`, restart in `preview_fingerprint_end`),
+  so prepare/commit also work without the optional live-balances monitor. Security-review
+  hardening: the restart is skipped beside a running wallet job, daemon start, recovery or a
+  locked session; other non-dry wallet commands are refused while a preview hold is open; the
+  prepare route closes the hold and restarts the RPC before re-evaluating its approval inputs;
+  the commit route keeps the hold open through its approval decision, evaluates its inputs from
+  the flushed pre-window facts (`preview_hold_rpc_flushed`) while the cached balance/height
+  must still match the node height, and on success keeps the RPC down for the real stake job
+  (`keep_rpc_down_after_preview`; the job's own stop/restart path applies); a refusal restores
+  the RPC as usual. New unix tests cover the restart conditions, busy-job case and keep-down.
+  **(3) Devnet SA2 prover precedence.** `stake_prover.rs` now gates the dev-native raw transport
+  on both the chain and the node capability: `chain_allows_dev_native` reads the network name
+  from the padded chain id (dev networks only; never main, test or unknown chains),
+  `dev_native_transport(info, dev_network)` requires that check and the node's `dev-native`
+  verifier, and `stake_daemon.rs` applies the same chain check. On a devnet node reporting
+  `verifier:"dev-native"` the wallet uses the dev-native suite and transport before any
+  configured SA2 prover (so the dashboard's bundled `--sa2-prover` works without renaming);
+  main/test wallets never take the raw transport even if an untrusted node claims `dev-native`,
+  omits the verifier or reports it disabled, and still consult a configured SA2/OpenVM prover.
+  OpenVM nodes still require and use the configured prover (no mainnet consensus or
+  proof-verification change; native tests cover dev-native on a dev chain, main/test refusal,
+  the main/test refusal including a node reporting staking disabled, and `chain_allows_dev_native` for main/test/dev/unknown). Verified
+  on an unmodified candidate emulator install with the bundled `sa2-prover` present
+  (`prover_sa2_ready:true`, interim pre-review remediation build `46d42d48…19d7`): automatic
+  bond `44cb8699…5745` created at reference height 80 and confirmed at height 81 against
+  `verifier:"dev-native"`; the chain-scoped hardening added after the security review is covered
+  by the native unit tests.
+  **(4) Android reward notifications.** On an isolated emulator with a one-day synthetic devnet
+  the previously untriggered kinds fired and were acknowledged on channel `z0-wallet-alerts`
+  (`VISIBILITY_SECRET`, generic public version): `staking_reward` (id 23007, height 2940,
+  11,553.47012742 Z0), `mining_mature` (id 23001, heights 2881 and 2962, 8.02602997 Z0 each; no
+  spurious mature alert when the staking claim cache arrived) and `staking_mature` (id 23002,
+  height 5820, 11,553.47012742 Z0). **(5) Storage Saver pruning and physical reclamation.** Host
+  x86_64 `z0d 3.0.2` (`--features pqzk`) on an isolated ext4 copy of a real mainnet store
+  (height 49,157) with the seven-day profile (`prune_depth:20160`, `prune_without_finality:true`,
+  `statements_cache_mb:256`) replayed the store, logged `dropped the proofs of 134 stored blocks
+  (465 MiB reclaimed)`, released 487,628,800 B physically (`st_blocks × 512` 45,320,069,120 →
+  44,832,440,320 B) with logical size unchanged (45,320,017,638 B), and compacted
+  `blocks.z0.statements` from 1,330,196,457 B to 243,067,848 B; on-device F2FS remains
+  unverified. **(6) Direct upgrades.** On the isolated emulator, direct in-place upgrades from
+  v3.0.3 (33), v3.1.0 (34) and v3.1.1 (35) to the final v3.2.0 APK each succeeded
+  (`DIRECT_UPGRADE_OK`), preserving the data marker and settings and launching app 3.2.0 (36) /
+  core 3.0.2 (g634501b). **(7) Regressions, review and final build.** Independent security
+  re-review of the remediation fixes found and resolved: main/test wallets never take the
+  dev-native raw transport (chain-scoped gate; all stake call sites use
+  `chain_allows_dev_native(&chain_id)`; positive configured-prover test); dashboard preview
+  holds also refuse staking-daemon starts and direct RPC starts (unlock/`start_rpc`), and a
+  hold closing beside a timed-out dry preview records a deferred restart honoured by the
+  dry-job finalizer; the watch ledger uses a valid claim cache's own reward maturity on legacy
+  nodes, restores the staking-only legacy fallback, and fails closed on a malformed /
+  unreadable / oversized claim cache even while `bondsKnown=false`. Dashboard Rust 359/0
+  Windows and 377/0 Linux (Docker, incl. unix-only tests); Java 3142/0 (WatchHelpers 565,
+  WatchScanner 315); hardening 2026/0; API smoke 392/0; UI self-test 666/666/0; update
+  simulation 97/0, update_android 220/0, update-health 20/0, v2.2.0 compatibility 44/0;
+  deterministic APK 20/0; docs links 306/0; native patch 11: lib 224, stake_preview 20,
+  stake_dry_run 25, stake_run 2, stake_timing 2, CI lock list 61/0, clippy (pre-existing lints
+  allowed) clean; acceptance 62/62 with the owner comparator exit 0 at `e459b25`; direct
+  in-place upgrades v3.0.3/v3.1.0/v3.1.1 → final APK; screenshots re-captured from the final UI
+  (72 numbered shots + 5 banner clips, 9 new published PNGs, identity-gated, synthetic only).
+  Pre-production test-signed candidate APK from `e459b25` + clean-build binaries: **49,414,667 B,
+  SHA-256 `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6`** (test-signed
+  throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT production; independent
+  `build_apk.sh` rebuild byte-identical; superseded by the production-signed release APK above). Evidence: `v321/evidence/phase4-final-remediation/`.
+  Remaining limitations: physical tablet not accessed; host-test-only devnet profile patches;
+  the tip-move race above; emulator reward-notification and prover-precedence runs used the
+  interim pre-review remediation build (`46d42d48…19d7`; the final candidate differs in the
+  dashboard preview-hold hardening, the watch-layer fail-closed fixes covered by host tests
+  and the chain-scoped native prover gate covered by native unit tests; acceptance and direct
+  upgrades ran on the final APK); on-device F2FS reclamation unverified; upstream SA2/PA2
+  prover binaries are not bit-for-bit reproducible.
+- **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build (superseded by the production-signed release candidate above).**
+  Local isolated x86_64 Android 16 (API 36) emulator + local synthetic devnet, actual ARM64 APK
+  through NDK translation: watch enrolment/Keystore-sealed view material and Live snapshots while
+  spending is locked; block-driven (114→117), screen-off (117→118) and forced-Doze deep-idle
+  (118→119) refresh; restart, bridge-loss and reboot (after first unlock) recovery with alerts
+  `monitor_failed`/`monitor_recovered`; Android notifications on channel `z0-wallet-alerts`
+  (`vis=SECRET`, generic public version, no duplicates after restart, no content on a secure
+  keyguard) for deposit, mining_reward, autostake_proposal, bond_confirmed, bond_failed,
+  monitor_failed and monitor_recovered; automatic-staking prepare→commit→devnet bond #1 (height
+  115, id `7c36c77b…5159`) → bonds-cache confirmation at height 117, plus a failed pre-submit
+  attempt classified `error_before_submit`/Failed with `bond_failed`; all five themes screenshots;
+  upgrade chain v3.0.3 (33) → v3.1.0 (34) → v3.1.1 (35) → v3.2.0 (36) `UPGRADE_OK` with data
+  preserved. Security re-review fixes: preview fingerprint hold + dry-job finalizer RPC-restart
+  skip (the emulator prepare failure root cause: a job finalizer restarting the hot wallet-rpc
+  rewrote the wallet file after the dry run), identity-mismatch guards on status/reconcile/dismiss,
+  alert tick baseline ordering, ledger fail-closed when `bonds_known:false`, matured-fallback
+  removal and per-kind immature attribution, NodeService SharedPreferences commit checks,
+  notification-tap extra consumption, stale stake-queue/retry limitation documented, docs/counts
+  reconciled. Candidate at that phase (superseded by the 2027-01-02 production-signed release candidate
+  above): commit `a1915f9fc079a190b8b312c4a8b548f43507b734`; APK
+  49,410,571 B SHA-256 `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5`
+  (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable; NOT production);
+  Rust 359/0, Java 3080/0, hardening 2015/0, API smoke 392/0, UI selftest 666/666/0, update
+  97/0 + 220/0 + 44/0 + 20/0, deterministic APK 20/0, 62/62 acceptance + comparator exit 0,
+  upgrade verification 99/0. Residual limitations: physical tablet not accessed; devnet bond
+  creation used the dev-native transport with the bundled SA2 prover renamed on the test device
+  (upstream `stake_proof_suite` prefers a configured SA2 prover before checking dev-native;
+  mainnet OpenVM nodes use the prover normally); after a clean pre-submit failure the wallet
+  stake queue keeps the planned entry and the next automatic prepare refuses until it is
+  resumed/cleared; `staking_reward`/`mining_mature`/`staking_mature` and the prep/merge path were
+  not triggered on the devnet (synthetic/route tests cover them); reboot monitoring resumes after
+  first unlock; Storage Saver real pruning/mode not exercised on the devnet emulator; upstream
+  SA2/PA2 prover binaries are not bit-for-bit reproducible. Evidence: `v321/evidence/phase4-final/`,
+  matrix `v321/phase4/TEST_MATRIX.md`, report `v321/V321_COMPLETION_REPORT.md`.
+- **v3.2.0 final completion — Phase 3 automatic staking: same-wallet preparation, accurate fee
+  preview and enforced fee cap, result-JSON reconciliation and recovery.** Native patch 11
+  `patches/upstream-wallet-stake-json.patch` (5414 lines, sha256 `122905c7…c2c6`, eleventh/last in
+  the stack; wallet-only, no consensus change) adds `stake --plan-json PATH --result-json PATH
+  --max-fee-atoms ATOMS`, a shared planner/executor (`next_queue_step`), exact-note/prep/merge fee
+  preview, runtime fee-cap refusal before every proof, lost-`submitbond` recording under the
+  expected stake id and atomic write-through results. Dashboard: `dashboard/src/autostake_plan.rs`
+  validates plans/results strictly; `POST /api/autostake/approve/prepare` runs the read-only patch-11
+  dry run with server-fixed plan/result paths and the owner fee limit, records the full approval
+  fields + `run_id`/`plan_digest` in `run/autostake.prepared.json` and returns bond fee, prep fee
+  (chain floor included), merge fees, total fee, prep inputs/change, remaining after and fee limit;
+  `POST /api/autostake/approve/commit` rejects client fee/path fields, requires
+  `owner_confirmed_fee:true` for any nonzero fee, re-plans read-only and compares the full plan,
+  persists Submitting + baseline + marker under `ACC_LOCK`, executes the normal `z0-wallet stake
+  --amount 100 --max-bonds 1 --fee 0 --send-fee 0 --max-fee-atoms <approved total> --plan-json
+  run/autostake.commit.plan.json --result-json run/autostake.result.json`, and classifies the
+  result JSON (Pending / PrepPaid `prep_paid_bond_missing` / Failed pre-broadcast / Unknown);
+  reconcile matches the recorded bond index against the cached bonds with manual-conflict
+  detection; `POST /api/autostake/dismiss` (fresh auth, server-computed evidence only; zero new
+  100 Z0 indices + clean refusal or passed unconfirmed deadline/not in stake pool) records history
+  with prep/merge/bond ids and fees paid and archives late bonds as `late_bond`; `/api/wallet/cmd`
+  rejects client-supplied stake plan/result paths and fee overrides; status adds `approval`,
+  `approval_phase`, `can_dismiss`, `can_reconcile`, outcome/result details. UI shows the full fee
+  breakdown and preparation inputs/change in the approval modal and confirmation dialog, sends
+  `run_id` + `owner_confirmed_fee` when a fee is due, and renders unresolved/prep-paid/unknown
+  proposals with **Reconcile** and fresh-auth-confirmed **Dismiss** (never auto-retry/replace).
+  Tests: Rust dashboard **359 passed**, including 22 new Phase 3 tests (plan parser, argv/paths,
+  prepare/commit with prep, fee cap, result outcomes, reconcile/conflict, prep-paid, dismiss,
+  late bond); native patch 11 tests (`stake_preview` 20, `stake_dry_run` 25, `stake_run` 2, lib
+  224 + integration suites) and clippy no-deps pass in `patches/upstream-wallet-stake-json.md`.
+- **Independent Phase 1 security review fixes.** Primary-wallet-header identity for the watch
+  material (watch-only wallet has its own random salt), enrolment hold across enrol→seal→enable,
+  material-generation guard cancelling in-flight snapshot/checkpoint writes on revoke/enrol,
+  watch-rpc port ownership verified via the child's serving log line + alive settle before any
+  bearer token is sent, sign-in-probe + process guard before the mismatch-disable cookie,
+  stop/revive lifecycle fixes, hot-wallet scan-tip birthday on empty history (never node height),
+  disable clears the stale bound identity (re-enrol after wallet change works), stale bond cache
+  (>30 min/256 blocks) withheld as Unavailable, rewards flags fail closed, export-view-key temp
+  sweep, direct aapt2 discovery in the repro test, ui ordering/connected/missing-snapshot fixes,
+  and a golden snapshot produced end to end by `WatchLedgerBuilder.build`.
+
+- **Automatic Staking — owner-approval mode (release-checks additional scope; backend + UI + tests).**
+  New pure-std engine `dashboard/src/autobond.rs` (51 unit tests) and routes `GET /api/autostake/status`,
+  `POST /api/autostake/{enable,fee,disable,approve/prepare,approve/commit,cancel,reconcile}` (state
+  `run/autostake.json`, 0600; a corrupt file is kept as `run/autostake.json.corrupt` and fails closed).
+  Opt-in by default off per wallet; enabling and changing the fee limit require the fresh-auth
+  window and bind the authorisation to the stable wallet identity (`run/wallet.identity`, a
+  SHA-256 prefix of the wallet's public v2 header salt written on first unlock); fails closed on
+  restore pending, wallet journal recovery, identity mismatch or missing/corrupt state. Exact
+  integer atoms: trigger confirmed spendable ≥ 110 Z0 (11,000,000,000 atoms), exactly one 100 Z0
+  bond (10,000,000,000 atoms) owned by the wallet; immature/bonded/pending/reserved notes
+  excluded once; fee cap default 0 and capped at 10 Z0; `fee > max_fee` or a nonzero fee leaving
+  < 10 Z0 is an explicit disclosure requiring owner confirmation; subsequent Phase 3 completion (top of this section) enables same-wallet preparation with a
+  strict patch-11 plan preview, enforces the owner fee limit with `--max-fee-atoms`, requires
+  `owner_confirmed_fee:true` for any nonzero fee and reconciles from the result JSON; no ordinary sends, beneficiaries or limit changes. **While spending is locked it never signs or submits**: it
+  queues one durable proposal shown as **Approval required**; after fresh authentication the
+  preview is refreshed with a read-only stake dry-run (`approve/prepare`) and the owner must
+  confirm (`approve/commit`); changed inputs/fees/term/identity/tip require fresh authentication
+  and confirmation again (`inputs changed; fresh authentication and confirmation required`).
+  Approval mode executes only through the normal dashboard wallet job path with the official
+  `z0-wallet stake` (Phase 3: `--amount 100 --max-bonds 1 --fee 0 --send-fee 0 --max-fee-atoms
+  <approved total> --plan-json … --result-json …`) while unlocked with the fresh-auth window,
+  then relocks; a durable Submitting intent is persisted
+  before the signer (with a starting job marker so status polls never resolve it to Unknown
+  while the job starts); a job exit never confirms a bond (only exactly one new exact 100 Z0
+  bond index versus the pre-commit baseline in a cached bonds list fetched at/after approval
+  does; ambiguous multiple new bonds stay Pending); lost response/service death/reboot reconciles the
+  original transaction (`/reconcile`, foreign txids refused) and never replaces on timeout; one
+  pending bond at a time; history has amount, fee, state, confirmation height and next action;
+  disabling is immediate, needs no fresh auth, stops new signatures and keeps only broadcast
+  intents for reconciliation. No consensus change, no locked signer. UI: Settings → Staking
+  automation card `#autoStakeCard` (switch `#setAutoStake`, fee limit `#asFeeLimit`, background
+  permission line always "not available — every bond needs your approval while spending is
+  locked", revoke `#asRevoke`, approval banner `#asApprovalNeeded`), Staking & Voting →
+  Overview `#asCard` (`#asState` Off/Waiting/Paused/Approval required/Pending/Confirmed/Failed,
+  `#asReason`, `#asNext`, `#asConfirmedCount`, `#asHistory`, `#asReviewBtn`), approval modal
+  `#asApprovalModal` (`#asApproveBtn`, refreshed preview, `#asConfirmBondBtn`). **Disclosed
+  limitation:** unattended bond-only signing while spending is locked is **not supported** by the
+  native wallet today (bond creation needs the owner keys; restricted attestation keys cannot
+  spend; `z0-wallet-rpc` has no bond method or scoped capability); `background_permission` and
+  `locked_capability` are always false, restricted mode stays disabled and every bond needs
+  per-bond owner approval. A locked bond-only capability needs a new key/relation design and an
+  independent security review, which is not done.
+- **v3.2.0 Phase 1 — live-balance scanner wired (Android `WatchMonitor`, bridge enrolment,
+  honest provenance/history UI).** `POST /api/watch/enroll` (fresh-auth window + unlocked
+  full-mode wallet; `WalletMon::watch_enrol`) exports the full view key with `z0-wallet
+  export-view-key --full` into a 0600 `run/secrets` temp, creates the isolated watch-only wallet
+  `data/watch/z0-wallet.json` (`create-watch --birthday`; birthday = `run/wallet.birthday` (now
+  written 0600 on successful `create`/`restore`) else lowest incoming transfer height − 1 else
+  node height, clamped 1..node height; hot RPC failure refuses "unlock the wallet first"), wipes
+  previous watch material, removes temp secrets on every path, never logs/returns the view key or
+  the watch-wallet passphrase and verifies the watch-wallet public v2 header/network. Bridge
+  `Z0Native.watchEnrol(fallbackSeconds)` (single-flight; `SecureRandom` 64-hex watch-wallet
+  passphrase generated in Java; byte-body POST; `ViewVault.seal` w1 envelope
+  `{"v":1,"kind":"watch-wallet-passphrase","pass","identity","fingerprint"}`; `POST
+  /api/watch/enable`; zeroized buffers; rollback on failure; `reauth_required` retried once by
+  the UI) and `Z0Native.watchRevoke()` (disable, wipe seal + watch material, stop scanner).
+  Pure-Java scanner: `WatchPolicy` (identity/argv/settings/decision, canonical + reorg-rollback
+  ports, backoff), `WatchRpcJson` (strict z0d `getinfo`/`getheaders` and wallet-rpc `refresh`/
+  `get_height`/`get_balance`/`get_transfers`/`get_reward_account` parsers, 16 MiB history bound),
+  `WatchBonds` (`run/wallet.bonds.json` rows + claims, exact atoms), `WatchLedgerBuilder` (exact
+  ledger mapping + fail-closed cross-checks), `WatchSnapshotBuilder` (strict snapshot JSON,
+  atomic 0600, golden fixture `tests/host/fixtures/watch-snapshot.golden.json` also read by the
+  Rust test feeding `acc_parse_watch_snapshot` + `evaluate` → Live/Green), `WatchRpcClient`
+  (loopback HTTP, bounded, never logs bodies/tokens), `WatchScanner` (3-attempt tip bracket,
+  `getheaders` tip proof at the scan height, ≤32-entry checkpoint ring within 2048 blocks,
+  reorg rollback newest→oldest, deep reorg = full-rescan log without a snapshot, behind /
+  disconnected snapshots, quiet-chain renewal at `min(fallback, 150)` s, backoff
+  2/4/8/15/30/60 s, coalesced follow-ups). Android `WatchMonitor.java` (owned by `NodeService`):
+  isolated watch-only `z0-wallet-rpc` on 127.0.0.1:9941 (`--wallet data/watch/z0-wallet.json
+  --token-file run/watch-rpc-token --node http://127.0.0.1:9930 --node-token-file data/rpc-token
+  --passphrase-file <0600 temp deleted on port accept> --sync-every 0`; no prover/auto flags;
+  hot-wallet passphrase/prover env scrubbed; `logs/watch-rpc.log`), atomic snapshot/checkpoint
+  writes, opt-out/identity-mismatch wipe (+ `/api/watch/disable` on mismatch), restore quiesce
+  exclusion of watch-only rpc pids (`hotWalletPids`) and stop hooks in `killAll`, migration,
+  `onDestroy`, restore quiesce/resume plus `watchWake`/`watchWipe`. Additive status/snapshot
+  fields: `bonds_known`, `bonds_source`, `bond_cache_at`, `bond_cache_height`, `transfers`
+  (≤100 sanitized rows, no addresses/txids), `rewards`; bond-derived figures (and the total) are
+  withheld as Unavailable when the verified bond cache is absent. UI: `setWatch` uses the bridge
+  in the app (unlock-first fresh-auth helper with relock, `reauth_required` retry once, browser
+  fallback unchanged), honest `#watchScannerState` ready/not-ready text, `#watchLiveData` with
+  bond provenance, unclaimed reward-account diagnostics and `#watchHistoryList` transaction
+  history (all escaped, theme tokens). Tests: `WatchHelpersTest` (517 checks), `WatchScannerTest`
+  (301 checks), Rust golden test, golden fixture; Java host total 1696 → **2338** at Phase 1 → **3080** after Phase 2 (WalletAlertsPolicyTest 453 + WalletAlertsDeliveryTest 433); docs/API.md
+  66 route rows / 64 arms, bridge 32 methods (Phase 3 added POST /api/autostake/dismiss).
+- **Live balances while locked — read-only full view key state machine, routes, snapshot cards and
+  Android sealing class (additional scope; opt-in; scanner wired in Phase 1 above).** New pure-std
+  `dashboard/src/viewwatch.rs` (50 unit tests) and routes `GET /api/watch/status`,
+  `POST /api/watch/{enable,fallback,disable}` plus the additive `status.watch` object (settings
+  `run/watch.json`, 0600; device snapshot interface `run/watch.snapshot.json`; the view key is
+  never accepted through the HTTP API). Default off; enabling and changing the fallback interval
+  (default 60 s, clamped 30–600 s) require fresh authentication and bind to the wallet identity;
+  disabling is immediate, wipes the snapshot and records `secret_accessible:false`; identity
+  mismatch fails closed. Official full view key capability only (`z0-wallet export-view-key
+  --full`, watch-only wallet, no spending keys, no spending RPC, no public RPC fallback):
+  exact spendable via nullifiers, immature, incoming deposits/mining rewards; incoming-only is
+  an upper bound → Unavailable; bonds and staking claim rewards come from separately verified
+  read-only sources or are marked unavailable; pending change/outgoing kept separate; reward
+  counters are subsets, never added twice. One consistent snapshot across Overview
+  (`#ovSnapshot`/`#ovSpendableExact`/`#ovTotalExact`/`#ovBalanceState`/`#ovIndicator`), Wallet
+  (`#wSnapshot`, exact spendable/immature/bonded/total, pending change/out, bond count, deposits,
+  mining/staking rewards, scan/node heights, `#wStatusText`, field provenance) and Rewards
+  (`#rwSnapshot`); text + colour states **Green — Live**, **Yellow — Catching up or cached**,
+  **Red — Failed or disconnected**; balance state Live/Stale/Unavailable/Cached; a fresh partial
+  scan never turns stale totals green; spending-lock text `#spendLockState` and eye text
+  `#eyeStateText` keep the eye closed while spending is locked/disconnected/unknown/backgrounded.
+  Android `ViewVault.java`: AndroidKeyStore AES-256-GCM wrapping key alias `gabara_z0_watch_v1`,
+  sealed `run/watch.sealed` (`w1:` nonce+ciphertext, atomic 0600 write), never exported/logged/
+  notified (not in the `BackupZip` allowlist), `wipe()` on opt-out/identity change, `open()` fails
+  closed on missing/corrupt/tampered/invalidated material; compile-checked. **Disclosed
+  limitation at that point (resolved by Phase 1 above — the scanner is now wired):** the Android
+  background scanner that would export/enrol the full view key through the Keystore-sealed vault,
+  run the isolated watch-only `z0-wallet-rpc` and write `run/watch.snapshot.json` was not yet
+  wired; without a built snapshot the dashboard reports Unavailable (red) "read-only scanner is
+  not running (no full-view snapshot yet)". Screenshot/lock-screen state, Doze catch-up and the
+  Keystore round-trip on Android remain device-unverified.
+- **Private wallet alerts — policy, engine and Android delivery (Phase 2; opt-in).**
+  `dashboard/src/alerts.rs` (38 unit tests) implements the private-by-default policy for ten
+  kinds — `deposit`, `mining_mature`, `staking_mature`, `bond_confirmed`, `bond_failed`,
+  `monitor_failed`, `mining_reward`, `staking_reward`, `autostake_proposal`, `monitor_recovered`
+  (the bare aliases `mining_reward`/`staking_reward` now name the new "reward received" kinds;
+  `*_mature` keeps the matured kinds) — and the detection/outbox state machine: ledger deltas
+  between consecutive Live watch snapshots (deposit, rewards received, maturities; reorg/
+  rollback guard; hashed opaque ids), autostake proposal/confirmed/failed watermarks, monitor
+  interruption/recovery (red immediately, yellow after 600 s, once per episode), bounded outbox
+  256 / history 200 / seen 512, per-category toggles, idempotent ack accounting, silent baseline
+  on enable/corrupt state. `run/alerts.json` version 2 (0600, atomic, not backed up; corrupt
+  file moved aside once to `run/alerts.json.corrupt`); routes `GET /api/alerts/status`,
+  `POST /api/alerts/settings` (`notifications` still fresh-auth to enable; `categories` for the
+  ten kind keys), `GET /api/alerts/outbox?after=N&limit=M` (runs the tick — which evaluates
+  automatic staking first so a warranted 100 Z0 proposal is queued and alerted with no UI open —
+  and returns `events:[{seq,id,kind,at,amount_z0}]`) and `POST /api/alerts/ack` (cursor,
+  delivered seqs, permission/blocked report, duplicate count; idempotent); history in
+  `/api/alerts/status` stays generic (never an amount). Android: `WalletAlertsPolicy.java`
+  (pure Java; `WalletAlertsPolicyTest` 453 checks + `WalletAlertsDeliveryTest` 433 checks)
+  parses the bounded outbox reply, dedupes by cursor + delivered-id set (≤256), applies the
+  category toggles, keeps permission-denied events in-app only (never retro-posted), handles
+  `more`/poster failure, drops a backlog older than the retained outbox window (`after <
+  trimmed_below - 1` jumps the cursor to `seq`, old events are never replayed) and rewinds the
+  cursor to the server's ack cursor after a server sequence reset (corruption recovery), exposes
+  the generic public version and builds the integer/enum-only
+  ack body; `WalletAlerts.java` keeps the `z0-wallet-alerts` channel (`IMPORTANCE_DEFAULT`,
+  `VISIBILITY_SECRET`), adds `systemBlocked`/`canPost`/`permissionState`, posts every
+  notification `VISIBILITY_SECRET` with a generic `setPublicVersion`, generic text while locked
+  at post time, unlocked detail only while unlocked, and a PendingIntent to `DashboardActivity`
+  with `EXTRA_OPEN_ALERTS`; `NodeService.java` runs the `z0-alerts` poller thread inside the
+  foreground service (loopback cookie, CSRF-protected ack cached in memory with one 403 retry,
+  bounded timeouts, 256 KiB reply cap, backoff 10/20/40/60 s with static log lines, SharedPreferences
+  `z0_alerts` cursor/delivered ids/queued acks committed before acking, woken on service start,
+  app resume, network return, restore resume, migration completion and dashboard spawn, paused
+  by migration/restore, exits cleanly on Stop all services / destroy). `DashboardActivity.java`
+  applies the notification-tap route only while unlocked (`#/settings/alerts` via
+  `openTab('settings','alerts')`). UI: Settings → Alerts → Wallet Notifications keeps
+  `#setAlerts`, `#alertsBlocked` (now with **Allow notifications** → `requestNotifications` and
+  **Android settings** → `openSecuritySettings` buttons), the lock-screen privacy note and
+  `#alertsHistory`, and adds ten per-category `aswitch` switches `#alertCat_<kind>` grouped
+  Payments / Rewards / Automatic staking / Monitoring (the three legacy `.switch` toggles are
+  untouched); `window.z0PermRefresh` also re-reads `/api/alerts/status`. **Disclosed limitation
+  (device verification pending):** the pipeline is host-tested and compile-checked; lock-screen
+  rendering, the Android 13+ POST_NOTIFICATIONS dialog, Doze catch-up, tap routing and the
+  emulator `adb dumpsys notification` scenarios have not yet run on an emulator or device.
+- **Storage Saver forecast verification contract view.** `forecast.rs` adds `contract_eval` /
+  `ContractView` (`GET /api/storage/forecast`, also `status.storage_saver.forecast.contract`) with
+  exact two-decimal decimal strings: `phase`, `measured_gb_day`, `logical_gb_day`, `eligibility`
+  (`first_full + depth`), `remaining_blocks`, `days_to_eligibility`, `extra_gb`, `free_after_gb`,
+  `model_label` ("projected"), `projected_mb_day`, `projected_30d_gb`, `reserve_warning`,
+  `reclaim_warning`, `cutoff` (`tip − depth`), `unconditional_days_left` (always false),
+  `assumes_reclaimed` (always false), `eligible_now`, `substituted_model_for_measurement`
+  (always false). Measured physical allocated growth is kept separate from logical growth, actual
+  reclamation, prune-log counters and conditional projections; the model is never substituted
+  for a measurement; insufficient samples give null values and "Insufficient samples". Owner
+  fixture regression: 6.63 GB/day fill trend, eligibility 73,161, from 57,793 → 15,368 blocks /
+  5.34 days / 35.38 GB extra / 39.62 GB free; model 219.15 MB/day and 6.57 GB/30d; capped model
+  104.00 MB/day and 3.12 GB/30d. The earlier 209 MiB/day model (= 219.15 MB/day), the pre-cap
+  recalculation (≈ 196–211 MB/day) and the capped model (≈ 104 MB/day) are separate estimates;
+  the fill trend is not a monthly forecast. UI `#saverForecastV2` on Storage/Pruning (`#fcPhase`,
+  `#fcMeasured`, `#fcEligible`, `#fcRemaining`, `#fcDays`, `#fcExtra`, `#fcFreeAfter`, `#fcModel`,
+  `#fcProjMb`, `#fcProj30`, `#fcReserveWarn`, `#fcReclaimWarn`, separate measured/logical/
+  reclaimed/projection lines). `forecast.rs` 18 tests incl. 4 new contract tests
+  (`contract_fill_and_boundaries`, `contract_profiles_and_specials`,
+  `contract_models_are_not_measurements`, `contract_json_has_all_fields`). Physical reclamation
+  is verified only by the existing Linux hole-punch tests; on-device physical measurement on
+  Android remains unverified.
+- **Acceptance harness (test-only) and verification for the additional scope.**
+  `tests/acceptance/acc_adapter.rs` includes the production `autobond`/`viewwatch`/`alerts`/
+  `forecast` modules via `#[path]` unchanged and drives a synthetic offline chain/ledger over the
+  owner's release-checks package; `tests/acceptance/acc_selftest.rs` drives all **62
+  approval-mode cases** headlessly, writes `tests/acceptance/acc_selftest_out.json` and compares
+  api/runtime values with the comparator contract via `--oracle`. The real-UI side is
+  `tests/acceptance/acceptance.js` (injected by `tests/ui/fixture_server.rs` only when it is
+  started with `ACC_MODE=1` and the page is opened with `?acceptance=1`; test-only `/__acc/*`
+  routes and `/acceptance.js` are absent otherwise), driven by
+  `tests/acceptance/run_acceptance.sh` / `run_acceptance.ps1` in headless Chrome: it operates the
+  real production UI controls for the 62 cases, reads UI values from the visible DOM, records
+  real API JSON and adapter runtime facts, and writes per-case `api.json`/`ui.txt`/`runtime.json`
+  plus `observations.json` and `acceptance-report.json` under the evidence directory (default
+  `tests/acceptance/out/`); `ACC_CHECK_PY` optionally runs the owner's `check.py --mode approval
+  check` inside WSL. Documented in the new `tests/acceptance/README.md` (build with
+  `rustc --edition 2021`, `check.py --mode approval`, evidence format, synthetic-chain nature,
+  test-only and never in the APK). Adapter core verified with 0 mismatches at API/runtime level;
+  the verified real-UI acceptance run result, evidence path, and the final candidate commit/APK
+  hash are recorded in the final engineering report (no claims here). Counts on the working
+  tree: dashboard Rust **359 passed / 0 failed** at completion (299 at Phase 1; 12 new route tests; `cargo build --release`
+  OK), Java host tests (1696 at the Rust stage; **3080 passed / 0 failed** after Phase 1 and
+  Phase 2, incl. `WalletAlertsPolicyTest` 453 and `WalletAlertsDeliveryTest` 433),
+  `api_smoke` 392/0, app Java compile clean, 666-step UI self-test unchanged at 666/666/0 (no new
+  steps for the additional-scope cards; new cards are styled via the five-theme tokens, no
+  screenshots captured yet), hardening contract **2015** checks passed at completion (1566 when the release-prep draft entry was written; route pins updated to 64
+  rows / 60 arms). Docs updated in this scope: `README.md`,
+  `CHANGELOG.md`, `docs/RELEASE_NOTES-v3.2.0.md`, `docs/USER_GUIDE.md`,
+  `docs/FEATURE_INVENTORY.md`, `docs/SECURITY.md`, `docs/RECOVERY.md`, `docs/INSTALLATION.md`,
+  `docs/TROUBLESHOOTING.md`, `docs/PRUNING.md`, `docs/BUILD_GUIDE.md`, `tests/ui/README.md` and
+  the new `tests/acceptance/README.md` (`docs/API.md` and `docs/ARCHITECTURE.md` were updated
+  with the backend wiring).
+- **Release preparation, deterministic checkouts and GitHub front page (local).** Version bumped to **3.2.0 (versionCode 36)** — coordinated with the owner-approved private v3.1.1 hotfix (versionCode 35) so a hotfixed tablet can later upgrade normally; manifest, fixture status, selftest/docs/hardening pins updated. New `.gitattributes`: `* text=auto eol=lf` with binaries never converted and the network manifest/legacy list, `app/assets/network/**`, build/test scripts and patches pinned to LF; the two CRLF-stored files (`app/AndroidManifest.xml`, `native/z0-Wallet/examples/e2e_live.rs`) were renormalized. Clean Windows default (`autocrlf=true`), Windows LF and Linux checkouts now produce byte-identical `app/assets/network-manifest.txt` (`82fe9269…73d3`), `network-legacy.txt`, `scripts/build_android.sh`, `AndroidManifest.xml` and `README.md` (evidence `LF_CHECKOUT_VERIFICATION.md`); checksum verification unchanged; 13 hardening pins added (hardening 1553 → 1566). README front page prepared for v3.2.0 while the public download still points at the published stable v3.1.0 (banner-v3.2.0.png, five-theme gallery + phone/tablet shots, refreshed Appearance picker, recovery banner/review and filling-phase Storage Saver screenshots, all fixture-server synthetic data and metadata-clean; donation details and "Made by Gabara" unchanged; `tests/ui/capture_v320.ps1` with fixture identity gate on the assigned port range). Guided-recovery Review: the "Current backup" status text is now itself a keyboard-reachable button opening the Export app backup dialog (live tablet finding: taps on the status text beside the small button did nothing); selftest assertion strengthened, 666/666 on the identity-verified fixture (port 18143 / DevTools 9343).
+
+- **Guided recovery for a vote journal made on another device (native helper + dashboard +
+  Android bridge + UI).**
+  - Native (`patches/android-journal-safety.patch`, 1049 → 3723 lines, sha256 `c70318c2…515c`;
+    still the eighth of ten patches): new `z0-wallet vote-journal-status` read-only probe (typed
+    status precedence; a confirmed device-binding mismatch only for a clean, structurally valid
+    journal of the confirmed chain whose header names another host; SHA3-256 `digest`; no host
+    hash, installation id, chain id or path emitted; `writer_locked` probe) and
+    `z0-wallet vote-journal-migrate` history-preserving helper (reviewed-bytes digest binding;
+    archive original bytes as `<journal>.old`, exclusive create, never overwritten; fresh
+    installation id and this device's host; same floor and records through the shared journal
+    serializer; wallet/voter identity derived from the staking keystore or voter key and the old
+    installation; counted-link continuity against the node; recovery + journal locks; resumable
+    state machine; idempotent `already_migrated`; refusals `not_host_mismatch`, `missing`,
+    `damaged`, `wrong_format`, `wrong_chain`, `inconsistent_history`, `untagged_history`,
+    `target_below_floor`, `identity_unavailable`, `identity_mismatch`, `stale_history`,
+    `pre_existing_archive`, `writer_locked`, `writer_running`, `state_changed`,
+    `confirmation_required`, `wallet_upgrade_required`, `node_unavailable`, `chain_mismatch`,
+    `node_not_synced`, `io`). Unit tests 14 and process tests 3 with synthetic keys only; the
+    native ten-patch list passes (281 tests).
+  - Dashboard: `vote_journal` module (probe runner with 2 s timeout and whitelisted output,
+    expected-chain resolution, 10 s probe cache, helper argv/stdout handling, backup-manifest
+    SHA-256 matching, daemon_progress parser); `/api/status` adds `wallet.vote_journal`,
+    `voter.vote_journal` (`recoverable`, `recovery_phase`, `recovery_at`), `wallet.update_pending`,
+    `wallet.daemon_progress`, `wallet.recovery_at`, `wallet.balance_fresh_after_recovery`,
+    `signing_eligibility`, `finality.params`, `backup.last`; new session+CSRF routes
+    `POST /api/wallet/vote-journal/{status,prepare,recover}` (fresh-auth re-check under the state
+    lock, single-flight `recovering`, staking daemon stopped for the wallet path, passphrase only
+    in the child environment).
+  - Android: pure-Java `VoteJournalRecovery` policy (typed-status-only detection, digest choice
+    including the resume variant, pre/post-prompt blockers, redacted details, exact copy);
+    `DashboardActivity.recoverVoteJournal` / `preflightVoteJournal` with Keyguard
+    `REQ_RECOVERY_CRED`; `NodeService.quiesceForVoterRecovery` (stops only `z0d` and `z0-voter`);
+    `BackupZip`/`BackupManager` write `run/backup.last.json` (`v:1`, `at`, `files`, `bytes`,
+    per-file SHA-256 manifest) after a successful export — the verified-current-backup gate.
+  - UI: typed-status banners on Wallet and Staking & Voting with the exact copy ("Automatic
+    attestations stopped" / "This wallet's voting history belongs to another device. Confirm the
+    previous signer has stopped before reviewing recovery." / Review recovery / View redacted
+    details / Cancel), redacted-details modal, Review recovery modal (checkbox requiring the
+    previous signer stopped and automatic restart mechanisms retired, preflight, verified-backup
+    row + Export app backup, what changes / does not change, no reward promise), cached balance
+    until the first scan after recovery, post-recovery card with independent bond / spending
+    lock / node / voter / daemon health / signing-eligibility lines, safe blocked-code messages
+    (no paths, no raw helper text, no manual rename advice). Selftest 547 → 593 steps (+46
+    recovery steps), 593/593.
+  - Tests: dashboard Rust 159 passed (Windows) / 171 passed (Linux, including unix stub tests);
+    Java 1351 checks (VoteJournalRecoveryTest 276) 0 failed; app `javac` compile-check clean;
+    hardening contract 1472 passed 0 failed; `api_smoke` 392 passed 0 failed.
+- **Truthful Storage Saver retention phase and forecast.** New `dashboard/src/forecast.rs` model
+  derives the phase (Saver enabled / Filling retention window / Eligible for pruning / Reclaiming
+  space / Steady growth measured / Paused or blocked / Insufficient data; network finality shown
+  separately; a 0 B prune report while filling is normal) from the running z0d policy, an
+  incremental in-memory store index (one full walk at start, incremental every 60 s — `status`
+  no longer walks the store), tip/finalized/reorg base, the compiled checkpoint (claimed only for
+  the bundled core version), measured growth and free space against the configured stop reserve.
+  New status fields (`storage.forecast`, phase/headline/summary, scan/prune/reorg/checkpoint/
+  post-fill, `chain_allocated_growth_*`, `blocks_per_day_measured`) are additive; legacy fields
+  kept. Estimated time to the stop reserve replaces the linear lifespan headline; post-fill
+  rates come only from a measured post-fill window, otherwise the projection is labelled and the
+  old constant-rate figure appears only as a labelled scenario. App-wide vs chain-only figures
+  and allocation difference / prune-reported bytes / one-time cache compaction stay separate and
+  are never added together. Android `StoragePolicy.estimateSince` + `NodeService` pass exact
+  available/reserve bytes, physical rate quartiles and the post-fill marker `run/storage.fill-since`.
+  UI: one readable summary + expandable details per Storage Saver surface, duplicated retention
+  explanations removed, reserve/prune warnings kept visible, overview/Node/Settings cards
+  updated. Regression fixture with the owner's device numbers (tip 57,793, depth 20,160, first
+  full-proof 53,001, free 75.0 GB, reserve 5.37 GB, 6.63 GB/day over 355 min, checkpoint 56,400 →
+  cutoff 37,633, eligible at tip 73,161 = 15,368 blocks ≈ 5.34 d, fill ≈ +35.4 GB, ≈ 39.6 GB
+  free) is a test input only; boundary tips 73,160 / 73,161 tested. Further savings work stays
+  separate; retention/validation rules unchanged. Tests: dashboard Rust 175 passed; Java 1376
+  checks (StoragePolicyTest 88) 0 failed; UI selftest 624/624 (+31 storage steps); hardening
+  1472/0; `api_smoke` 392/0.
+- **CI failures of the published v3.1.0 run 53064541189 fixed (test-only defects, no assertion
+  weakened).** (1) Hardening contract, 65 failures on the Ubuntu runner: `grep -q` closed its
+  pipe at the first match, the producer died with SIGPIPE and `set -o pipefail` reported the
+  pipeline failed for large method bodies; the harness now uses pipe-draining matchers
+  (`match_f`/`match_e`/`match_g`: `grep -c` reading to EOF), a pure-bash `line_of` and awk loops
+  that read to EOF while printing the same lines. Verified on Windows Git Bash and Linux Docker
+  (mawk): 1472 passed, 0 failed on both (was 1381/91 on Linux before the fix). (2) Native pruning
+  test `a_store_that_cannot_punch_holes_is_not_rewritten` (`android-v3-storage-tests.patch`,
+  unix-only): expected 12 records but the test's own depth 4 at tip 12 gives cutoff
+  `tip − depth = 8`; the two expectations are corrected to 8 with a comment (patch 621 → 624
+  lines, sha256 `58a34cd2…ccd2`, BUILD_GUIDE refreshed); production pruning code unchanged. All
+  ten patches re-apply cleanly to v3.0.2 and the prune target passes on Linux (see the v3.2.0
+  engineering report).
+- **Five themes: Original Dark, Original Light, Eclipse, Nineveh, Kyoto (Theme Kit integration).**
+  Settings → Appearance → Theme offers the two original designs (unchanged, Dark default) plus
+  the three illustrated themes from the Gabara Z0 Theme Kit: Eclipse (dark nebula with the large
+  realistic eye in the overview hero), Nineveh (sunset walls and palms) and Kyoto (paper, red
+  sun, pines). Previews and theme artwork are drawn locally in the page (no external assets,
+  fonts, network requests, storage or timers; preview data stays in the app). Selection is
+  immediate, persists in the existing `z0ui` preferences cookie across restarts/upgrades, an
+  unknown value falls back to Dark, and the top-bar toggle still alternates the original
+  Dark/Light base designs. `?theme=` accepts the custom themes in memory only. Eclipse uses the
+  kit eye renderer at a sharper scale for the large hero (`canvas.gz-real-eye`) with a
+  scale-keyed pigment cache and a per-host instance guard, a contained classic-eye SVG/canvas
+  fallback, and the existing confirmed-unlocked state mapping: decorative only, opens only for a
+  confirmed unlocked spending session, closes for spending lock, attestation-only mode, unknown
+  state, disconnect and backgrounding, waits for fresh status on return, respects reduced
+  motion/low-power settings and has no idle animation; dark, light, Nineveh and Kyoto keep the
+  original small status eye (`gabara-wallet-eye.js` untouched). Fixes against the kit review:
+  removed the `.hero::after` rule that conflicted with the hardening contract; mobile
+  `.gz-real-eye` `inset:auto` (eye sized ~272×155 instead of ~109×62 at 390 px); Nineveh status
+  colours overridden (`--blue #8cc0ff`, `--red #ff9a9a`, `--violet #c0adff`, `--emerald #3fe0aa`)
+  and Kyoto `--dim`/`--violet` adjusted so all probed text/chip/button pairs meet WCAG AA
+  (worst probed per theme: dark 4.90, light 4.51, eclipse 4.70, nineveh 5.67, kyoto 4.63);
+  recovery banner `.vj-also` readable in Light/Kyoto; Nineveh/Kyoto 55 px ring is round
+  (`border-radius:50%`); Appearance/Layout wording updated to five themes and toggle-button
+  semantics; the three custom themes render the v3.2.0 recovery banner/modals and Storage Saver
+  panel without overflow. UI selftest 624 → 666 steps (+42 theme/eye/contrast/a11y steps; 666/666,
+  tracked report regenerated); hardening contract 1472 → 1553 passed (+81 theme pins), 0 failed on
+  Windows and Linux (mawk). Docs: USER_GUIDE (five themes, eye sizes, reduced motion),
+  FEATURE_INVENTORY, ARCHITECTURE, tests/ui/README. Known exclusions: hover tints on
+  `--surface-3` for status chips in base Dark/Light (unchanged by design) and Eclipse do not
+  occur in the UI and were not altered; real Android WebView rendering remains device acceptance.
+- **Embedded core updated to official Z0 v3.0.2 (upstream commit
+  `634501b2083c47bebe2b03067f4345696a4d50fe`).** `native/z0` replaced with the verified v3.0.2
+  source (51 files changed over v3.0.1, including the compiled checkpoint `main.bin` to 56,400
+  ids; checkpoints are a superset of v3.0.1's, so v3.0.1 restart data is reused without a
+  replay). All ten Android patches and `miner-parent-watch` re-checked on v3.0.2 and apply
+  unchanged; the extended journal-safety patch applies byte-identically. Pins: `Z0D_GIT_DESCRIBE`
+  `g634501b`, default core `3.0.2 (g634501b)`, `AssetSync.CORE_VERSION "3.0.2"` / `CORE_BUILD
+  "634501b"`, `config/installed-releases.json` z0 → `v3.0.2`, dashboard
+  `MAIN_COMPILED_CHECKPOINT` 56,400. App network bundle unchanged (114 files byte-identical to
+  the v3.0.2 release `network/`; three archive metadata files are not read by `z0d`). `z0-Miner`
+  stays pinned `v1.0.0`; `z0-Wallet` v3.0.2 is desktop GUI-only and is reported for review
+  without changing the v3.0.1 inventory pin. Interim ARM64 build from v3.0.2 + ten-patch stack
+  passed (nine binaries, privacy guard clean).
+- **Docs:** `patches/android-journal-safety.md` (section 5 guided recovery + deviations),
+  `docs/BUILD_GUIDE.md` patch table/notes, `docs/RECOVERY.md` section 5c, `docs/API.md` routes
+  and bridge rows, `docs/FEATURE_INVENTORY.md` / `tests/ui/README.md` selftest counts.
+
 ## [3.1.0] — 2027-01-01 (published)
 
 - **v3.1.0 published (2027-01-01):** production-signed `GabaraZ0Node-v3.1.0-release.apk`

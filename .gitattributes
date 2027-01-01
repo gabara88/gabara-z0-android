@@ -1,0 +1,26 @@
+# Deterministic line endings (v3.2.0, owner directive): a clean checkout on Windows and on Linux
+# must produce identical source, manifests and build inputs, whatever core.autocrlf says.
+# All text is stored and checked out with LF; known binary formats are never converted.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.jar binary
+*.bin binary
+*.apk binary
+*.keystore binary
+*.jks binary
+
+# Files whose exact bytes are hashed or interpreted by the build and its verification:
+app/assets/network-manifest.txt text eol=lf
+app/assets/network-legacy.txt text eol=lf
+app/assets/network/** text=auto eol=lf
+scripts/*.sh text eol=lf
+scripts/*.pl text eol=lf
+tests/host/*.sh text eol=lf
+tests/ui/*.sh text eol=lf
+*.patch text eol=lf

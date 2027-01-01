@@ -3,7 +3,7 @@
 # dist/android-arm64/ as assets. Run scripts/build_android.sh first.
 #
 # Output: dist/apk/z0node.apk (+ dist/apk/z0node.apk.sha256). Version/label come from
-# app/AndroidManifest.xml (versionName 3.1.0, versionCode 34, application label
+# app/AndroidManifest.xml (versionName 3.2.0, versionCode 36, application label
 # "Gabara Z0 Node", launcher label "Gabara Z0"). app/res/ holds the adaptive launcher icon
 # (black background, turquoise ring, white Gabara G; monochrome layer), the dark AppTheme and
 # res/xml/network_security_config.xml (cleartext only to 127.0.0.1/localhost; F092 — the manifest
@@ -22,6 +22,13 @@
 #   Z0_JDK_BIN          directory holding java/javac/jar/keytool   (default: <repo>/tools/android/ext/jdk-*/bin)
 #   Z0_BUILD_TOOLS_DIR  directory holding aapt2/d8/zipalign/apksigner
 #   Z0_ANDROID_JAR      path to android.jar
+# Reproducible APK: with identical dist/android-arm64 binaries and the same RSA keystore the APK is
+# byte-identical on every rebuild, at any time and in any timezone. classes.dex (and every entry
+# `jar --update` rewrites) gets a fixed ZIP timestamp from --date (Z0_JAR_DATE, default
+# 1980-01-01T00:00:04Z UTC; SOURCE_DATE_EPOCH is honoured inside the jar --date range), signing
+# emits v2+v3 only (v1 JAR-signing files are not needed for minSdk 28), and a post-sign guard
+# rejects any APK entry whose DOS timestamp is not the canonical date (catches a jar/apksigner
+# regression back to wall-clock timestamps). tests/host/check_repro_apk.sh builds twice and compares.
 # Signing (NEVER commit a real keystore):
 #   default: app/debug.keystore, generated on first use with password "android" (fine for
 #            sideloading; every build with a fresh keystore gets a new signing identity)
@@ -56,8 +63,11 @@ JAVA="$(fx "$JDK/java")"; JAVAC="$(fx "$JDK/javac")"; JAR="$(fx "$JDK/jar")"; KE
 for t in "$JAVA" "$JAVAC" "$JAR" "$KEYTOOL"; do [ -f "$t" ] || { echo "build_apk.sh: missing JDK tool $t (Z0_JDK_BIN=$JDK)" >&2; exit 1; }; done
 BT="${Z0_BUILD_TOOLS_DIR:-}"
 if [ -z "$BT" ]; then
+  # Test the files directly: `ls aapt2 aapt2.exe` exits non-zero when either operand is
+  # missing, so it never matched a normal single-extension build-tools directory (review fix).
   for d in "$ROOT"/tools/android/ext/android-*; do
-    [ -d "$d" ] && { ls "$d"/aapt2 "$d"/aapt2.exe >/dev/null 2>&1 && BT="$d" && break; }
+    [ -d "$d" ] || continue
+    if [ -f "$d/aapt2" ] || [ -f "$d/aapt2.exe" ]; then BT="$d"; break; fi
   done
 fi
 if [ -z "$BT" ] || [ ! -d "$BT" ]; then
@@ -120,7 +130,7 @@ rm -rf "$APP/build"/* "$APP/gen"/*
 # into place; a stale file in app/assets/bin would otherwise be packaged).
 for b in $BUNDLE_BINS; do cp "$BINS/$b" "$APP/assets/bin/$b"; done
 cp "$ROOT/config/installed-releases.json" "$APP/assets/bin/installed-releases.json"
-printf '%s\n' "${Z0_CORE_VERSION:-3.0.1 (gdb20455)}" > "$APP/assets/bin/core-version.txt"
+printf '%s\n' "${Z0_CORE_VERSION:-3.0.2 (g634501b)}" > "$APP/assets/bin/core-version.txt"
 (cd "$APP/assets/bin" && sha256sum $BUNDLE_BINS installed-releases.json core-version.txt > SHA256SUMS)
 # v3.0.0 network manifests: the shipped bundle's checksums (network-manifest.txt) and the 2.2.0
 # bundle's checksums (network-legacy.txt, to recognise unmodified legacy app-managed files).
@@ -175,7 +185,36 @@ mkdir -p build/dex
 CLASSES=$(find build/classes -name "*.class" | sed "s|^|$(W "$APP")/|" | tr '\n' ' ')
 "$JAVA" -cp "$(W "$D8_JAR")" com.android.tools.r8.D8 --release --lib "$(W "$AJ")" --min-api 28 --output "$(W "$APP/build/dex")" $CLASSES "$(W "$ZXING")"
 cp build/base.apk build/app-unaligned.apk
-"$JAR" --update --file "$(W "$APP/build/app-unaligned.apk")" -C "$(W "$APP/build/dex")" classes.dex >/dev/null
+# Deterministic ZIP timestamp: `jar --update` stamps classes.dex with the d8 output's mtime (the
+# build wall-clock time) and, when --date is given, rewrites every existing entry with that same
+# timestamp. That timestamp ends up in the signed entries and in the v2/v3 digest, so without
+# --date every rebuild produced a different APK. jar --date (JDK 17.0.21+) is TZ-independent when
+# given a UTC timestamp; its valid range is 1980-01-01T00:00:02Z .. 2099-12-31T23:59:59Z (DOS 2 s
+# resolution). Z0_JAR_DATE overrides the default; SOURCE_DATE_EPOCH (Unix seconds) is honoured when
+# it falls inside the range.
+JAR_DATE="${Z0_JAR_DATE:-1980-01-01T00:00:04Z}"
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  case "$SOURCE_DATE_EPOCH" in
+    ''|*[!0-9]*) echo "build_apk.sh: ignoring non-numeric SOURCE_DATE_EPOCH (not a Unix timestamp)" >&2 ;;
+    *)
+      _jdate=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)
+      case "$_jdate" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z)
+          if [ "$_jdate" \> "1980-01-01T00:00:01Z" ] && [ "$_jdate" \< "2100-01-01T00:00:00Z" ]; then
+            JAR_DATE="$_jdate"
+          else
+            echo "build_apk.sh: SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH is outside the jar --date range; using $JAR_DATE" >&2
+          fi ;;
+        *) echo "build_apk.sh: could not convert SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH (needs GNU date -d); using $JAR_DATE" >&2 ;;
+      esac ;;
+  esac
+fi
+case "$JAR_DATE" in
+  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+  *) echo "build_apk.sh: bad Z0_JAR_DATE '$JAR_DATE' (expected YYYY-MM-DDTHH:MM:SSZ, e.g. 1980-01-01T00:00:04Z)" >&2; exit 1 ;;
+esac
+echo "== classes.dex ZIP timestamp: $JAR_DATE (jar --date, UTC; deterministic)"
+"$JAR" --update --date="$JAR_DATE" --file "$(W "$APP/build/app-unaligned.apk")" -C "$(W "$APP/build/dex")" classes.dex >/dev/null
 echo "== zipalign"
 "$ZIPALIGN" -f -p 4 "$(W "$APP/build/app-unaligned.apk")" "$(W "$APP/build/app-aligned.apk")"
 # signing
@@ -200,11 +239,35 @@ echo "== apksigner"
 # Pass the passwords through environment variables (apksigner env: spec) instead of the command
 # line, so they do not appear in the process list or shell history.
 export Z0_KS_PASS="$KS_PASS" Z0_KEY_PASS="$KEY_PASS"
-SIGN_ARGS=(sign --ks "$(W "$KS")" --ks-pass "env:Z0_KS_PASS" --key-pass "env:Z0_KEY_PASS" --out "$(W "$OUT/$OUTNAME")")
+# minSdk is 28: Android 9+ verifies v2/v3 signatures, so v1 (JAR) signing is switched off and no
+# META-INF/* signature files are generated (apksigner would stamp them with the newest entry's
+# timestamp). RSA PKCS#1 v1.5 signatures are deterministic, so the same entries + key give the same
+# signing block; apksigner verify reports v3 true and the same signer certificate as before.
+SIGN_ARGS=(sign --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --min-sdk-version 28 --ks "$(W "$KS")" --ks-pass "env:Z0_KS_PASS" --key-pass "env:Z0_KEY_PASS" --out "$(W "$OUT/$OUTNAME")")
 [ -n "$KS_ALIAS" ] && SIGN_ARGS+=(--ks-key-alias "$KS_ALIAS")
 "$JAVA" -jar "$(W "$APKSIGNER_JAR")" "${SIGN_ARGS[@]}" "$(W "$APP/build/app-aligned.apk")"
 unset Z0_KS_PASS Z0_KEY_PASS
 "$JAVA" -jar "$(W "$APKSIGNER_JAR")" verify --print-certs "$(W "$OUT/$OUTNAME")" | head -4
+# Post-sign ZIP timestamp guard (reproducibility): fail the build if ANY entry of the signed APK
+# carries a DOS date other than the canonical JAR_DATE date, or a time later than JAR_DATE — this
+# catches a jar/apksigner regression that reintroduces wall-clock timestamps (which would also
+# make the APK differ on every rebuild). apksigner copies entry timestamps verbatim, so checking
+# the final APK covers classes.dex, the aapt2 entries and (if v1 were ever re-enabled) META-INF.
+# `unzip -Z -T -l` prints each entry's raw DOS timestamp as yyyymmdd.hhmmss straight from the ZIP
+# headers (Info-ZIP unzip ships with Git Bash and is present on the Linux build hosts).
+command -v unzip >/dev/null 2>&1 || { echo "build_apk.sh: unzip (Info-ZIP) is required for the post-sign ZIP timestamp guard" >&2; exit 1; }
+DOS_DATE=$(printf '%s' "${JAR_DATE%%T*}" | tr -d '-')
+DOS_TIME=$(printf '%s' "${JAR_DATE#*T}" | tr -d ':Z')
+ZIP_TS=$(unzip -Z -T -l "$(W "$OUT/$OUTNAME")" 2>/dev/null | awk -v d="$DOS_DATE" -v t="$DOS_TIME" '
+  $8 ~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]\.[0-9][0-9][0-9][0-9][0-9][0-9]$/ {
+    n++; split($8, a, ".")
+    if (("x" a[1]) != ("x" d) || ("x" a[2]) > ("x" t)) { bad++; if (bad <= 3) why = why " " $9 "=" $8 }
+  }
+  END { if (n == 0) { print "NOENTRIES"; exit 1 } if (bad > 0) { print "BAD " bad "/" n why; exit 1 } print "OK " n }') || true
+case "$ZIP_TS" in
+  OK\ [0-9]*) echo "== ZIP timestamp guard: ${ZIP_TS#OK } entries, all at DOS date $DOS_DATE with time <= $DOS_TIME (no wall-clock timestamps)" ;;
+  *) echo "build_apk.sh: ZIP timestamp guard failed: ${ZIP_TS:-no entry listing from unzip} (expected every entry at DOS date $DOS_DATE, time <= $DOS_TIME)" >&2; exit 1 ;;
+esac
 "$AAPT2" dump badging "$(W "$OUT/$OUTNAME")" | head -3
 # F117: record the manifest SDK levels of the built APK (minSdkVersion 28 / targetSdkVersion 28,
 # decision D3 — the platform android.jar is API 36, the app targets 28 on purpose; see

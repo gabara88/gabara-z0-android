@@ -200,6 +200,88 @@ public class StoragePolicyTest {
         eq("estimate: variable has no countdown", null, fv.daysToStop);
     }
 
+    /**
+     * v3.2.0 Storage Saver forecast inputs: the measured-rate quartiles (uncertainty range) and
+     * the post-fill window over samples taken at/after run/storage.fill-since.
+     */
+    static void testQuartilesAndPostFillWindow() {
+        long avail = 70L * 1024 * MIB;
+        // Perfectly linear samples: both quartiles equal the median rate.
+        StoragePolicy.Sample[] lin = steady(6, 10 * MIB, 1050, avail);
+        StoragePolicy.Forecast fl = StoragePolicy.estimate(lin, 1000 * MIN + 1050 * MIN);
+        eq("quartiles: linear -> estimate", "estimate", fl.state);
+        check("quartiles: estimate carries a low and a high rate", fl.rateLowBytesPerDay != null && fl.rateHighBytesPerDay != null);
+        near("quartiles: linear low equals the rate", fl.physicalBytesPerDay, fl.rateLowBytesPerDay, 1e-6);
+        near("quartiles: linear high equals the rate", fl.physicalBytesPerDay, fl.rateHighBytesPerDay, 1e-6);
+        near("quartiles: rate is 1440 MiB/day", 1440.0 * MIB, fl.physicalBytesPerDay, 1.0);
+
+        // Uneven but steady steps: the quartiles bracket the median rate.
+        long[] steps = {8, 12, 10, 14, 9};
+        StoragePolicy.Sample[] uneven = new StoragePolicy.Sample[6];
+        long alloc = 10L * 1024 * MIB;
+        uneven[0] = s(1000, alloc, avail);
+        for (int i = 1; i < 6; i++) {
+            alloc += steps[i - 1] * MIB;
+            uneven[i] = s(1000 + 10L * i, alloc, avail);
+        }
+        StoragePolicy.Forecast fu = StoragePolicy.estimate(uneven, 1000 * MIN + 1050 * MIN);
+        eq("quartiles: uneven steady steps stay estimate", "estimate", fu.state);
+        check("quartiles: low <= median <= high", fu.rateLowBytesPerDay <= fu.physicalBytesPerDay && fu.physicalBytesPerDay <= fu.rateHighBytesPerDay);
+        check("quartiles: range is real for uneven samples", fu.rateHighBytesPerDay > fu.rateLowBytesPerDay);
+
+        // Non-estimate states carry no quartiles.
+        StoragePolicy.Forecast fv = StoragePolicy.estimate(steady(2, 10 * MIB, 1000, avail), 1000 * MIN + 1000 * MIN);
+        eq("quartiles: insufficient has none", null, fv.rateLowBytesPerDay == null && fv.rateHighBytesPerDay == null ? null : Boolean.TRUE);
+        long[] zig = {0, 1000, 100, 1100, 200, 1200, 300};
+        StoragePolicy.Sample[] saw = new StoragePolicy.Sample[7];
+        for (int i = 0; i < 7; i++) saw[i] = s(1000 + 10L * i, 10L * 1024 * MIB + zig[i] * MIB, avail);
+        StoragePolicy.Forecast fvar = StoragePolicy.estimate(saw, 1000 * MIN + 1060 * MIN);
+        eq("quartiles: variable has none", "variable", fvar.state);
+        eq("quartiles: variable low is null", null, fvar.rateLowBytesPerDay);
+
+        // Post-fill window: samples before the marker (fast fill growth) are excluded.
+        // Fill phase: 100 MiB per 10 min; after minute 1040: 2 MiB per 10 min.
+        StoragePolicy.Sample[] rows = new StoragePolicy.Sample[9];
+        long a = 10L * 1024 * MIB;
+        for (int i = 0; i < 9; i++) {
+            long min = 1000 + 10L * i;
+            rows[i] = s(min, a, avail);
+            a += (min < 1040 ? 100 : 2) * MIB;
+        }
+        long markerWall = 1_800_000_000_000L + 1050 * MIN;
+        StoragePolicy.Forecast pf = StoragePolicy.estimateSince(rows, 1000 * MIN + 1080 * MIN, markerWall);
+        eq("post-fill: estimate state", "estimate", pf.state);
+        eq("post-fill: four samples after the marker", 4, pf.samples);
+        eq("post-fill: 30 minute window", 30, pf.windowMin);
+        near("post-fill: rate is 2 MiB/10 min = 288 MiB/day, not the fill rate", 288.0 * MIB, pf.physicalBytesPerDay, 1.0);
+        check("post-fill: day count is not the fill-rate countdown", pf.daysToStop != null && pf.daysToStop > (avail - StoragePolicy.STOP_RESERVE_BYTES) / (288.0 * MIB) - 1e-6);
+
+        // Without the marker the same rows give the full window median (sanity: the marker matters).
+        StoragePolicy.Forecast full = StoragePolicy.estimate(rows, 1000 * MIN + 1080 * MIN);
+        eq("post-fill: full window is estimate too", "estimate", full.state);
+        eq("post-fill: full window holds 9 samples", 9, full.samples);
+
+        // Marker after the newest sample: insufficient with 0 samples.
+        StoragePolicy.Forecast none = StoragePolicy.estimateSince(rows, 1000 * MIN + 1080 * MIN, 1_800_000_000_000L + 1100 * MIN);
+        eq("post-fill: marker after last sample -> insufficient", "insufficient", none.state);
+        eq("post-fill: no samples after marker", 0, none.samples);
+        // Marker between samples: only two samples after it -> insufficient (3 stable / 20 min needed).
+        StoragePolicy.Forecast two = StoragePolicy.estimateSince(rows, 1000 * MIN + 1080 * MIN, 1_800_000_000_000L + 1065 * MIN);
+        eq("post-fill: two samples after marker -> insufficient", "insufficient", two.state);
+        eq("post-fill: two samples counted", 2, two.samples);
+        // Zero marker is never accepted.
+        StoragePolicy.Forecast zero = StoragePolicy.estimateSince(rows, 1000 * MIN + 1080 * MIN, 0L);
+        eq("post-fill: zero marker -> insufficient", "insufficient", zero.state);
+        // A stale newest sample stays stale regardless of the marker.
+        StoragePolicy.Forecast stale = StoragePolicy.estimateSince(rows, 1000 * MIN + 1080 * MIN + 30 * MIN, markerWall);
+        eq("post-fill: stale newest sample -> stale", "stale", stale.state);
+        // A flat post-fill window (post-marker allocated not growing) is flat, not a countdown.
+        StoragePolicy.Sample[] flatRows = new StoragePolicy.Sample[5];
+        for (int i = 0; i < 5; i++) flatRows[i] = s(1000 + 10L * i, 10L * 1024 * MIB + (i < 3 ? 100 * i * MIB : 200 * MIB), avail);
+        StoragePolicy.Forecast flat = StoragePolicy.estimateSince(flatRows, 1000 * MIN + 1040 * MIN, 1_800_000_000_000L + 1020 * MIN);
+        eq("post-fill: flat after the marker -> flat or shrinking", "flat or shrinking", flat.state);
+    }
+
     static void testKeep() {
         long now = 2000 * MIN;
         StoragePolicy.Sample[] rows = {
@@ -222,6 +304,7 @@ public class StoragePolicyTest {
     public static void main(String[] args) {
         testHistoryFormat();
         testEstimate();
+        testQuartilesAndPostFillWindow();
         testKeep();
         System.out.println("StoragePolicy tests: " + pass + " passed, " + fail + " failed");
         if (fail != 0) System.exit(1);

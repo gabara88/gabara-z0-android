@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible Android ARM64 build of every native binary the app bundles or ships with:
-#   z0d            official z0 node (z0 v3.0.1, commit db20455) + patches/android-v3-storage.patch
+#   z0d            official z0 node (z0 v3.0.2, commit 634501b) + patches/android-v3-storage.patch
 #                  (Android fallocate hole punching on whole file-system blocks, hole-punch
 #                  probe gate, actually-released byte counting, legacy z0d.json keys
 #                  prune_without_finality / statements_cache_mb and --prune-checkpoint-only)
@@ -37,7 +37,11 @@
 #                  staking daemon loads the paired voter's keys at start, refreshes them at the
 #                  top of step_until and lazily in claim_binding, so the first attestation
 #                  already binds the claim to the paired voter's weekly key; no consensus
-#                  change; applied last, after android-log-privacy)
+#                  change)
+#                  + patches/upstream-wallet-stake-json.patch (v3.2.0 Phase 3: `stake
+#                  --plan-json`, `--result-json`, `--max-fee-atoms`; shared planner/executor,
+#                  exact-note/prep/merge fee preview, runtime fee cap before every proof,
+#                  lost-submitbond expected stake id; wallet-only; applied 11th/last)
 #   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only;
 #                  upstream z0-Miner v1.0.0 + patches/miner-parent-watch.patch: with
 #                  Z0_MINER_PARENT_WATCH=1 (set by NodeService only for z0-miner) the miner
@@ -53,7 +57,7 @@
 #
 # Inputs:  native/z0, native/z0-Miner (pristine upstream sources), dashboard/, patches/
 # Output:  dist/android-arm64/<binary> + SHA256SUMS
-# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 3.1.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
+# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 3.2.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
 # Privacy: scripts/android_env.sh remaps the builder's home/profile paths out of every binary
 #          (--remap-path-prefix + clang -ffile-prefix-map); this script also strips symbols,
 #          debug sections and .comment, then refuses to finish if any personal path string
@@ -61,20 +65,21 @@
 # Needs:   bash, tar, Rust toolchain with target aarch64-linux-android (rustup target add), Android NDK r28c
 #
 # Patch-stack note (WP1 follow-up): patches/android-journal-safety.patch was regenerated (520 ->
-# 1049 lines: moved-aside vote-journal carry-over). A native/z0 tree that was already patched by
-# the earlier WP1 build still carries the old journal-safety hunks, which the regenerated patch
-# cannot reverse; restore native/z0 once (`git checkout -- native/z0`) before running this
-# script on such a tree. Fresh checkouts are unaffected.
+# 1049 lines: moved-aside vote-journal carry-over), and again for v3.2.0 (1049 -> 3723 lines:
+# the vote-journal-status probe and the guided vote-journal-migrate helper). A native/z0 tree
+# that was already patched by an earlier build still carries the old journal-safety hunks, which
+# the regenerated patch cannot reverse; restore native/z0 once (`git checkout -- native/z0`)
+# before running this script on such a tree. Fresh checkouts are unaffected.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=android_env.sh
 . "$ROOT/scripts/android_env.sh"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10 CARGO_HTTP_MULTIPLEXING=false
-Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-3.1.0}"
-# Embedded core version: the upstream commit this snapshot came from (z0 v3.0.1, commit
-# db20455). Without this, z0-node/build.rs would run `git describe` in this checkout and print
+Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-3.2.0}"
+# Embedded core version: the upstream commit this snapshot came from (z0 v3.0.2, commit
+# 634501b). Without this, z0-node/build.rs would run `git describe` in this checkout and print
 # an unrelated tag of this repository in `z0d version` / getinfo.
-export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-gdb20455}"
+export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-g634501b}"
 export Z0_BUILD_VERSION
 # Privacy hardening: no personal build paths in binaries; strip symbols, debug info and compiler
 # comments from every output binary. CARGO_PROFILE_RELEASE_DEBUG=0 also overrides the upstream
@@ -137,8 +142,8 @@ echo "== patches"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-owner-binder.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-dry-run-safety.patch"
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-rpc-flush-save.patch"
-# Android storage stack, rebased on z0 v3.0.0 (commit 0647314) and re-checked on z0 v3.0.1
-# (commit db20455, applied unchanged): the v2.0.0 prune-punch and
+# Android storage stack, rebased on z0 v3.0.0 (commit 0647314), re-checked on z0 v3.0.1
+# (commit db20455) and on z0 v3.0.2 (commit 634501b), applied unchanged: the v2.0.0 prune-punch and
 # prune-hardening patches are superseded by upstream's v3 proof pruning plus
 # android-v3-storage.patch (Android hole punching, probe gate, released-byte counting, legacy
 # z0d.json keys), android-statements-cache.patch and the punching-gate regression test.
@@ -179,6 +184,12 @@ apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"
 # weekly key instead of treating "not loaded yet" as "no voter key". Applied last, after
 # android-log-privacy; apply_patch is idempotent (reverse-check). No consensus change.
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-claim-binding-pairing.patch"
+# Phase 3 (v3.2.0): machine-readable stake plan/result JSON and the enforced fee cap for the
+# automatic-staking approval flow (`stake --plan-json --result-json --max-fee-atoms`). Applied
+# 11th/last, after upstream-wallet-claim-binding-pairing; apply_patch is idempotent
+# (reverse-check). Wallet-only; no consensus change. Companion:
+# patches/upstream-wallet-stake-json.md.
+apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-stake-json.patch"
 # WP2 F090 follow-up (Phase 1): parent-process watch for the bundled z0-miner. Applied to
 # native/z0-Miner (upstream z0-Miner v1.0.0) in the same idempotent style (reverse-check then
 # apply): with Z0_MINER_PARENT_WATCH=1 (NodeService sets it for z0-miner only; the argv is
@@ -188,7 +199,7 @@ apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-claim-binding-pairi
 # is unchanged. Companion: patches/miner-parent-watch.md.
 apply_patch "$ROOT/native/z0-Miner" "$ROOT/patches/miner-parent-watch.patch"
 
-echo "== z0d (z0 node v3.0.1, with the Android storage patch)"
+echo "== z0d (z0 node v3.0.2, with the Android storage patch)"
 (cd "$ROOT/native/z0" && cargo build --release --locked -p z0-node --features pqzk --bin z0d --target $T) 2>&1 | tee "$ROOT/logs/build-z0d-android.log" | tail -2
 
 echo "== z0-voter, z0-wallet, z0-wallet-rpc"

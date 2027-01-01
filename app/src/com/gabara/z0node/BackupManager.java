@@ -135,7 +135,7 @@ final class BackupManager {
         String err = BackupPolicy.exportGateError(WalletVault.deviceSecure(ctx), true, st.walletExists, st.known, st.mode, st.unlocked, st.freshSecsLeft);
         if (err != null) throw new IllegalArgumentException(err);
         ByteArrayOutputStream zip = new ByteArrayOutputStream();
-        int n = BackupZip.create(base(ctx), zip);
+        BackupZip.Created created = BackupZip.createWithManifest(base(ctx), zip);
         byte[] sealed = BackupCrypto.seal(zip.toByteArray(), passphrase);
         OutputStream raw = ctx.getContentResolver().openOutputStream(uri, "wt");
         if (raw == null) throw new IOException("The selected location cannot be written.");
@@ -143,7 +143,52 @@ final class BackupManager {
             os.write(sealed);
             os.flush();
         }
+        // v3.2.0: the encrypted backup is written — record what it carried (run/backup.last.json,
+        // 0600, atomic temp + rename, no secrets). The guided vote-journal recovery uses this
+        // record's per-file SHA-256 manifest as its "verified current backup" gate, so it is
+        // written only after the backup file itself was written successfully.
+        try {
+            writeBackupLast(base(ctx), created, System.currentTimeMillis() / 1000L);
+        } catch (IOException e) {
+            throw new IOException("The backup file was saved, but the backup record could not be written (" + e.getMessage() + ") — export the app backup again.", e);
+        }
+        int n = created.files;
         return "Backup saved: " + n + " files, " + Math.max(1, sealed.length / 1024) + " KB encrypted. Keep the passphrase safe — it cannot be recovered.";
+    }
+
+    /** The record of the last successful full-app export (read by the dashboard status). */
+    static final String BACKUP_LAST = "run/backup.last.json";
+
+    /**
+     * v3.2.0: write run/backup.last.json (owner-only permissions, atomic temp + rename, fsynced)
+     * describing the files the successful export carried. Only allowlisted relative names and
+     * SHA-256 content hashes — no secrets, no absolute paths.
+     */
+    private static void writeBackupLast(File b, BackupZip.Created created, long atSecs) throws IOException {
+        File runDir = new File(b, "run");
+        if (!runDir.isDirectory() && !runDir.mkdirs()) throw new IOException("cannot create the run directory");
+        File dst = new File(runDir, "backup.last.json");
+        File tmp = new File(runDir, "backup.last.json.tmp");
+        byte[] data = BackupZip.backupLastJson(created, atSecs).getBytes(StandardCharsets.UTF_8);
+        try (FileOutputStream fo = new FileOutputStream(tmp)) {
+            fo.write(data);
+            fo.getFD().sync();
+        }
+        try {
+            tmp.setReadable(false, false);
+            tmp.setReadable(true, true);
+            tmp.setWritable(false, false);
+            tmp.setWritable(true, true);
+        } catch (Throwable ignored) {
+        }
+        if (dst.exists() && !dst.delete()) {
+            tmp.delete();
+            throw new IOException("cannot replace " + BACKUP_LAST);
+        }
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            throw new IOException("cannot write " + BACKUP_LAST);
+        }
     }
 
     static String importFrom(Context ctx, Uri uri, String passphrase) throws Exception {

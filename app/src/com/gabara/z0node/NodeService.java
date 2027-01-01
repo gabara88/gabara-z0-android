@@ -10,6 +10,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkRequest;
@@ -104,6 +105,12 @@ public class NodeService extends Service {
     // logical-size history (run/storage.history) keeps being written for compatibility; the two
     // schemas are never mixed.
     private static final String STORAGE_ALLOC_HISTORY = "storage.alloc.history";
+    // v3.2.0: the dashboard writes run/storage.fill-since (Unix seconds) the first time it observes
+    // the retention window full AND a reclaim pass; the post-fill forecast window is computed over
+    // v2 samples whose wall time is at/after that marker. Ignored when older than 7 days, in the
+    // future, or when the mount changed (no samples after it on the current mount).
+    private static final String STORAGE_FILL_SINCE_FILE = "storage.fill-since";
+    private static final long FILL_SINCE_MAX_AGE_SECS = 7L * 86400L;
     private static final long STORAGE_ALLOC_SAMPLE_MS = 10L * 60 * 1000;
     private static final long STORAGE_SCAN_EVERY_MS = 60L * 1000;
     private static final int STORAGE_ALLOC_MAX_LINES = 200;
@@ -271,6 +278,50 @@ public class NodeService extends Service {
     // quiesce (quiesceForRestore) through killMinerExpected() so a restore kill of z0-miner is
     // never counted as a miner crash on the next restart.
     private static volatile MinerGuard sMinerGuard;
+    // v3.2.0 Phase 1: the isolated read-only live-balance scanner (WatchMonitor owns the
+    // watch-only z0-wallet-rpc on 127.0.0.1:9941 and writes run/watch.snapshot.json). Null until
+    // onCreate; static so the bridge hooks (watchWake/watchWipe) and the static restore quiesce
+    // can reach the running service.
+    private static volatile WatchMonitor sWatch;
+    // v3.2.0 Phase 2: Android wallet-alert delivery. A z0-alerts poller thread inside the
+    // foreground service polls the loopback dashboard (GET /api/alerts/outbox?after=<cursor>),
+    // posts through WalletAlerts using the pure WalletAlertsPolicy.deliver orchestration and
+    // acknowledges delivered seqs plus the real notification permission/blocked state
+    // (POST /api/alerts/ack). Cursor, delivered ids and pending acks live in SharedPreferences
+    // "z0_alerts" so they survive a service/app restart (no duplicate notifications). Nothing
+    // sensitive is stored there: seq numbers, opaque dedupe ids, category booleans and
+    // permission strings only — never amounts or event text. The CSRF token stays in memory.
+    private static volatile NodeService sRunning;
+    private static final String ALERTS_PREFS = "z0_alerts";
+    private static final String ALERTS_PREF_LAST_SEQ = "last_seq";
+    private static final String ALERTS_PREF_ACKED_SEQ = "acked_seq";
+    private static final String ALERTS_PREF_DELIVERED = "delivered_ids";
+    private static final String ALERTS_PREF_UNACKED = "unacked_delivered";
+    private static final String ALERTS_PREF_CATEGORIES = "categories";
+    private static final String ALERTS_PREF_NOTIFICATIONS = "notifications";
+    private static final String ALERTS_PREF_PERMISSION = "permission";
+    private static final String ALERTS_PREF_BLOCKED = "system_blocked";
+    private static final String ALERTS_PREF_LAST_POLL_OK = "last_poll_ok_at";
+    private static final String ALERTS_PREF_LAST_ACK_OK = "last_ack_ok_at";
+    private static final String ALERTS_ORIGIN = "http://127.0.0.1:8080";
+    private static final int ALERTS_CONNECT_MS = 1500;
+    private static final int ALERTS_READ_MS = 15000;
+    private static final int ALERTS_OUTBOX_MAX_BYTES = 256 * 1024;
+    private static final int ALERTS_PAGE_MAX_BYTES = 4 * 1024 * 1024;
+    private static final long ALERTS_POLL_BUSY_MS = 2000L;
+    private static final long ALERTS_POLL_IDLE_MS = 10000L;
+    private static final long ALERTS_POLL_NONET_MS = 30000L;
+    private static final long ALERTS_BACKOFF_MIN_MS = 10000L;
+    private static final long ALERTS_BACKOFF_MAX_MS = 60000L;
+    private static final long ALERTS_ACK_HEARTBEAT_MS = 60000L;
+    private static final int ALERTS_POLL_FAIL = 0, ALERTS_POLL_IDLE = 1, ALERTS_POLL_BUSY = 2;
+    private final Object alertsWake = new Object();
+    private boolean alertsWakeFlag = false;
+    private Thread alertsThread;
+    private volatile boolean alertsPaused = false; // set while a migration owns the services
+    private volatile String alertsCsrf = "";       // per-dashboard-process CSRF token (memory only)
+    private volatile String alertsCsrfToken = "";  // dashboard token the cached CSRF belongs to
+    private long alertsFailLogged = 0L;
     private long minerStopPid = 0, minerStopAt = 0, lastMinerWaitLog = 0;
     private volatile String appVersion = "?";
     private volatile String voterAddrLogged = "";
@@ -320,8 +371,17 @@ public class NodeService extends Service {
         }
         sMinerGuard = minerGuard;
         sRunDir = run;
+        sRunning = this;
         sLogFile = new File(logs, "service.log");
         machineId = ensureMachineId();
+        // v3.2.0 Phase 1: construct the watch-only live-balance monitor (no threads or processes
+        // yet: it starts from runLoop once the bundled files have migrated and before any read).
+        try {
+            sWatch = new WatchMonitor(getApplicationContext(), base, run, data, logs, bin, machineId);
+        } catch (Throwable t) {
+            sWatch = null;
+            log("watch monitor init failed: " + t);
+        }
         appVersion = readAppVersion();
         writeText(new File(run, "app-version"), appVersion + "\n");
         try {
@@ -481,6 +541,9 @@ public class NodeService extends Service {
                 stopped = true;
                 gen = startGen;
             }
+            // v3.2.0 Phase 2: wake the alert delivery poller so it exits promptly and cleanly
+            // (its cursor, delivered ids and pending acks are already in SharedPreferences).
+            wakeAlertsPoller();
             // Manual "Stop All Services": remember the choice so the watchdog alarm, the boot
             // receiver and START_STICKY do not restart the services by themselves. Opening the
             // app again (ACTION_START) clears the marker and starts everything normally.
@@ -506,16 +569,25 @@ public class NodeService extends Service {
                 try {
                     synchronized (SUPERVISE_LOCK) {
                         boolean proceed;
+                        boolean killed = false;
                         synchronized (loopLock) {
                             proceed = stopped && gen == startGen;
                         }
-                        if (proceed) killAll();
+                        if (proceed) {
+                            killAll();
+                            killed = true;
+                        }
                         synchronized (loopLock) {
                             proceed = proceed && stopped && gen == startGen;
                         }
                         if (proceed) {
                             writeFinalStoppedState();
                             deleteKeeperFiles();
+                        } else if (killed) {
+                            // v3.2.0 Phase 1: a newer ACTION_START superseded this stop after
+                            // killAll had already stopped the live-balance monitor: bring its
+                            // worker back (the service keeps running).
+                            reviveWatchAfterCancelledStop();
                         }
                     }
                 } catch (Throwable t) {
@@ -572,7 +644,23 @@ public class NodeService extends Service {
                 loop = new Thread(this::runLoopEntry, "z0-watchdog");
                 loop.start();
             }
+            // v3.2.0 Phase 2: start the wallet-alert delivery poller (z0-alerts thread). It only
+            // talks to the loopback dashboard, never takes SUPERVISE_LOCK and exits on stopped.
+            Thread at = alertsThread;
+            if (at == null || !at.isAlive()) {
+                at = new Thread(this::runAlertsLoop, "z0-alerts");
+                at.setDaemon(true);
+                alertsThread = at;
+                at.start();
+            }
         }
+        // v3.2.0 Phase 1: a "Stop all services" teardown that already stopped the live-balance
+        // monitor may have been superseded by this start (the service keeps running): restart
+        // its worker. No-op when the monitor was not stopped (and never lifts a restore or
+        // migration quiesce, which only the restore/migration code paths end).
+        reviveWatchAfterCancelledStop();
+        // v3.2.0 Phase 2: first outbox poll right away (not after the first wait).
+        wakeAlertsPoller();
         return START_STICKY;
     }
 
@@ -617,6 +705,31 @@ public class NodeService extends Service {
     public void onDestroy() {
         synchronized (loopLock) {
             stopped = true;
+        }
+        // v3.2.0 Phase 2: stop the wallet-alert poller (best effort, bounded join). The cursor,
+        // delivered ids and any pending ack are already committed in SharedPreferences, so the
+        // next service start resumes exactly where it stopped without duplicating a notification.
+        wakeAlertsPoller();
+        Thread alertPoller = alertsThread;
+        alertsThread = null;
+        if (alertPoller != null) {
+            try {
+                alertPoller.interrupt();
+                alertPoller.join(1000);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        if (sRunning == this) sRunning = null;
+        // v3.2.0 Phase 1: stop the isolated watch-only live-balance monitor and its rpc child
+        // (never restarted after a destroy; run/watch.sealed and the watch material stay on disk
+        // so the next service start resumes without user action).
+        WatchMonitor wm = sWatch;
+        sWatch = null;
+        if (wm != null) {
+            try {
+                wm.stop();
+            } catch (Throwable ignored) {
+            }
         }
         deleteKeeperFiles();
         try {
@@ -665,6 +778,7 @@ public class NodeService extends Service {
         NotificationChannel ch = new NotificationChannel(CHANNEL, "Z0 Node", NotificationManager.IMPORTANCE_LOW);
         ch.setDescription("Z0 node, voter and dashboard");
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(ch);
+        WalletAlerts.ensureChannel(this);
     }
 
     private void acquireLocks() {
@@ -695,6 +809,8 @@ public class NodeService extends Service {
                 public void onAvailable(Network network) {
                     netAvailable = true;
                     log("network available");
+                    // v3.2.0 Phase 2: retry the wallet-alert poll immediately after connectivity returns.
+                    wakeAlertsPoller();
                 }
 
                 @Override
@@ -1078,6 +1194,23 @@ public class NodeService extends Service {
      *    and signals a reused pid number again.
      */
     private boolean stopForMigration() {
+        // v3.2.0 Phase 2: pause the wallet-alert poller while the migration owns the services
+        // (it keeps its thread and its cursor; runLoop resumes it once the migration completes).
+        alertsPaused = true;
+        wakeAlertsPoller();
+        // v3.2.0 Phase 1: quiesce the isolated watch-only live-balance monitor first: its rpc is
+        // stopped now and it cannot respawn while the migration is pending; the leftover loop
+        // below then covers any watch-only z0-wallet-rpc that did not stop. A deferred/blocked
+        // migration attempt is retried and may still succeed in this same service run, so the
+        // monitor is quiesced (not permanently stopped) and is resumed after the migration
+        // completes in runLoop.
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.stopForQuiesce();
+            } catch (Throwable ignored) {
+            }
+        }
         walletStopPids.clear();
         walletStopSignalled = false;
         walletStopSignalledAt = 0;
@@ -1656,9 +1789,32 @@ public class NodeService extends Service {
      * block); otherwise returns the user-facing error and restarts services itself.
      */
     static String quiesceForRestore() {
+        // v3.2.0 Phase 1: the isolated watch-only live-balance rpc shares the z0-wallet-rpc
+        // binary name but is never a signing wallet operation: stop it (bounded) and exclude
+        // its command line from the hot-wallet checks below so an enabled live-balance monitor
+        // never blocks a backup restore. tick() and the monitor both respect quiescing, so it
+        // cannot respawn until resumeAfterRestore().
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.stopForQuiesce();
+            } catch (Throwable ignored) {
+            }
+        }
         String[] walletProcs = {"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"};
         for (String w : walletProcs) {
-            if (!pidsOf(w).isEmpty()) return "A wallet operation is running — wait for it to finish before restoring. Nothing was changed.";
+            if (!hotWalletPids(w).isEmpty()) {
+                // Refused before the restore starts: the caller does NOT reach its finally block,
+                // so lift the watch-monitor quiesce here (it must keep running while the signing
+                // wallet finishes its operation).
+                if (wm != null) {
+                    try {
+                        wm.resume();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return "A wallet operation is running — wait for it to finish before restoring. Nothing was changed.";
+            }
         }
         quiescing = true;
         try {
@@ -1671,7 +1827,7 @@ public class NodeService extends Service {
             java.util.Set<Integer> voterKilled = new java.util.HashSet<>();
             while (SystemClock.elapsedRealtime() < deadline) {
                 for (String w : walletProcs) {
-                    if (!pidsOf(w).isEmpty()) {
+                    if (!hotWalletPids(w).isEmpty()) {
                         resumeAfterRestore(true);
                         return "A wallet operation started while restoring — nothing was changed. Wait for it to finish and try again.";
                     }
@@ -1717,6 +1873,173 @@ public class NodeService extends Service {
             if (restart) writeCtl("restart");
         } finally {
             quiescing = false;
+            // v3.2.0 Phase 1: let the live-balance monitor restart its watch-only rpc once the
+            // node is back (it reports disconnected while z0d is down).
+            WatchMonitor wm = sWatch;
+            if (wm != null) {
+                try {
+                    wm.resume();
+                    wm.wake();
+                } catch (Throwable ignored) {
+                }
+            }
+            // v3.2.0 Phase 2: let the wallet-alert poller poll again now the restore is over.
+            alertsWake();
+        }
+    }
+
+    /** v3.2.0 Phase 1: bridge hooks (DashboardActivity watchEnrol/watchRevoke). */
+    static void watchWake() {
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.wake();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * v3.2.0 Phase 1 (review fix): hold the watch monitor for the whole bridge enrolment
+     * sequence (POST /api/watch/enroll -> ViewVault.seal -> POST /api/watch/enable) so its
+     * decision loop cannot wipe the freshly created watch material while watch.json is still
+     * disabled and no rpc can spawn/scan the half-enrolled wallet.
+     */
+    static void watchBeginEnroll() {
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.beginEnroll();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Release the enrolment hold (success or failure) and wake the worker. */
+    static void watchEndEnroll() {
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.endEnroll();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * v3.2.0 Phase 1: a Stop all services / ACTION_STOP teardown that already called
+     * WatchMonitor.stop() was superseded by a newer ACTION_START, so the service (and its
+     * watchdog loop) keeps running: restart the monitor worker. No-op unless the monitor was
+     * started and is stopped (never touches a restore/migration quiesce or onDestroy teardown).
+     */
+    private static void reviveWatchAfterCancelledStop() {
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.reviveAfterCancelledStop();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Stop the watch-only rpc and wipe the watch material + sealed secret (revocation). */
+    static void watchWipe() {
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.wipeNow();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * The command line of /proc/&lt;pid&gt;/cmdline (NUL-separated argv), or null when unreadable.
+     * Used only to tell the isolated watch-only rpc from the signing wallet's processes.
+     */
+    static String[] cmdlineArgs(int pid) {
+        try {
+            byte[] raw = readAllBytes(new File("/proc/" + pid + "/cmdline"));
+            ArrayList<String> out = new ArrayList<>();
+            int start = 0;
+            for (int i = 0; i <= raw.length; i++) {
+                if (i == raw.length || raw[i] == 0) {
+                    if (i > start) out.add(new String(raw, start, i - start, StandardCharsets.UTF_8));
+                    start = i + 1;
+                }
+            }
+            return out.toArray(new String[0]);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** True when the pid is the isolated watch-only live-balance rpc (never a hot-wallet process). */
+    static boolean pidIsWatchRpc(int pid) {
+        String[] args = cmdlineArgs(pid);
+        return args != null && WatchPolicy.isWatchRpcCmdline(args);
+    }
+
+    /**
+     * Pids named {@code name} that are NOT the watch-only live-balance rpc. The hot-wallet
+     * checks (restore quiesce) use this so the monitor's z0-wallet-rpc never blocks a restore;
+     * killAll/stopForMigration still use pidsOf and stop every z0-wallet-rpc after watch.stop().
+     */
+    static List<Integer> hotWalletPids(String name) {
+        List<Integer> out = new ArrayList<>();
+        for (int p : pidsOf(name)) {
+            if (!pidIsWatchRpc(p)) out.add(p);
+        }
+        return out;
+    }
+
+    /**
+     * v3.2.0: targeted quiesce for the voter-path vote-journal recovery. Stops ONLY z0d
+     * (SIGTERM = its graceful stop) and its child z0-voter — the writers of data/voter/votes —
+     * while the local dashboard (and the rest of the service) keeps running, so the recovery
+     * request still reaches the dashboard endpoint. Same SUPERVISE_LOCK + quiescing gate as
+     * quiesceForRestore, so no watchdog tick can respawn z0d meanwhile. Returns null when z0d
+     * and z0-voter are gone (the caller MUST call resumeAfterRestore(true) in a finally block);
+     * otherwise returns the user-facing error and resumes the services itself.
+     */
+    static String quiesceForVoterRecovery() {
+        quiescing = true;
+        try {
+            synchronized (SUPERVISE_LOCK) {
+                // waits for an in-flight tick to finish; quiescing blocks the next one
+            }
+            long start = SystemClock.elapsedRealtime();
+            long deadline = start + 45_000L;
+            boolean signalled = false;
+            java.util.Set<Integer> voterKilled = new java.util.HashSet<>();
+            while (SystemClock.elapsedRealtime() < deadline) {
+                List<Integer> z = pidsOf("z0d");
+                if (!signalled) {
+                    signalled = true;
+                    for (int p : z) kill(p); // SIGTERM = z0d's graceful stop
+                    slog("recovery: stopping node and voter (z0d " + z + ")");
+                }
+                if (z.isEmpty() || SystemClock.elapsedRealtime() - start > 12_000L) {
+                    for (int p : pidsOf("z0-voter")) {
+                        if (voterKilled.add(p)) kill(p);
+                    }
+                }
+                if (pidsOf("z0d").isEmpty() && pidsOf("z0-voter").isEmpty()) {
+                    slog("recovery: node and voter stopped");
+                    return null;
+                }
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+            slog("recovery: node and voter did not stop in time");
+            resumeAfterRestore(true);
+            return "The node and voter did not stop in time — nothing was changed. Try again.";
+        } catch (Throwable t) {
+            resumeAfterRestore(true);
+            return "Could not stop the node and voter — nothing was changed. Try again. (" + t + ")";
         }
     }
 
@@ -1956,6 +2279,9 @@ public class NodeService extends Service {
                 synchronized (loopLock) {
                     stillStopped = stopped && gen == startGen;
                 }
+                // v3.2.0 Phase 1: the stop was superseded after killAll stopped the live-balance
+                // monitor: bring its worker back while the service keeps running.
+                if (!stillStopped) reviveWatchAfterCancelledStop();
             }
             // WP2 C1 (F046): terminal stopped state (pids 0, rpc_ok false, stopped true,
             // offline) and the keeper files removed.
@@ -2094,6 +2420,25 @@ public class NodeService extends Service {
                 // back at once on success instead of waiting for the next 30 s write, so
                 // status and the native screen never show a stale pending/blocked update.
                 writeState(false, -1, stateThermal, stateBatTemp, stateFreeMb);
+                // v3.2.0 Phase 1: start the isolated watch-only live-balance monitor after the
+                // bundled binaries are in place (it stays idle unless run/watch.json enables it
+                // and the sealed material matches the bound wallet identity).
+                WatchMonitor wm = sWatch;
+                if (wm != null) {
+                    try {
+                        wm.start();
+                        // Lift the stopForMigration quiesce (no-op when it was never quiesced): a
+                        // deferred/blocked migration attempt may have quiesced the monitor before
+                        // this attempt completed in the same service run.
+                        wm.resume();
+                    } catch (Throwable t) {
+                        log("watch monitor start failed: " + t);
+                    }
+                }
+                // v3.2.0 Phase 2: the migration is done — let the wallet-alert poller resume
+                // (it was paused by stopForMigration; cursor and delivered ids were kept).
+                alertsPaused = false;
+                wakeAlertsPoller();
             }
             try {
                 tick(n);
@@ -2229,6 +2574,15 @@ public class NodeService extends Service {
         // adopt whatever survived a service restart
         int z0d = pidsOf("z0d").isEmpty() ? 0 : pidsOf("z0d").get(0);
         long now = SystemClock.elapsedRealtime();
+        // v3.2.0 Phase 1: non-blocking wake-up of the isolated watch-only live-balance monitor
+        // (the worker thread decides what is due; this tick never waits on the scanner).
+        WatchMonitor wmTick = sWatch;
+        if (wmTick != null) {
+            try {
+                wmTick.onTick(now);
+            } catch (Throwable ignored) {
+            }
+        }
         long[] zst = z0d != 0 ? procStat(z0d) : null;
         long zTicks = zst != null ? zst[1] : -1;
         // WP2 C2 (F031): one stop record per z0d process (pid + /proc starttime); a new or
@@ -2414,6 +2768,8 @@ public class NodeService extends Service {
             try {
                 spawn("z0-dashboard", new String[]{"--base", base.getAbsolutePath(), "--listen", "127.0.0.1:8080"}, new File(logs, "dashboard.log"));
                 log("started z0-dashboard");
+                // v3.2.0 Phase 2: poll the outbox now the dashboard process is (re)starting.
+                wakeAlertsPoller();
             } catch (Throwable t) {
                 log("start dashboard failed: " + t);
             }
@@ -2465,6 +2821,8 @@ public class NodeService extends Service {
         // --- RPC health + chain stall every 5th loop (10 s) ---
         boolean rpcOk = false;
         int height = -1;
+        long sampleHeight = -1;
+        String nodeTip = "";
         if (n % 5 == 0 && z0d != 0) {
             // z0 3.0.0 replays the stored block store when it opens ("z0d: loading blocks N%"),
             // once after the update, or after an unclean stop: RPC is not listening yet. A
@@ -2496,6 +2854,8 @@ public class NodeService extends Service {
             boolean okInfo = info != null && info.ok();
             if (okInfo) {
                 height = (int) Math.min(info.height, Integer.MAX_VALUE);
+                sampleHeight = info.height;
+                nodeTip = info.tip == null ? "" : info.tip;
                 rpcOk = true;
                 rpcFails = 0;
                 rpcSampleAt = System.currentTimeMillis() / 1000;
@@ -2558,6 +2918,19 @@ public class NodeService extends Service {
             }
             stateRpcOk = rpcOk;
             stateHeight = rpcOk ? height : -1;
+        }
+        // v3.2.0 Phase 1: feed the live-balance scanner the node tip sample (or a failure sample
+        // when z0d is not running / answering) every 10 s; a changed tip or a recovery triggers a
+        // refresh cycle within one sample.
+        if (n % 5 == 0) {
+            WatchMonitor wmSample = sWatch;
+            if (wmSample != null) {
+                try {
+                    if (z0d != 0 && rpcOk && sampleHeight > 0) wmSample.onNodeSample(true, sampleHeight, nodeTip);
+                    else wmSample.onNodeSample(false, 0, "");
+                } catch (Throwable ignored) {
+                }
+            }
         }
 
         // --- thermal / battery / storage every 15th loop (30 s) ---
@@ -3237,10 +3610,24 @@ public class NodeService extends Service {
             long availBytes = freeMb >= 0 ? freeMb * 1048576L : -1;
             if (availBytes >= 0) s.put("available_mb", availBytes / 1048576L);
             else s.put("available_mb", JSONObject.NULL);
-            StoragePolicy.Forecast fc = null;
+            // v3.2.0 forecast: exact free bytes and the reserve / resume / warning thresholds the
+            // service enforces (the dashboard forecast reads them instead of hardcoded numbers).
+            long simFc = simFreeMb();
+            long availExact = simFc >= 0 ? simFc * 1048576L : (allocSnap != null && allocSnap.available >= 0 ? allocSnap.available : -1);
+            if (availExact >= 0) s.put("available_bytes", availExact);
+            else s.put("available_bytes", JSONObject.NULL);
+            s.put("stop_reserve_bytes", LOW_STORAGE_STOP_MB * 1048576L);
+            s.put("resume_bytes", LOW_STORAGE_RESUME_MB * 1048576L);
+            JSONArray tierBytes = new JSONArray();
+            for (long t : STORAGE_TIERS_MB) tierBytes.put(t * 1048576L);
+            s.put("warn_tiers_bytes", tierBytes);
+            StoragePolicy.Sample[] rows = new StoragePolicy.Sample[0];
             if (allocSnap != null) {
                 File af = new File(run, STORAGE_ALLOC_HISTORY);
-                StoragePolicy.Sample[] rows = StoragePolicy.parseHistory(af.exists() ? readText(af) : "");
+                rows = StoragePolicy.parseHistory(af.exists() ? readText(af) : "");
+            }
+            StoragePolicy.Forecast fc = null;
+            if (allocSnap != null) {
                 fc = StoragePolicy.estimate(rows, SystemClock.elapsedRealtime());
                 s.put("allocated_mb", allocSnap.allocated / 1048576L);
                 s.put("alloc_src", "lstat");
@@ -3263,6 +3650,14 @@ public class NodeService extends Service {
                     s.put("days_to_stop_physical", JSONObject.NULL);
                     s.put("physical_stop_at", JSONObject.NULL);
                 }
+                // v3.2.0: measured-rate quartiles (uncertainty range) only in the estimate state.
+                if (estState && fc.rateLowBytesPerDay != null && fc.rateHighBytesPerDay != null) {
+                    s.put("physical_rate_low_mb_per_day", fc.rateLowBytesPerDay / 1048576.0);
+                    s.put("physical_rate_high_mb_per_day", fc.rateHighBytesPerDay / 1048576.0);
+                } else {
+                    s.put("physical_rate_low_mb_per_day", JSONObject.NULL);
+                    s.put("physical_rate_high_mb_per_day", JSONObject.NULL);
+                }
             } else {
                 s.put("allocated_mb", JSONObject.NULL);
                 s.put("alloc_src", "unavailable");
@@ -3273,7 +3668,40 @@ public class NodeService extends Service {
                 s.put("physical_mb_per_day", JSONObject.NULL);
                 s.put("days_to_stop_physical", JSONObject.NULL);
                 s.put("physical_stop_at", JSONObject.NULL);
+                s.put("physical_rate_low_mb_per_day", JSONObject.NULL);
+                s.put("physical_rate_high_mb_per_day", JSONObject.NULL);
                 if (!allocError.isEmpty()) s.put("alloc_error", allocError);
+            }
+            // ---- v3.2.0 post-fill window (run/storage.fill-since written by the dashboard) ----
+            long nowSecs = System.currentTimeMillis() / 1000;
+            long marker = readFillSince();
+            boolean markerOk = marker > 0 && marker <= nowSecs + 60 && nowSecs - marker <= FILL_SINCE_MAX_AGE_SECS;
+            StoragePolicy.Forecast pf = markerOk && allocSnap != null
+                    ? StoragePolicy.estimateSince(rows, SystemClock.elapsedRealtime(), marker * 1000L)
+                    : null;
+            if (pf != null) {
+                boolean pEst = StoragePolicy.STATE_ESTIMATE.equals(pf.state);
+                s.put("post_fill_state", pf.state);
+                s.put("post_fill_samples", pf.samples);
+                s.put("post_fill_window_min", pf.windowMin);
+                if (pEst && pf.physicalBytesPerDay != null && pf.physicalBytesPerDay > 0) s.put("post_fill_mb_per_day", pf.physicalBytesPerDay / 1048576.0);
+                else s.put("post_fill_mb_per_day", JSONObject.NULL);
+                if (pEst && pf.rateLowBytesPerDay != null && pf.rateHighBytesPerDay != null) {
+                    s.put("post_fill_rate_low_mb_per_day", pf.rateLowBytesPerDay / 1048576.0);
+                    s.put("post_fill_rate_high_mb_per_day", pf.rateHighBytesPerDay / 1048576.0);
+                } else {
+                    s.put("post_fill_rate_low_mb_per_day", JSONObject.NULL);
+                    s.put("post_fill_rate_high_mb_per_day", JSONObject.NULL);
+                }
+                s.put("post_fill_since", marker);
+            } else {
+                s.put("post_fill_state", StoragePolicy.STATE_INSUFFICIENT);
+                s.put("post_fill_samples", 0);
+                s.put("post_fill_window_min", 0);
+                s.put("post_fill_mb_per_day", JSONObject.NULL);
+                s.put("post_fill_rate_low_mb_per_day", JSONObject.NULL);
+                s.put("post_fill_rate_high_mb_per_day", JSONObject.NULL);
+                s.put("post_fill_since", markerOk ? Long.valueOf(marker) : JSONObject.NULL);
             }
             storageEstErrorLogged = false;
         } catch (Throwable t) {
@@ -3468,6 +3896,18 @@ public class NodeService extends Service {
         }
     }
 
+    /** The post-fill marker run/storage.fill-since (Unix seconds) written by the dashboard, or -1. */
+    private long readFillSince() {
+        try {
+            File f = new File(run, STORAGE_FILL_SINCE_FILE);
+            if (!f.exists()) return -1;
+            long v = Long.parseLong(readText(f).trim());
+            return v > 0 ? v : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
     /** Simulated free MB from run/storage.sim-mb (acceptance-test hook), or -1 when absent/invalid. */
     private long simFreeMb() {
         File f = new File(run, STORAGE_SIM_FILE);
@@ -3500,6 +3940,18 @@ public class NodeService extends Service {
     }
 
     private void killAll() {
+        // v3.2.0 Phase 1: stop the live-balance monitor first so it cannot respawn its watch-only
+        // z0-wallet-rpc while the processes below are being killed (run/watch.sealed and the
+        // watch material stay on disk: monitoring resumes on the next service start). If this
+        // teardown is superseded by a newer ACTION_START before it completes, the monitor is
+        // revived (reviveWatchAfterCancelledStop) because the service keeps running.
+        WatchMonitor wm = sWatch;
+        if (wm != null) {
+            try {
+                wm.stop();
+            } catch (Throwable ignored) {
+            }
+        }
         // WP3 F004 (D2, one-shot mining): Stop all services (ctl stop-all) and ACTION_STOP are a
         // full stop — the owner's miner enable request (run/miner.want) is cleared here, so the
         // miner never restarts by itself after Stop-all + reopening the app, an app update or a
@@ -3514,6 +3966,350 @@ public class NodeService extends Service {
         // WP2 C2 review (G3): every SIGTERM to a z0-miner pid is an expected stop for MinerGuard
         for (int p : pidsOf("z0-miner")) killMinerExpected(p);
         log("stopped by user: processes killed");
+    }
+
+    // ---------------------------------------------------------------- wallet alerts delivery (v3.2.0 Phase 2)
+
+    /** Wake the alert delivery poller of the running service (app resume / restore resume). */
+    static void alertsWake() {
+        NodeService s = sRunning;
+        if (s != null) s.wakeAlertsPoller();
+    }
+
+    private void wakeAlertsPoller() {
+        synchronized (alertsWake) {
+            alertsWakeFlag = true;
+            alertsWake.notifyAll();
+        }
+    }
+
+    /**
+     * The z0-alerts poller loop (own thread; never takes SUPERVISE_LOCK, so a slow loopback
+     * outbox reply — the route may run the autostake evaluation — can never stall the watchdog,
+     * Stop all services or a restore). Waits on alertsWake between polls; woken by service
+     * start, app resume, network return, restore resume, migration completion and the dashboard
+     * spawn. Exits when `stopped` is set (ACTION_STOP / onDestroy); an unexpected exit while
+     * running restarts itself once, like the watchdog loop. Everything is persisted in
+     * SharedPreferences "z0_alerts", so the cursor and delivered ids survive the service being
+     * destroyed and recreated. Poll failures back off 10 -> 20 -> 40 -> 60 s and log only a
+     * static line (never an id, amount or kind).
+     */
+    private void runAlertsLoop() {
+        try {
+            long backoff = 0;
+            while (!stopped) {
+                int r = ALERTS_POLL_IDLE;
+                boolean paused = quiescing || alertsPaused;
+                if (!paused) {
+                    try {
+                        r = alertsPollOnce();
+                    } catch (Throwable t) {
+                        r = ALERTS_POLL_FAIL;
+                    }
+                }
+                long waitMs;
+                if (r == ALERTS_POLL_BUSY) {
+                    backoff = 0;
+                    waitMs = ALERTS_POLL_BUSY_MS;
+                } else if (r == ALERTS_POLL_IDLE) {
+                    backoff = 0;
+                    waitMs = netAvailable ? ALERTS_POLL_IDLE_MS : ALERTS_POLL_NONET_MS;
+                } else if (paused) {
+                    // Paused for a restore / migration: not a failure, no backoff growth.
+                    waitMs = ALERTS_POLL_IDLE_MS;
+                } else {
+                    backoff = backoff <= 0 ? ALERTS_BACKOFF_MIN_MS : Math.min(ALERTS_BACKOFF_MAX_MS, backoff * 2);
+                    waitMs = netAvailable ? backoff : Math.max(backoff, ALERTS_POLL_NONET_MS);
+                    if (backoff != alertsFailLogged) {
+                        alertsFailLogged = backoff;
+                        log("alerts: poll failed; retrying in " + (waitMs / 1000) + " s");
+                    }
+                }
+                if (r != ALERTS_POLL_FAIL && alertsFailLogged != 0) {
+                    alertsFailLogged = 0;
+                    log("alerts: poll recovered");
+                }
+                synchronized (alertsWake) {
+                    if (!alertsWakeFlag && !stopped) {
+                        try {
+                            alertsWake.wait(waitMs);
+                        } catch (InterruptedException ignored) {
+                        }
+                    }
+                    alertsWakeFlag = false;
+                }
+            }
+        } catch (Throwable t) {
+            log("alerts: poller error");
+        } finally {
+            synchronized (loopLock) {
+                if (alertsThread == Thread.currentThread()) {
+                    alertsThread = null;
+                    if (!stopped) {
+                        Thread t = new Thread(this::runAlertsLoop, "z0-alerts");
+                        t.setDaemon(true);
+                        alertsThread = t;
+                        t.start();
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * One poll: GET the outbox after the local cursor, post what WalletAlertsPolicy.deliver
+     * decides, persist the cursor/delivered ids/queued ack (SharedPreferences commit BEFORE any
+     * ack, so a crash cannot re-post an already delivered event), then POST /api/alerts/ack with
+     * the delivered seqs and the real permission/blocked report when one is owed (new delivery,
+     * cursor moved, permission/blocked changed, or the 60 s heartbeat). Returns
+     * ALERTS_POLL_BUSY when something was posted or an ack is owed, ALERTS_POLL_IDLE on a
+     * successful poll with nothing to do, ALERTS_POLL_FAIL when the dashboard is unreachable or
+     * the reply is not understood. Never throws; never logs ids/amounts/kinds.
+     */
+    private int alertsPollOnce() {
+        if (run == null) return ALERTS_POLL_FAIL;
+        String token = readAlertToken(run);
+        if (token.isEmpty()) return ALERTS_POLL_FAIL;
+        if (!token.equals(alertsCsrfToken)) {
+            // Token rotated (regenerate / restored backup): the cached CSRF token belongs to the
+            // previous dashboard session; drop it so the next ack fetches a fresh one.
+            alertsCsrf = "";
+            alertsCsrfToken = token;
+        }
+        SharedPreferences prefs = getSharedPreferences(ALERTS_PREFS, MODE_PRIVATE);
+        long lastSeq = Math.max(0L, prefs.getLong(ALERTS_PREF_LAST_SEQ, 0L));
+        long ackedSeq = Math.max(0L, prefs.getLong(ALERTS_PREF_ACKED_SEQ, 0L));
+        String body = alertsHttpGet(WalletAlertsPolicy.outboxPath(lastSeq, WalletAlertsPolicy.OUTBOX_DEFAULT_LIMIT), token, ALERTS_OUTBOX_MAX_BYTES);
+        if (body == null) return ALERTS_POLL_FAIL;
+        WalletAlertsPolicy.Outbox out = WalletAlertsPolicy.parseOutbox(body);
+        if (out == null) return ALERTS_POLL_FAIL;
+        WalletAlertsPolicy.DeliveredSet delivered = WalletAlertsPolicy.DeliveredSet.parse(prefs.getString(ALERTS_PREF_DELIVERED, ""));
+        WalletAlertsPolicy.Progress progress = new WalletAlertsPolicy.Progress();
+        progress.lastSeq = lastSeq;
+        progress.ackedSeq = ackedSeq;
+        final boolean preLocked = WalletAlerts.screenLocked(this);
+        boolean permGranted = WalletAlerts.permissionGranted(this);
+        boolean blocked = WalletAlerts.systemBlocked(this);
+        boolean canPost = permGranted && !blocked;
+        WalletAlertsPolicy.PollResult res;
+        try {
+            res = WalletAlertsPolicy.deliver(out, delivered, progress, canPost, preLocked, new WalletAlertsPolicy.Poster() {
+                @Override
+                public int post(WalletAlertsPolicy.Alert a, boolean lockedFlag, boolean permissionGranted) {
+                    // Evaluate the live lock state again at post time; fail closed (locked) when
+                    // either probe says locked.
+                    boolean lockedNow = lockedFlag || WalletAlerts.screenLocked(NodeService.this);
+                    return WalletAlerts.post(NodeService.this, a, permissionGranted, lockedNow);
+                }
+            });
+        } catch (Throwable t) {
+            return ALERTS_POLL_FAIL;
+        }
+        String permState = WalletAlerts.permissionState(this);
+        long now = System.currentTimeMillis() / 1000;
+        ArrayList<Long> unacked = parseAlertSeqList(prefs.getString(ALERTS_PREF_UNACKED, ""));
+        for (int i = 0; i < res.deliveredSeqs.size(); i++) {
+            Long s = res.deliveredSeqs.get(i);
+            if (s != null && !unacked.contains(s)) unacked.add(s);
+        }
+        while (unacked.size() > WalletAlertsPolicy.ACK_MAX_DELIVERED) unacked.remove(0);
+        // 5. Persist cursor + delivered ids + queued acks BEFORE acknowledging.
+        SharedPreferences.Editor ed = prefs.edit();
+        ed.putLong(ALERTS_PREF_LAST_SEQ, progress.lastSeq);
+        ed.putString(ALERTS_PREF_DELIVERED, delivered.serialize());
+        ed.putString(ALERTS_PREF_UNACKED, joinAlertSeqList(unacked));
+        ed.putString(ALERTS_PREF_CATEGORIES, alertsCategoriesJson(out.categories));
+        ed.putBoolean(ALERTS_PREF_NOTIFICATIONS, out.notifications);
+        ed.putLong(ALERTS_PREF_LAST_POLL_OK, now);
+        // Fail closed when the cursor could not be persisted: never acknowledge an alert that
+        // this device may re-fetch and re-post after a restart.
+        if (!ed.commit()) return ALERTS_POLL_FAIL;
+        // 6. Ack when delivered seqs are pending, the cursor moved past the confirmed ack, the
+        //    permission/blocked report changed, or the 60 s heartbeat is due.
+        String prevPerm = prefs.getString(ALERTS_PREF_PERMISSION, "");
+        boolean prevBlocked = prefs.getBoolean(ALERTS_PREF_BLOCKED, false);
+        long lastAckOk = prefs.getLong(ALERTS_PREF_LAST_ACK_OK, 0L);
+        boolean wantAck = res.needAck || !unacked.isEmpty() || progress.lastSeq > ackedSeq
+                || !permState.equals(prevPerm) || blocked != prevBlocked
+                || now - lastAckOk >= ALERTS_ACK_HEARTBEAT_MS;
+        boolean ackOk = false;
+        if (wantAck) {
+            String ackBody = WalletAlertsPolicy.ackBody(progress.lastSeq, unacked, permState, blocked, res.skippedDuplicate);
+            if (alertsPostAck(ackBody, token)) {
+                SharedPreferences.Editor e2 = prefs.edit();
+                e2.remove(ALERTS_PREF_UNACKED);
+                e2.putLong(ALERTS_PREF_ACKED_SEQ, progress.lastSeq);
+                e2.putLong(ALERTS_PREF_LAST_ACK_OK, now);
+                e2.putString(ALERTS_PREF_PERMISSION, permState);
+                e2.putBoolean(ALERTS_PREF_BLOCKED, blocked);
+                if (!e2.commit()) return ALERTS_POLL_FAIL;
+                ackOk = true;
+            }
+        }
+        if (res.posted > 0) log("alerts: posted " + res.posted + " notification(s)");
+        // 7. Poll again soon when something was posted, an ack is owed or a page had more.
+        return (res.posted > 0 || res.needAck || ackOk) ? ALERTS_POLL_BUSY : ALERTS_POLL_IDLE;
+    }
+
+    /** Read and shape-check run/dashboard-token (hex 32..128, never logged); "" when absent/unusable. */
+    private static String readAlertToken(File runDir) {
+        try {
+            if (runDir == null) return "";
+            File f = new File(runDir, "dashboard-token");
+            if (!f.isFile() || f.length() <= 0 || f.length() > 256) return "";
+            String t = readText(f).trim();
+            if (t.length() < 32 || t.length() > 128) return "";
+            for (int i = 0; i < t.length(); i++) {
+                char ch = t.charAt(i);
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) return "";
+            }
+            return t;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** Loopback GET with the device-token cookie; a bounded body for HTTP 200 only, else null. */
+    private static String alertsHttpGet(String path, String token, int maxBytes) {
+        HttpURLConnection c = null;
+        try {
+            if (path == null || token == null || token.isEmpty()) return null;
+            c = (HttpURLConnection) new URL(ALERTS_ORIGIN + path).openConnection();
+            c.setConnectTimeout(ALERTS_CONNECT_MS);
+            c.setReadTimeout(ALERTS_READ_MS);
+            c.setRequestMethod("GET");
+            c.setUseCaches(false);
+            c.setRequestProperty("Cookie", "z0dash=" + token);
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", "gabara-z0-node");
+            if (c.getResponseCode() != 200) return null;
+            return readBoundedHttp(c, maxBytes);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (c != null) {
+                try {
+                    c.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** Bounded UTF-8 body read; null when it exceeds maxBytes or fails. The stream is always closed. */
+    private static String readBoundedHttp(HttpURLConnection c, int maxBytes) {
+        try (InputStream in = c.getInputStream()) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                bo.write(buf, 0, r);
+                if (bo.size() > maxBytes) return null;
+            }
+            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * POST /api/alerts/ack with the device-token cookie and the per-dashboard-process CSRF
+     * token (X-Z0-CSRF, read from the loopback page's meta tag and cached in memory only). A 403
+     * (the dashboard restarted and minted a new token) refreshes the CSRF once and retries.
+     * Returns true only for a 2xx reply whose JSON says {"ok":true}.
+     */
+    private boolean alertsPostAck(String body, String token) {
+        byte[] payload = (body == null ? "{}" : body).getBytes(StandardCharsets.UTF_8);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String csrf = alertsCsrf;
+            if (csrf.isEmpty() || !token.equals(alertsCsrfToken)) {
+                csrf = VoteJournalRecovery.csrfTokenFromHtml(alertsHttpGet("/", token, ALERTS_PAGE_MAX_BYTES));
+                if (csrf.isEmpty()) return false;
+                alertsCsrf = csrf;
+                alertsCsrfToken = token;
+            }
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(ALERTS_ORIGIN + "/api/alerts/ack").openConnection();
+                c.setConnectTimeout(ALERTS_CONNECT_MS);
+                c.setReadTimeout(ALERTS_READ_MS);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setUseCaches(false);
+                c.setRequestProperty("Cookie", "z0dash=" + token);
+                c.setRequestProperty("X-Z0-CSRF", csrf);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("Accept", "application/json");
+                c.setRequestProperty("User-Agent", "gabara-z0-node");
+                c.setFixedLengthStreamingMode(payload.length);
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(payload);
+                    os.flush();
+                }
+                int code = c.getResponseCode();
+                if (code == 403 && attempt == 0) {
+                    alertsCsrf = ""; // CSRF token rotated by a dashboard restart: refresh and retry once
+                    continue;
+                }
+                if (code / 100 != 2) return false;
+                String reply = readBoundedHttp(c, 64 * 1024);
+                if (reply == null) return false;
+                Object parsed = NodeRpcJson.parse(reply);
+                return parsed instanceof Map && Boolean.TRUE.equals(((Map<?, ?>) parsed).get("ok"));
+            } catch (Throwable t) {
+                return false;
+            } finally {
+                if (c != null) {
+                    try {
+                        c.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Parse the comma-separated unacked delivered seq list from SharedPreferences. */
+    private static ArrayList<Long> parseAlertSeqList(String stored) {
+        ArrayList<Long> out = new ArrayList<Long>();
+        if (stored == null || stored.isEmpty()) return out;
+        String[] parts = stored.split(",");
+        for (int i = 0; i < parts.length; i++) {
+            String p = parts[i] == null ? "" : parts[i].trim();
+            if (p.isEmpty() || p.length() > 10) continue;
+            try {
+                long v = Long.parseLong(p);
+                if (v >= 1 && v <= WalletAlertsPolicy.ACK_MAX_SEQ && !out.contains(Long.valueOf(v))) out.add(Long.valueOf(v));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        while (out.size() > WalletAlertsPolicy.ACK_MAX_DELIVERED) out.remove(0);
+        return out;
+    }
+
+    private static String joinAlertSeqList(ArrayList<Long> seqs) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < seqs.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(seqs.get(i).longValue());
+        }
+        return sb.toString();
+    }
+
+    /** Mirror of the server's per-category toggles (diagnostics only; never used for delivery decisions). */
+    private static String alertsCategoriesJson(boolean[] cats) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        if (cats != null) {
+            for (int i = 0; i < WalletAlertsPolicy.KINDS.length; i++) {
+                boolean on = i < cats.length && cats[i];
+                if (!first) sb.append(',');
+                sb.append('"').append(WalletAlertsPolicy.KINDS[i]).append("\":").append(on ? "true" : "false");
+                first = false;
+            }
+        }
+        return sb.append('}').toString();
     }
 
     // ---------------------------------------------------------------- small IO helpers

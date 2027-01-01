@@ -3,13 +3,14 @@
 # native/z0 with all Android patches applied).
 #
 # Extracts the tracked native/z0 tree from the repository (git archive HEAD -> a clean copy; no
-# target/ or untracked files), applies the ten patches in the CI order below with git apply
+# target/ or untracked files), applies the eleven patches in the CI order below with git apply
 # (on a copy: native/z0 itself is never modified), runs the z0-wallet test suites and then the
 # z0-node z0d bin tests (which compile and exercise the patched z0d.rs, e.g. the R4 log-privacy
 # code):
 #
 #   cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer \
-#       --test stake_history --test vote_duty --test rpc_refresh_save -- --test-threads=1
+#       --test stake_history --test vote_duty --test rpc_refresh_save --test vote_journal_recovery \
+#       --test stake_preview --test stake_dry_run --test stake_run -- --test-threads=1
 #   cargo test --locked -p z0-node --bin z0d -- --test-threads=1
 #
 # `--all` runs every z0-wallet test target (--lib --tests) instead; the z0d bin tests run in
@@ -40,7 +41,7 @@ for a in "$@"; do
   esac
 done
 
-PATCHES=(android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy upstream-wallet-claim-binding-pairing)
+PATCHES=(android-lock-fallbacks upstream-wallet-rpc-owner-binder upstream-wallet-dry-run-safety upstream-wallet-rpc-flush-save android-v3-storage android-statements-cache android-v3-storage-tests android-journal-safety android-log-privacy upstream-wallet-claim-binding-pairing upstream-wallet-stake-json)
 
 [ -f "$ROOT/native/z0/Cargo.toml" ] || { echo "run_native_tests.sh: native/z0 not found at $ROOT/native/z0" >&2; exit 1; }
 for p in "${PATCHES[@]}"; do
@@ -74,7 +75,7 @@ for p in "${PATCHES[@]}"; do
 done
 
 # The z0-node build script reads the version tag from git; the extracted copy has no repository.
-export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-gdb20455}"
+export Z0D_GIT_DESCRIBE="${Z0D_GIT_DESCRIBE:-g634501b}"
 CARGO="${CARGO:-cargo}"
 TOOLCHAIN="${Z0_RUST_TOOLCHAIN:-1.96.0}"
 if "$CARGO" "+$TOOLCHAIN" --version >/dev/null 2>&1; then
@@ -92,8 +93,8 @@ if [ "$ALL" = "1" ]; then
   echo "== cargo test --locked -p z0-wallet --lib --tests (all targets) -- --test-threads=1"
   cargo_ test --locked -p z0-wallet --lib --tests -- --test-threads=1
 else
-  echo "== cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty --test rpc_refresh_save -- --test-threads=1"
-  cargo_ test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty --test rpc_refresh_save -- --test-threads=1
+  echo "== cargo test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty --test rpc_refresh_save --test vote_journal_recovery --test stake_preview --test stake_dry_run --test stake_run -- --test-threads=1"
+  cargo_ test --locked -p z0-wallet --lib --test os_lock --test stake_journal --test stake_signer --test stake_history --test vote_duty --test rpc_refresh_save --test vote_journal_recovery --test stake_preview --test stake_dry_run --test stake_run -- --test-threads=1
 fi
 # The z0d binary tests compile the patched z0d.rs (the R4 log-privacy code among it) and run
 # in both modes. Z0D_GIT_DESCRIBE is exported above: the extracted copy has no git repository.

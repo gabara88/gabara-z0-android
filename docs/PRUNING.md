@@ -1,5 +1,7 @@
 # Gabara Storage Saver — pruning, statements cache and storage reclamation (technical reference)
 
+> **v3.2.0 note (production-signed release candidate, awaiting publication approval):** the dashboard now reports a retention **phase** and a truthful forecast instead of a linear lifespan: *Saver enabled*, *Filling retention window*, *Eligible for pruning*, *Reclaiming space*, *Steady growth measured*, *Paused or blocked*, *Insufficient data* (network finality is separate; a 0 B prune report while filling is normal). It shows measured allocated growth with its window, logical growth, free space, estimated additional fill and free space at fill end, estimated eligibility height/time, the post-fill projection (measured only once a real post-fill window exists; otherwise clearly labelled as a projection) and the time to the configured stop reserve. The old linear figure appears only as a labelled constant-rate scenario. No retention rule, prune depth, validation rule or z0d behaviour changed; the brief's device numbers are used only as a synthetic regression fixture. The v3.2.0 additional scope adds the `GET /api/storage/forecast` contract view (`forecast::contract_eval`, UI `#saverForecastV2`) with exact two-decimal strings, measured physical growth kept separate from the projected model, and no unconditional days-left figure; see “v3.2.0 forecast verification contract view” below. Physical reclamation on Android remains unverified (only the existing Linux hole-punch tests exist).
+
 > **Gabara Storage Saver** is Gabara's product name for this Android app's storage profiles:
 > official z0 proof pruning plus the 256 MiB bounded statements cache, driven by
 > `data/z0d.json` and the Android patches in `patches/`. It is **Gabara's own feature layered on
@@ -224,6 +226,26 @@ interrupted pruning with SIGKILLs recovered its journal and finished the next pa
 or skip; an unmodified official node replayed the pruned store from genesis identically; a
 256 MiB cap compacted a 1.3 GB statements index to ≈ 201 MB with identical answers.
 
+### Isolated validation (v3.0.2 host z0d + final release-candidate source, 2027-01-02 remediation)
+
+A fresh `cp -a --sparse=never` copy of the same mainnet store (height 49,157, 49,220 records) was
+opened by a host x86_64 `z0d 3.0.2 (g634501b)` built with `--features pqzk` (sha256
+`7e8018e9…51c3`; `main_proof_checking:true`) and `z0d.json` =
+`{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}` (the seven-day
+Storage Saver profile), loopback only. The old-build checkpoint was rejected (`checkpoint not
+used …; replaying the block store`), the store replayed to height 49,157 in 12 min 10 s, and the
+node printed `proofs of blocks 20160 below the tip are dropped` and `statements cache bounded to
+256 MiB`. About 2.5 min after open the prune pass logged **`dropped the proofs of 134 stored
+blocks (465 MiB reclaimed)`**. `blocks.z0` kept its logical size 45,320,017,638 B while
+`st_blocks × 512` fell **45,320,069,120 → 44,832,440,320 B = 487,628,800 B (465.0 MiB) actually
+released** on ext4. `blocks.z0.statements` was compacted from 1,330,196,457 B to 243,067,848 B
+(under the 256 MiB cap); a fresh v3.0.2 checkpoint was written (417,138,862 B). An on-demand
+`getblockinfo` for old heights took 479–488 s with the bounded statements cache (a cache miss is
+rebuilt from the block store) and timed out in the capture probes; height/status RPCs stayed
+fast. Not verified here: the tablet's F2FS, the app-driven restart flow on a physical device and
+the `reclaim` path for stores copied without holes (covered by unit tests). Evidence:
+`audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
+
 ### Model projections (not measured)
 
 Projections built on measured record sizes, labelled as projections in the dashboard: steady
@@ -249,6 +271,53 @@ compaction rewrites it — write amplification, not growth), leaving digest reco
 + archive + witness at ≈ 104 MB/day (≈ 99 MiB/day), **≈ 98.4 %** below the unbounded node. Both
 figures are projections, not measurements; the measured tablet figures are the ones listed
 above.
+
+**Units and the different estimates (v3.2.0 clarification).** The earlier **209 MiB/day** model
+is **219.15 MB/day** in the dashboard's decimal units (1 MB = 1000² B, 1 GB = 1000³ B). It is
+not the same figure as the pre-cap recalculation above (**≈ 196–211 MB/day**, 187–201 MiB/day)
+or the capped model (**≈ 104 MB/day**, ≈ 99 MiB/day). All three are projections; none is a
+measurement. The 256 MiB cap is applied in the model only — the statements-cache cap has not
+been measured over multiple days on the tablet.
+
+### v3.2.0 forecast verification contract view
+
+`forecast::contract_eval` maps the forecast model to `GET /api/storage/forecast` and to the
+`#saverForecastV2` section on the Storage and Pruning screens. The contract view is a
+**verification surface**: it formats the same model outputs with exact two-decimal decimal
+strings and never introduces a new estimate or fallback rate.
+
+- **Fields:** `phase`, `measured_gb_day` (measured **physical allocated** growth, GB/day),
+  `logical_gb_day`, `eligibility` (= first retained full-proof block + prune depth), `remaining_blocks`
+  (= max(0, eligibility − tip)), `days_to_eligibility`, `extra_gb` (additional growth before
+  eligibility), `free_after_gb`, `model_label` (`projected`), `projected_mb_day`,
+  `projected_30d_gb`, `reserve_warning`, `reclaim_warning`, and the runtime-only `cutoff`
+  (= tip − depth), `unconditional_days_left` (always `false`), `assumes_reclaimed` (always
+  `false`), `eligible_now` and `substituted_model_for_measurement` (always `false`).
+- **Separations:** measured physical growth is shown apart from logical growth, actual
+  reclamation, prune-log counters and the conditional projection. The model is labelled
+  `projected` and is never substituted for a measurement. With insufficient samples the values
+  are `null` and the card shows **Insufficient samples** / `—`; no unconditional days-left is
+  ever presented. `reserve_warning` is set when free space (or projected free space at fill
+  end) falls below the stop reserve; `reclaim_warning` is set when the node is unhealthy, prune
+  passes are failing and allocated space is still rising — eligibility is not reclamation.
+- **Owner fixture numbers (synthetic regression input, not a measurement on the tablet):**
+  fill trend **6.63 GB/day**; first eligible block **73,161** (53,001 + 20,160); from tip
+  **57,793** → **15,368** blocks, **5.34** days, **35.38 GB** additional growth before
+  eligibility and **39.62 GB** free after that growth; projected model **219.15 MB/day** and
+  **6.57 GB/30 days**; capped model **104.00 MB/day** and **3.12 GB/30 days**.
+  The 6.63 GB/day fill trend is the short filling-phase observation; **do not multiply it by 30
+  as a monthly forecast** (that would be a different, unsupported statement). The window is
+  the filling window; the 30-day projection is the conditional model output only.
+- **Verification status:** the arithmetic is covered by the `forecast.rs` unit tests (18,
+  including 4 contract tests) and the owner fixture above. Physical proof pruning and
+  reclamation were exercised on 2027-01-02 on an isolated host ext4 copy of a real mainnet store
+  with the seven-day Storage Saver profile (`dropped the proofs of 134 stored blocks (465 MiB
+  reclaimed)`; `st_blocks × 512` fell 487,628,800 B; logical size unchanged; statements cache
+  compacted to 243 MB; see the isolated validation section above and
+  `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`). **Physical reclamation on
+  Android is not measured here:** the tablet's F2FS, the app-driven Storage Saver restart flow on
+  a physical device and actual post-pruning growth on a supported Android test filesystem remain
+  unverified.
 
 ## How to enable
 
@@ -348,6 +417,7 @@ paused/stopped handling.
   explains itself as the one-day profile (never as “Storage Saver is off”), and never triggers a
   restart loop.
 
+- **v3.2.0 forecast verification section (`#saverForecastV2`):** the Storage and Pruning screens also render the contract view (`#fcPhase`, `#fcMeasured`, `#fcEligible`, `#fcRemaining`, `#fcDays`, `#fcExtra`, `#fcFreeAfter`, `#fcModel`, `#fcProjMb`, `#fcProj30`, `#fcReserveWarn`, `#fcReclaimWarn`, plus separate measured, logical, reclaimed and projection lines) — see “v3.2.0 forecast verification contract view” above.
 - Measured allocated bytes (`st_blocks`) are reported separately from logical file length and
   from model projections. Savings, prune-log bytes and the one-time cache compaction are never
   added together.

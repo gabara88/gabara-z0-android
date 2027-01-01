@@ -416,7 +416,11 @@ wait_healthy_running() {
   local t0=$SECONDS deadline=$((SECONDS + timeout)) hard_deadline=$((SECONDS + REPLAY_MAX_SECS))
   local reason="" ok_streak=0 info height tip version chain proto peers z v d bin_sha cur_ver bad svc_tail svc_size since starts ratel
   local rstate="" rpct="" replaying_now=0 last_pct="" last_note="" log_age
-  while [ "$SECONDS" -lt "$deadline" ]; do
+  # Also take the second confirmation sample when the first healthy sample landed in the last poll
+  # interval before the deadline (ok_streak == 1): the 2-sample confirmation may finish after the
+  # nominal timeout, so a node that recovered at the deadline edge is not falsely declared unhealthy.
+  # (Negative cases keep ok_streak == 0 and the same number of iterations.)
+  while [ "$SECONDS" -lt "$deadline" ] || [ "$ok_streak" -eq 1 ]; do
     reason=""
     z=$(dev 'pidof z0d'); v=$(dev 'pidof z0-voter'); d=$(dev 'pidof z0-dashboard')
     replaying_now=0
@@ -563,7 +567,11 @@ wait_healthy_stopped() {
     low) need_service=1; need_mig=0 ;;
     *) need_service=1; need_mig=1 ;;
   esac
-  while [ "$SECONDS" -lt "$deadline" ]; do
+  # Also take the second confirmation sample when the first healthy sample landed in the last poll
+  # interval before the deadline (ok_streak == 1): the 2-sample confirmation may finish after the
+  # nominal timeout, so a node that recovered at the deadline edge is not falsely declared unhealthy.
+  # (Negative cases keep ok_streak == 0 and the same number of iterations.)
+  while [ "$SECONDS" -lt "$deadline" ] || [ "$ok_streak" -eq 1 ]; do
     reason=""
     cur_ver=$(dev "dumpsys package $PKG" | sed -n 's/.*versionName=\([^ ]*\).*/\1/p' | head -1)
     cur_code=$(dev "dumpsys package $PKG" | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -1)

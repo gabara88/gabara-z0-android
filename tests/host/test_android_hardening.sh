@@ -42,10 +42,10 @@ PASS=0; FAIL=0
 ok() { PASS=$((PASS + 1)); echo "ok   - $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL - $1${2:+ :: $2}"; }
 has() { # <file> <fixed string> <description>
-  if [ -f "$1" ] && grep -Fq -- "$2" "$1"; then ok "$3"; else bad "$3" "missing [$2] in ${1#$ROOT/}"; fi
+  if [ -f "$1" ] && match_f -- "$2" "$1"; then ok "$3"; else bad "$3" "missing [$2] in ${1#$ROOT/}"; fi
 }
 lacks() { # <file> <fixed string> <description>
-  if [ -f "$1" ] && ! grep -Fq -- "$2" "$1"; then ok "$3"; else bad "$3" "unexpected [$2] in ${1#$ROOT/}"; fi
+  if [ -f "$1" ] && ! match_f -- "$2" "$1"; then ok "$3"; else bad "$3" "unexpected [$2] in ${1#$ROOT/}"; fi
 }
 count_eq() { # <file> <fixed string> <expected count> <description>
   local n
@@ -56,10 +56,19 @@ code_lines() { # only the non-comment lines of a script (a guard must be real co
   grep -v '^[[:space:]]*#' "$1" 2>/dev/null
 }
 has_code() { # <file> <fixed string> <description>: match in the non-comment lines only
-  if [ -f "$1" ] && code_lines "$1" | grep -Fq -- "$2"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
+  if [ -f "$1" ] && code_lines "$1" | match_f -- "$2"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
 }
+# SIGPIPE-safe matching (v3.2.0 CI fix, run 53064541189): `grep -q` exits on the first match and
+# closes its input; when the producer is still writing (awk in method_body, a printf of a large
+# stripped file, an earlier grep) it fails with SIGPIPE and `set -o pipefail` reports the whole
+# pipeline as failed even though the text matched. On the GitHub Ubuntu runner (mawk) that
+# produced dozens of false "missing code" failures for large method bodies while Windows Git
+# Bash passed. `-c` reads to EOF before reporting; the exit status is still 0 only on a match.
+match_f() { grep -F -c "$@" >/dev/null; }
+match_e() { grep -E -c "$@" >/dev/null; }
+match_g() { grep -c "$@" >/dev/null; }
 code_line_has() { # <file> <fixed string A> <fixed string B> <description>: one non-comment line has both
-  if [ -f "$1" ] && code_lines "$1" | grep -F -- "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "no code line in ${1#$ROOT/} has both [$2] and [$3]"; fi
+  if [ -f "$1" ] && code_lines "$1" | grep -F -- "$2" | match_f -- "$3"; then ok "$4"; else bad "$4" "no code line in ${1#$ROOT/} has both [$2] and [$3]"; fi
 }
 # WP2 C1 review (G11): Java comment stripper. Removes // line comments and /* */ block comments
 # (string and char literals are kept verbatim, CRLF-safe) so commented-out code can never
@@ -114,18 +123,24 @@ method_body() { # <file> <signature substring>: the method from its signature li
   ' "$1" 2>/dev/null
 }
 body_has() { # <file> <signature substring> <fixed string> <description>: non-comment code only
-  if method_body "$1" "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "missing code [$3] in the [$2] body of ${1#$ROOT/} (comments ignored)"; fi
+  if method_body "$1" "$2" | match_f -- "$3"; then ok "$4"; else bad "$4" "missing code [$3] in the [$2] body of ${1#$ROOT/} (comments ignored)"; fi
 }
 body_lacks() { # <file> <signature substring> <fixed string> <description>: non-comment code only
-  if method_body "$1" "$2" | grep -Fq -- "$3"; then bad "$4" "unexpected code [$3] in the [$2] body of ${1#$ROOT/}"; else ok "$4"; fi
+  if method_body "$1" "$2" | match_f -- "$3"; then bad "$4" "unexpected code [$3] in the [$2] body of ${1#$ROOT/}"; else ok "$4"; fi
 }
 stripped_has() { # <file> <fixed string> <description>: fixed string in the comment-stripped file (never a comment)
   local code
   code="$(strip_comments "$1" 2>/dev/null)"
-  if [ -f "$1" ] && grep -Fq -- "$2" <<< "$code"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
+  if [ -f "$1" ] && match_f -- "$2" <<< "$code"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
 }
-line_of() { # stdin -> 1-based line number of the first fixed-string match (empty when absent)
-  grep -n -F -- "$1" | head -1 | cut -d: -f1
+line_of() { # stdin -> 1-based line number of the first fixed-string match (empty when absent); reads all input, so no SIGPIPE under pipefail
+  local pat="$1" n=0 found="" line
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    if [ -z "$found" ] && [[ "$line" == *"$pat"* ]]; then found="$n"; fi
+  done
+  if [ -n "$found" ]; then printf '%s\n' "$found"; fi
+  return 0
 }
 body_first_line() { # <file> <signature substring> <fixed string>: 1-based line of the first match in the comment-stripped method body
   method_body "$1" "$2" | line_of "$3"
@@ -159,16 +174,16 @@ has "$DA" 'private boolean secureFlagOn' "DashboardActivity tracks whether FLAG_
 has "$DA" 'private void applySecureFlag()' "DashboardActivity has applySecureFlag()"
 has "$DA" 'boolean want = locked || sensitiveScreen || backgroundSecure;' "FLAG_SECURE is scoped to locked OR a sensitive overlay OR the background (R5)"
 has "$DA" 'setRecentsScreenshotEnabled(false)' "DashboardActivity disables the Recents snapshot on API 33+"
-if method_body "$DA" 'protected void onCreate(' | grep -Fq 'setRecentsScreenshotEnabled(false);' && method_body "$DA" 'protected void onCreate(' | grep -Fq 'Build.VERSION.SDK_INT >= 33'; then
+if method_body "$DA" 'protected void onCreate(' | match_f 'setRecentsScreenshotEnabled(false);' && method_body "$DA" 'protected void onCreate(' | match_f 'Build.VERSION.SDK_INT >= 33'; then
   ok "setRecentsScreenshotEnabled is guarded for API 33+ in onCreate"
 else
   bad "setRecentsScreenshotEnabled is guarded for API 33+ in onCreate" "missing the API 33+ guard around setRecentsScreenshotEnabled(false)"
 fi
 has "$DA" 'public void setSensitiveScreen(final boolean on)' "native bridge exposes setSensitiveScreen(boolean)"
-method_body "$DA" 'public void setSensitiveScreen(' | grep -Fq 'applySecureFlag();' && ok "setSensitiveScreen updates FLAG_SECURE on the UI thread" || bad "setSensitiveScreen updates FLAG_SECURE on the UI thread"
-method_body "$DA" 'private void lockNow()' | grep -Fq 'applySecureFlag();' && ok "lockNow() engages FLAG_SECURE" || bad "lockNow() engages FLAG_SECURE"
-method_body "$DA" 'private void hideLock()' | grep -Fq 'applySecureFlag();' && ok "hideLock() re-evaluates FLAG_SECURE" || bad "hideLock() re-evaluates FLAG_SECURE"
-method_body "$DA" 'public void onPageFinished(' | grep -Fq 'sensitiveScreen = false;' && method_body "$DA" 'public void onPageFinished(' | grep -Fq 'applySecureFlag();' && ok "a reloaded page resets sensitiveScreen and FLAG_SECURE" || bad "a reloaded page resets sensitiveScreen and FLAG_SECURE"
+method_body "$DA" 'public void setSensitiveScreen(' | match_f 'applySecureFlag();' && ok "setSensitiveScreen updates FLAG_SECURE on the UI thread" || bad "setSensitiveScreen updates FLAG_SECURE on the UI thread"
+method_body "$DA" 'private void lockNow()' | match_f 'applySecureFlag();' && ok "lockNow() engages FLAG_SECURE" || bad "lockNow() engages FLAG_SECURE"
+method_body "$DA" 'private void hideLock()' | match_f 'applySecureFlag();' && ok "hideLock() re-evaluates FLAG_SECURE" || bad "hideLock() re-evaluates FLAG_SECURE"
+method_body "$DA" 'public void onPageFinished(' | match_f 'sensitiveScreen = false;' && method_body "$DA" 'public void onPageFinished(' | match_f 'applySecureFlag();' && ok "a reloaded page resets sensitiveScreen and FLAG_SECURE" || bad "a reloaded page resets sensitiveScreen and FLAG_SECURE"
 
 echo "== DashboardActivity: background re-lock with selfNav (F038)"
 has "$DA" 'private boolean selfNav' "DashboardActivity tracks self-launched child activities (selfNav)"
@@ -187,7 +202,7 @@ body_has "$DA" 'protected void onResume()' 'selfNav = false;' "onResume always r
 body_has "$DA" 'protected void onResume()' 'pendingBgLock' "onResume consumes pendingBgLock"
 count_eq "$DA" 'startActivityForResult(' 1 "every self-launched result activity goes through startChildForResult"
 count_eq "$DA" 'startActivity(' 1 "every self-launched activity goes through startChild"
-method_body "$DA" 'public void requestNotifications()' | grep -Fq 'selfNav = true;' && ok "requestNotifications marks selfNav around the permission prompt" || bad "requestNotifications marks selfNav around the permission prompt"
+method_body "$DA" 'public void requestNotifications()' | match_f 'selfNav = true;' && ok "requestNotifications marks selfNav around the permission prompt" || bad "requestNotifications marks selfNav around the permission prompt"
 body_has "$DA" 'public void onRequestPermissionsResult(' 'selfNav = false;' "onRequestPermissionsResult resets selfNav"
 body_has "$DA" 'protected void onDestroy()' 'WalletVault.disarmUnseal();' "onDestroy disarms the unseal authorization"
 
@@ -201,8 +216,8 @@ resume_body="$(method_body "$DA" 'protected void onResume()')"
 r_pend="$(printf '%s\n' "$resume_body" | line_of 'pendingBgLock = false;')"
 r_webnull="$(printf '%s\n' "$resume_body" | line_of 'if (web == null) return;')"
 if [ -n "$r_pend" ] && [ -n "$r_webnull" ] && [ "$r_pend" -lt "$r_webnull" ]; then ok "onResume consumes pendingBgLock before the web == null early return"; else bad "onResume consumes pendingBgLock before the web == null early return" "pendingBgLock line [$r_pend] must precede the web == null return [$r_webnull]"; fi
-if method_body "$DA" 'protected void onPause()' | grep -F 'lockNow();' | grep -Fq 'web != null'; then bad "onPause does not gate the lock on web != null" "web != null still guards lockNow() in onPause"; else ok "onPause does not gate the lock on web != null"; fi
-if method_body "$DA" 'protected void onStop()' | grep -F 'lockNow();' | grep -Fq 'web != null'; then bad "onStop does not gate the lock on web != null" "web != null still guards lockNow() in onStop"; else ok "onStop does not gate the lock on web != null"; fi
+if method_body "$DA" 'protected void onPause()' | grep -F 'lockNow();' | match_f 'web != null'; then bad "onPause does not gate the lock on web != null" "web != null still guards lockNow() in onPause"; else ok "onPause does not gate the lock on web != null"; fi
+if method_body "$DA" 'protected void onStop()' | grep -F 'lockNow();' | match_f 'web != null'; then bad "onStop does not gate the lock on web != null" "web != null still guards lockNow() in onStop"; else ok "onStop does not gate the lock on web != null"; fi
 has "$DA" 'if (lockEnabled() && WalletVault.deviceSecure(DashboardActivity.this)) lockNow();' "the ACTION_SCREEN_OFF receiver locks without a WebView gate"
 lacks "$DA" 'web != null && lockEnabled()' "no background-lock call is gated on the WebView existing"
 
@@ -243,8 +258,8 @@ qr_pause="$(method_body "$QR" 'protected void onPause()')"
 qr_p1="$(printf '%s\n' "$qr_pause" | line_of 'if (selfNav)')"
 qr_p2="$(printf '%s\n' "$qr_pause" | line_of 'promptPaused = true;')"
 qr_p3="$(printf '%s\n' "$qr_pause" | line_of 'DashboardActivity.noteAppBackgrounded();')"
-if [ -n "$qr_p1" ] && [ -n "$qr_p2" ] && [ -n "$qr_p3" ] && [ "$qr_p1" -lt "$qr_p2" ] && [ "$qr_p2" -lt "$qr_p3" ] && printf '%s\n' "$qr_pause" | grep -Fq 'else if (!isFinishing() && !isChangingConfigurations())'; then ok "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses"; else bad "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses" "if(selfNav)=[$qr_p1] promptPaused=[$qr_p2] note=[$qr_p3]"; fi
-if method_body "$MA" 'protected void onPause()' | grep -F 'DashboardActivity.noteAppBackgrounded();' | grep -Fq '!selfNav'; then ok "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open"; else bad "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open" "the noteAppBackgrounded() call is not guarded by !selfNav"; fi
+if [ -n "$qr_p1" ] && [ -n "$qr_p2" ] && [ -n "$qr_p3" ] && [ "$qr_p1" -lt "$qr_p2" ] && [ "$qr_p2" -lt "$qr_p3" ] && printf '%s\n' "$qr_pause" | match_f 'else if (!isFinishing() && !isChangingConfigurations())'; then ok "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses"; else bad "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses" "if(selfNav)=[$qr_p1] promptPaused=[$qr_p2] note=[$qr_p3]"; fi
+if method_body "$MA" 'protected void onPause()' | grep -F 'DashboardActivity.noteAppBackgrounded();' | match_f '!selfNav'; then ok "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open"; else bad "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open" "the noteAppBackgrounded() call is not guarded by !selfNav"; fi
 body_has "$MA" 'protected void onResume()' 'selfNav = false;' "MainActivity.onResume resets selfNav"
 count_eq "$MA" 'selfNav = true;' 3 "MainActivity marks selfNav before its three self-launched launches (control panel, reload, battery settings)"
 ma_actions="$(method_body "$MA" 'private View buildActions()')"
@@ -266,12 +281,12 @@ lacks "$WV" 'not itself tied to user authentication' "WalletVault no longer clai
 body_has "$DA" 'protected void onActivityResult(' 'WalletVault.armUnseal();' "DashboardActivity arms unseal only in the REQ_CRED result branch"
 body_has "$DA" 'protected void onActivityResult(' 'WalletVault.disarmUnseal();' "DashboardActivity disarms unseal on every exit path"
 ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
-cred_body="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_CRED\)/ { f = 1 } f { print } f && /else if \(requestCode == REQ_UNLOCK\)/ { exit }')"
+cred_body="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_CRED\)/ { f = 1 } f && !stop { print } f && /else if \(requestCode == REQ_UNLOCK\)/ { stop = 1 }')"
 c_gate="$(printf '%s\n' "$cred_body" | line_of 'if (!pendingUnseal) return;')"
 c_res="$(printf '%s\n' "$cred_body" | line_of 'if (resultCode != RESULT_OK) {')"
 c_cb="$(printf '%s\n' "$cred_body" | line_of 'cb("unseal", false, "device lock was not confirmed");')"
 c_ret=""
-if [ -n "$c_res" ]; then c_ret="$(printf '%s\n' "$cred_body" | awk -v s="$c_res" 'NR > s && $0 ~ /^[[:space:]]*return;/ { print NR; exit }')"; fi
+if [ -n "$c_res" ]; then c_ret="$(printf '%s\n' "$cred_body" | awk -v s="$c_res" 'NR > s && !p && $0 ~ /^[[:space:]]*return;/ { print NR; p = 1 }')"; fi
 c_arm="$(printf '%s\n' "$cred_body" | line_of 'WalletVault.armUnseal();')"
 c_unseal="$(printf '%s\n' "$cred_body" | line_of 'WalletVault.unseal(')"
 if [ -n "$c_gate" ] && [ -n "$c_res" ] && [ -n "$c_cb" ] && [ -n "$c_ret" ] && [ -n "$c_arm" ] && [ -n "$c_unseal" ] \
@@ -315,7 +330,7 @@ has "$UI" 'saved (old format — not yet bound to the device lock)' "ui.js label
 has "$UI" 'Your saved passphrase uses the older format without device-lock binding. Save it again to bind it to the device lock?' "ui.js asks to save a v1 passphrase again after unlocking"
 has "$UI" 'function nativeSealedFormat()' "ui.js has nativeSealedFormat()"
 has "$UI" 'Z0Native.sealedFormat()' "ui.js reads the sealed format through Z0Native.sealedFormat()"
-if grep -B1 -F 'public String sealedFormat()' "$DA" | grep -Fq '@JavascriptInterface'; then ok "sealedFormat() is exposed as a @JavascriptInterface"; else bad "sealedFormat() is exposed as a @JavascriptInterface" "@JavascriptInterface not found above sealedFormat()"; fi
+if grep -B1 -F 'public String sealedFormat()' "$DA" | match_f '@JavascriptInterface'; then ok "sealedFormat() is exposed as a @JavascriptInterface"; else bad "sealedFormat() is exposed as a @JavascriptInterface" "@JavascriptInterface not found above sealedFormat()"; fi
 
 echo "== documentation claims (F038 / F067 / F091 / F092 / F2 / F3 / F15 / F19)"
 lacks "$SEC" 'shown once during pairing' "SECURITY.md no longer claims the pairing output is shown once during pairing"
@@ -386,7 +401,7 @@ echo "== R1: re-lock after system prompts (RelockPolicy)"
 if [ -f "$RP" ]; then ok "app/src/com/gabara/z0node/RelockPolicy.java exists"; else bad "app/src/com/gabara/z0node/RelockPolicy.java exists" "file missing"; fi
 has "$RP" 'static boolean shouldLockAfterPrompt(boolean externalPrompt, boolean credentialJustConfirmed, boolean locked, boolean lockEnabled, boolean deviceSecure)' "RelockPolicy exposes shouldLockAfterPrompt(5 booleans)"
 has "$RP" 'return externalPrompt && !credentialJustConfirmed && !locked && lockEnabled && deviceSecure;' "RelockPolicy locks unless a Keyguard confirmation just succeeded (and only when unlocked/enabled/secure)"
-if [ -f "$RP" ] && grep -Eq '^import android\.' "$RP"; then bad "RelockPolicy has no Android imports (host-testable)" "android import found"; else ok "RelockPolicy has no Android imports (host-testable)"; fi
+if [ -f "$RP" ] && match_e '^import android\.' "$RP"; then bad "RelockPolicy has no Android imports (host-testable)" "android import found"; else ok "RelockPolicy has no Android imports (host-testable)"; fi
 has "$DA" 'private boolean externalPrompt = false;' "DashboardActivity tracks externalPrompt"
 has "$DA" 'private boolean promptAuthOk = false;' "DashboardActivity tracks promptAuthOk"
 has "$DA" 'private static volatile boolean pendingPromptReauth = false;' "DashboardActivity has the pendingPromptReauth hook"
@@ -419,14 +434,14 @@ body_has "$DA" 'private boolean consumePersistedPromptPending()' 'getBoolean(PRO
 body_has "$DA" 'private boolean consumePersistedPromptPending()' 'putBoolean(PROMPT_PENDING_PREF_KEY, false)' "consumePersistedPromptPending clears the persisted marker in the same step"
 body_has "$DA" 'private void persistPromptPending(boolean on)' 'getSharedPreferences(LOCK_PREFS, MODE_PRIVATE)' "the prompt marker lives in the z0node_lock SharedPreferences file"
 ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
-# R1/RESULT code list: the promptAuthOk condition must equal EXACTLY the seven Keyguard codes —
+# R1/RESULT code list: the promptAuthOk condition must equal EXACTLY the eight Keyguard codes —
 # extract every REQ_ token from the condition and compare the sorted list (a regression adding
 # "|| requestCode == REQ_BACKUP_EXPORT" or any other code fails).
-cond_src="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f { print } f && /\)\)[[:space:]]*\{/ { exit }')"
+cond_src="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && !stop { print } f && /\)\)[[:space:]]*\{/ { stop = 1 }')"
 cond_got="$(printf '%s\n' "$cond_src" | grep -oE 'REQ_[A-Z_]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
-cond_want="REQ_BACKUP_EXPORT_CRED REQ_CRED REQ_RECOVER REQ_RESTORE_ACTIVATE REQ_SEAL REQ_TOKEN REQ_UNLOCK"
-cond_next="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && /\)\)[[:space:]]*\{/ { getline; print; exit }')"
-if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | grep -Fq 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | grep -Fq 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | grep -Fq 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the seven Keyguard codes (condition token set equals the expected seven; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the seven Keyguard codes (condition token set equals the expected seven; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
+cond_want="REQ_BACKUP_EXPORT_CRED REQ_CRED REQ_RECOVER REQ_RECOVERY_CRED REQ_RESTORE_ACTIVATE REQ_SEAL REQ_TOKEN REQ_UNLOCK"
+cond_next="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && !stop && /\)\)[[:space:]]*\{/ { getline; print; stop = 1 }')"
+if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | match_f 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | match_f 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | match_f 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
 resume_body="$(method_body "$DA" 'protected void onResume()')"
 r_pers="$(printf '%s\n' "$resume_body" | line_of 'boolean persistedPending = consumePersistedPromptPending();')"
 r_ext="$(printf '%s\n' "$resume_body" | line_of 'boolean wasExternal = externalPrompt || persistedPending;')"
@@ -470,7 +485,7 @@ else
   bad "requestBatteryExemption persists the prompt marker before both the primary and the fallback Settings launch and clears it on failure" "persist=[$(printf '%s\n' "$ma_batt" | grep -n -F 'persistBatteryPrompt' | tr '\n' ' ')] start=[$mb_start1]"
 fi
 ma_actions="$(method_body "$MA" 'private View buildActions()')"
-if printf '%s\n' "$ma_actions" | grep -Fq 'persistBatteryPrompt'; then bad "control panel / reload launches do not mark the battery prompt pending" "persistBatteryPrompt found in buildActions"; else ok "control panel / reload launches do not mark the battery prompt pending"; fi
+if printf '%s\n' "$ma_actions" | match_f 'persistBatteryPrompt'; then bad "control panel / reload launches do not mark the battery prompt pending" "persistBatteryPrompt found in buildActions"; else ok "control panel / reload launches do not mark the battery prompt pending"; fi
 count_eq "$MA" 'persistBatteryPrompt(true);' 2 "only the two battery Settings launches persist battery_prompt_pending=true"
 lacks "$MA" 'promptReauthPending' "MainActivity has no in-memory promptReauthPending left (replaced by the persisted marker)"
 ma_res="$(method_body "$MA" 'protected void onResume()')"
@@ -483,11 +498,11 @@ qr_note="$(printf '%s\n' "$qr_res" | line_of 'if (promptPaused) DashboardActivit
 qr_sn="$(printf '%s\n' "$qr_res" | line_of 'selfNav = false;')"
 qr_pp="$(printf '%s\n' "$qr_res" | line_of 'promptPaused = false;')"
 if [ -n "$qr_note" ] && [ -n "$qr_sn" ] && [ -n "$qr_pp" ] && [ "$qr_note" -lt "$qr_sn" ] && [ "$qr_note" -lt "$qr_pp" ]; then ok "QrScanActivity reports the CAMERA permission prompt return (only when promptPaused) before clearing the flags"; else bad "QrScanActivity reports the CAMERA permission prompt return (only when promptPaused) before clearing the flags" "note=[$qr_note] selfNav=[$qr_sn] promptPaused=[$qr_pp]"; fi
-if [ -f "$DA" ] && grep -Eq 'startActivity\(' "$DA" && [ "$(grep -c 'startActivity(' "$DA")" = 1 ]; then ok "startActivity( still appears only inside startChild"; else bad "startActivity( still appears only inside startChild" "count=$(grep -c 'startActivity(' "$DA" 2>/dev/null)"; fi
+if [ -f "$DA" ] && match_e 'startActivity\(' "$DA" && [ "$(grep -c 'startActivity(' "$DA")" = 1 ]; then ok "startActivity( still appears only inside startChild"; else bad "startActivity( still appears only inside startChild" "count=$(grep -c 'startActivity(' "$DA" 2>/dev/null)"; fi
 
 echo "== R2: auth-bound Keystore vault (VaultPolicy, WalletVault v2, REQ_SEAL)"
 if [ -f "$VP" ]; then ok "app/src/com/gabara/z0node/VaultPolicy.java exists"; else bad "app/src/com/gabara/z0node/VaultPolicy.java exists" "file missing"; fi
-if [ -f "$VP" ] && grep -Eq '^import android\.' "$VP"; then bad "VaultPolicy has no Android imports (host-testable)" "android import found"; else ok "VaultPolicy has no Android imports (host-testable)"; fi
+if [ -f "$VP" ] && match_e '^import android\.' "$VP"; then bad "VaultPolicy has no Android imports (host-testable)" "android import found"; else ok "VaultPolicy has no Android imports (host-testable)"; fi
 has "$VP" 'static final String PREFIX_V1 = "v1:";' "VaultPolicy defines PREFIX_V1 v1:"
 has "$VP" 'static final String PREFIX_V2 = "v2:";' "VaultPolicy defines PREFIX_V2 v2:"
 has "$VP" 'static final String ALIAS_V1 = "z0-wallet-unlock-v1";' "VaultPolicy defines the legacy alias z0-wallet-unlock-v1"
@@ -517,11 +532,11 @@ body_has "$WV" 'static SecretKey keyV1(boolean create)' 'new KeyGenParameterSpec
 body_has "$WV" 'static SecretKey keyV1(boolean create)' '.setUserAuthenticationRequired(false)' "keyV1 keeps the legacy non-auth-bound generation parameters"
 k2="$(method_body "$WV" 'static SecretKey keyV2(boolean create)')"
 # R2 key-parameter contract for BOTH key builders.
-key_params_ok() { printf '%s\n' "$1" | grep -Fq '.setBlockModes(KeyProperties.BLOCK_MODE_GCM)' && printf '%s\n' "$1" | grep -Fq '.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)' && printf '%s\n' "$1" | grep -Fq '.setKeySize(256)' && printf '%s\n' "$1" | grep -Fq '.setRandomizedEncryptionRequired(true)'; }
+key_params_ok() { printf '%s\n' "$1" | match_f '.setBlockModes(KeyProperties.BLOCK_MODE_GCM)' && printf '%s\n' "$1" | match_f '.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)' && printf '%s\n' "$1" | match_f '.setKeySize(256)' && printf '%s\n' "$1" | match_f '.setRandomizedEncryptionRequired(true)'; }
 k1_body="$(method_body "$WV" 'static SecretKey keyV1(boolean create)')"
 if key_params_ok "$k1_body"; then ok "keyV1 builder sets GCM, no padding, 256-bit key and randomized encryption required"; else bad "keyV1 builder sets GCM, no padding, 256-bit key and randomized encryption required" "keyV1 missing a KeyGen parameter"; fi
 if key_params_ok "$k2"; then ok "keyV2 builder sets GCM, no padding, 256-bit key and randomized encryption required"; else bad "keyV2 builder sets GCM, no padding, 256-bit key and randomized encryption required" "keyV2 missing a KeyGen parameter"; fi
-if printf '%s\n' "$k2" | grep -Fq 'new KeyGenParameterSpec.Builder(ALIAS_V2' && printf '%s\n' "$k2" | grep -Fq '.setUserAuthenticationRequired(true)' && printf '%s\n' "$k2" | grep -Fq 'if (Build.VERSION.SDK_INT >= 30) {' && printf '%s\n' "$k2" | grep -Fq 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL | KeyProperties.AUTH_BIOMETRIC_STRONG);' && printf '%s\n' "$k2" | grep -Fq '} else {' && printf '%s\n' "$k2" | grep -Fq 'b.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS);'; then ok "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s"; else bad "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s" "keyV2 body missing a piece"; fi
+if printf '%s\n' "$k2" | match_f 'new KeyGenParameterSpec.Builder(ALIAS_V2' && printf '%s\n' "$k2" | match_f '.setUserAuthenticationRequired(true)' && printf '%s\n' "$k2" | match_f 'if (Build.VERSION.SDK_INT >= 30) {' && printf '%s\n' "$k2" | match_f 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL | KeyProperties.AUTH_BIOMETRIC_STRONG);' && printf '%s\n' "$k2" | match_f '} else {' && printf '%s\n' "$k2" | match_f 'b.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS);'; then ok "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s"; else bad "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s" "keyV2 body missing a piece"; fi
 k2_api30="$(printf '%s\n' "$k2" | line_of 'if (Build.VERSION.SDK_INT >= 30) {')"
 k2_params="$(printf '%s\n' "$k2" | line_of 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL')"
 k2_else="$(printf '%s\n' "$k2" | line_of '} else {')"
@@ -531,9 +546,9 @@ k2_get="$(printf '%s\n' "$k2" | line_of 'ks.getKey(ALIAS_V2, null)')"
 k2_catch="$(printf '%s\n' "$k2" | line_of 'catch (Exception e)')"
 k2_del="$(printf '%s\n' "$k2" | line_of 'deleteAlias(ALIAS_V2);')"
 k2_gen="$(printf '%s\n' "$k2" | line_of 'new KeyGenParameterSpec.Builder(ALIAS_V2')"
-if [ -n "$k2_get" ] && [ -n "$k2_catch" ] && [ -n "$k2_del" ] && [ -n "$k2_gen" ] && [ "$k2_get" -lt "$k2_catch" ] && [ "$k2_catch" -lt "$k2_del" ] && [ "$k2_del" -lt "$k2_gen" ] && printf '%s\n' "$k2" | grep -Fq 'if (!create) throw e;' && printf '%s\n' "$k2" | grep -Fq 'if (!create) return null;'; then ok "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error"; else bad "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error" "get=[$k2_get] catch=[$k2_catch] del=[$k2_del] gen=[$k2_gen]"; fi
+if [ -n "$k2_get" ] && [ -n "$k2_catch" ] && [ -n "$k2_del" ] && [ -n "$k2_gen" ] && [ "$k2_get" -lt "$k2_catch" ] && [ "$k2_catch" -lt "$k2_del" ] && [ "$k2_del" -lt "$k2_gen" ] && printf '%s\n' "$k2" | match_f 'if (!create) throw e;' && printf '%s\n' "$k2" | match_f 'if (!create) return null;'; then ok "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error"; else bad "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error" "get=[$k2_get] catch=[$k2_catch] del=[$k2_del] gen=[$k2_gen]"; fi
 seal_b="$(method_body "$WV" 'static void seal(File f, String passphrase)')"
-if printf '%s\n' "$seal_b" | grep -Fq 'SecretKey k = keyV2(true);' && printf '%s\n' "$seal_b" | grep -Fq 'catch (UserNotAuthenticatedException e)' && printf '%s\n' "$seal_b" | grep -Fq 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$seal_b" | grep -Fq 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$seal_b" | grep -Fq 'c = reinitEncryptAfterKeyReset();' && printf '%s\n' "$seal_b" | grep -Fq 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);' && printf '%s\n' "$seal_b" | grep -Fq 'writeAtomic(f, PREFIX_V2 +' && printf '%s\n' "$seal_b" | grep -Fq 'deleteAlias(ALIAS_V1);'; then ok "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias"; else bad "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias" "seal body missing a piece"; fi
+if printf '%s\n' "$seal_b" | match_f 'SecretKey k = keyV2(true);' && printf '%s\n' "$seal_b" | match_f 'catch (UserNotAuthenticatedException e)' && printf '%s\n' "$seal_b" | match_f 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$seal_b" | match_f 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$seal_b" | match_f 'c = reinitEncryptAfterKeyReset();' && printf '%s\n' "$seal_b" | match_f 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);' && printf '%s\n' "$seal_b" | match_f 'writeAtomic(f, PREFIX_V2 +' && printf '%s\n' "$seal_b" | match_f 'deleteAlias(ALIAS_V1);'; then ok "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias"; else bad "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias" "seal body missing a piece"; fi
 seal_auth_line="$(printf '%s\n' "$seal_b" | line_of 'throw new AuthRequiredException(')"
 seal_write_line="$(printf '%s\n' "$seal_b" | line_of 'writeAtomic(f, PREFIX_V2 +')"
 seal_v1del_line="$(printf '%s\n' "$seal_b" | line_of 'deleteAlias(ALIAS_V1);')"
@@ -543,7 +558,7 @@ if [ "$(printf '%s\n' "$seal_b" | grep -Fc 'reinitEncryptAfterKeyReset();' || tr
 re_body="$(method_body "$WV" 'private static Cipher reinitEncryptAfterKeyReset()')"
 re_del="$(printf '%s\n' "$re_body" | line_of 'deleteAlias(ALIAS_V2);')"
 re_key="$(printf '%s\n' "$re_body" | line_of 'SecretKey k = keyV2(true);')"
-if [ -n "$re_del" ] && [ -n "$re_key" ] && [ "$re_del" -lt "$re_key" ] && printf '%s\n' "$re_body" | grep -Fq 'retry.init(Cipher.ENCRYPT_MODE, k);' && printf '%s\n' "$re_body" | grep -Fq 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$re_body" | grep -Fq 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);'; then ok "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG"; else bad "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG" "del=[$re_del] key=[$re_key]"; fi
+if [ -n "$re_del" ] && [ -n "$re_key" ] && [ "$re_del" -lt "$re_key" ] && printf '%s\n' "$re_body" | match_f 'retry.init(Cipher.ENCRYPT_MODE, k);' && printf '%s\n' "$re_body" | match_f 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$re_body" | match_f 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);'; then ok "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG"; else bad "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG" "del=[$re_del] key=[$re_key]"; fi
 un_body="$(method_body "$WV" 'static String unseal(File f)')"
 u_arm="$(printf '%s\n' "$un_body" | line_of 'unsealArmed = false;')"
 u_read="$(printf '%s\n' "$un_body" | line_of 'String s = read(f);')"
@@ -552,26 +567,26 @@ if [ -n "$u_arm" ] && [ -n "$u_read" ] && [ -n "$u_dec" ] && [ "$u_arm" -lt "$u_
 u_try="$(printf '%s\n' "$un_body" | line_of 'try {')"
 u_mig="$(printf '%s\n' "$un_body" | line_of 'seal(f, pass);')"
 u_catch="$(printf '%s\n' "$un_body" | line_of 'catch (Throwable ignored)')"
-if printf '%s\n' "$un_body" | grep -Fq 'String format = VaultPolicy.formatOf(s);' && printf '%s\n' "$un_body" | grep -Fq 'if (format.isEmpty()) throw new IllegalStateException("unrecognised sealed passphrase file");' && printf '%s\n' "$un_body" | grep -Fq 'if (!VaultPolicy.looksComplete(s)) throw new IllegalStateException("damaged sealed passphrase file");' && printf '%s\n' "$un_body" | grep -Fq 'if (VaultPolicy.isAuthBound(format)) return decryptV2(f, iv, ct);' && printf '%s\n' "$un_body" | grep -Fq 'c.init(Cipher.DECRYPT_MODE, keyV1(false), new GCMParameterSpec(128, iv));' && printf '%s\n' "$un_body" | grep -Fq 'seal(f, pass);' && [ -n "$u_try" ] && [ -n "$u_mig" ] && [ -n "$u_catch" ] && [ "$u_try" -lt "$u_mig" ] && [ "$u_mig" -lt "$u_catch" ] && [ "$((u_catch - u_mig))" -le 3 ]; then ok "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it"; else bad "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it" "try=[$u_try] seal=[$u_mig] catch=[$u_catch]"; fi
+if printf '%s\n' "$un_body" | match_f 'String format = VaultPolicy.formatOf(s);' && printf '%s\n' "$un_body" | match_f 'if (format.isEmpty()) throw new IllegalStateException("unrecognised sealed passphrase file");' && printf '%s\n' "$un_body" | match_f 'if (!VaultPolicy.looksComplete(s)) throw new IllegalStateException("damaged sealed passphrase file");' && printf '%s\n' "$un_body" | match_f 'if (VaultPolicy.isAuthBound(format)) return decryptV2(f, iv, ct);' && printf '%s\n' "$un_body" | match_f 'c.init(Cipher.DECRYPT_MODE, keyV1(false), new GCMParameterSpec(128, iv));' && printf '%s\n' "$un_body" | match_f 'seal(f, pass);' && [ -n "$u_try" ] && [ -n "$u_mig" ] && [ -n "$u_catch" ] && [ "$u_try" -lt "$u_mig" ] && [ "$u_mig" -lt "$u_catch" ] && [ "$((u_catch - u_mig))" -le 3 ]; then ok "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it"; else bad "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it" "try=[$u_try] seal=[$u_mig] catch=[$u_catch]"; fi
 v2_body="$(method_body "$WV" 'private static String decryptV2(File f, byte[] iv, byte[] ct)')"
-una_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(UserNotAuthenticatedException/ { f = 1 } f { print } f && /NOT_ACCEPTED_MSG/ { exit }')"
-if printf '%s\n' "$una_blk" | grep -Fq 'throw new IllegalStateException(NOT_ACCEPTED_MSG, e);' && ! printf '%s\n' "$una_blk" | grep -Fq 'dropUnusableV2'; then ok "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance"; else bad "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance" "block=[$una_blk]"; fi
-kp_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(KeyPermanentlyInvalidatedException e\)/ { f = 1 } f { print } f && /INVALIDATED_MSG/ { exit }')"
-if printf '%s\n' "$kp_blk" | grep -Fq 'dropUnusableV2(f);' && printf '%s\n' "$kp_blk" | grep -Fq 'throw new IllegalStateException(INVALIDATED_MSG, e);'; then ok "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance"; else bad "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance" "block=[$kp_blk]"; fi
-key_blk="$(printf '%s\n' "$v2_body" | awk '/k = keyV2\(false\);/ { f = 1 } f { print } f && /if \(k == null\)/ { exit }')"
+una_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(UserNotAuthenticatedException/ { f = 1 } f && !stop { print } f && /NOT_ACCEPTED_MSG/ { stop = 1 }')"
+if printf '%s\n' "$una_blk" | match_f 'throw new IllegalStateException(NOT_ACCEPTED_MSG, e);' && ! printf '%s\n' "$una_blk" | match_f 'dropUnusableV2'; then ok "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance"; else bad "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance" "block=[$una_blk]"; fi
+kp_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(KeyPermanentlyInvalidatedException e\)/ { f = 1 } f && !stop { print } f && /INVALIDATED_MSG/ { stop = 1 }')"
+if printf '%s\n' "$kp_blk" | match_f 'dropUnusableV2(f);' && printf '%s\n' "$kp_blk" | match_f 'throw new IllegalStateException(INVALIDATED_MSG, e);'; then ok "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance"; else bad "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance" "block=[$kp_blk]"; fi
+key_blk="$(printf '%s\n' "$v2_body" | awk '/k = keyV2\(false\);/ { f = 1 } f && !stop { print } f && /if \(k == null\)/ { stop = 1 }')"
 kb_if="$(printf '%s\n' "$key_blk" | line_of 'if (isPermanentInvalidation(e)) {')"
 kb_inv="$(printf '%s\n' "$key_blk" | line_of 'throw new IllegalStateException(INVALIDATED_MSG, e);')"
 kb_retry="$(printf '%s\n' "$key_blk" | line_of 'throw new IllegalStateException(RETRY_MSG, e);')"
-if [ -n "$kb_if" ] && [ -n "$kb_inv" ] && [ -n "$kb_retry" ] && [ "$kb_if" -lt "$kb_inv" ] && [ "$kb_inv" -lt "$kb_retry" ] && printf '%s\n' "$key_blk" | grep -Fq 'catch (Exception e)' && printf '%s\n' "$key_blk" | grep -Fq 'dropUnusableV2(f);'; then ok "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)"; else bad "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)" "if=[$kb_if] inv=[$kb_inv] retry=[$kb_retry]"; fi
-kn_blk="$(printf '%s\n' "$v2_body" | awk '/if \(k == null\)/ { f = 1 } f { print } f && /INVALIDATED_MSG/ { exit }')"
-if printf '%s\n' "$kn_blk" | grep -Fq 'dropUnusableV2(f);' && printf '%s\n' "$kn_blk" | grep -Fq 'throw new IllegalStateException(INVALIDATED_MSG);'; then ok "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance"; else bad "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance" "block=[$kn_blk]"; fi
-if printf '%s\n' "$v2_body" | grep -Fq 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$v2_body" | grep -Fq 'k = keyV2(false);' && [ "$(printf '%s\n' "$v2_body" | grep -Fc 'dropUnusableV2(f);' || true)" -ge 3 ]; then ok "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault"; else bad "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault" "v2 body missing a piece"; fi
+if [ -n "$kb_if" ] && [ -n "$kb_inv" ] && [ -n "$kb_retry" ] && [ "$kb_if" -lt "$kb_inv" ] && [ "$kb_inv" -lt "$kb_retry" ] && printf '%s\n' "$key_blk" | match_f 'catch (Exception e)' && printf '%s\n' "$key_blk" | match_f 'dropUnusableV2(f);'; then ok "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)"; else bad "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)" "if=[$kb_if] inv=[$kb_inv] retry=[$kb_retry]"; fi
+kn_blk="$(printf '%s\n' "$v2_body" | awk '/if \(k == null\)/ { f = 1 } f && !stop { print } f && /INVALIDATED_MSG/ { stop = 1 }')"
+if printf '%s\n' "$kn_blk" | match_f 'dropUnusableV2(f);' && printf '%s\n' "$kn_blk" | match_f 'throw new IllegalStateException(INVALIDATED_MSG);'; then ok "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance"; else bad "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance" "block=[$kn_blk]"; fi
+if printf '%s\n' "$v2_body" | match_f 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$v2_body" | match_f 'k = keyV2(false);' && [ "$(printf '%s\n' "$v2_body" | grep -Fc 'dropUnusableV2(f);' || true)" -ge 3 ]; then ok "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault"; else bad "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault" "v2 body missing a piece"; fi
 perm_b="$(method_body "$WV" 'private static boolean isPermanentInvalidation(Throwable t)')"
-if printf '%s\n' "$perm_b" | grep -Fq 'c instanceof KeyPermanentlyInvalidatedException' && printf '%s\n' "$perm_b" | grep -Fq '.contains("invalidated")'; then ok "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message"; else bad "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message" "helper body missing a piece"; fi
+if printf '%s\n' "$perm_b" | match_f 'c instanceof KeyPermanentlyInvalidatedException' && printf '%s\n' "$perm_b" | match_f '.contains("invalidated")'; then ok "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message"; else bad "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message" "helper body missing a piece"; fi
 drop_b="$(method_body "$WV" 'private static void dropUnusableV2(File f)')"
-if printf '%s\n' "$drop_b" | grep -Fq 'f.delete();' && printf '%s\n' "$drop_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v2"));' && ! printf '%s\n' "$drop_b" | grep -Fq 'aliasFor("v1")' && ! printf '%s\n' "$drop_b" | grep -Fq 'z0-wallet'; then ok "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias"; else bad "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias" "drop body=[$drop_b]"; fi
+if printf '%s\n' "$drop_b" | match_f 'f.delete();' && printf '%s\n' "$drop_b" | match_f 'deleteAlias(VaultPolicy.aliasFor("v2"));' && ! printf '%s\n' "$drop_b" | match_f 'aliasFor("v1")' && ! printf '%s\n' "$drop_b" | match_f 'z0-wallet'; then ok "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias"; else bad "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias" "drop body=[$drop_b]"; fi
 forget_b="$(method_body "$WV" 'static void forget(File f)')"
-if printf '%s\n' "$forget_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v1"));' && printf '%s\n' "$forget_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v2"));'; then ok "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)"; else bad "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)" "forget body missing an alias"; fi
+if printf '%s\n' "$forget_b" | match_f 'deleteAlias(VaultPolicy.aliasFor("v1"));' && printf '%s\n' "$forget_b" | match_f 'deleteAlias(VaultPolicy.aliasFor("v2"));'; then ok "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)"; else bad "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)" "forget body missing an alias"; fi
 has "$DA" 'private static final int REQ_SEAL = 111;' "DashboardActivity defines REQ_SEAL = 111"
 has "$DA" 'private String pendingSealPass = null;' "DashboardActivity keeps pendingSealPass"
 sp_body="$(method_body "$DA" 'public void sealPassphrase(String pass)')"
@@ -579,10 +594,10 @@ sp_try="$(printf '%s\n' "$sp_body" | line_of 'try {')"
 sp_kg="$(printf '%s\n' "$sp_body" | line_of 'km.createConfirmDeviceCredentialIntent("Save passphrase", "Confirm your screen lock to bind the saved passphrase to it")')"
 sp_start="$(printf '%s\n' "$sp_body" | line_of 'startChildForResult(i, REQ_SEAL);')"
 sp_catch="$(printf '%s\n' "$sp_body" | line_of '} catch (Throwable t) {')"
-if [ -n "$sp_try" ] && [ -n "$sp_kg" ] && [ -n "$sp_start" ] && [ -n "$sp_catch" ] && [ "$sp_try" -lt "$sp_kg" ] && [ "$sp_kg" -lt "$sp_start" ] && [ "$sp_start" -lt "$sp_catch" ] && printf '%s\n' "$sp_body" | grep -Fq 'WalletVault.deviceSecure(DashboardActivity.this)' && printf '%s\n' "$sp_body" | grep -Fq 'pendingSealPass = p;'; then ok "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker"; else bad "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker" "try=[$sp_try] kg=[$sp_kg] start=[$sp_start] catch=[$sp_catch]"; fi
-if [ -n "$sp_try" ] && [ -n "$sp_catch" ] && [ -n "$sp_kg" ] && printf '%s\n' "$sp_body" | awk -v a="$sp_try" -v b="$sp_catch" 'NR > a && NR < b && /if \(i == null\) \{/ { f = 1 } f && /"Device lock confirmation is not available on this device\."/ { print "ok"; exit }' | grep -Fq ok; then ok "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)"; else bad "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)" "null branch not inside the try"; fi
+if [ -n "$sp_try" ] && [ -n "$sp_kg" ] && [ -n "$sp_start" ] && [ -n "$sp_catch" ] && [ "$sp_try" -lt "$sp_kg" ] && [ "$sp_kg" -lt "$sp_start" ] && [ "$sp_start" -lt "$sp_catch" ] && printf '%s\n' "$sp_body" | match_f 'WalletVault.deviceSecure(DashboardActivity.this)' && printf '%s\n' "$sp_body" | match_f 'pendingSealPass = p;'; then ok "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker"; else bad "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker" "try=[$sp_try] kg=[$sp_kg] start=[$sp_start] catch=[$sp_catch]"; fi
+if [ -n "$sp_try" ] && [ -n "$sp_catch" ] && [ -n "$sp_kg" ] && printf '%s\n' "$sp_body" | awk -v a="$sp_try" -v b="$sp_catch" 'NR > a && NR < b && /if \(i == null\) \{/ { f = 1 } f && !p && /"Device lock confirmation is not available on this device\."/ { print "ok"; p = 1 }' | match_f ok; then ok "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)"; else bad "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)" "null branch not inside the try"; fi
 body_lacks "$DA" 'public void sealPassphrase(String pass)' 'WalletVault.seal(' "sealPassphrase never seals without the Keyguard confirmation"
-seal_br="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_SEAL\)/ { f = 1 } f { print } f && /else if \(requestCode == REQ_BACKUP_EXPORT\)/ { exit }')"
+seal_br="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_SEAL\)/ { f = 1 } f && !stop { print } f && /else if \(requestCode == REQ_BACKUP_EXPORT\)/ { stop = 1 }')"
 sb_pend="$(printf '%s\n' "$seal_br" | line_of 'final String p = pendingSealPass;')"
 sb_ok="$(printf '%s\n' "$seal_br" | line_of 'if (resultCode != RESULT_OK) {')"
 sb_cb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", false, "Device lock was not confirmed — the passphrase was not saved.");')"
@@ -591,10 +606,10 @@ sb_pcb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", false, "the save was in
 sb_seal="$(printf '%s\n' "$seal_br" | line_of 'WalletVault.seal(WalletVault.file(DashboardActivity.this), p);')"
 sb_okcb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", true, "");')"
 sb_ret_cancel=""
-if [ -n "$sb_cb" ]; then sb_ret_cancel="$(printf '%s\n' "$seal_br" | awk -v a="$sb_cb" 'NR > a && /^[[:space:]]*return;/ { print NR; exit }')"; fi
+if [ -n "$sb_cb" ]; then sb_ret_cancel="$(printf '%s\n' "$seal_br" | awk -v a="$sb_cb" 'NR > a && !p && /^[[:space:]]*return;/ { print NR; p = 1 }')"; fi
 sb_ret_null=""
-if [ -n "$sb_pcb" ] && [ -n "$sb_seal" ]; then sb_ret_null="$(printf '%s\n' "$seal_br" | awk -v a="$sb_pcb" -v b="$sb_seal" 'NR > a && NR < b && /^[[:space:]]*return;/ { print NR; exit }')"; fi
-if [ -n "$sb_pend" ] && [ -n "$sb_ok" ] && [ -n "$sb_cb" ] && [ -n "$sb_ret_cancel" ] && [ -n "$sb_p" ] && [ -n "$sb_pcb" ] && [ -n "$sb_ret_null" ] && [ -n "$sb_seal" ] && [ -n "$sb_okcb" ] && [ "$sb_pend" -lt "$sb_ok" ] && [ "$sb_ok" -lt "$sb_cb" ] && [ "$sb_cb" -lt "$sb_ret_cancel" ] && [ "$sb_ret_cancel" -lt "$sb_p" ] && [ "$sb_p" -lt "$sb_pcb" ] && [ "$sb_pcb" -lt "$sb_ret_null" ] && [ "$sb_ret_null" -lt "$sb_seal" ] && [ "$sb_seal" -lt "$sb_okcb" ] && printf '%s\n' "$seal_br" | grep -Fq '"z0-vault-seal"'; then ok "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback"; else bad "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback" "pend=[$sb_pend] ok=[$sb_ok] cb=[$sb_cb/$sb_ret_cancel] p=[$sb_p/$sb_pcb/$sb_ret_null] seal=[$sb_seal] okcb=[$sb_okcb]"; fi
+if [ -n "$sb_pcb" ] && [ -n "$sb_seal" ]; then sb_ret_null="$(printf '%s\n' "$seal_br" | awk -v a="$sb_pcb" -v b="$sb_seal" 'NR > a && NR < b && !p && /^[[:space:]]*return;/ { print NR; p = 1 }')"; fi
+if [ -n "$sb_pend" ] && [ -n "$sb_ok" ] && [ -n "$sb_cb" ] && [ -n "$sb_ret_cancel" ] && [ -n "$sb_p" ] && [ -n "$sb_pcb" ] && [ -n "$sb_ret_null" ] && [ -n "$sb_seal" ] && [ -n "$sb_okcb" ] && [ "$sb_pend" -lt "$sb_ok" ] && [ "$sb_ok" -lt "$sb_cb" ] && [ "$sb_cb" -lt "$sb_ret_cancel" ] && [ "$sb_ret_cancel" -lt "$sb_p" ] && [ "$sb_p" -lt "$sb_pcb" ] && [ "$sb_pcb" -lt "$sb_ret_null" ] && [ "$sb_ret_null" -lt "$sb_seal" ] && [ "$sb_seal" -lt "$sb_okcb" ] && printf '%s\n' "$seal_br" | match_f '"z0-vault-seal"'; then ok "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback"; else bad "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback" "pend=[$sb_pend] ok=[$sb_ok] cb=[$sb_cb/$sb_ret_cancel] p=[$sb_p/$sb_pcb/$sb_ret_null] seal=[$sb_seal] okcb=[$sb_okcb]"; fi
 body_has "$DA" 'private static String shortErr(Throwable t)' 's.length() > 300' "shortErr caps error text at 300 characters so the vault guidance fits"
 body_has "$DA" 'private static String shortErr(Throwable t)' 'substring(0, 300)' "shortErr truncates at 300 characters"
 lacks "$DA" 's.length() > 180' "shortErr no longer caps at 180 characters"
@@ -614,7 +629,7 @@ body_has "$NS" 'private Process spawn(' 'pb.environment().put("Z0_NO_PAIRING_COD
 body_has "$NS" 'private Process spawn(' 'pb.environment().put("Z0_MACHINE_ID", machineId);' "Z0_MACHINE_ID is still passed to the child processes"
 # R4 follow-up (finding 18): pure-Java LogScrub + scrubbing an existing z0d.log before spawn.
 if [ -f "$LS" ]; then ok "app/src/com/gabara/z0node/LogScrub.java exists"; else bad "app/src/com/gabara/z0node/LogScrub.java exists" "file missing"; fi
-if [ -f "$LS" ] && grep -Eq '^import android\.' "$LS"; then bad "LogScrub has no Android imports (host-testable)" "android import found"; else ok "LogScrub has no Android imports (host-testable)"; fi
+if [ -f "$LS" ] && match_e '^import android\.' "$LS"; then bad "LogScrub has no Android imports (host-testable)" "android import found"; else ok "LogScrub has no Android imports (host-testable)"; fi
 has "$LS" 'static final String PREFIX = "z0v1:";' "LogScrub masks the z0v1: pairing prefix"
 has "$LS" 'static final String REDACTED = PREFIX + "[redacted]";' "LogScrub replaces a pairing token with z0v1:[redacted]"
 has "$LS" 'static String maskPairingCodes(String text)' "LogScrub has maskPairingCodes(String)"
@@ -627,7 +642,7 @@ rl_scrub="$(line_of 'scrubZ0dLog(new File(logs, "z0d.log"))' < "$NS")"
 rl_spawn="$(line_of 'spawn("z0d", a.toArray(new String[0]), new File(logs, "z0d.log"));' < "$NS")"
 if [ -n "$rl_rot" ] && [ -n "$rl_scrub" ] && [ -n "$rl_spawn" ] && [ "$rl_rot" -lt "$rl_scrub" ] && [ "$rl_scrub" -lt "$rl_spawn" ]; then ok "the z0d spawn branch scrubs logs/z0d.log after rotateIfBig(4 MB) and before spawn(z0d)"; else bad "the z0d spawn branch scrubs logs/z0d.log after rotateIfBig(4 MB) and before spawn(z0d)" "rotate=[$rl_rot] scrub=[$rl_scrub] spawn=[$rl_spawn]"; fi
 has "$NS" 'z0d.log: masked " + masked + " pairing code(s) written by an earlier version' "NodeService logs the masked pairing-code count"
-if [ -n "$rl_scrub" ] && sed -n "$((rl_scrub - 1)),$((rl_scrub + 6))p" "$NS" | grep -Fq 'catch (Throwable t)'; then ok "the z0d.log scrub is wrapped in a try/catch (logged once on failure)"; else bad "the z0d.log scrub is wrapped in a try/catch (logged once on failure)" "no catch near the scrub call"; fi
+if [ -n "$rl_scrub" ] && sed -n "$((rl_scrub - 1)),$((rl_scrub + 6))p" "$NS" | match_f 'catch (Throwable t)'; then ok "the z0d.log scrub is wrapped in a try/catch (logged once on failure)"; else bad "the z0d.log scrub is wrapped in a try/catch (logged once on failure)" "no catch near the scrub call"; fi
 has "$LP" 'std::env::var("Z0_NO_PAIRING_CODE_LOG")' "patches/android-log-privacy.patch reads Z0_NO_PAIRING_CODE_LOG in z0d"
 has "$LP" 'in full wallet mode: Staking & Voting -> Voting -> Show pairing code' "patches/android-log-privacy.patch's hidden note points to the fresh-auth Show pairing code flow"
 has "$RN" '-p z0-node --bin z0d' "tests/host/run_native_tests.sh runs the z0-node z0d bin tests"
@@ -645,7 +660,7 @@ s_bg="$(printf '%s\n' "$stop_body" | line_of 'backgroundSecure = true;')"
 s_flag="$(printf '%s\n' "$stop_body" | line_of 'applySecureFlag();')"
 s_sup="$(printf '%s\n' "$stop_body" | line_of 'super.onStop();')"
 if [ -n "$s_bg" ] && [ -n "$s_flag" ] && [ -n "$s_sup" ] && [ "$s_bg" -lt "$s_flag" ] && [ "$s_flag" -lt "$s_sup" ]; then ok "onStop sets backgroundSecure and FLAG_SECURE before super.onStop()"; else bad "onStop sets backgroundSecure and FLAG_SECURE before super.onStop()" "bg=[$s_bg] flag=[$s_flag] super=[$s_sup]"; fi
-if [ -n "$r_bg" ] && printf '%s\n' "$resume_body" | grep -Fq 'backgroundSecure = false;' && printf '%s\n' "$resume_body" | grep -Fq 'applySecureFlag();'; then ok "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)"; else bad "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)" "bg=[$r_bg] flag=[$r_flag]"; fi
+if [ -n "$r_bg" ] && printf '%s\n' "$resume_body" | match_f 'backgroundSecure = false;' && printf '%s\n' "$resume_body" | match_f 'applySecureFlag();'; then ok "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)"; else bad "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)" "bg=[$r_bg] flag=[$r_flag]"; fi
 
 echo "== R3: vote-journal history carry-over on restore activation"
 has "$BZ" 'static final long MAX_CARRIED_VOTE_JOURNAL = 8L * 1024L * 1024L;' "BackupZip caps the carried vote journal at 8 MiB"
@@ -653,7 +668,7 @@ act_body="$(method_body "$BZ" 'static String activateRestore(File z0Base, long n
 a_cv="$(printf '%s\n' "$act_body" | line_of 'carryVoteHistory(')"
 a_pend="$(printf '%s\n' "$act_body" | line_of 'if (!pending.delete())')"
 if [ -n "$a_cv" ] && [ -n "$a_pend" ] && [ "$a_cv" -lt "$a_pend" ]; then ok "activateRestore carries the vote history before deleting the pending marker (failure keeps it locked)"; else bad "activateRestore carries the vote history before deleting the pending marker (failure keeps it locked)" "carry=[$a_cv] delete=[$a_pend]"; fi
-if printf '%s\n' "$act_body" | grep -Fq 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.VOTE_JOURNAL), new File(z0Base, BackupPolicy.VOTE_JOURNAL))' && printf '%s\n' "$act_body" | grep -Fq 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.WALLET_VOTE_JOURNAL), new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL))'; then ok "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings"; else bad "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings" "journal pairs missing"; fi
+if printf '%s\n' "$act_body" | match_f 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.VOTE_JOURNAL), new File(z0Base, BackupPolicy.VOTE_JOURNAL))' && printf '%s\n' "$act_body" | match_f 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.WALLET_VOTE_JOURNAL), new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL))'; then ok "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings"; else bad "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings" "journal pairs missing"; fi
 has "$BZ" 'carried.add(BackupPolicy.VOTE_JOURNAL + ".old");' "the carried voter journal is data/voter/votes.old"
 has "$BZ" 'carried.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");' "the carried wallet journal is data/wallet/z0-wallet.votes.old"
 # R3 follow-up: .old backup entries are collected/allowed/quarantined journals; activation falls
@@ -661,11 +676,11 @@ has "$BZ" 'carried.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");' "the carried
 has "$BP" 'if (name.equals(VOTE_JOURNAL) || name.equals(VOTE_JOURNAL + ".old")) return true;' "BackupPolicy.isJournal treats data/voter/votes.old as a journal"
 count_eq "$BZ" '"data/voter/votes.old"' 2 "BackupZip allows and collects data/voter/votes.old (VOTER_FILES + collect list)"
 src_body="$(method_body "$BZ" 'private static File backupJournalSource(File prevDir, String live)')"
-if printf '%s\n' "$src_body" | grep -Fq 'new File(prevDir, "backup/" + live)' && printf '%s\n' "$src_body" | grep -Fq 'if (liveCopy.isFile()) return liveCopy;' && printf '%s\n' "$src_body" | grep -Fq 'return new File(prevDir, "backup/" + live + ".old");'; then ok "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old"; else bad "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old" "source helper missing a piece"; fi
-if printf '%s\n' "$act_body" | grep -Fq 'new File(z0Base, BackupPolicy.VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | grep -Fq 'new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | grep -Fq 'rj.append(",\"vote_history_imported\":").append(!present.isEmpty());' && printf '%s\n' "$act_body" | grep -Fq 'rj.append(",\"vote_history_files\":").append(jsonList(present));'; then ok "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)"; else bad "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)" "recovery.json fields missing"; fi
-if printf '%s\n' "$act_body" | grep -Fq 'if (present.isEmpty()) {' && printf '%s\n' "$act_body" | grep -Fq 'fresh journals are created on the next start and import the vote history from the carried .old journal' && printf '%s\n' "$act_body" | grep -Fq 'rj.append("fresh journals are created on the next start");'; then ok "the recovery.json note mentions importing the carried .old history only when an .old file is present"; else bad "the recovery.json note mentions importing the carried .old history only when an .old file is present" "note conditional missing"; fi
+if printf '%s\n' "$src_body" | match_f 'new File(prevDir, "backup/" + live)' && printf '%s\n' "$src_body" | match_f 'if (liveCopy.isFile()) return liveCopy;' && printf '%s\n' "$src_body" | match_f 'return new File(prevDir, "backup/" + live + ".old");'; then ok "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old"; else bad "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old" "source helper missing a piece"; fi
+if printf '%s\n' "$act_body" | match_f 'new File(z0Base, BackupPolicy.VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | match_f 'new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | match_f 'rj.append(",\"vote_history_imported\":").append(!present.isEmpty());' && printf '%s\n' "$act_body" | match_f 'rj.append(",\"vote_history_files\":").append(jsonList(present));'; then ok "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)"; else bad "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)" "recovery.json fields missing"; fi
+if printf '%s\n' "$act_body" | match_f 'if (present.isEmpty()) {' && printf '%s\n' "$act_body" | match_f 'fresh journals are created on the next start and import the vote history from the carried .old journal' && printf '%s\n' "$act_body" | match_f 'rj.append("fresh journals are created on the next start");'; then ok "the recovery.json note mentions importing the carried .old history only when an .old file is present"; else bad "the recovery.json note mentions importing the carried .old history only when an .old file is present" "note conditional missing"; fi
 cv_body="$(method_body "$BZ" 'private static boolean carryVoteHistory(File src, File liveJournal)')"
-if printf '%s\n' "$cv_body" | grep -Fq 'if (!src.isFile()) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'if (len <= 0 || len > MAX_CARRIED_VOTE_JOURNAL) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'if (liveJournal.exists() || old.exists()) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'writePrivate(old, buf);' && printf '%s\n' "$cv_body" | grep -Fq 'return true;'; then ok "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old"; else bad "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old" "carryVoteHistory body missing a piece"; fi
+if printf '%s\n' "$cv_body" | match_f 'if (!src.isFile()) return false;' && printf '%s\n' "$cv_body" | match_f 'if (len <= 0 || len > MAX_CARRIED_VOTE_JOURNAL) return false;' && printf '%s\n' "$cv_body" | match_f 'if (liveJournal.exists() || old.exists()) return false;' && printf '%s\n' "$cv_body" | match_f 'writePrivate(old, buf);' && printf '%s\n' "$cv_body" | match_f 'return true;'; then ok "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old"; else bad "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old" "carryVoteHistory body missing a piece"; fi
 # R3 follow-up: BackupManager.exportTo fails closed while a restore is pending.
 body_has "$BM" 'static String exportTo(Context ctx, Uri uri, String passphrase)' 'if (BackupZip.restorePending(base(ctx))) {' "BackupManager.exportTo refuses while a restore is pending"
 has "$BM" 'Signing is not activated yet — activate the restored signing (Settings → Backup & recovery) or reset before exporting a backup.' "BackupManager.exportTo uses the restore-pending refusal message"
@@ -685,9 +700,9 @@ MG="$ROOT/docs/MIGRATION_V3.md"
 INS="$ROOT/docs/INSTALLATION.md"
 PR="$ROOT/docs/PRUNING.md"
 if [ -f "$SP" ]; then ok "app/src/com/gabara/z0node/SyncPolicy.java exists"; else bad "app/src/com/gabara/z0node/SyncPolicy.java exists" "file missing"; fi
-if [ -f "$SP" ] && grep -Eq '^import android\.' "$SP"; then bad "SyncPolicy has no Android imports (host-testable)" "android import found"; else ok "SyncPolicy has no Android imports (host-testable)"; fi
+if [ -f "$SP" ] && match_e '^import android\.' "$SP"; then bad "SyncPolicy has no Android imports (host-testable)" "android import found"; else ok "SyncPolicy has no Android imports (host-testable)"; fi
 if [ -f "$NRJ" ]; then ok "app/src/com/gabara/z0node/NodeRpcJson.java exists"; else bad "app/src/com/gabara/z0node/NodeRpcJson.java exists" "file missing"; fi
-if [ -f "$NRJ" ] && grep -Eq '^import (android\.|org\.json)' "$NRJ"; then bad "NodeRpcJson has no Android/org.json imports (host-testable)" "android or org.json import found"; else ok "NodeRpcJson has no Android/org.json imports (host-testable)"; fi
+if [ -f "$NRJ" ] && match_e '^import (android\.|org\.json)' "$NRJ"; then bad "NodeRpcJson has no Android/org.json imports (host-testable)" "android or org.json import found"; else ok "NodeRpcJson has no Android/org.json imports (host-testable)"; fi
 has "$SP" 'static String evaluate(boolean running, boolean rpcOk, long height, boolean replayActive, boolean lowStorageStop,' "SyncPolicy.evaluate has the D1 inputs"
 has "$SP" 'static final long TIP_MAX_AGE_SECS = 600L;' "SyncPolicy uses the 600 s tip-age rule"
 has "$SP" 'static final long PROGRESS_STALL_SECS = 900L;' "SyncPolicy uses the 900 s progress-stall rule"
@@ -735,9 +750,9 @@ if [ -n "$as_thread" ] && [ -n "$as_kill" ] && [ -n "$as_stop" ] && [ -n "$as_ke
 # ctl stop-all line order, on comment-stripped code only (G11: a commented-out call cannot pass).
 ns_code="$(strip_comments "$NS")"
 sa_line="$(printf '%s\n' "$ns_code" | line_of 'if (cmd.equals("stop-all"))')"
-sa_stop="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /writeFinalStoppedState\(\);/ { print NR; exit }')"
-sa_keep="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /deleteKeeperFiles\(\);/ { print NR; exit }')"
-sa_ret="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /^[[:space:]]*return;/ { print NR; exit }')"
+sa_stop="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && !p && /writeFinalStoppedState\(\);/ { print NR; p = 1 }')"
+sa_keep="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && !p && /deleteKeeperFiles\(\);/ { print NR; p = 1 }')"
+sa_ret="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && !p && /^[[:space:]]*return;/ { print NR; p = 1 }')"
 if [ -n "$sa_line" ] && [ -n "$sa_stop" ] && [ -n "$sa_keep" ] && [ -n "$sa_ret" ] && [ "$sa_stop" -lt "$sa_ret" ] && [ "$sa_keep" -lt "$sa_ret" ]; then ok "ctl stop-all writes the terminal stopped state and deletes the keeper files before returning"; else bad "ctl stop-all writes the terminal stopped state and deletes the keeper files before returning" "line=[$sa_line] stop=[$sa_stop] keep=[$sa_keep] return=[$sa_ret]"; fi
 body_has "$NS" 'public void onDestroy()' 'deleteKeeperFiles();' "onDestroy deletes the keeper files"
 body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'o.put("sync_state", syncState)' "writeState writes sync_state"
@@ -880,9 +895,9 @@ if [ -f "$KH" ]; then ok "app/src/com/gabara/z0node/KeeperHeartbeat.java exists"
 if [ -f "$WP" ]; then ok "app/src/com/gabara/z0node/WatchdogPolicy.java exists"; else bad "app/src/com/gabara/z0node/WatchdogPolicy.java exists" "file missing"; fi
 if [ -f "$MW" ]; then ok "app/src/com/gabara/z0node/MinerGuard.java exists"; else bad "app/src/com/gabara/z0node/MinerGuard.java exists" "file missing"; fi
 if [ -f "$C2T" ]; then ok "tests/host/com/gabara/z0node/C2HelpersTest.java exists"; else bad "tests/host/com/gabara/z0node/C2HelpersTest.java exists" "file missing"; fi
-if [ -f "$KH" ] && grep -Eq '^import android\.' "$KH"; then bad "KeeperHeartbeat has no Android imports (host-testable)" "android import found"; else ok "KeeperHeartbeat has no Android imports (host-testable)"; fi
-if [ -f "$WP" ] && grep -Eq '^import android\.' "$WP"; then bad "WatchdogPolicy has no Android imports (host-testable)" "android import found"; else ok "WatchdogPolicy has no Android imports (host-testable)"; fi
-if [ -f "$MW" ] && grep -Eq '^import android\.' "$MW"; then bad "MinerGuard has no Android imports (host-testable)" "android import found"; else ok "MinerGuard has no Android imports (host-testable)"; fi
+if [ -f "$KH" ] && match_e '^import android\.' "$KH"; then bad "KeeperHeartbeat has no Android imports (host-testable)" "android import found"; else ok "KeeperHeartbeat has no Android imports (host-testable)"; fi
+if [ -f "$WP" ] && match_e '^import android\.' "$WP"; then bad "WatchdogPolicy has no Android imports (host-testable)" "android import found"; else ok "WatchdogPolicy has no Android imports (host-testable)"; fi
+if [ -f "$MW" ] && match_e '^import android\.' "$MW"; then bad "MinerGuard has no Android imports (host-testable)" "android import found"; else ok "MinerGuard has no Android imports (host-testable)"; fi
 has "$KH" 'static final long MAX_AGE_SECS = 10L;' "KeeperHeartbeat.MAX_AGE_SECS is 10 s (equals the dashboard KEEPER_HEARTBEAT_MAX_AGE_SECS)"
 has "$KH" 'static boolean shouldStartOnOpen(boolean userStoppedMarker, boolean heartbeatFresh)' "KeeperHeartbeat has the documented open-app start rule"
 has "$WP" 'static final int Z0D_MAX_AUTO = 5;' "WatchdogPolicy allows 5 automatic z0d restarts per window"
@@ -1335,7 +1350,7 @@ body_has "$NS" 'private boolean stopForMigration()' 'blockMigration(new File(run
 body_has "$NS" 'private boolean stopForMigration()' 'Recovery: tap Stop all services in the Gabara Z0 Node app (web dashboard: System -> Services -> Stop all services)' "the block reason carries a recovery action valid in the native app and the web dashboard"
 body_has "$NS" 'private boolean stopForMigration()' 'walletStopPids.clear();' "stopForMigration resets the per-attempt wallet stop state"
 body_has "$NS" 'private boolean stopForMigration()' 'for (int p : d) kill(p);' "stopForMigration stops the old z0-dashboard (supervisors first)"
-if awk '/private boolean stopForMigration\(\)/{f=1} f&&/for \(int p : d\) kill\(p\);/{d=NR} f&&/walletStopPids\.add\(p\)/{if(!w)w=NR} f&&/services still stopping/{print (d>0&&w>d)?"ok":"bad"; exit}' "$NS" | grep -q ok; then ok "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; else bad "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; fi
+if awk '/private boolean stopForMigration\(\)/{f=1} f&&/for \(int p : d\) kill\(p\);/{d=NR} f&&/walletStopPids\.add\(p\)/{if(!w)w=NR} f&&/services still stopping/&&!p{print (d>0&&w>d)?"ok":"bad"; p=1}' "$NS" | match_g ok; then ok "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; else bad "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; fi
 count_eq "$NS" 'for (String w : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"})' 3 "stopForMigration re-scans wallet/prover leftovers (wait loop + service shutdown)"
 body_has "$NS" 'private boolean runMigrationV3(File marker, int code)' 'if (migrationBlocked) return false;' "a blocked stopForMigration is never overwritten by a silent deferral"
 body_has "$NS" 'private boolean runMigrationV3(File marker, int code)' 'if (!coreApplied && !freshInstall && ((inBin && "z0d".equals(n)) || "core-version".equals(n))) {' "the replay-pending marker is gated on the pre-existing installation flag, not the persisted origin"
@@ -1353,7 +1368,7 @@ has "$BM" 'applyLegacyConfigRules(File b, boolean v3Origin)' "applyLegacyConfigR
 has "$BM" 'AssetSync.configAction(v3Origin,' "applyLegacyConfigRules passes the origin to configAction"
 has "$MA" 'Update migration waiting: ' "MainActivity shows a migration waiting reason in the sync card"
 # F050/F060: compiled checkpoint 53,000 tied to the bundled checkpoint file.
-has "$MN" 'const MAIN_COMPILED_CHECKPOINT: u64 = 53_000;' "MAIN_COMPILED_CHECKPOINT is 53,000 (z0 3.0.1)"
+has "$MN" 'const MAIN_COMPILED_CHECKPOINT: u64 = 56_400;' "MAIN_COMPILED_CHECKPOINT is 56,400 (z0 3.0.2)"
 lacks "$MN" 'const MAIN_COMPILED_CHECKPOINT: u64 = 46_500;' "the stale 46,500 constant is gone"
 has "$MN" 'include_bytes!("../../native/z0/crates/z0-node/checkpoints/main.bin")' "a unit test ties the constant to the bundled checkpoint file"
 has "$MN" 'fn eligible_height_for(tip_h: u64, archive: bool, checkpoint_only: bool, depth: Option<u64>) -> Option<u64>' "main.rs has the pure eligible_height_for helper"
@@ -1418,8 +1433,8 @@ has "$ROOT/CONTRIBUTING.md" 'pruning_staking' "CONTRIBUTING.md names the pruning
 has "$ROOT/CONTRIBUTING.md" '--node-tests' "CONTRIBUTING.md documents run_native_tests.sh --node-tests"
 lacks "$ROOT/CHANGELOG.md" 'API smoke 313 → TBD' "CHANGELOG.md has no unresolved API smoke placeholder"
 has "$ROOT/CHANGELOG.md" '125** on Windows (130 unix expected' "CHANGELOG.md qualifies the un-run unix dashboard test count"
-has "$ROOT/README.md" '135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01' "README.md states the Linux-verified unix dashboard test count"
-has "$ROOT/CONTRIBUTING.md" '135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01' "CONTRIBUTING.md states the Linux-verified unix dashboard test count"
+has "$ROOT/README.md" '359 tests on Windows / 377 on Linux in Docker (incl. unix-only tests)' "README.md states the final dashboard test counts (Windows and Linux unix suite)"
+has "$ROOT/CONTRIBUTING.md" '359 tests on Windows / 377 on Linux in Docker (incl. unix-only tests)' "CONTRIBUTING.md states the final dashboard test counts (Windows and Linux unix suite)"
 has "$ROOT/tests/ui/README.md" '392 checks' "tests/ui/README.md states the current API smoke count"
 has "$API" 'C3: prune error followed by a successful pass clears last_prune_error' "api_smoke checks the latest prune line classification"
 has "$API" 'C3: storage.punch_supported is a boolean or null' "api_smoke checks the tri-state punch field type"
@@ -1587,6 +1602,40 @@ has "$ROOT/patches/upstream-wallet-claim-binding-pairing.patch" 'fn the_first_st
 has "$RN" 'upstream-wallet-claim-binding-pairing' "run_native_tests.sh applies the F022 patch"
 has "$ROOT/scripts/build_android.sh" 'patches/upstream-wallet-claim-binding-pairing.patch' "build_android.sh applies the F022 patch"
 has "$ROOT/.github/workflows/ci.yml" 'upstream-wallet-claim-binding-pairing' "ci.yml applies the F022 patch in order"
+# v3.2.0 Phase 3: native patch 11 (stake plan/result JSON + enforced fee cap).
+P11="$ROOT/patches/upstream-wallet-stake-json.patch"
+P11MD="$ROOT/patches/upstream-wallet-stake-json.md"
+if [ -f "$P11" ]; then ok "patches/upstream-wallet-stake-json.patch exists"; else bad "patches/upstream-wallet-stake-json.patch exists" "file missing"; fi
+if [ -f "$P11MD" ]; then ok "patches/upstream-wallet-stake-json.md exists"; else bad "patches/upstream-wallet-stake-json.md exists" "file missing"; fi
+has "$P11" 'plan_json' "patch 11 adds --plan-json"
+has "$P11" 'result_json' "patch 11 adds --result-json"
+has "$P11" 'max_fee_atoms' "patch 11 adds --max-fee-atoms"
+has "$P11" 'z0-wallet-stake-plan' "patch 11 writes the versioned z0-wallet-stake-plan schema"
+has "$P11" 'z0-wallet-stake-result' "patch 11 writes the versioned z0-wallet-stake-result schema"
+has "$P11" 'plan_digest' "patch 11 computes the approval plan_digest"
+has "$P11" 'fee cap exceeded' "patch 11 refuses fees over --max-fee-atoms"
+has "$P11" 'CallFailure::Lost' "patch 11 records a lost submitbond answer with the expected stake id"
+has "$P11" 'run_stake_queue_report' "patch 11 adds the shared queue planner/executor"
+has "$P11" 'fn dev_native_transport(' "patch 11 gates dev-native raw transport to a dev chain"
+has "$P11" 'fn chain_allows_dev_native(' "patch 11 verifies the node chain id is a dev network before allowing dev-native"
+has "$ROOT/dashboard/src/wallet.rs" 'preview_rpc_was_running' "wallet.rs tracks whether a stake preview stopped the hot RPC"
+has "$ROOT/dashboard/src/wallet.rs" 'pub fn keep_rpc_down_after_preview(&self)' "wallet.rs keeps RPC down for the approved stake job after a preview"
+has "$ROOT/dashboard/src/wallet.rs" 'a stake preview is in progress; try again shortly' "wallet.rs refuses other commands while a stake preview holds the RPC"
+has "$MN" 'preview_hold_rpc_flushed()' "main.rs treats the preview-held RPC as flushed for approval inputs"
+has "$P11MD" '122905c7b3f89fc432bda63c2cbc9fe32d664d5a04b06e909da45346b8f6c2c6' "patch 11 companion records the current sha256"
+has "$RN" 'upstream-wallet-stake-json' "run_native_tests.sh applies patch 11"
+has "$ROOT/scripts/build_android.sh" 'patches/upstream-wallet-stake-json.patch' "build_android.sh applies patch 11"
+has "$ROOT/.github/workflows/ci.yml" 'upstream-wallet-stake-json' "ci.yml applies patch 11 in order"
+has "$ROOT/NOTICE" 'upstream-wallet-stake-json' "NOTICE lists patch 11"
+has "$AR" 'upstream-wallet-stake-json.patch' "ARCHITECTURE.md lists patch 11"
+has "$BPG" 'upstream-wallet-stake-json' "BUILD_GUIDE.md lists patch 11"
+# Phase 3 dashboard helpers/routes added by the same work.
+has "$MN" 'autostake_plan' "main.rs includes the autostake_plan module (patch 11 plan/result validation)"
+has "$MN" '"/api/autostake/dismiss"' "main.rs adds POST /api/autostake/dismiss"
+has "$MN" 'prep_paid_bond_missing' "main.rs surfaces prep_paid_bond_missing"
+has "$MN" 'acc_wallet_cmd_guard' "POST /api/wallet/cmd rejects client-supplied stake plan/result paths and fee overrides"
+has "$ROOT/dashboard/src/ui.js" 'reconcileAutoStake' "ui.js exposes unresolved Reconcile"
+has "$ROOT/dashboard/src/ui.js" 'dismissAutoStake' "ui.js exposes unresolved Dismiss"
 # F052 (fixed in WP2 C2; pinned here as well).
 body_has "$DA" 'public void onReceivedError(WebView view, WebResourceRequest req' 'if (loadRetries >= 12)' "F052: the retry budget is bounded and falls through to the native panel"
 body_has "$DA" 'private void pollToken()' 'ensureNodeScreenButton();' "F052: the start screen always offers Open node screen (token never appears)"
@@ -1621,18 +1670,18 @@ has "$UG" 'https only' "USER_GUIDE.md documents the https-only pool site (F087)"
 has "$UG" 'claim binding' "USER_GUIDE.md documents the paired-voter claim binding (F022)"
 has "$TS" 'https-only pool site' "TROUBLESHOOTING.md documents the https-only pool site refusal (F087)"
 has "$AR" 'upstream-wallet-claim-binding-pairing.patch' "ARCHITECTURE.md lists the F022 claim-binding patch"
-has "$BPG" 'ten-patch stack' "BUILD_GUIDE.md states the ten-patch stack"
-# WP3 review fix: the ten-patch stack, NOTICE attribution and the final test counts are consistent.
+has "$BPG" 'eleven-patch stack' "BUILD_GUIDE.md states the eleven-patch stack"
+# WP3 review fix: the patch stack, NOTICE attribution and the final test counts are consistent.
 lacks "$BPG" '9-patch' "BUILD_GUIDE.md has no stale 9-patch wording (review)"
-has "$BPG" 'four `upstream-wallet-*` patches' "BUILD_GUIDE.md names the four upstream-wallet-* patches (review)"
+has "$BPG" 'fifth, `upstream-wallet-stake-json`' "BUILD_GUIDE.md names the five upstream-wallet-* patches (review)"
 lacks "$BPG" 'is applied last;' "BUILD_GUIDE.md no longer says android-log-privacy is applied last (review)"
 has "$BPG" 'MinerActive' "BUILD_GUIDE.md lists MinerActive among the pure-Java helpers (review)"
 has "$ROOT/NOTICE" 'upstream-wallet-claim-binding-pairing' "NOTICE lists the tenth patch for the bundled z0 binaries (review)"
 has "$ROOT/scripts/build_android.sh" 'patches/upstream-wallet-claim-binding-pairing.patch' "build_android.sh header/body names the claim-binding patch (review)"
-has "$ROOT/tests/ui/README.md" '367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks' "tests/ui/README.md states the final Java check count (review)"
-has "$ROOT/README.md" '367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks' "README.md states the final Java check count (review)"
-has "$ROOT/CONTRIBUTING.md" '367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks' "CONTRIBUTING.md states the final Java check count (review)"
-has "$ROOT/docs/BUILD_GUIDE.md" '367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks' "BUILD_GUIDE.md states the final Java check count (review)"
+has "$ROOT/tests/ui/README.md" '3142 checks' "tests/ui/README.md states the final Java check count (review)"
+has "$ROOT/README.md" '3142 checks' "README.md states the final Java check count (review)"
+has "$ROOT/CONTRIBUTING.md" '3142 checks' "CONTRIBUTING.md states the final Java check count (review)"
+has "$ROOT/docs/BUILD_GUIDE.md" '3142 checks' "BUILD_GUIDE.md states the final Java check count (review)"
 has "$ROOT/CHANGELOG.md" 'WP3' "CHANGELOG.md has the WP3 entry"
 lacks "$UG" 'Applies to **`v2.2.0`** (versionCode 29)' "USER_GUIDE.md no longer says the guide applies to v2.2.0 (F054)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'WP3' "FEATURE_INVENTORY.md records the WP3 corrections (F054)"
@@ -1770,7 +1819,7 @@ has "$AR" 'core-version' "ARCHITECTURE data layout lists run/core-version (F115)
 has "$AR" 'z0d.json.before-v3' "ARCHITECTURE data layout lists run/z0d.json.before-v3 (F115)"
 has "$AR" 'network-superseded-v2' "ARCHITECTURE data layout lists data/network-superseded-v2 (F115)"
 has "$AR" 'POST /api/storage/profile' "ARCHITECTURE documents POST /api/storage/profile (F048/F115)"
-has "$AR" '"app_version":"3.1.0 (34)"' "ARCHITECTURE sample status is the current app version (F103/F115)"
+has "$AR" '"app_version":"3.2.0 (36)"' "ARCHITECTURE sample status is the current app version (F103/F115)"
 lacks "$AR" '"app_version":"2.2.0 (29)"' "ARCHITECTURE sample status no longer shows 2.2.0 (29)"
 has "$AR" 'writes this stock retention profile' "ARCHITECTURE documents the v3 stock-profile OFF behaviour (F048)"
 lacks "$AR" 'switch OFF removes the three keys' "ARCHITECTURE no longer says OFF removes the three prune keys (F048)"
@@ -1798,7 +1847,7 @@ has "$ROOT/docs/FEATURE_INVENTORY.md" 'New subaddress' "FEATURE_INVENTORY uses t
 lacks "$ROOT/docs/FEATURE_INVENTORY.md" 'New address flow' "FEATURE_INVENTORY no longer says New address flow (F116)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'Node screen' "FEATURE_INVENTORY has the Node screen entry (F116)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'POST /api/storage/profile' "FEATURE_INVENTORY lists the retention profiles endpoint (F116)"
-has "$ROOT/docs/FEATURE_INVENTORY.md" '547 steps' "FEATURE_INVENTORY states the current selftest step count (F102/F112)"
+has "$ROOT/docs/FEATURE_INVENTORY.md" '666 steps' "FEATURE_INVENTORY states the current selftest step count (F102/F112)"
 has "$ROOT/README.md" 'ci.yml' "README states the CI status accurately (F113)"
 lacks "$ROOT/README.md" 'not yet executed' "README no longer says the workflows were never executed (F113)"
 has "$CIT" 'test_update_android.sh' "ci.yml runs tests/host/test_update_android.sh (F113)"
@@ -1812,24 +1861,24 @@ has "$ABW" 'bash scripts/secret_scan.sh' "android-build.yml runs the privacy sca
 has "$ABW" 'NOT yet executed on a CI runner' "android-build.yml status stays honest (F113)"
 has "$ROOT/tests/ui/README.md" 'POST /api/storage/profile' "tests/ui/README fixture row names POST /api/storage/profile (F112)"
 has "$ROOT/tests/ui/README.md" 'replay=' "tests/ui/README fixture row names the &replay=N progress fixture (F112)"
-has "$ROOT/tests/ui/README.md" 'ok:true, total:547, passed:547, failed:0' "tests/ui/README reports the current selftest result row (F102/F112)"
+has "$ROOT/tests/ui/README.md" 'ok:true, total:666, passed:666, failed:0' "tests/ui/README reports the current selftest result row (F102/F112)"
 lacks "$ROOT/tests/ui/README.md" 'total:301' "tests/ui/README no longer reports the 301-step v2.2.0 result as latest (F112)"
 has "$APIMD" '# Dashboard HTTP routes and native bridge reference' "docs/API.md exists with the route/bridge reference (F118)"
 has "$APIMD" 'secureStoreAvailable()` | no (uncalled)' "docs/API.md marks the uncalled bridge helpers (F118)"
 n_api_routes="$(grep -cE '^\| (GET|POST) \| `' "$APIMD")"
-if [ "$n_api_routes" -eq 44 ]; then ok "docs/API.md lists all 42 route arms + login/logout ($n_api_routes rows, F118)"; else bad "docs/API.md route row count" "expected 44 rows, found $n_api_routes"; fi
+if [ "$n_api_routes" -eq 66 ]; then ok "docs/API.md lists all 64 route arms + login/logout ($n_api_routes rows, F118; v3.2.0 added 15 release-checks routes + /api/watch/enroll + Phase 2 alert outbox/ack + Phase 3 autostake dismiss)"; else bad "docs/API.md route row count" "expected 66 rows, found $n_api_routes"; fi
 n_mn_routes="$(grep -E '\("(GET|POST)", "/' "$MN" | grep -v assert_eq | wc -l | tr -d ' ')"
-if [ "$n_mn_routes" -eq 42 ]; then ok "main.rs has 42 (method, path) route arms (F118)"; else bad "main.rs route arm count" "expected 42, found $n_mn_routes"; fi
+if [ "$n_mn_routes" -eq 64 ]; then ok "main.rs has 64 (method, path) route arms (F118; v3.2.0 release-checks routes + /api/watch/enroll + Phase 2 alert outbox/ack + Phase 3 autostake dismiss)"; else bad "main.rs route arm count" "expected 64, found $n_mn_routes"; fi
 missing_routes=""
 for p in $(grep -oE '\("(GET|POST)", "/[^"]*"' "$MN" | sed -E 's/.*"(\/[^"]*)"/\1/' | sort -u); do
-  grep -Fq "\`$p\`" "$APIMD" || missing_routes="$missing_routes $p"
+  match_f "\`$p\`" "$APIMD" || missing_routes="$missing_routes $p"
 done
 if [ -z "$missing_routes" ]; then ok "every main.rs route path appears in docs/API.md (F118)"; else bad "docs/API.md is missing routes" "$missing_routes"; fi
 n_bridge="$(awk '/@JavascriptInterface/{getline; if (match($0, /(public|void|boolean|String)[^(]*\(/)) { s=substr($0,RSTART,RLENGTH); sub(/.* /,"",s); sub(/\(.*/,"",s); print s } }' "$DA" | sort -u | wc -l | tr -d ' ')"
-if [ "$n_bridge" -eq 28 ]; then ok "DashboardActivity exposes 28 @JavascriptInterface bridge methods (F118)"; else bad "bridge method count" "expected 28, found $n_bridge"; fi
+if [ "$n_bridge" -eq 32 ]; then ok "DashboardActivity exposes 32 @JavascriptInterface bridge methods (F118; v3.2.0 Phase 1 added watchEnrol + watchRevoke)"; else bad "bridge method count" "expected 32, found $n_bridge"; fi
 missing_bridge=""
 for m in $(awk '/@JavascriptInterface/{getline; if (match($0, /(public|void|boolean|String)[^(]*\(/)) { s=substr($0,RSTART,RLENGTH); sub(/.* /,"",s); sub(/\(.*/,"",s); print s } }' "$DA" | sort -u); do
-  grep -Fq "\`$m(" "$APIMD" || missing_bridge="$missing_bridge $m"
+  match_f "\`$m(" "$APIMD" || missing_bridge="$missing_bridge $m"
 done
 if [ -z "$missing_bridge" ]; then ok "every Z0Native bridge method appears in docs/API.md (F118)"; else bad "docs/API.md is missing bridge methods" "$missing_bridge"; fi
 
@@ -1882,10 +1931,10 @@ has "$SELF" 'WP4 F100 review' "selftest covers the F100 regression (a failed che
 has "$SELF" 'WP4 F029 review' "selftest covers the F029 banner wording"
 # --- CI / docs / privacy scan
 ui_job="$(sed -n '/^  ui-selftest:/,/^  wallet-lock-tests:/p' "$CIT")"
-if printf '%s\n' "$ui_job" | grep -Fq -- 'runs-on: windows-latest'; then ok "review #12/#15: ci.yml ui-selftest runs on windows-latest"; else bad "review #12/#15: ci.yml ui-selftest runs on windows-latest" "not found in the ui-selftest job"; fi
-if printf '%s\n' "$ui_job" | grep -Fq -- 'shell: bash'; then ok "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; else bad "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; fi
-if printf '%s\n' "$ui_job" | grep -Fq -- 'ubuntu-latest'; then bad "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest" "ubuntu-latest still in the job"; else ok "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest"; fi
-if printf '%s\n' "$ui_job" | grep -Fq -- '/tmp/fixture_server.log'; then bad "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; else ok "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; fi
+if printf '%s\n' "$ui_job" | match_f -- 'runs-on: windows-latest'; then ok "review #12/#15: ci.yml ui-selftest runs on windows-latest"; else bad "review #12/#15: ci.yml ui-selftest runs on windows-latest" "not found in the ui-selftest job"; fi
+if printf '%s\n' "$ui_job" | match_f -- 'shell: bash'; then ok "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; else bad "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; fi
+if printf '%s\n' "$ui_job" | match_f -- 'ubuntu-latest'; then bad "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest" "ubuntu-latest still in the job"; else ok "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest"; fi
+if printf '%s\n' "$ui_job" | match_f -- '/tmp/fixture_server.log'; then bad "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; else ok "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; fi
 has "$ROOT/scripts/secret_scan.sh" 'long_addr_reviewed_vector()' "review #14: secret_scan.sh has the reviewed synthetic-vector allowlist"
 has "$ROOT/scripts/secret_scan.sh" 'LONG_ADDR_SHA_VALID="e5e34a006615cd0bd4326b73a28439fb012c347190b1bba0dd62e5cc8c93d80b"' "review #14: address-valid.txt is pinned by sha256"
 has "$ROOT/scripts/secret_scan.sh" 'long_addr_file_flagged()' "review #14: the hit message lists only non-excluded files"
@@ -1975,7 +2024,7 @@ has "$ROOT/tests/host/run_java_tests.sh" 'AssetSyncTest/ReplayLog (126 checks' "
 
 # -------------------------------------------------------------------------------------------------
 # Phase 1 extension (2027-01-01): Phase 1B reconciliation remediation (G1-G11 gap pins, the
-# Windows-runnable F073/F128 + F130 tests, the tests/ui/README checked-in 547-step report row).
+# Windows-runnable F073/F128 + F130 tests, the tests/ui/README checked-in 593-step v3.2.0 report row).
 echo "== Phase 1 extension: Phase 1B reconciliation pins (G1-G11, F073/F128, F130, G9)"
 # G1: USER_GUIDE 45 C clamp wording (WP3 review #9).
 has "$UG" 'saving clamps it to the 45 °C hard ceiling, so the saved value is the effective one' "G1: USER_GUIDE says saving clamps the battery temperature limit to the 45 °C hard ceiling"
@@ -2014,11 +2063,11 @@ has "$ROOT/patches/android-lock-fallbacks.patch" 'fn stale_or_forged_sidecar_can
 has "$RN" 'android-lock-fallbacks' "G8: run_native_tests.sh applies android-lock-fallbacks.patch"
 has "$AR" 'flock(2)`, kernel-released; no owner file' "G8: ARCHITECTURE describes the vote-journal lock as kernel flock(2) with no owner file"
 has "$MG" 'No owner files; leftover `*.owner` files from 3.0.3 or older are ignored' "G8: MIGRATION_V3 says no owner files exist and leftover *.owner files are ignored"
-# G9: tests/ui/README checked-in self-test row names the tracked 547-step report and the JSON agrees.
-has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 547-step v3.1.0 report**' "G9: tests/ui/README.md names the checked-in report as the 547-step v3.1.0 report"
+# G9: tests/ui/README checked-in self-test row names the tracked 666-step v3.2.0 report and the JSON agrees.
+has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 666-step v3.2.0 report**' "G9: tests/ui/README.md names the checked-in report as the 666-step v3.2.0 report"
 lacks "$ROOT/tests/ui/README.md" 'the 527-step WP3 report**' "G9: the stale '527-step WP3 report' checked-in claim is gone"
 lacks "$ROOT/tests/ui/README.md" 'is the 478-step C4 report' "G9: the stale 'is the 478-step C4 report' checked-in claim is gone"
-if grep -aq '"total":547,"passed":547,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 547-step v3.1.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 547/547/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 547/547/0 report the README row names" "tracked JSON or README mismatch"; fi
+if grep -aq '"total":666,"passed":666,"failed":0' "$ROOT/tests/ui/selftest-report.json" && match_f 'Checked-in self-test result: **the 666-step v3.2.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 666/666/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 666/666/0 report the README row names" "tracked JSON or README mismatch"; fi
 # G10: sensitive clipboard (F095): EXTRA_IS_SENSITIVE on API 33+ and the 45 s clear timer.
 has "$DA" 'ClipDescription.EXTRA_IS_SENSITIVE' "G10: copySensitive marks the clip EXTRA_IS_SENSITIVE (API 33+)"
 has "$DA" 'private static final long CLIP_CLEAR_MS = 45_000L;' "G10: the sensitive clipboard clear timer is 45 s"
@@ -2047,6 +2096,596 @@ has "$ROOT/tests/ui/selftest.js" 'canvas.gabara-iris' "eye: the UI self-test ins
 has "$ROOT/tests/ui/selftest.js" 'const renderedEye = canvas => {' "eye: the UI self-test samples rendered eye pixels"
 has "$UG" 'Eclipse eye' "eye: the user guide describes the Eclipse eye"
 has "$ROOT/tests/ui/capture_eye_gif.ps1" 'gabara-wallet-eye.js' "eye: capture_eye_gif.ps1 drives the real eye component for the README animation"
+# v3.2.0 theme pack: the GabaraLooks module in ui.js (local procedural canvases only — no network,
+# storage, eval, images, workers or timers), the [data-gabara] token blocks and picker CSS, the
+# large kit eye for Eclipse (per-scale pigment cache, per-host instance guard, 924x528), the
+# classic eye kept for Dark/Light/Nineveh/Kyoto, the round 55 px Nineveh/Kyoto badge, the mobile
+# eye-inset fix, the contained classic fallback, WCAG AA nineveh/kyoto tokens and the unchanged
+# wallet-eye state mapping.
+THEME_MOD="$(awk '/^const GabaraLooks = \(function \(\) \{/{f=1} f{print} f&&/^\}\)\(\);/{exit}' "$UI")"
+THEME_CSS="$(awk '/v3\.2\.0 theme pack: theme picker/{f=1} f{print}' "$CSSC")"
+theme_mod_has() { if printf '%s\n' "$THEME_MOD" | match_f -- "$1"; then ok "$2"; else bad "$2" "missing [$1] in the GabaraLooks theme module"; fi; }
+theme_mod_lacks() { if printf '%s\n' "$THEME_MOD" | match_f -- "$1"; then bad "$2" "unexpected [$1] in the GabaraLooks theme module"; else ok "$2"; fi; }
+theme_css_has() { if printf '%s\n' "$THEME_CSS" | match_f -- "$1"; then ok "$2"; else bad "$2" "missing [$1] in the theme CSS block"; fi; }
+theme_css_lacks() { if printf '%s\n' "$THEME_CSS" | match_f -- "$1"; then bad "$2" "unexpected [$1] in the theme CSS block"; else ok "$2"; fi; }
+if [ -n "$THEME_MOD" ] && printf '%s\n' "$THEME_MOD" | match_f -- 'return Object.freeze({valid,base,isCustom,choose,choices,decorate,thumbnails,mountEye,makeEye,paint});'; then ok "theme: the GabaraLooks module is present in ui.js and exports its frozen API"; else bad "theme: the GabaraLooks module is present in ui.js and exports its frozen API" "module not found"; fi
+theme_mod_has 'const designs = Object.freeze(["eclipse","nineveh","kyoto"]);' "theme: GabaraLooks defines the three custom designs (eclipse, nineveh, kyoto)"
+theme_mod_has 'const names = Object.freeze(["dark","light",...designs]);' "theme: GabaraLooks accepts dark/light plus the three custom themes"
+theme_mod_has 'canvas.className="gz-real-eye";' "theme: the kit eye canvas carries the .gz-real-eye class"
+theme_mod_has 'function mountEye(host){' "theme: GabaraLooks mounts the large kit eye for Eclipse"
+theme_mod_has 'function makeEye(surface,s=1.65){' "theme: the kit eye renderer runs at scale 1.65 (924x528)"
+theme_mod_has 'const pigmentCache = new Map();' "theme: the kit eye pigment cache is a scale-keyed Map (the 0.55 thumbnail cannot evict the 1.65 eye)"
+theme_mod_has 'const instances = new WeakMap();' "theme: the kit eye keeps a per-host instance WeakMap guard"
+theme_mod_has 'if(instances.has(host))return instances.get(host);' "theme: mountEye returns the existing per-host instance instead of mounting a second eye"
+theme_mod_has 'instances.delete(host);' "theme: destroying the kit eye releases its per-host instance"
+theme_mod_has 'const canOpen = state === "unlocked" && !document.hidden;' "theme: the kit eye opens only for the confirmed unlocked state on a visible page"
+theme_mod_has 'document.addEventListener("visibilitychange",hide);' "theme: the kit eye closes on visibilitychange while hidden"
+theme_mod_has 'window.matchMedia("(prefers-reduced-motion: reduce)")' "theme: the kit eye respects prefers-reduced-motion"
+theme_mod_lacks 'fetch(' "theme: the theme module performs no network fetch"
+theme_mod_lacks 'XMLHttpRequest' "theme: the theme module uses no XMLHttpRequest"
+theme_mod_lacks 'WebSocket' "theme: the theme module uses no WebSocket"
+theme_mod_lacks 'sendBeacon' "theme: the theme module uses no sendBeacon"
+theme_mod_lacks 'new Image(' "theme: the theme module loads no image files"
+theme_mod_lacks 'eval(' "theme: the theme module uses no eval"
+theme_mod_lacks 'new Function' "theme: the theme module uses no new Function"
+theme_mod_lacks 'localStorage' "theme: the theme module uses no localStorage"
+theme_mod_lacks 'sessionStorage' "theme: the theme module uses no sessionStorage"
+theme_mod_lacks 'document.cookie' "theme: the theme module does not read or write cookies"
+theme_mod_lacks 'setInterval' "theme: the theme module uses no setInterval"
+theme_mod_lacks 'setTimeout' "theme: the theme module uses no setTimeout"
+theme_mod_lacks 'Worker' "theme: the theme module uses no Worker"
+theme_mod_lacks 'http://' "theme: the theme module references no external http host"
+theme_mod_lacks 'https://' "theme: the theme module references no external https host"
+theme_mod_lacks '</script' "theme: the theme module contains no closing script sequence"
+has "$UI" 'if (GabaraLooks.valid(j.theme)) S.prefs.theme = j.theme;' "theme: loadPrefs accepts only valid theme keys from the existing z0ui cookie"
+has "$UI" 'const t = GabaraLooks.base(S.prefs.theme);' "theme: applyTheme derives data-theme from the base of the selected theme"
+has "$UI" 'GabaraLooks.choose(S.prefs.theme);' "theme: applyTheme delegates data-theme/data-gabara to GabaraLooks.choose"
+has "$UI" 'S.prefs.theme = GabaraLooks.base(S.prefs.theme) === "light" ? "dark" : "light";' "theme: the top-bar toggle alternates the base dark/light theme"
+has "$UI" 'GabaraLooks.decorate(v, S.prefs.theme);' "theme: renderView decorates custom-theme hero artwork and previews"
+has "$UI" 'const eclipse = S.prefs.theme === "eclipse";' "theme: syncWalletEye selects the kit eye only for the eclipse theme"
+body_has "$UI" 'function syncWalletEye(opts)' 'renderedEclipseEye = true;' "theme: renderedEclipseEye is set inside the eclipse kit-eye mount path"
+body_has "$UI" 'function syncWalletEye(opts)' 'walletEyeApi = GabaraLooks.mountEye(host);' "theme: the eclipse eye is mounted through GabaraLooks.mountEye"
+body_has "$UI" 'function syncWalletEye(opts)' 'walletEyeApi = window.GabaraWalletEye.mount(host);' "theme: the classic eye (and the eclipse fallback) mounts through GabaraWalletEye.mount"
+count_eq "$UI" 'walletEyeApi = window.GabaraWalletEye.mount(host);' 2 "theme: GabaraWalletEye.mount is used for the classic themes and the eclipse classic fallback"
+has "$UI" 'if (!GabaraLooks.valid(t)) return;' "theme: setThemeChoice rejects unknown theme keys before saving"
+has "$UI" 'if (b) b.focus({ preventScroll: true });' "theme: setThemeChoice returns focus to the chosen button after re-render"
+has "$UI" 'if (GabaraLooks.valid(q.get("theme"))) {' "theme: the ?theme= boot parameter accepts custom themes via GabaraLooks.valid"
+has "$UI" 'GabaraLooks.choices(t)' "theme: Settings -> Appearance renders the five-choice picker from GabaraLooks.choices"
+lacks "$UI" 'j.theme === "light" || j.theme === "dark"' "theme: loadPrefs no longer restricts stored themes to light/dark"
+has "$UI" 'WCAG AA text contrast in all five themes' "theme: the Layout card wording names WCAG AA in all five themes (no stale both-themes claim)"
+lacks "$UI" 'WCAG AA text contrast in both themes' "theme: the stale 'in both themes' contrast wording is gone"
+lacks "$UI" 'semantic buttons and radio cards' "theme: the stale Layout card wording no longer calls the theme picker radio cards"
+has "$ROOT/tests/ui/selftest.js" 'canvas.gz-real-eye' "theme: the UI self-test inspects the rendered Eclipse kit-eye canvas"
+has "$ROOT/tests/ui/selftest.js" 'data-gz-choice' "theme: the UI self-test drives the five-choice theme picker"
+has "$ROOT/tests/ui/selftest.js" 'theme: WCAG AA contrast probe' "theme: the UI self-test probes WCAG AA contrast for all five themes"
+has "$ROOT/tests/ui/selftest.js" '?theme= boot parameter' "theme: the UI self-test covers the ?theme= boot parameter for custom themes"
+has "$ROOT/tests/ui/selftest.js" 'canvas.gabara-iris' "theme: the UI self-test still exercises the classic eye for the other four themes"
+has "$CSSC" ':root[data-gabara="eclipse"]{' "theme: Eclipse tokens are scoped under :root[data-gabara=eclipse]"
+has "$CSSC" ':root[data-gabara="nineveh"]{' "theme: Nineveh tokens are scoped under :root[data-gabara=nineveh]"
+has "$CSSC" ':root[data-gabara="kyoto"]{' "theme: Kyoto tokens are scoped under :root[data-gabara=kyoto]"
+has "$CSSC" '--blue:#8cc0ff;--red:#ff9a9a;--violet:#c0adff;--emerald:#3fe0aa;' "theme: Nineveh overrides the status tokens for WCAG AA on its lighter surfaces"
+has "$CSSC" '--dim:#6b6463;' "theme: Kyoto --dim is the AA value on --surface-3"
+has "$CSSC" '--violet:#6d28d9;' "theme: Kyoto --violet is the AA value for .chip.violet"
+has "$CSSC" '[data-theme="light"] .vj-also{color:var(--amber-deep)}' "theme: .vj-also uses the deep amber on the light base (Light + Kyoto)"
+has "$CSSC" '.gz-options{min-width:0;' "theme: the theme picker fieldset CSS is present"
+has "$CSSC" '.gz-choice,.gz-classic{' "theme: the picker card/classic toggle CSS is present"
+has "$CSSC" '.gz-thumb[data-gz-mini="nineveh"]{background:linear-gradient(135deg,#0b1f39,#daa451)}' "theme: preview CSS-gradient fallbacks are kept for the custom themes"
+has "$CSSC" '.gz-tick::after{content:"✓"}' "theme: the picker tick glyph is present"
+has "$CSSC" '[data-gabara] .hero-left .gz-scenery{' "theme: custom-theme hero scenery is scoped under [data-gabara]"
+has "$CSSC" '[data-gabara="eclipse"] .hero-ring{order:2;' "theme: Eclipse puts the large eye ring beside the text"
+has "$CSSC" '[data-gabara="eclipse"] .gz-real-eye{pointer-events:none;width:100%;height:100%;object-fit:contain;position:absolute;inset:0}' "theme: the Eclipse kit eye is contained in the ring on desktop"
+has "$CSSC" '[data-gabara="eclipse"] .gz-real-eye{inset:auto;top:50%;left:50%;width:100%;max-width:272px;max-height:none;height:auto;transform:translate(-50%,-50%)}' "theme: the mobile (<=700px) Eclipse kit eye resets inset so its height follows the canvas ratio"
+has "$CSSC" '[data-gabara="eclipse"] .hero-ring .inner .gabara-iris{position:absolute;inset:0;top:0;left:0;transform:none;width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;pointer-events:none}' "theme: the classic .gabara-iris fallback is contained and centred in the Eclipse slot"
+has "$CSSC" '[data-gabara="nineveh"] .hero-ring,[data-gabara="kyoto"] .hero-ring{width:55px;height:55px;padding:2px;background:var(--gz-accent);box-shadow:none;border-radius:50%;overflow:hidden}' "theme: the Nineveh/Kyoto 55 px ring badge is round and clipped"
+lacks "$CSSC" '[data-gabara] .hero::after{' "theme: no [data-gabara] .hero::after rule (F011 stays intact)"
+theme_css_lacks 'url(' "theme: the theme CSS block uses no url() assets"
+theme_css_lacks '@import' "theme: the theme CSS block uses no @import"
+theme_css_lacks 'expression(' "theme: the theme CSS block uses no expression()"
+theme_css_lacks 'javascript:' "theme: the theme CSS block uses no javascript: URL"
+theme_css_lacks 'http://' "theme: the theme CSS block references no external http host"
+theme_css_lacks 'https://' "theme: the theme CSS block references no external https host"
+theme_css_lacks '@font-face' "theme: the theme CSS block loads no external fonts"
+body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if (!connected || !status) return "unknown";' "theme: walletEyeStateFor mapping unchanged — unknown without connection/status"
+body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if ((wl.mode || "voting-only") !== "full" || !wl.wallet_exists) return "locked";' "theme: walletEyeStateFor mapping unchanged — non-full wallet is locked"
+body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if (wl.unlocked === true) return "unlocked";' "theme: walletEyeStateFor mapping unchanged — only confirmed unlocked opens"
+body_has "$UI" 'function walletEyeStateFor(connected, status)' 'if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";' "theme: walletEyeStateFor mapping unchanged — attestation-only when staking holds the key"
+
+# -------------------------------------------------------------------------------------------------
+# v3.2.0 Phase 1: live-balance scanner (Android + UI wiring). The dashboard half (routes, strict
+# snapshot parser, viewwatch state machine, ViewVault) already existed; this pins the Android
+# side: WatchMonitor (isolated watch-only z0-wallet-rpc on 127.0.0.1:9941, ViewVault unseal/wipe,
+# atomic snapshot/checkpoint writes), the Z0Native watchEnrol/watchRevoke bridge methods, the
+# NodeService hooks, the pure-Java scanner classes + host tests, the UI wiring and the backup
+# exclusions / no-secret-logging rules.
+# -------------------------------------------------------------------------------------------------
+WPM="$ROOT/app/src/com/gabara/z0node/WatchMonitor.java"
+WPO="$ROOT/app/src/com/gabara/z0node/WatchPolicy.java"
+WPR="$ROOT/app/src/com/gabara/z0node/WatchRpcJson.java"
+WPB="$ROOT/app/src/com/gabara/z0node/WatchBonds.java"
+WPL="$ROOT/app/src/com/gabara/z0node/WatchLedgerBuilder.java"
+WPS="$ROOT/app/src/com/gabara/z0node/WatchSnapshotBuilder.java"
+WPC="$ROOT/app/src/com/gabara/z0node/WatchRpcClient.java"
+WSC="$ROOT/app/src/com/gabara/z0node/WatchScanner.java"
+WHT="$ROOT/tests/host/com/gabara/z0node/WatchHelpersTest.java"
+WST="$ROOT/tests/host/com/gabara/z0node/WatchScannerTest.java"
+WGF="$ROOT/tests/host/fixtures/watch-snapshot.golden.json"
+RJT="$ROOT/tests/host/run_java_tests.sh"
+echo "== Phase 1: live-balance scanner (Android WatchMonitor, bridge, UI, host tests)"
+for f in "$WPM" "$WPO" "$WPR" "$WPB" "$WPL" "$WPS" "$WPC" "$WSC" "$WHT" "$WST" "$WGF"; do
+  if [ -f "$f" ]; then ok "Phase 1: ${f#$ROOT/} exists"; else bad "Phase 1: ${f#$ROOT/} exists" "file missing"; fi
+done
+# Pure-Java scanner classes: no Android imports (host-testable).
+for f in "$WPO" "$WPR" "$WPB" "$WPL" "$WPS" "$WPC" "$WSC"; do
+  lacks "$f" 'import android.' "Phase 1: ${f##*/} has no Android imports (pure Java, host-testable)"
+done
+has "$WPO" 'static String identityFromWalletHeader(String headerJson)' "Phase 1: WatchPolicy derives the wallet identity from the public v2 header"
+has "$WPO" '"z0-wallet-identity-v1|"' "Phase 1: identity basis matches wallet.rs (z0-wallet-identity-v1|<network>|<salt>)"
+has "$WPO" 'static Decision decide(String settingsJson, String materialIdentity, boolean hasSealedOrMaterial)' "Phase 1: WatchPolicy.decide covers opt-out / identity mismatch / mid-enrolment"
+has "$WPO" 'static boolean isWatchRpcCmdline(String[] argv)' "Phase 1: WatchPolicy classifies the watch-only rpc command line"
+has "$WPO" 'static Rollback selectRollback(List<Checkpoint> checkpoints, long nodeHeight, HashLookup lookup)' "Phase 1: WatchPolicy ports viewwatch::rollback_on_reorg"
+has "$WPO" 'static String verifyCanonical(View ins, Checkpoint last)' "Phase 1: WatchPolicy ports viewwatch::verify_canonical"
+has "$WPO" 'static String sealedWatchPass(byte[] plaintext, String expectedIdentity)' "Phase 1: sealed ViewVault envelope parsed by a pure, host-tested helper"
+has "$WSC" 'static final int MAX_ATTEMPTS = 3;' "Phase 1: WatchScanner retries the N1/reads/N2 bracket at most 3 times"
+has "$WPO" 'static final int CHECKPOINT_RING = 32;' "Phase 1: checkpoint ring bounded to 32 entries"
+has "$WPO" 'static final int CHECKPOINT_SPAN = 2048;' "Phase 1: checkpoint ring pruned to 2048 blocks"
+has "$WSC" 'no checkpoint matches the node'\''s canonical chain; full rescan required' "Phase 1: deep reorg logs the full-rescan requirement and writes no snapshot"
+has "$WPS" 'static final int MAX_TRANSFERS = 100;' "Phase 1: snapshot history capped at 100 entries"
+has "$WPS" 'static String sanitizeToken(String raw, int maxChars, String fallback)' "Phase 1: history kind/direction sanitized to [a-z0-9_-] tokens"
+has "$WPR" 'static final int MAX_CHARS = 16 * 1024 * 1024;' "Phase 1: watch RPC parser uses a dedicated 16 MiB bound (transfer histories)"
+has "$WPR" 'static NodeInfo parseNodeInfo(String body)' "Phase 1: getinfo parser reads the 128-hex top-level tip"
+has "$WPR" 'static HeadersAt parseHeadersAt(String body, long wantHeight)' "Phase 1: getheaders {from,count:1} parser reads the canonical block id"
+has "$WPR" 'static TransfersPage parseTransfers(String body)' "Phase 1: get_transfers parser"
+has "$WPR" 'static Balance parseBalance(String body)' "Phase 1: get_balance parser"
+has "$WPR" 'static Rewards parseRewards(String body)' "Phase 1: get_reward_account parser"
+has "$WPB" 'static final long BOND_100_ATOMS = 100L * UNIT_ATOMS;' "Phase 1: WatchBonds counts exact 100 Z0 bonds"
+has "$WPB" 'static String staleReason(Bonds b, long nowSec, long nodeHeight)' "Phase 1: bond cache staleness warning thresholds"
+has "$WPL" 'unspent incoming notes do not equal the balance' "Phase 1: WatchLedgerBuilder rejects an unspent sum mismatch"
+has "$WPL" 'by_role total does not equal the balance' "Phase 1: WatchLedgerBuilder rejects a by_role mismatch"
+has "$WPL" 'balance is not a watch-only wallet' "Phase 1: WatchLedgerBuilder requires watch_only"
+has "$WPC" 'static String post(int port, String bearer, String method, String paramsJson, int connectMs, int readMs)' "Phase 1: WatchRpcClient loopback JSON POST"
+has "$WPC" 'static boolean writeAtomicTmp(File target, String text, String tmpName)' "Phase 1: atomic snapshot/checkpoint temp+rename writer"
+lacks "$WPC" 'System.out' "Phase 1: WatchRpcClient never prints replies/tokens to stdout"
+lacks "$WPC" 'printStackTrace' "Phase 1: WatchRpcClient never prints stack traces with token/body state"
+lacks "$WPC" 'android.util.Log' "Phase 1: WatchRpcClient does not use android.util.Log"
+# Host tests registered in the suite + the golden fixture read by Rust.
+has "$RJT" 'WatchHelpersTest.java' "Phase 1: run_java_tests.sh compiles WatchHelpersTest"
+has "$RJT" 'WatchScannerTest.java' "Phase 1: run_java_tests.sh compiles WatchScannerTest"
+has "$RJT" 'com.gabara.z0node.WatchHelpersTest' "Phase 1: run_java_tests.sh runs WatchHelpersTest"
+has "$RJT" 'com.gabara.z0node.WatchScannerTest' "Phase 1: run_java_tests.sh runs WatchScannerTest"
+has "$RJT" 'export Z0_ROOT="$ROOT"' "Phase 1: run_java_tests.sh exports Z0_ROOT for the golden fixture"
+has "$WHT" 'WatchHelpers tests:' "Phase 1: WatchHelpersTest reports its own check count"
+has "$WST" 'WatchScanner tests:' "Phase 1: WatchScannerTest reports its own check count"
+# v3.2.0 remediation security-review fixes: fail closed on reward-maturity/cache errors.
+has "$WPR" 'if (r == null) return -1;' "security review: getstakinginfo parse failure returns -1 (fail closed)"
+has "$WPM" 'return s == null ? "{" : s;' "security review: existing unreadable/oversized staking cache is treated as malformed, not absent"
+has "$WSC" 'if (nodeMaturity < 0) return keep(st, "reward maturity unavailable (getstakinginfo failed)");' "security review: scanner keeps the previous snapshot when reward maturity is unavailable"
+has "$WPB" 'static final int MAX_CLAIMS = 65536;' "security review: claim cache reader bound covers the writer"
+has "$WPB" 'static final int MAX_STAKING_BYTES = 16 * 1024 * 1024;' "security review: claim cache parser bound is 16 MiB"
+has "$MN" 'watch_snapshot_golden_fixture_is_live_green' "Phase 1: main.rs has the Rust golden-snapshot test"
+has "$MN" 'include_str!("../../tests/host/fixtures/watch-snapshot.golden.json")' "Phase 1: Rust test reads tests/host/fixtures/watch-snapshot.golden.json"
+has "$WGF" '"view_level":"full"' "Phase 1: golden snapshot fixture is a full-view snapshot"
+has "$WGF" '"bonds_known":true' "Phase 1: golden snapshot fixture carries bond provenance"
+# NodeRpcJson.Info carries the top-level tip (128 hex) used by the NodeService sample.
+has "$NRJ" 'public String tip = "";' "Phase 1: NodeRpcJson.Info has the top-level tip field"
+body_has "$NRJ" 'static Info parseInfo(String body)' 'WatchPolicy.isValidHash(t)' "Phase 1: parseInfo validates the top-level tip as 128 lowercase hex"
+# WatchMonitor: isolated watch-only z0-wallet-rpc (127.0.0.1:9941, watch wallet file, token file,
+# node token file, passphrase FILE deleted as soon as the port accepts, --sync-every 0).
+has "$WPM" 'private static final String WATCH_WALLET_REL = "data/watch/z0-wallet.json";' "Phase 1: WatchMonitor opens data/watch/z0-wallet.json"
+has "$WPM" 'private static final String WATCH_TOKEN_FILE = "watch-rpc-token";' "Phase 1: WatchMonitor uses run/watch-rpc-token"
+has "$WPM" 'private static final String SNAPSHOT_FILE = "watch.snapshot.json";' "Phase 1: WatchMonitor writes run/watch.snapshot.json"
+has "$WPM" 'private static final String SCAN_FILE = "watch.scan.json";' "Phase 1: WatchMonitor writes run/watch.scan.json"
+has "$WPM" 'private static final String WATCH_RPC_LOG = "watch-rpc.log";' "Phase 1: watch rpc logs go to logs/watch-rpc.log (not the hot wallet log)"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--listen");' "Phase 1: watch rpc listens on loopback"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("127.0.0.1:" + WatchRpcClient.WATCH_RPC_PORT);' "Phase 1: watch rpc --listen 127.0.0.1:9941"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--wallet");' "Phase 1: watch rpc --wallet"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--token-file");' "Phase 1: watch rpc --token-file"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--node");' "Phase 1: watch rpc --node"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("http://127.0.0.1:" + WatchRpcClient.Z0D_PORT);' "Phase 1: watch rpc talks to the local node 127.0.0.1:9930 only"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--node-token-file");' "Phase 1: watch rpc --node-token-file"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--passphrase-file");' "Phase 1: watch rpc gets the passphrase from a 0600 file, never argv"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--sync-every");' "Phase 1: watch rpc --sync-every"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("0");' "Phase 1: watch rpc --sync-every 0"
+body_lacks "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--prover");' "Phase 1: watch rpc never gets a prover flag"
+body_lacks "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--prover-env");' "Phase 1: watch rpc never gets a prover-env flag"
+body_lacks "$WPM" 'private boolean ensureRpcRunning()' 'cmd.add("--auto";' "Phase 1: watch rpc never gets auto-attest flags"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'for (String k : ENV_SCRUB) env.remove(k);' "Phase 1: watch rpc environment scrubs hot-wallet/prover variables"
+has "$WPM" '"Z0_WALLET_PASSPHRASE"' "Phase 1: Z0_WALLET_PASSPHRASE is scrubbed from the watch rpc environment"
+has "$WPM" '"Z0_PROVER"' "Phase 1: Z0_PROVER is scrubbed from the watch rpc environment"
+has "$WPM" '"Z0_PA2_PROVER"' "Phase 1: Z0_PA2_PROVER is scrubbed from the watch rpc environment"
+has "$WPM" '"Z0_SA2_PROVER"' "Phase 1: Z0_SA2_PROVER is scrubbed from the watch rpc environment"
+has "$WPM" '"Z0_WALLET_FILE"' "Phase 1: Z0_WALLET_FILE is scrubbed from the watch rpc environment"
+has "$WPM" 'new File(bin, "z0-wallet-rpc")' "Phase 1: WatchMonitor spawns the official z0-wallet-rpc binary"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'pb.directory(data);' "Phase 1: watch rpc cwd is data/"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));' "Phase 1: watch rpc output appended to logs/watch-rpc.log"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'WatchPolicy.sealedWatchPass(pt, s.boundIdentity)' "Phase 1: watch wallet passphrase unsealed from ViewVault and bound to run/watch.json identity"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'ViewVault.open(ctx)' "Phase 1: WatchMonitor uses ViewVault.open (Keystore unseal)"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'deleteQuiet(passFile);' "Phase 1: the 0600 passphrase file is deleted as soon as the rpc accepts"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'Arrays.fill(pt, (byte) 0)' "Phase 1: unsealed plaintext bytes are zeroized"
+body_has "$WPM" 'private boolean ensureRpcRunning()' '"--sync-every"' "Phase 1: watch-only args are built explicitly in ensureRpcRunning"
+body_has "$WPM" 'private void performWipe(boolean identityMismatch, String reason)' 'ViewVault.wipe(ctx)' "Phase 1: opt-out / identity mismatch wipes the sealed secret via ViewVault.wipe"
+body_has "$WPM" 'private void performWipe(boolean identityMismatch, String reason)' 'deleteQuiet(new File(run, SNAPSHOT_FILE));' "Phase 1: opt-out deletes run/watch.snapshot.json"
+body_has "$WPM" 'private void performWipe(boolean identityMismatch, String reason)' 'deleteQuiet(new File(run, SCAN_FILE));' "Phase 1: opt-out deletes run/watch.scan.json"
+body_has "$WPM" 'private void performWipe(boolean identityMismatch, String reason)' 'deleteQuiet(new File(run, WATCH_TOKEN_FILE));' "Phase 1: opt-out deletes run/watch-rpc-token"
+body_has "$WPM" 'private void performWipe(boolean identityMismatch, String reason)' 'deleteQuiet(new File(base, WATCH_WALLET_REL));' "Phase 1: opt-out deletes data/watch/z0-wallet.json"
+body_has "$WPM" 'private void performWipe(boolean identityMismatch, String reason)' 'postDashboardDisable()' "Phase 1: identity mismatch also POSTs /api/watch/disable to reset the stale binding"
+body_has "$WPM" 'private boolean postDashboardDisable()' 'http://127.0.0.1:8080/api/watch/disable' "Phase 1: postDashboardDisable calls the existing disable route"
+body_has "$WPM" 'private boolean ensureRpcRunning()' 'if (gateBlocksSpawn()) return false;' "Phase 1: never spawns while stopped, quiescing or an app update is pending"
+body_has "$WPM" 'private boolean gateBlocksSpawn()' 'new File(run, "update.pending").isFile()' "Phase 1: run/update.pending blocks watch rpc spawns"
+body_has "$WPM" 'private boolean handleDecision()' 'WatchPolicy.decide(settingsText, matId, hasSealed || hasMaterial)' "Phase 1: the worker applies the opt-out / identity wipe decision"
+lacks "$WPM" 'android.util.Log' "Phase 1: WatchMonitor never uses android.util.Log (service.log only, no secrets)"
+lacks "$WPM" 'System.out' "Phase 1: WatchMonitor never prints to stdout"
+has "$WPM" 'storeLog("watch rpc started (pid " + pidOf(p) + ", watch-only, sync-every 0)");' "Phase 1: watch rpc start log carries only the pid (no token/passphrase)"
+# NodeService integration hooks.
+has "$NS" 'private static volatile WatchMonitor sWatch;' "Phase 1: NodeService owns the single WatchMonitor"
+has "$NS" 'sWatch = new WatchMonitor(getApplicationContext(), base, run, data, logs, bin, machineId);' "Phase 1: NodeService creates WatchMonitor in onCreate"
+body_has "$NS" 'private void runLoop()' 'wm.start();' "Phase 1: the monitor starts after the bundled-file migration"
+body_has "$NS" 'private void tick(int n)' 'wmTick.onTick(now);' "Phase 1: tick() wakes the monitor every 2 s (non-blocking)"
+body_has "$NS" 'private void tick(int n)' 'wmSample.onNodeSample(true, sampleHeight, nodeTip);' "Phase 1: tick() feeds the node tip sample every 10 s"
+body_has "$NS" 'private void tick(int n)' 'wmSample.onNodeSample(false, 0, "");' "Phase 1: tick() feeds a failure sample when z0d is down"
+body_has "$NS" 'public void onDestroy()' 'wm.stop();' "Phase 1: onDestroy stops the monitor and its rpc child"
+body_has "$NS" 'private void killAll()' 'wm.stop();' "Phase 1: killAll / Stop all services stops the monitor first"
+body_has "$NS" 'private boolean stopForMigration()' 'wm.stopForQuiesce();' "Phase 1: stopForMigration quiesces the monitor before replacing files"
+body_has "$NS" 'private void runLoop()' 'wm.resume();' "Phase 1: runLoop lifts the migration quiesce once the migration succeeds (a deferred attempt must not leave the monitor dead)"
+body_has "$NS" 'static String quiesceForRestore()' 'wm.stopForQuiesce();' "Phase 1: restore quiesce stops the watch-only rpc first (no false wallet-busy refusal)"
+body_has "$NS" 'static String quiesceForRestore()' 'wm.resume();' "Phase 1: a refused restore quiesce resumes the monitor (the caller never reaches resumeAfterRestore)"
+body_has "$NS" 'static String quiesceForRestore()' 'hotWalletPids(w).isEmpty()' "Phase 1: restore quiesce excludes watch-only rpc pids from the hot-wallet check"
+body_has "$NS" 'static void resumeAfterRestore(boolean restart)' 'wm.resume();' "Phase 1: resumeAfterRestore lets the monitor restart its rpc"
+body_has "$NS" 'public int onStartCommand(Intent intent, int flags, int startId)' 'reviveWatchAfterCancelledStop();' "Phase 1: an ACTION_START superseding a stop-all teardown revives the monitor worker"
+body_has "$NS" 'private void killAll()' 'wm.stop();' "Phase 1: killAll still stops the monitor first when a stop-all teardown runs to completion"
+has "$NS" 'private static void reviveWatchAfterCancelledStop()' "Phase 1: NodeService helps a cancelled stop-all teardown revive the monitor"
+has "$WPM" 'void reviveAfterCancelledStop()' "Phase 1: WatchMonitor.reviveAfterCancelledStop restarts a stopped worker only when superseded"
+has "$WPM" 'private boolean workerAlive(int epoch)' "Phase 1: WatchMonitor workers exit on their own epoch even if stopped is cleared by a newer start"
+has "$NS" 'static void watchWake()' "Phase 1: NodeService.watchWake() static hook for the bridge"
+has "$NS" 'static void watchWipe()' "Phase 1: NodeService.watchWipe() static hook for the bridge"
+has "$NS" 'static boolean pidIsWatchRpc(int pid)' "Phase 1: NodeService.pidIsWatchRpc classifies watch-only rpc pids"
+has "$NS" 'static List<Integer> hotWalletPids(String name)' "Phase 1: NodeService.hotWalletPids excludes watch-only rpc pids"
+body_has "$NS" 'static String quiesceForRestore()' 'hotWalletPids(w)' "Phase 1: restore quiesce uses hotWalletPids in both checks"
+# DashboardActivity bridge: watchEnrol / watchRevoke.
+if grep -B1 -F 'public String watchEnrol(String fallbackSeconds)' "$DA" | match_f '@JavascriptInterface'; then ok "Phase 1: watchEnrol(fallbackSeconds) is a @JavascriptInterface bridge method"; else bad "Phase 1: watchEnrol(fallbackSeconds) is a @JavascriptInterface bridge method" "@JavascriptInterface not found above watchEnrol"; fi
+if grep -B1 -F 'public String watchRevoke()' "$DA" | match_f '@JavascriptInterface'; then ok "Phase 1: watchRevoke() is a @JavascriptInterface bridge method"; else bad "Phase 1: watchRevoke() is a @JavascriptInterface bridge method" "@JavascriptInterface not found above watchRevoke"; fi
+has "$DA" 'private volatile boolean watchEnrollInFlight = false;' "Phase 1: watchEnrol single-flight guard"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'new SecureRandom().nextBytes(rnd);' "Phase 1: the watch-wallet passphrase comes from SecureRandom (32 bytes)"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'hexAscii(rnd)' "Phase 1: the watch-wallet passphrase is 64 lowercase hex bytes"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'dashPostBytes("/api/watch/enroll", reqBody, token, 2000, 180000)' "Phase 1: watchEnrol POSTs /api/watch/enroll with the byte body and a long read timeout"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'ViewVault.seal(DashboardActivity.this, payload);' "Phase 1: watchEnrol seals the watch-wallet passphrase envelope (w1) in ViewVault"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' '\"kind\":\"watch-wallet-passphrase\"' "Phase 1: sealed envelope kind is watch-wallet-passphrase"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'dashPost("/api/watch/enable", "{\"fallback_seconds\":" + fallback + "}", token, 2000, 30000)' "Phase 1: watchEnrol then POSTs /api/watch/enable"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'NodeService.watchWake();' "Phase 1: watchEnrol wakes the WatchMonitor after success"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'Arrays.fill(passHex, (byte) 0);' "Phase 1: the passphrase buffer is zeroized after sealing"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'Arrays.fill(reqBody, (byte) 0);' "Phase 1: the enrolment request body buffer is zeroized"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'Arrays.fill(payload, (byte) 0);' "Phase 1: the sealed plaintext buffer is zeroized"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'watchCleanupAfterFailure(token)' "Phase 1: a failed enrolment rolls back (wipe seal + best-effort disable)"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'reauth_required' "Phase 1: watchEnrol reports reauth_required for a full retry"
+body_has "$DA" 'public String watchEnrol(String fallbackSeconds)' 'watchEnrolDone(' "Phase 1: watchEnrol reports its result via z0NativeCb(\"watchEnrol\", …)"
+body_lacks "$DA" 'public String watchEnrol(String fallbackSeconds)' 'Log.' "Phase 1: watchEnrol never logs (no android.util.Log)"
+body_lacks "$DA" 'public String watchEnrol(String fallbackSeconds)' 'System.out' "Phase 1: watchEnrol never prints to stdout"
+body_lacks "$DA" 'public String watchEnrol(String fallbackSeconds)' 'android.util.Log' "Phase 1: watchEnrol never uses android.util.Log"
+body_has "$DA" 'private void watchCleanupAfterFailure(String token)' 'ViewVault.wipe(DashboardActivity.this)' "Phase 1: enrolment rollback wipes the sealed secret"
+body_has "$DA" 'private void watchCleanupAfterFailure(String token)' 'dashPost("/api/watch/disable", "{}", token, 2000, 10000)' "Phase 1: enrolment rollback best-effort disables watching"
+body_has "$DA" 'private static String dashPostBytes(String path, byte[] payload, String token, int connectMs, int readMs)' 'c.setRequestProperty("X-Z0-CSRF", csrf);' "Phase 1: dashPostBytes sends the per-process CSRF token"
+body_has "$DA" 'private static String dashPostBytes(String path, byte[] payload, String token, int connectMs, int readMs)' 'c.setRequestProperty("Cookie", "z0dash=" + token);' "Phase 1: dashPostBytes sends the device-token cookie"
+body_has "$DA" 'private static int parseWatchFallback(String raw)' 'return n >= 30 && n <= 600 ? n : -1;' "Phase 1: watchEnrol rejects fallbacks outside 30..600"
+body_has "$DA" 'public String watchRevoke()' 'dashPost("/api/watch/disable", "{}", token, 2000, 15000)' "Phase 1: watchRevoke POSTs /api/watch/disable"
+body_has "$DA" 'public String watchRevoke()' 'ViewVault.wipe(DashboardActivity.this);' "Phase 1: watchRevoke wipes the sealed secret"
+body_has "$DA" 'public String watchRevoke()' 'NodeService.watchWipe();' "Phase 1: watchRevoke tells the WatchMonitor to stop + wipe its material"
+body_has "$DA" 'public String watchRevoke()' 'wipeWatchMaterialFiles();' "Phase 1: watchRevoke deletes local watch material even without the service"
+body_has "$DA" 'public String watchRevoke()' 'NodeService.watchWake();' "Phase 1: watchRevoke wakes the monitor so the status settles"
+body_lacks "$DA" 'public String watchRevoke()' 'Log.' "Phase 1: watchRevoke never logs"
+has "$DA" 'private void wipeWatchMaterialFiles()' "Phase 1: local watch material wipe helper"
+has "$DA" '"watch-rpc-token", "watch.scan.json", "watch.scan.json.tmp", "watch.snapshot.json", "watch.snapshot.json.tmp"' "Phase 1: watchRevoke removes token, checkpoint, snapshot and tmp files"
+# ViewVault is actually used now (it was previously only compile-checked).
+has "$DA" 'ViewVault.seal(DashboardActivity.this, payload);' "Phase 1: ViewVault.seal is used by the bridge enrolment"
+has "$DA" 'ViewVault.wipe(DashboardActivity.this)' "Phase 1: ViewVault.wipe is used on revocation and rollback"
+has "$WPM" 'ViewVault.open(ctx)' "Phase 1: ViewVault.open is used by the scanner"
+has "$WPM" 'ViewVault.wipe(ctx)' "Phase 1: ViewVault.wipe is used on opt-out / identity mismatch"
+has "$ROOT/app/src/com/gabara/z0node/ViewVault.java" 'static void seal(Context c, byte[] plaintext) throws Exception' "Phase 1: ViewVault.seal signature unchanged"
+has "$ROOT/app/src/com/gabara/z0node/ViewVault.java" 'static byte[] open(Context c) throws Exception' "Phase 1: ViewVault.open signature unchanged"
+has "$ROOT/app/src/com/gabara/z0node/ViewVault.java" 'static void wipe(Context c)' "Phase 1: ViewVault.wipe signature unchanged"
+# Backup exclusions: the sealed secret, watch material, snapshot/checkpoint/token and the bond
+# cache / birthday are never exported (BackupZip is allowlist-only; none of them is listed).
+lacks "$BZ" 'run/watch' "Phase 1: BackupZip never lists run/watch.* / run/watch-rpc-token"
+lacks "$BZ" 'data/watch' "Phase 1: BackupZip never lists data/watch material"
+lacks "$BZ" 'wallet.bonds' "Phase 1: BackupZip never exports the bond cache"
+lacks "$BZ" 'wallet.birthday' "Phase 1: BackupZip never exports the birthday record"
+# UI wiring (dashboard/src/ui.js).
+stripped_has "$UI" 'Z0Native.watchEnrol(' "Phase 1 UI: setWatch uses Z0Native.watchEnrol when the bridge is present"
+stripped_has "$UI" 'Z0Native.watchRevoke(' "Phase 1 UI: setWatch uses Z0Native.watchRevoke when the bridge is present"
+stripped_has "$UI" 'function watchFreshAuth(reason)' "Phase 1 UI: unlock-first fresh-auth helper for a locked spending session"
+body_has "$UI" 'function watchFreshAuth(reason)' 'postJ("/api/wallet/unlock", { passphrase: pass })' "Phase 1 UI: the helper unlocks through the existing /api/wallet/unlock route"
+body_has "$UI" 'function watchNativeEnrol(secs)' 'postJ("/api/wallet/lock", {})' "Phase 1 UI: relocks after an enrolment that unlocked the session"
+body_has "$UI" 'function watchNativeEnrol(secs)' 'res.code === "reauth_required"' "Phase 1 UI: retries once after reauth_required"
+body_has "$UI" 'function watchNativeEnrol(secs)' 'await ensureBonds(true)' "Phase 1 UI: refreshes the verified bond cache while unlocked after enrolment"
+body_has "$UI" 'function watchNativeRevoke()' 'Z0Native.watchRevoke()' "Phase 1 UI: native revoke through the bridge"
+body_has "$UI" 'function setWatch(on)' 'if (nativeHas("watchEnrol")) {' "Phase 1 UI: browser/fixture fallback keeps the existing postJ path"
+body_has "$UI" 'function setWatch(on)' 'withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Enable live balances while locked")' "Phase 1 UI: non-native enable path unchanged (acceptance harness)"
+body_has "$UI" 'function setWatch(on)' 'postJ("/api/watch/disable", {})' "Phase 1 UI: non-native disable path unchanged (acceptance harness)"
+body_has "$UI" 'function liveBalancesCardHtml()' 'id="watchScannerState"' "Phase 1 UI: honest scanner ready / not ready status row"
+body_has "$UI" 'function watchScannerStatusNow()' '"Scanner not ready — "' "Phase 1 UI: scanner-not-ready text"
+body_has "$UI" 'function watchScannerStatusNow()' '"Scanner ready — live full-view snapshot at height "' "Phase 1 UI: scanner-ready text (live)"
+body_has "$UI" 'function liveBalancesCardHtml()' '${watchLiveSectionHtml()}' "Phase 1 UI: live extras section rendered in the live-balances card"
+body_has "$UI" 'function watchLiveSectionHtml()' 'id="watchLiveData"' "Phase 1 UI: visible live-data section id"
+body_has "$UI" 'function watchLiveSectionHtml()' 'id="watchBondedValue"' "Phase 1 UI: bonded value row id"
+body_has "$UI" 'function watchLiveSectionHtml()' 'id="watchBondSource"' "Phase 1 UI: bond cache provenance row id"
+body_has "$UI" 'function watchLiveSectionHtml()' 'id="watchRewardsText"' "Phase 1 UI: unclaimed reward-account row id"
+body_has "$UI" 'function watchLiveSectionHtml()' 'id="watchHistoryList"' "Phase 1 UI: transaction history table id"
+body_has "$UI" 'function watchLiveSectionHtml()' 'esc(kind)' "Phase 1 UI: history kind escaped"
+body_has "$UI" 'function watchLiveSectionHtml()' 'esc(amt)' "Phase 1 UI: history amount escaped"
+body_has "$UI" 'function watchLiveSectionHtml()' 'esc(side)' "Phase 1 UI: history direction escaped"
+body_has "$UI" 'function watchLiveSectionHtml()' 'esc(cacheFull)' "Phase 1 UI: bond provenance text escaped"
+body_has "$UI" 'function watchLiveSectionHtml()' 'esc(rwTxt)' "Phase 1 UI: reward-account text escaped"
+body_has "$UI" 'function watchLiveSectionHtml()' 'w.bonds_source' "Phase 1 UI: bond provenance read from /api/watch/status"
+body_has "$UI" 'function watchLiveSectionHtml()' 'Array.isArray(w.transfers)' "Phase 1 UI: history read from /api/watch/status transfers"
+has "$UI" 'id="watchStateChip"' "Phase 1 UI: existing #watchStateChip kept (acceptance harness)"
+has "$UI" 'id="watchStateText"' "Phase 1 UI: existing #watchStateText kept (acceptance harness)"
+has "$UI" 'id="setWatchFallback"' "Phase 1 UI: existing #setWatchFallback kept (acceptance harness)"
+# Docs: new bridge rows + Phase 1 wiring documented honestly.
+has "$APIMD" '`watchEnrol(fallbackSeconds)`' "Phase 1 docs: docs/API.md lists watchEnrol"
+has "$APIMD" '`watchRevoke()`' "Phase 1 docs: docs/API.md lists watchRevoke"
+has "$APIMD" 'The 32 @JavascriptInterface bridge methods' "Phase 1 docs: docs/API.md bridge count updated to 32"
+has "$SEC" 'WatchMonitor.java' "Phase 1 docs: SECURITY.md documents the WatchMonitor scanner and its files"
+has "$SEC" 'run/watch.scan.json' "Phase 1 docs: SECURITY.md lists run/watch.scan.json"
+has "$SEC" 'data/watch/z0-wallet.json' "Phase 1 docs: SECURITY.md lists data/watch/z0-wallet.json"
+lacks "$SEC" 'Not wired in this candidate:** the Android read-only scanner' "Phase 1 docs: SECURITY.md no longer says the Android scanner is not wired"
+lacks "$ROOT/docs/RELEASE_NOTES-v3.2.0.md" 'The Android live-balance scanner is NOT wired.' "Phase 1 docs: RELEASE_NOTES no longer says the Android scanner is not wired"
+lacks "$ROOT/README.md" 'Android scanner not wired' "Phase 1 docs: README no longer lists the Android scanner as not wired"
+lacks "$ROOT/docs/FEATURE_INVENTORY.md" 'Limitation (release blocker for device use):** the Android background scanner' "Phase 1 docs: FEATURE_INVENTORY limitation removed"
+has "$ROOT/docs/FEATURE_INVENTORY.md" 'WatchMonitor.java' "Phase 1 docs: FEATURE_INVENTORY names WatchMonitor.java"
+
+# -------------------------------------------------------------------------------------------------
+# v3.2.0 Phase 2: Android wallet-alert delivery (alerts.md sections 6-8) — pure-Java delivery
+# policy, notification plumbing, NodeService z0-alerts poller, DashboardActivity notification
+# route, Settings -> Alerts category switches + blocked-banner actions, docs and host-test pins.
+WAP="$ROOT/app/src/com/gabara/z0node/WalletAlertsPolicy.java"
+WA="$ROOT/app/src/com/gabara/z0node/WalletAlerts.java"
+WAPT="$ROOT/tests/host/com/gabara/z0node/WalletAlertsPolicyTest.java"
+WADT="$ROOT/tests/host/com/gabara/z0node/WalletAlertsDeliveryTest.java"
+UICS="$ROOT/dashboard/src/ui.css"
+FI="$ROOT/docs/FEATURE_INVENTORY.md"
+RN32="$ROOT/docs/RELEASE_NOTES-v3.2.0.md"
+CL="$ROOT/CHANGELOG.md"
+RDM="$ROOT/README.md"
+echo "== Phase 2: Android wallet-alert delivery (policy, poller, notifications, categories UI, docs)"
+# --- pure-Java delivery policy (WalletAlertsPolicy.java; host-tested, no Android imports)
+has "$WAP" 'static final String KIND_MINING_REWARD = "mining_reward";' "Phase 2: mining_reward kind constant"
+has "$WAP" 'static final String KIND_STAKING_REWARD = "staking_reward";' "Phase 2: staking_reward kind constant"
+has "$WAP" 'static final String KIND_AUTOSTAKE_PROPOSAL = "autostake_proposal";' "Phase 2: autostake_proposal kind constant"
+has "$WAP" 'static final String KIND_MONITOR_RECOVERED = "monitor_recovered";' "Phase 2: monitor_recovered kind constant"
+has "$WAP" 'KIND_BOND_CONFIRMED, KIND_BOND_FAILED, KIND_MONITOR_FAILED,' "Phase 2: legacy notification-id order 0..5 kept"
+has "$WAP" 'KIND_MINING_REWARD, KIND_STAKING_REWARD, KIND_AUTOSTAKE_PROPOSAL, KIND_MONITOR_RECOVERED' "Phase 2: KINDS appends the four new kinds after the six legacy kinds"
+lacks "$WAP" 'import android.' "Phase 2: WalletAlertsPolicy stays pure Java (no Android imports)"
+lacks "$WAP" 'import org.json' "Phase 2: WalletAlertsPolicy uses the strict NodeRpcJson reader, not org.json"
+has "$WAP" 'NodeRpcJson.parse(json)' "Phase 2: parseOutbox parses with the strict bounded NodeRpcJson reader"
+has "$WAP" 'static Outbox parseOutbox(String json)' "Phase 2: parseOutbox(String)"
+has "$WAP" 'static final class OutboxEvent' "Phase 2: OutboxEvent record (seq,id,kind,at,amountZ0)"
+has "$WAP" 'static final class Outbox' "Phase 2: Outbox parsed reply"
+has "$WAP" 'static final class DeliveredSet' "Phase 2: DeliveredSet persisted dedupe ids"
+has "$WAP" 'static final int DELIVERED_IDS_MAX = 256;' "Phase 2: delivered-id set capped at 256"
+has "$WAP" 'static final class Progress' "Phase 2: Progress cursor (lastSeq, ackedSeq)"
+has "$WAP" 'interface Poster' "Phase 2: Poster interface"
+has "$WAP" 'static final class PollResult' "Phase 2: PollResult counters"
+has "$WAP" 'static PollResult deliver(Outbox out, DeliveredSet delivered, Progress progress,' "Phase 2: deliver(out, delivered, progress, permissionGranted, screenLocked, poster)"
+has "$WAP" 'static String ackBody(long ackedSeq, List<Long> deliveredSeqs, String permission, boolean systemBlocked, int duplicates)' "Phase 2: ackBody builder"
+has "$WAP" 'static String outboxPath(long after, int limit)' "Phase 2: outboxPath poll URL"
+has "$WAP" 'static Content publicVersion(Alert a)' "Phase 2: publicVersion generic content for setPublicVersion"
+has "$WAP" 'static boolean categoryEnabled(Outbox out, String kind)' "Phase 2: per-category toggle lookup"
+has "$WAP" 'if (!categoryEnabled(out, e.kind)) {' "Phase 2: deliver skips disabled categories"
+has "$WAP" 'if (delivered.contains(e.id)) {' "Phase 2: deliver dedupes by delivered event id"
+has "$WAP" 'if (!permissionGranted) {' "Phase 2: deliver keeps permission-denied events in-app only"
+has "$WAP" 'long nextSeq = out.more ? next : Math.max(last, Math.max(out.seq, next));' "Phase 2: cursor stops at the last processed event while more, else jumps to out.seq"
+has "$WAP" 'static final long ACK_MAX_SEQ = 1000000000L;' "Phase 2: ack seq bound"
+has "$WAP" 'static final int ACK_MAX_DELIVERED = 128;' "Phase 2: ack delivered bound"
+has "$WAP" 'static final int ACK_MAX_DUPLICATES = 1000;' "Phase 2: ack duplicates bound"
+has "$WAP" 'static final int OUTBOX_MAX_EVENTS = 64;' "Phase 2: outbox events cap 64"
+has "$WAP" 'static final int AMOUNT_MAX_CHARS = 40;' "Phase 2: display amount capped at 40 chars"
+has "$WAP" 'Mining reward received. Unlock Gabara Z0 to view details.' "Phase 2: generic locked sentence for mining_reward"
+has "$WAP" 'Staking reward received. Unlock Gabara Z0 to view details.' "Phase 2: generic locked sentence for staking_reward"
+has "$WAP" 'Automatic staking proposal ready. Unlock Gabara Z0 to view details.' "Phase 2: generic locked sentence for autostake_proposal"
+has "$WAP" 'Balance monitoring restored. Unlock Gabara Z0 to view details.' "Phase 2: generic locked sentence for monitor_recovered"
+has "$WAP" 'static final String ALERT_ROUTE = "#/settings/alerts";' "Phase 2: notification route constant"
+has "$WAP" 'if (!Boolean.TRUE.equals(m.get("ok"))) return null;' "Phase 2: parseOutbox rejects replies whose ok is not true"
+# --- notification plumbing (WalletAlerts.java)
+has "$WA" 'static boolean systemBlocked(Context c)' "Phase 2: WalletAlerts.systemBlocked probe"
+has "$WA" 'nm.areNotificationsEnabled()' "Phase 2: systemBlocked checks areNotificationsEnabled"
+has "$WA" 'nm.getNotificationChannel(WalletAlertsPolicy.CHANNEL_ID)' "Phase 2: systemBlocked checks the wallet-alert channel importance"
+has "$WA" 'NotificationManager.IMPORTANCE_NONE' "Phase 2: a blocked (IMPORTANCE_NONE) channel counts as blocked"
+has "$WA" 'static boolean canPost(Context c)' "Phase 2: WalletAlerts.canPost = permission granted and not blocked"
+has "$WA" 'static String permissionState(Context c)' "Phase 2: WalletAlerts.permissionState for the ack report"
+has "$WA" 'WalletAlertsPolicy.publicVersion(a)' "Phase 2: post builds the generic public version"
+has "$WA" '.setPublicVersion(pubNotif)' "Phase 2: notification attaches setPublicVersion"
+has "$WA" 'new Intent(c, DashboardActivity.class)' "Phase 2: notification tap targets DashboardActivity"
+has "$WA" 'open.putExtra(DashboardActivity.EXTRA_OPEN_ALERTS, true);' "Phase 2: PendingIntent carries EXTRA_OPEN_ALERTS"
+has "$WA" 'Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP' "Phase 2: PendingIntent flags keep the single dashboard task"
+has "$WA" '.setVisibility(Notification.VISIBILITY_SECRET)' "Phase 2: each notification is VISIBILITY_SECRET"
+has "$WA" 'setLockscreenVisibility(Notification.VISIBILITY_SECRET)' "Phase 2: channel lock-screen visibility stays VISIBILITY_SECRET"
+has "$WA" '.setCategory(Notification.CATEGORY_EVENT)' "Phase 2: notification category event"
+has "$WA" '.setShowWhen(true)' "Phase 2: notification shows the event time"
+has "$WA" 'if (a.at > 0 && a.at <= 253402300799L) whenMs = a.at * 1000L;' "Phase 2: bounded unix-seconds to millis conversion"
+lacks "$WA" 'MainActivity.class' "Phase 2: the alert PendingIntent no longer targets MainActivity"
+lacks "$WA" 'android.util.Log' "Phase 2: WalletAlerts never logs"
+# --- NodeService z0-alerts poller, SharedPreferences, ack, lifecycle
+has "$NS" 'private static final String ALERTS_PREFS = "z0_alerts";' "Phase 2: NodeService SharedPreferences z0_alerts"
+has "$NS" 'private Thread alertsThread;' "Phase 2: NodeService owns the z0-alerts thread"
+has "$NS" 'private static volatile NodeService sRunning;' "Phase 2: static running-service hook for alertsWake"
+has "$NS" 'static void alertsWake()' "Phase 2: NodeService.alertsWake hook"
+has "$NS" 'private void wakeAlertsPoller()' "Phase 2: wakeAlertsPoller helper"
+has "$NS" 'private void runAlertsLoop()' "Phase 2: runAlertsLoop poller loop"
+has "$NS" 'private int alertsPollOnce()' "Phase 2: alertsPollOnce single poll"
+has "$NS" 'private boolean alertsPostAck(String body, String token)' "Phase 2: alertsPostAck CSRF-protected ack"
+has "$NS" 'private static String readAlertToken(File runDir)' "Phase 2: token file read + shape check"
+has "$NS" 'private static String alertsHttpGet(String path, String token, int maxBytes)' "Phase 2: bounded loopback GET helper"
+has "$NS" 'new Thread(this::runAlertsLoop, "z0-alerts")' "Phase 2: poller thread is named z0-alerts"
+has "$NS" 'WalletAlertsPolicy.outboxPath(lastSeq, WalletAlertsPolicy.OUTBOX_DEFAULT_LIMIT)' "Phase 2: poll uses outboxPath(after, limit)"
+has "$NS" 'WalletAlertsPolicy.parseOutbox(body)' "Phase 2: poll parses the outbox with parseOutbox"
+has "$NS" 'WalletAlertsPolicy.deliver(out, delivered, progress, canPost, preLocked, new WalletAlertsPolicy.Poster()' "Phase 2: poll delivers through WalletAlertsPolicy.deliver"
+has "$NS" 'WalletAlertsPolicy.DeliveredSet.parse(prefs.getString(ALERTS_PREF_DELIVERED, ""))' "Phase 2: delivered ids loaded from SharedPreferences"
+has "$NS" 'WalletAlertsPolicy.ackBody(progress.lastSeq, unacked, permState, blocked, res.skippedDuplicate)' "Phase 2: ack body built with ackBody"
+has "$NS" 'ALERTS_ORIGIN + "/api/alerts/ack"' "Phase 2: ack POST targets /api/alerts/ack"
+has "$NS" 'ALERTS_ORIGIN = "http://127.0.0.1:8080";' "Phase 2: poller is loopback only"
+has "$NS" 'private static final int ALERTS_CONNECT_MS = 1500;' "Phase 2: 1.5 s connect timeout"
+has "$NS" 'private static final int ALERTS_READ_MS = 15000;' "Phase 2: 15 s read timeout"
+has "$NS" 'private static final int ALERTS_OUTBOX_MAX_BYTES = 256 * 1024;' "Phase 2: 256 KiB outbox reply cap"
+has "$NS" 'ALERTS_BACKOFF_MIN_MS = 10000L' "Phase 2: failure backoff starts at 10 s"
+has "$NS" 'ALERTS_BACKOFF_MAX_MS = 60000L' "Phase 2: failure backoff caps at 60 s"
+has "$NS" 'ALERTS_ACK_HEARTBEAT_MS = 60000L' "Phase 2: 60 s ack heartbeat"
+has "$NS" 'VoteJournalRecovery.csrfTokenFromHtml(alertsHttpGet("/", token, ALERTS_PAGE_MAX_BYTES))' "Phase 2: CSRF token read from the loopback page meta"
+has "$NS" 'c.setRequestProperty("X-Z0-CSRF", csrf);' "Phase 2: ack sends X-Z0-CSRF"
+has "$NS" 'c.setRequestProperty("Cookie", "z0dash=" + token);' "Phase 2: loopback requests send the device-token cookie"
+has "$NS" 'if (code == 403 && attempt == 0) {' "Phase 2: ack refreshes the CSRF token once on 403"
+has "$NS" 'WalletAlerts.permissionGranted(this)' "Phase 2: poll reads the runtime permission"
+has "$NS" 'WalletAlerts.systemBlocked(this)' "Phase 2: poll reads system-blocked state"
+has "$NS" 'WalletAlerts.permissionState(this)' "Phase 2: ack reports permissionState"
+has "$NS" 'private static final String ALERTS_PREF_UNACKED = "unacked_delivered";' "Phase 2: queued ack seqs persisted under unacked_delivered"
+has "$NS" 'private static final String ALERTS_PREF_DELIVERED = "delivered_ids";' "Phase 2: delivered ids persisted under delivered_ids"
+body_has "$NS" 'public int onStartCommand(Intent intent, int flags, int startId)' 'at = new Thread(this::runAlertsLoop, "z0-alerts");' "Phase 2: onStartCommand starts the z0-alerts poller"
+body_has "$NS" 'public int onStartCommand(Intent intent, int flags, int startId)' 'wakeAlertsPoller();' "Phase 2: onStartCommand wakes the poller"
+body_before "$NS" 'public int onStartCommand(Intent intent, int flags, int startId)' 'wakeAlertsPoller();' 'new File(run, "user-stopped").delete();' "Phase 2: ACTION_STOP wakes the poller so it exits promptly (before the normal start path)"
+body_has "$NS" 'public void onDestroy()' 'wakeAlertsPoller();' "Phase 2: onDestroy wakes the poller"
+body_has "$NS" 'public void onDestroy()' 'alertPoller.join(1000);' "Phase 2: onDestroy wait for the poller is bounded to 1 s"
+body_has "$NS" 'private void registerNetwork()' 'wakeAlertsPoller();' "Phase 2: network onAvailable wakes the poller"
+body_has "$NS" 'private boolean stopForMigration()' 'alertsPaused = true;' "Phase 2: migration pauses the poller"
+body_has "$NS" 'private void runLoop()' 'alertsPaused = false;' "Phase 2: completed migration resumes the poller"
+body_has "$NS" 'static void resumeAfterRestore(boolean restart)' 'alertsWake();' "Phase 2: restore resume wakes the poller"
+body_has "$NS" 'private void tick(int n)' 'wakeAlertsPoller();' "Phase 2: dashboard spawn wakes the poller"
+body_has "$NS" 'private void runAlertsLoop()' 'boolean paused = quiescing || alertsPaused;' "Phase 2: poller idles while quiescing or paused"
+body_has "$NS" 'private int alertsPollOnce()' 'if (!ed.commit()) return ALERTS_POLL_FAIL;' "Phase 2: cursor/delivered ids committed before acking (fail closed on commit failure)"
+body_has "$NS" 'private int alertsPollOnce()' 'if (!e2.commit()) return ALERTS_POLL_FAIL;' "Phase 2: ack cursor persisted with commit success checked"
+body_has "$DA" 'if (intent != null && intent.getBooleanExtra(EXTRA_OPEN_ALERTS, false)) {' 'intent.removeExtra(EXTRA_OPEN_ALERTS);' "Phase 2: alert route extra consumed once on new intent"
+body_has "$NS" 'private boolean alertsPostAck(String body, String token)' 'c.setFixedLengthStreamingMode(payload.length);' "Phase 2: ack sends a fixed-length JSON body"
+body_lacks "$NS" 'private boolean alertsPostAck(String body, String token)' 'log(' "Phase 2: alertsPostAck never logs (token/CSRF stay out of logs)"
+body_lacks "$NS" 'private static String alertsHttpGet(String path, String token, int maxBytes)' 'log(' "Phase 2: alertsHttpGet never logs"
+# --- DashboardActivity notification route (EXTRA_OPEN_ALERTS, never while locked)
+has "$DA" 'public static final String EXTRA_OPEN_ALERTS = "z0_open_alerts";' "Phase 2: EXTRA_OPEN_ALERTS constant"
+has "$DA" 'private boolean pendingAlertsRoute = false;' "Phase 2: pendingAlertsRoute flag"
+has "$DA" 'private void applyPendingAlertsRoute()' "Phase 2: applyPendingAlertsRoute"
+has "$DA" 'if (!pendingAlertsRoute || locked || destroyed || web == null) return;' "Phase 2: notification route never applies while locked / without a WebView"
+has "$DA" "openTab('settings','alerts');" "Phase 2: route uses the page openTab(settings, alerts)"
+has "$DA" "location.hash='#/settings/alerts'" "Phase 2: route falls back to the #/settings/alerts hash"
+body_has "$DA" 'protected void onCreate(Bundle savedInstanceState)' 'pendingAlertsRoute = true;' "Phase 2: cold start reads EXTRA_OPEN_ALERTS"
+body_has "$DA" 'protected void onNewIntent(Intent intent)' 'getBooleanExtra(EXTRA_OPEN_ALERTS, false)' "Phase 2: onNewIntent reads EXTRA_OPEN_ALERTS"
+body_has "$DA" 'protected void onNewIntent(Intent intent)' 'applyPendingAlertsRoute();' "Phase 2: onNewIntent applies the pending route when unlocked"
+body_has "$DA" 'public void onPageFinished(WebView view, String url)' 'applyPendingAlertsRoute();' "Phase 2: onPageFinished applies the pending route after a successful load"
+body_has "$DA" 'private void recheckMigrationOnResume()' 'applyPendingAlertsRoute();' "Phase 2: unlock (hideLock -> recheckMigrationOnResume) applies the pending route"
+body_has "$DA" 'protected void onResume()' 'NodeService.alertsWake();' "Phase 2: onResume wakes the alert poller"
+body_has "$DA" 'private void hideLock()' 'window.z0PermRefresh&&window.z0PermRefresh()' "Phase 2: hideLock refreshes permission/alerts status"
+# --- UI: ten category switches (aswitch), blocked banner actions, privacy note, status normalizer
+has "$UI" 'const ALERT_CATEGORY_ROWS = [' "Phase 2 UI: ALERT_CATEGORY_ROWS category table"
+count_eq "$UI" 'grp: "' 10 "Phase 2 UI: ten per-category rows (canonical alert kinds)"
+has "$UI" 'function alertCategoryRowsHtml(on, cats)' "Phase 2 UI: alertCategoryRowsHtml renderer"
+has "$UI" 'id="alertCat_${esc(r.k)}"' "Phase 2 UI: unique switch ids alertCat_<kind>"
+has "$UI" 'role="switch" aria-checked="${eff}"' "Phase 2 UI: category switches are role=switch with aria-checked"
+has "$UI" 'class="aswitch ${eff ? "on" : ""}"' "Phase 2 UI: category switches use the aswitch class (legacy .switch count stays 3)"
+body_lacks "$UI" 'function alertCategoryRowsHtml(on, cats)' 'class="switch' "Phase 2 UI: category rows never use the legacy .switch class"
+has "$UI" "onclick=\"toggleAlertCategory('\${esc(r.k)}')\"" "Phase 2 UI: category switch onclick calls toggleAlertCategory(kind)"
+has "$UI" 'async function toggleAlertCategory(kind)' "Phase 2 UI: toggleAlertCategory"
+has "$UI" 'await withFresh(() => postJ("/api/alerts/settings", { categories: { [k]: want } }), "Change wallet notification categories")' "Phase 2 UI: category toggle POSTs /api/alerts/settings {categories:{kind:bool}} via withFresh"
+has "$UI" 'toast("Turn on wallet notifications first", "info")' "Phase 2 UI: category toggle hint while the master switch is off"
+has "$UI" 'id="alertsAllowBtn"' "Phase 2 UI: blocked banner Allow notifications button"
+has "$UI" 'id="alertsSettingsBtn"' "Phase 2 UI: blocked banner Android settings button"
+has "$UI" 'function alertsAllowNotifications()' "Phase 2 UI: alertsAllowNotifications bridge wrapper"
+has "$UI" 'function alertsOpenAndroidSettings()' "Phase 2 UI: alertsOpenAndroidSettings bridge wrapper"
+has "$UI" 'Z0Native.requestNotifications();' "Phase 2 UI: Allow notifications calls the requestNotifications bridge"
+has "$UI" 'Z0Native.openSecuritySettings();' "Phase 2 UI: Android settings calls the openSecuritySettings bridge"
+has "$UI" 'System notifications are blocked — alerts stay in the in-app history.' "Phase 2 UI: blocked banner text preserved"
+has "$UI" 'id="alertsPrivacyNote"' "Phase 2 UI: lock-screen privacy note"
+has "$UI" 'id="alertsCategories"' "Phase 2 UI: grouped category section"
+has "$UI" 'function refreshAlertsStatusSoon()' "Phase 2 UI: z0PermRefresh also re-reads /api/alerts/status"
+has "$UI" 'refreshAlertsStatusSoon();' "Phase 2 UI: z0PermRefresh calls refreshAlertsStatusSoon"
+has "$UI" 'categories: a.categories && typeof a.categories === "object" && !Array.isArray(a.categories) ? a.categories : {},' "Phase 2 UI: alertsStatus defaults a missing categories object"
+has "$UI" 'monitor_recovered: "Balance monitoring restored",' "Phase 2 UI: history fallback title for monitor_recovered"
+has "$UI" 'mining_reward: "Mining reward received",' "Phase 2 UI: history fallback title for mining_reward"
+has "$UI" 'autostake_proposal: "Automatic staking proposal ready",' "Phase 2 UI: history fallback title for autostake_proposal"
+has "$UI" 'label: "Incoming payments"' "Phase 2 UI: category label Incoming payments"
+has "$UI" 'label: "Mining rewards"' "Phase 2 UI: category label Mining rewards"
+has "$UI" 'label: "Matured mining rewards"' "Phase 2 UI: category label Matured mining rewards"
+has "$UI" 'label: "Staking rewards"' "Phase 2 UI: category label Staking rewards"
+has "$UI" 'label: "Matured staking rewards"' "Phase 2 UI: category label Matured staking rewards"
+has "$UI" 'label: "Automatic staking proposals"' "Phase 2 UI: category label Automatic staking proposals"
+has "$UI" 'label: "Successful bond creation"' "Phase 2 UI: category label Successful bond creation"
+has "$UI" 'label: "Failed staking attempts"' "Phase 2 UI: category label Failed staking attempts"
+has "$UI" 'label: "Monitoring interruptions"' "Phase 2 UI: category label Monitoring interruptions"
+has "$UI" 'label: "Monitoring recovery"' "Phase 2 UI: category label Monitoring recovery"
+has "$UI" 'id="alertsHistory"' "Phase 2 UI: existing #alertsHistory kept"
+has "$UI" 'id="alertsStateChip"' "Phase 2 UI: existing #alertsStateChip kept"
+has "$UI" 'id="setAlerts"' "Phase 2 UI: existing #setAlerts master switch kept"
+has "$UI" 'id="alertsBlocked"' "Phase 2 UI: existing #alertsBlocked banner id kept"
+has "$UICS" '#alertsCategories .list{' "Phase 2 CSS: category list styling"
+has "$UICS" '#alertsBlocked .btn-sm{min-height:40px}' "Phase 2 CSS: banner buttons keep a 40 px touch target"
+has "$UICS" '.aswitch[disabled]{opacity:.45;cursor:not-allowed}' "Phase 2 CSS: disabled category switches are visibly disabled"
+has "$UICS" '#alertsCategories .lrow .lr-ic{width:32px;height:32px;border-radius:10px;background:var(--tint-violet);color:var(--violet)}' "Phase 2 CSS: category styling uses theme tokens (violet tint)"
+has "$UICS" '#alertsPrivacyNote{border-left:3px solid var(--line-strong);padding-left:10px}' "Phase 2 CSS: privacy note uses theme tokens"
+# --- host tests and pins
+has "$ROOT/tests/host/run_java_tests.sh" 'WalletAlertsDeliveryTest.java' "Phase 2: run_java_tests.sh compiles WalletAlertsDeliveryTest"
+has "$ROOT/tests/host/run_java_tests.sh" 'com.gabara.z0node.WalletAlertsDeliveryTest' "Phase 2: run_java_tests.sh runs WalletAlertsDeliveryTest"
+has "$ROOT/tests/host/run_java_tests.sh" 'WalletAlertsPolicyTest (453 checks' "Phase 2: run_java_tests.sh header states the WalletAlertsPolicyTest count"
+has "$ROOT/tests/host/run_java_tests.sh" 'WalletAlertsDeliveryTest (433 checks' "Phase 2: run_java_tests.sh header states the WalletAlertsDeliveryTest count"
+has "$WADT" 'testSimulatedRestart' "Phase 2 test: restart simulation (cursor + delivered ids)"
+has "$WADT" 'testDeliverPermissionDenied' "Phase 2 test: permission denied keeps events in-app only"
+has "$WADT" 'testDeliverSkipsDisabledCategories' "Phase 2 test: per-category toggles"
+has "$WADT" 'testDeliverLockedAndContent' "Phase 2 test: locked/unlocked + generic public version"
+has "$WADT" 'testParseOutboxMalformed' "Phase 2 test: malformed outbox safety"
+has "$WADT" 'testDeliveredSet' "Phase 2 test: delivered-id set cap/round trip"
+has "$WADT" 'testAckBody' "Phase 2 test: ack body numbers/enums only"
+has "$WAPT" '"mining_reward", "staking_reward", "autostake_proposal", "monitor_recovered"' "Phase 2 test: WalletAlertsPolicyTest covers the ten kinds"
+# --- docs updated for the completed delivery (truthful device-verification status)
+lacks "$SEC" 'Not wired in this candidate:**' "Phase 2 docs: SECURITY.md no longer says alert delivery is not wired"
+has "$SEC" 'z0-alerts' "Phase 2 docs: SECURITY.md documents the z0-alerts poller"
+has "$SEC" 'z0_alerts' "Phase 2 docs: SECURITY.md documents SharedPreferences z0_alerts"
+has "$SEC" 'setPublicVersion' "Phase 2 docs: SECURITY.md documents the generic public version"
+has "$SEC" 'WalletAlertsDeliveryTest' "Phase 2 docs: SECURITY.md names WalletAlertsDeliveryTest"
+has "$SEC" 'Emulator-validated (Phase 4)' "Phase 2 docs: SECURITY.md states the device-verification status honestly"
+has "$UG" 'Incoming payments' "Phase 2 docs: USER_GUIDE category table"
+has "$UG" 'z0-alerts' "Phase 2 docs: USER_GUIDE describes the z0-alerts poller"
+has "$UG" 'Allow notifications' "Phase 2 docs: USER_GUIDE blocked banner buttons"
+has "$UG" 'Verification status (Phase 4)' "Phase 2 docs: USER_GUIDE states the device-verification status"
+lacks "$UG" 'is **not wired' "Phase 2 docs: USER_GUIDE no longer says alert delivery is not wired"
+lacks "$RN32" 'delivery not wired' "Phase 2 docs: RELEASE_NOTES no longer say delivery not wired"
+lacks "$RN32" 'is NOT wired' "Phase 2 docs: RELEASE_NOTES limitation updated"
+has "$RN32" 'z0-alerts' "Phase 2 docs: RELEASE_NOTES describes the z0-alerts poller"
+has "$RN32" 'WalletAlertsDeliveryTest' "Phase 2 docs: RELEASE_NOTES names WalletAlertsDeliveryTest"
+has "$RN32" 'alertCat_' "Phase 2 docs: RELEASE_NOTES names the category switches"
+lacks "$RDM" 'delivery not wired' "Phase 2 docs: README no longer says delivery not wired"
+lacks "$RDM" 'not wired in this candidate' "Phase 2 docs: README limitation updated"
+has "$RDM" 'WalletAlertsDeliveryTest' "Phase 2 docs: README names WalletAlertsDeliveryTest"
+has "$RDM" 'alertCat_<kind>' "Phase 2 docs: README names the category switches"
+has "$RDM" '3142' "Phase 2 docs: README states the updated Java host total"
+lacks "$CL" 'delivery NOT' "Phase 2 docs: CHANGELOG no longer says delivery NOT wired"
+has "$CL" 'z0-alerts' "Phase 2 docs: CHANGELOG describes the z0-alerts poller"
+has "$CL" 'WalletAlertsDeliveryTest' "Phase 2 docs: CHANGELOG names WalletAlertsDeliveryTest"
+lacks "$FI" 'is not wired in this candidate' "Phase 2 docs: FEATURE_INVENTORY no longer says alert delivery is not wired"
+has "$FI" 'WalletAlertsDeliveryTest' "Phase 2 docs: FEATURE_INVENTORY names WalletAlertsDeliveryTest"
+has "$FI" 'alertCat_<kind>' "Phase 2 docs: FEATURE_INVENTORY names the category switches"
+lacks "$FI" 'delivery not wired' "Phase 2 docs: FEATURE_INVENTORY note updated"
+has "$AR" 'z0-alerts' "Phase 2 docs: ARCHITECTURE describes the z0-alerts poller"
+has "$AR" 'applyPendingAlertsRoute' "Phase 2 docs: ARCHITECTURE describes the notification route"
+has "$AR" 'WalletAlertsDeliveryTest' "Phase 2 docs: ARCHITECTURE names WalletAlertsDeliveryTest"
+has "$APIMD" 'z0-alerts' "Phase 2 docs: API.md documents the Android consumer of the outbox/ack routes"
+has "$APIMD" 'EXTRA_OPEN_ALERTS' "Phase 2 docs: API.md documents the notification-tap route extra"
+has "$TS" 'z0-alerts' "Phase 2 docs: TROUBLESHOOTING explains the z0-alerts poller"
+lacks "$TS" 'is not wired' "Phase 2 docs: TROUBLESHOOTING no longer says alert delivery is not wired"
+has "$ROOT/docs/INSTALLATION.md" 'z0-alerts' "Phase 2 docs: INSTALLATION describes the wired notification delivery"
+lacks "$ROOT/docs/INSTALLATION.md" 'notification delivery are not wired' "Phase 2 docs: INSTALLATION no longer says notification delivery is not wired"
+
+# LF line endings / deterministic checkouts (v3.2.0, owner directive; see
+# validation/audit-303/v320/repro/LF_CHECKOUT_VERIFICATION.md). A clean Windows checkout
+# (core.autocrlf=true) must give the same bytes as a Linux checkout: the network manifest
+# and build/test scripts are pinned to LF in .gitattributes, and no text file may be stored
+# CRLF. All checksum verification (build_apk.sh against network-manifest.txt) stays in place.
+GA="$ROOT/.gitattributes"
+has "$GA" '* text=auto eol=lf' "LF rule: .gitattributes forces LF for all text on every checkout"
+has "$GA" '*.png binary' "LF rule: known binary formats are never converted"
+has "$GA" 'app/assets/network-manifest.txt text eol=lf' "LF rule: the network manifest is pinned to LF"
+has "$GA" 'app/assets/network-legacy.txt text eol=lf' "LF rule: the network legacy list is pinned to LF"
+has "$GA" 'app/assets/network/** text=auto eol=lf' "LF rule: network bundle text files stay LF"
+has "$GA" 'scripts/*.sh text eol=lf' "LF rule: build scripts are pinned to LF"
+has "$GA" 'scripts/*.pl text eol=lf' "LF rule: build perl helpers are pinned to LF"
+has "$GA" 'tests/host/*.sh text eol=lf' "LF rule: host test scripts are pinned to LF"
+has "$GA" 'tests/ui/*.sh text eol=lf' "LF rule: UI test scripts are pinned to LF"
+has "$GA" '*.patch text eol=lf' "LF rule: patches are pinned to LF"
+lacks "$GA" 'network-manifest.txt -text' "LF rule: the network manifest is never excluded from conversion"
+n_crlf="$(awk 'sub(/\r$/,""){n++} END{print n+0}' "$ROOT/app/assets/network-manifest.txt" 2>/dev/null || echo x)"
+if [ "$n_crlf" = "0" ]; then ok "LF rule: app/assets/network-manifest.txt has no CRLF line endings in this checkout"; else bad "LF rule: app/assets/network-manifest.txt has no CRLF line endings in this checkout" "found $n_crlf CRLF lines"; fi
+n_crlf_src="$(awk 'sub(/\r$/,""){n++} END{print n+0}' "$ROOT/scripts/build_android.sh" 2>/dev/null || echo x)"
+if [ "$n_crlf_src" = "0" ]; then ok "LF rule: scripts/build_android.sh has no CRLF line endings in this checkout"; else bad "LF rule: scripts/build_android.sh has no CRLF line endings in this checkout" "found $n_crlf_src CRLF lines"; fi
 
 echo
 echo "Android hardening contract: $PASS passed, $FAIL failed"

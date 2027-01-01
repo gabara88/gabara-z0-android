@@ -1,4 +1,609 @@
 "use strict";
+/* Gabara Z0 dashboard themes (v3.2.0 theme pack, embedded into ui.js). Local procedural artwork
+   on canvases only: no data fetching, authentication, signing, polling, storage or persistence is
+   performed here. Token blocks live in ui.css under :root[data-gabara="..."]; data-theme stays
+   light/dark for charts, contrast helpers and existing rules. */
+const GabaraLooks = (function () {
+  "use strict";
+  const designs = Object.freeze(["eclipse","nineveh","kyoto"]);
+  const names = Object.freeze(["dark","light",...designs]);
+  const valid = key => names.includes(key);
+  const base = key => (key === "light" || key === "kyoto") ? "light" : "dark";
+  const isCustom = key => designs.includes(key);
+  const themeName = key => key.charAt(0).toUpperCase()+key.slice(1);
+  const descriptions = ["Turquoise iris", "Lapis and gold", "Ink and blossom"];
+  const miniatures = new Map();
+  // v3.2.0 fixes: per-scale pigment cache (the 1.65 mounted eye and the 0.55 thumbnail never
+  // evict each other) and a per-host instance guard so a host cannot hold two live eyes.
+  const pigmentCache = new Map();
+  const instances = new WeakMap();
+  let scene = null, sceneType = null;
+
+  function choose(key) {
+    const root = document.documentElement;
+    root.setAttribute("data-theme",base(key));
+    if(isCustom(key))root.setAttribute("data-gabara",key);
+    else root.removeAttribute("data-gabara");
+    if(key!==sceneType && scene){
+      scene.remove();
+      scene = null;
+      sceneType = null;
+    }
+  }
+  function choices(selected) {
+    const themed = designs.map((key,i) =>
+      '<button type="button" class="gz-choice" data-gz-choice="'+key+'" aria-pressed="'+(selected===key)+'" onclick="setThemeChoice(\''+key+'\')">'+
+      '<span class="gz-thumb" aria-hidden="true" data-gz-mini="'+key+'"></span><span class="gz-copy"><b>'+themeName(key)+'</b><small>'+descriptions[i]+'</small></span>'+
+      '<span class="gz-tick" aria-hidden="true"></span></button>').join("");
+    const classic = ["dark","light"].map(key =>
+      '<button type="button" class="gz-classic" data-gz-choice="'+key+'" aria-pressed="'+(selected===key)+'" onclick="setThemeChoice(\''+key+'\')">'+
+      '<span class="gz-swatch" aria-hidden="true"></span>'+themeName(key)+'<span class="gz-tick" aria-hidden="true"></span></button>').join("");
+    return '<fieldset class="gz-options"><legend>Theme</legend><div class="gz-options-grid">'+themed+'</div><div class="gz-classics">'+classic+'</div></fieldset>';
+  }
+  function canvasForArt(){
+    const c=document.createElement("canvas");
+    c.setAttribute("aria-hidden","true");
+    return c;
+  }
+  function thumb(key){
+    if(miniatures.has(key))return miniatures.get(key);
+    const pic=canvasForArt(),small=canvasForArt();
+    small.width=296;small.height=156;
+    paint(pic,designs.indexOf(key),.6);
+    const c=small.getContext("2d");
+    if(key==="kyoto") c.drawImage(pic,0,-113,296,296);
+    else c.drawImage(pic,-315,0,624,156);
+    if(key==="eclipse"){
+      const demo=canvasForArt();
+      const draw=makeEye(demo,.55);
+      draw.show(true,false);
+      c.drawImage(demo,3,-5,290,166);
+      draw.dispose();
+    }
+    miniatures.set(key,small);
+    return small;
+  }
+  function thumbnails(container){
+    for(const slot of container.querySelectorAll("[data-gz-mini]")){
+      const key=slot.getAttribute("data-gz-mini");
+      if(!isCustom(key)||slot.firstChild)continue;
+      try { slot.appendChild(thumb(key)); } catch(e) {
+        // The button label and swatch remain usable without canvas support.
+        slot.setAttribute("data-fallback","true");
+      }
+    }
+  }
+  function decorate(container,key){
+    if(!container)return;
+    const host=container.querySelector(".hero-left");
+    if(host && isCustom(key)){
+      if(!scene || sceneType!==key){
+        try{
+          const artwork=canvasForArt();
+          artwork.className="gz-scenery";
+          paint(artwork,designs.indexOf(key),1.15);
+          scene=artwork;sceneType=key;
+        }catch(e){
+          scene=null;sceneType=null;
+        }
+      }
+      if(scene && scene.parentNode!==host)host.appendChild(scene);
+    }
+    thumbnails(container);
+  }
+
+  // Decoration only. The existing wallet state machine controls every transition.
+  function mountEye(host){
+    if(instances.has(host))return instances.get(host);
+    const canvas=canvasForArt();
+    canvas.className="gz-real-eye";
+    const eye=makeEye(canvas);
+    let last="unknown",gone=false;
+    function setState(state,animate){
+      if(gone)return;
+      const wasKnown = last === "locked" || last === "unlocked";
+      const known = state === "locked" || state === "unlocked";
+      const canOpen = state === "unlocked" && !document.hidden;
+      eye.show(canOpen,!!animate && known && wasKnown && !document.hidden && last !== state);
+      last=document.hidden?"unknown":state;
+    }
+    function hide(){ if(document.hidden)setState("unknown",false); }
+    host.appendChild(canvas);
+    document.addEventListener("visibilitychange",hide);
+    const api=Object.freeze({setState,destroy(){
+      if(gone)return;
+      gone=true;
+      instances.delete(host);
+      document.removeEventListener("visibilitychange",hide);
+      eye.dispose();
+      canvas.remove();
+    }});
+    instances.set(host,api);
+    return api;
+  }
+ function makeEye(surface,s=1.65){
+   const w=560,h=320,pi=Math.PI,twopi=2*pi;
+   const cx=280,cy=158,range=213,radius=91;
+   // v3.2.0 fix: pigment layers + lashes are cached per scale (a Map, not one slot, so the 0.55
+   // thumbnail never evicts the 1.65 mounted eye). A remount reuses the procedural iris instead
+   // of recomputing its ~4.7x pigment pixel loop and the 65,536-sample table.
+   const cached=pigmentCache.get(s);
+   const layer=cached?cached.layer:document.createElement("canvas");
+   surface.width=Math.round(w*s);surface.height=Math.round(h*s);
+   if(!cached){layer.width=surface.width;layer.height=surface.height;}
+   const ctx=surface.getContext("2d");
+   const clip=v=>Math.min(Math.max(v,0),1);
+   const smooth=v=>{v=clip(v);return v*v*(3-2*v)};
+   const exp=Math.exp,sin=Math.sin,cos=Math.cos;
+   function gradient(g,stops){
+     for(const [pos,col] of stops)g.addColorStop(pos,col);
+     return g;
+   }
+   function spot(p,x,y,rx,ry,color,angle=0){
+     p.save();p.translate(x,y);p.rotate(angle);p.scale(rx,ry);
+     const g=p.createRadialGradient(0,0,0,0,0,1);g.addColorStop(0,color);g.addColorStop(1,color.slice(0,7)+"00");
+     p.fillStyle=g;p.fillRect(-1,-1,2,2);p.restore()
+   }
+   function oval(p,x,y,rx,ry,c,a=0){
+     p.beginPath();p.ellipse(x,y,rx,ry,a,0,twopi);p.fillStyle=c;p.fill()
+   }
+   const lashes=cached?cached.lashes:[];
+   if(!cached){
+   const b=layer.getContext("2d");
+   let seed=74813;
+   const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+   const samples=new Float32Array(65536);
+   for(let k=0;k<samples.length;k++)samples[k]=random()*2-1;
+   function n(x,y,P){
+     const a=Math.floor(x),q=Math.floor(y),f=smooth(x-a),t=smooth(y-q);
+     const ia=((a%P)+P)%P,ib=(ia+1)%P;
+     const u=(q*779)&65535,v=(u+779)&65535;
+     return (samples[(u+ia)&65535]*(1-f)+samples[(u+ib)&65535]*f)*(1-t)+(samples[(v+ia)&65535]*(1-f)+samples[(v+ib)&65535]*f)*t;
+   }
+   b.setTransform(s,0,0,s,Math.round(cx*s),Math.round(cy*s));
+   const base=gradient(b.createRadialGradient(-8,16,55,0,-20,239),[
+    [0,"#b3ddd9"],[.15,"#97c2c4"],[.42,"#64939e"],[.68,"#315e72"],[.9,"#103246"],[1,"#02101c"]
+   ]);
+   b.fillStyle=base;b.fillRect(-range-6,-110,2*range+12,220);
+   spot(b,130,0,97,56,"#defbff73",-.37);spot(b,-119,3,66,56,"#edfff96e",.3);
+   for(let side of [-1,1]){
+    for(let k=0;k<65;k++){
+     let x=side*(198+random()*12),y=(random()-.42)*104;
+     let lengths=6+random()*24;
+     b.beginPath();b.moveTo(x,y);
+     for(let j=0;j<lengths;j++){
+       let xx=x-side*random()*6,yy=y+(random()-.5)*9;
+       b.quadraticCurveTo((xx+x)/2,y+random()*6-3,xx,yy);x=xx;y=yy
+     }
+     b.lineWidth=.3+random()*.62;b.strokeStyle=k%4?"#13384825":"#b2f1ec47";b.stroke()
+    }
+   }
+   const size=Math.ceil(radius*s)+1,X=Math.round(cx*s)-size,Y=Math.round(cy*s)-size;
+   const field=b.getImageData(X,Y,size*2,size*2);
+   for(let j=0;j<2*size;j++)for(let i=0;i<size*2;i++){
+    const x=(i-size+.5)/(radius*s),y=(j-size+.5)/(radius*s);
+    const r=Math.sqrt(x*x+y*y);
+    if(r>=1)continue;
+    const theta=Math.atan2(y,x);
+    const raw=.5+theta/twopi;
+    const a=raw+.0025*n(raw*32,r*5,32)+.0016*n(raw*11,11*r,11)+.002*sin(3*theta+1.5*r)+.0007*n(raw*170,7*r,170);
+    const rays=(groups,depth,shift)=>n(a*groups+shift,r*depth+shift,groups);
+    const rad=r+.014*rays(37,6,9)+.012*rays(18,4,22);
+    const fray=rays(68,8,11)*.031+rays(155,7,1)*.012;
+    const coll=.512+.032*sin(theta*8+1)+.032*n(21*raw,31,21)+.027*n(raw*47,7,47)+fray;
+    const pupil=.357+.0025*n(75*raw,23,75);
+    const band=rad-coll;
+    let structure=.28*rays(64,3,1)+.25*rays(174,4,4)+.32*rays(390,4,8)+.17*rays(522,13,8)+.18*rays(890,21,5)+.10*rays(250,46,14);
+    const folds=(cos(113*rad+6*rays(21,3,0))*.03+cos(203*rad+9*rays(31,3,15))*.042)*smooth((r-.61)*8);
+    const filament=1.25*structure+.09*sin(382*a*twopi+7*r+2*rays(81,8,1))+folds;
+    const crest=exp(-Math.abs(band)*39)*(.51+.33*rays(68,22,13));
+    const voids=smooth((-rays(74,12,11)-.26)*2.8)*exp(-Math.abs(band)*12);
+    const valleys=.55*exp(-Math.abs(band+.042)*40)+.19*exp(-Math.abs(band-.052)*34);
+    const depth=.65+.22*sin(theta-.8)-.08*rays(19,4,9);
+    let power=depth+.22*(1-r)+filament+crest-valleys-voids*.72;
+    const lum=smooth((1-r)*6.3)*smooth((r-pupil)*24);
+    power=Math.max(.013,power)*lum;
+    const cyan=smooth((r-.5)*8);
+    const warm=(.46+.3*sin(theta*7)+.3*rays(22,11,1))*exp(-Math.abs(band+.06)*9);
+    let R=3+power*(13+warm*170)+120*Math.pow(Math.max(0,power-.75),1.16);
+    let G=22+power*(163+warm*36+13*cyan);
+    let B=35+power*(135+cyan*22-warm*80);
+    const black=smooth((pupil+.018-r)*230);
+    R=R*(1-black)+black*2;G=G*(1-black)+black*6;B=B*(1-black)+black*12;
+    const shade=.72+.28*smooth((y+.65)*1.6);
+    const u=(i+j*2*size)*4;
+    const aa=smooth((1-r)*110),v=2*(random()-.5);
+    for(let k=0;k<3;k++){
+      let rgb=k===0?R:k===1?G:B;
+      field.data[u+k]=field.data[u+k]*(1-aa)+(rgb*shade+v)*aa
+    }
+   }
+   b.save();b.setTransform(1,0,0,1,0,0);b.putImageData(field,X,Y);b.restore();
+   b.save();b.beginPath();b.arc(0,0,radius,0,twopi);b.clip();
+   spot(b,-29,-40,78,48,"#82f3ff49",-.3);spot(b,3,55,88,29,"#24d7db33");
+   for(let i=0;i<96;i++){
+     let a=random()*twopi,r=36+random()*46;
+     oval(b,r*cos(a),r*sin(a),.2+random()*1.1,.16+random()*.93,random()<.35?"#020e16b3":"#e1fff87f",a);
+   }
+   const glass=gradient(b.createLinearGradient(0,-74,0,1),[[0,"#91d9ff26"],[.55,"#dffaff17"],[1,"#c8fcff00"]]);
+   b.fillStyle=glass;b.beginPath();b.moveTo(-85,-6);b.quadraticCurveTo(0,-42,86,-9);b.lineTo(88,-88);b.lineTo(-82,-86);b.fill();
+   spot(b,-35,-27,39,24,"#abffff76",-.5);
+   for(let i=0;i<3;i++){
+    b.save();b.translate(-34,-29);b.rotate(-.41);b.transform(1,.02,-.19,1,0,0);
+    let x=i*10-16,y=i===0?-6:-8;
+    b.fillStyle=["#ebffffe0","#fffffffb","#ebffff7e"][i];
+    b.beginPath();b.moveTo(x+2,y);b.lineTo(x+9,y-.9);b.lineTo(x+7.7,6);b.lineTo(x,8.2);b.closePath();b.fill();b.restore()
+   }
+   oval(b,-15,-17,3.6,3.1,"#f4fffff5");
+   oval(b,-8,-21,1.35,1.24,"#ffffffcc");
+   oval(b,48,21,8,2.4,"#c6faffad",-.87);
+   oval(b,54,11,2.2,1.25,"#c6faffbd",-.8);
+   for(let k=0;k<140;k++){
+    let a=random()*1.16+.52,r=79+random()*5;
+    oval(b,cos(a)*r,sin(a)*r,.45+random()*.85,random()*.54,"#c6fbff74",a+pi/2)
+   }
+   b.restore();
+   for(let i=0;i<126;i++)lashes.push([i/126*2-1+random()*.012,random(),random(),random()]);
+   if(pigmentCache.size>=6)pigmentCache.delete(pigmentCache.keys().next().value);
+   pigmentCache.set(s,{layer,lashes});
+   }
+   const lineGradient=(...cols)=>gradient(ctx.createLinearGradient(-range,0,range,0),cols.map((v,i)=>[i/(cols.length-1),v]));
+   function render(p){
+    ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,surface.width,surface.height);
+    ctx.setTransform(s,0,0,s,s*cx,Math.round(s*cy));
+    const c=ctx;
+    const openY=(t,top)=>{
+     const f=Math.pow(Math.max(0,1-t*t),.92);
+     const edge=4-12*t-2*sin(t*3);
+     const corner=5*exp(-Math.pow((t+.908)*19,2));
+     const shut=edge+f*39-2+corner*(top?.4:.8);
+     const move=top?-79*(1-.185*t)-6*cos(2.6*t):64*(1+.185*t)+4*cos(t*2.5);
+     const opened=edge+f*move+corner*(top?-.45:1.0);
+     return shut+(opened-shut)*p+corner*(top?.2:-.2)*(1-p)
+    };
+    function curve(top,inset,begin=-1,end=1){
+      for(let k=0;k<=138;k++){
+       let t=begin+(end-begin)*k/138;
+       let y=openY(t,top)+inset*(.11+.89*(1-t*t));
+       if(k)c.lineTo(t*range,y);else c.moveTo(t*range,y)
+      }
+    }
+    function line(top,inset,stroke,width,begin=-1,end=1){
+      c.beginPath();curve(top,inset,begin,end);c.strokeStyle=stroke;c.lineWidth=width;c.stroke()
+    }
+    function luminous(top,inset,clr,full){
+      for(let i=6;i>0;i--){c.globalAlpha=full*.12*(7-i)/6;line(top,inset,clr,i*i*1.1)}
+      c.globalAlpha=1
+    }
+    const black=lineGradient("#06102100","#020a13","#01070f","#020914","#040c1300");
+    const aqua=lineGradient("#54fff42b","#a1f6f6","#51dedb","#a8fcff","#62fff531");
+    const extra=lineGradient("#36dfff00","#28eae790","#4febf256","#22d8e4a4","#22f1e500");
+    const dark=lineGradient("#1a4e6300","#153448","#0a2231","#18394c","#163a4400");
+    spot(c,0,-9,249,133,"#010712ee");
+    spot(c,-6,4,235,124,p>.5?"#22fdea4f":"#18def535");
+    c.lineCap="round";
+    if(p>.001){
+     c.save();c.beginPath();curve(true,0);
+     for(let k=140;k>=0;k--){let t=k/70-1;c.lineTo(range*t,openY(t,false))}
+     c.closePath();c.clip();
+     c.drawImage(layer,-cx,-cy,w,h);
+     for(let k=0;k<14;k++){
+      line(true,0,"#00091d1a",4+k*4.3);
+      line(false,0,"#00132614",2+k*1.75)
+     }
+     line(false,-4,"#cbfffcd9",1.85,-.77,.79);
+     line(false,-6.8,"#8fdadc8c",.9,-.91,.92);
+     c.restore()
+    }
+    const fold=-18-7*p;
+    luminous(true,fold,"#19c9e5",.42);
+    line(true,fold,black,5,-.96,1);
+    line(true,fold-2,extra,1.15,-.95,.99);
+    line(true,fold-9,extra,.48,-.81,.87);
+    line(false,15,dark,4,-.87,.88);
+    line(false,19,extra,1,-.92,.85);
+    luminous(false,1,"#46f3ec",.82);
+    line(false,0,black,7);line(false,1,aqua,1.9);
+    line(false,5,extra,1.25);
+    for(const [t,r1,r2,r3] of lashes){
+      if(t<-.91||t>.99)continue;
+      const u=Math.sqrt(1-t*t);
+      const x=range*t;
+      const l=(12+26*r1)*Math.pow(u,.5)*(.75+.5*t);
+      const y=openY(t,true),d=(t+.29)*l*(.45+.58*r2);
+      const h1=l*(.7+r2*.52)*(1-2*p);
+      c.beginPath();c.moveTo(x-1.3,y-.5);c.quadraticCurveTo(x+d*.45,y+h1*.6,x+d*1.26+3*r3,y+h1);
+      c.quadraticCurveTo(x+d*.5+1.45,y+h1*.66,x+1.3,y+1);
+      c.fillStyle=r1>.3?"#010814dc":"#061022ba";c.fill();
+      if(r3>.7){
+        c.beginPath();c.moveTo(x,y-.5);c.quadraticCurveTo(x+d*.43,y+h1*.64,x+d*1.26+3*r3,y+h1);
+        c.lineWidth=.56;c.strokeStyle="#80e7e966";c.stroke()
+      }
+      if(p>.4&&r3<.58){
+        const y2=openY(t,false);
+        c.beginPath();c.moveTo(x,y2+3);c.quadraticCurveTo(x+2,y2+6,x+d*.62,y2+l*.56+3);
+        c.lineWidth=.5+r3*2;c.strokeStyle="#010710b3";c.stroke()
+      }
+    }
+    line(true,-1,black,8+3*p);
+    luminous(true,-3,"#0df6e4",.85);
+    line(true,-3,aqua,1.5);
+    line(true,-6,extra,1.6);
+    if(p<1){c.globalAlpha=1-p;line(true,-1,"#e5ffff",1.5,-.8,.85);c.globalAlpha=1}
+    for(let side of [-1,1]){
+      const u=side*range,vy=openY(side,true);
+      spot(c,u,vy,55,22,"#31f4ee86");spot(c,u,vy,9,7,"#81fbffff");
+      spot(c,u,vy,59,1.6,"#b4fffefa");oval(c,u,vy,1.8,1.8,"#e5ffff")
+    }
+    if(p<1){
+     c.save();c.globalAlpha=1-p;
+     spot(c,0,7,96,31,"#35b4d03d");spot(c,9,39,73,9,"#37fff654");
+     c.restore()
+    }
+   }
+   let frame=0,current=0;
+   render(current);
+   function show(open,animate){
+    const next=open?1:0;
+    if(current===next && !frame)return;
+    if(frame){ cancelAnimationFrame(frame); frame=0; }
+    if(!animate || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) || !window.requestAnimationFrame){
+      current=next;render(current);return;
+    }
+    let from=current,start=performance.now();
+    function step(time){
+      let t=clip((time-start)/(open?380:255));
+      current=from+(next-from)*smooth(t);
+      render(current);
+      frame=t<1?requestAnimationFrame(step):0
+    }
+    frame=requestAnimationFrame(step)
+   }
+   return {show,dispose(){if(frame)cancelAnimationFrame(frame);frame=0;}};
+ }
+ function paint(canvas,index,scale){
+  const W=index===2?560:1200,H=index===2?560:300;
+
+  canvas.width=Math.round(W*scale);canvas.height=Math.round(H*scale);
+  const c=canvas.getContext("2d");
+  c.scale(scale,scale);
+  let seed=731+index;
+  const rand=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+  const pi=Math.PI,tau=2*pi,cos=Math.cos,sin=Math.sin;
+  function color(g,colors){colors.forEach((v,i)=>g.addColorStop(i/(colors.length-1),v));return g}
+  const linear=(x1,y1,x2,y2,...colors)=>color(c.createLinearGradient(x1,y1,x2,y2),colors);
+  const halo=(x,y,r,...colors)=>color(c.createRadialGradient(x,y,0,x,y,r),colors);
+  const box=(x,y,w,h,col)=>{c.fillStyle=col;c.fillRect(x,y,w,h)};
+  const disc=(x,y,r,col)=>{c.fillStyle=col;c.beginPath();c.arc(x,y,r,0,tau);c.fill()};
+  function path(points,col,width){
+    c.beginPath();c.moveTo(points[0],points[1]);
+    for(let j=2;j<points.length;j+=2)c.lineTo(points[j],points[j+1]);
+    if(width){c.strokeStyle=col;c.lineWidth=width;c.stroke()}else{c.fillStyle=col;c.closePath();c.fill()}
+  }
+  function oval(x,y,rx,ry,a,col){c.beginPath();c.ellipse(x,y,rx,ry,a,0,tau);c.fillStyle=col;c.fill()}
+  function glow(x,y,rx,ry,rgb){
+    c.save();c.translate(x,y);c.scale(rx,ry);disc(0,0,1,halo(0,0,1,rgb,rgb.slice(0,7)+"00"));c.restore()
+  }
+  function grain(amount){
+   c.setTransform(1,0,0,1,0,0);const img=c.getImageData(0,0,canvas.width,canvas.height),buf=img.data;
+   for(let k=0;k<buf.length;k+=4){let a=(rand()+rand()-1)*amount;buf[k]+=a;buf[k+1]+=a;buf[k+2]+=a}
+   c.putImageData(img,0,0);
+  }
+  function stars(n,col){
+   for(let i=0;i<n;i++){let x=rand()*W,y=rand()*H,r=Math.pow(rand(),5)*1+.2;
+    c.globalAlpha=rand()*.72+.12;disc(x,y,r,col);
+    if(r>1.16){path([x-r*3,y,x+r*3,y],col,.55);path([x,y-3*r,x,y+3*r],col,.55)}
+   }
+   c.globalAlpha=1;
+  }
+  function hills(base,a,b,col,rough=1){
+   let pts=[0,H];let d=0;
+   for(let j=0;j<=W+2;j+=1){d=(d+rand()-.49)*.93;
+    pts.push(j,base+a*cos(j*.015+b)+a*.37*sin(j*.036+b*5)+a*.19*sin(j*.073+b*3)+d*rough)}
+   pts.push(W,H);path(pts,col)
+  }
+  if(index===0){
+   const x=876,y=150;
+   box(0,0,W,H,linear(0,0,W,H,"#101e2b","#091422","#07101b","#081726"));
+   box(0,0,W,H,halo(x,y,485,"#075263","#09293d","#07152400"));
+   stars(690,"#aeebff");
+   c.globalCompositeOperation="lighter";
+   for(let i=0;i<190;i++){
+     let xx=rand()*W;
+     let yy=y+(xx-x)*-.2+25*sin(xx*.014)+(rand()-.5)*85;
+     glow(xx,yy,40+rand()*120,4+rand()*44,i%3===0?"#11457713":"#07737008");
+   }
+   for(let i=0;i<220;i++){
+     let a=rand()-.5;const pts=[];
+     for(let q=100;q<1210;q+=6)pts.push(q,155+sin(q*.007+a*.93)*51+sin(q*.0019+a*4)*54+a*37);
+     path(pts,i%4?"#00e1e507":"#22aaff09",.25+rand()*.42);
+   }
+   for(let i=0;i<3;i++){
+     c.strokeStyle=["#5fffff55","#4fbccc3b","#5fffff27"][i];c.lineWidth=.8;
+     c.beginPath();c.ellipse(x,y,202+128*i,110+i*23,-.27-i*.07,0,tau);c.stroke()
+   }
+   for(let k=0;k<14;k++){
+     let a=k*.57,b=k%3;
+     let xx=(202+128*b)*cos(a),yy=(110+b*23)*sin(a),d=-.27-b*.07;
+     let px=x+xx*cos(d)-yy*sin(d),py=y+xx*sin(d)+yy*cos(d);
+     glow(px,py,9,9,"#49f7ea9a");disc(px,py,k%3===0?2.2:1.5,"#c4fff4")
+   }
+   for(let k=0;k<80;k++){
+     let a=rand()*tau, v=rand()*48;
+     let xx=x+(243+v)*cos(a),yy=y+(108+v*.48)*sin(a)+sin(a*4)*4;
+     const rad=rand()**3*1.35+.23;
+     disc(xx,yy,rad,"#73d3da80");
+     if(k%8===1)glow(xx,yy,9,9,"#2ad5f397");
+   }
+   glow(x,y,395,209,"#0a5f6322");
+   c.globalCompositeOperation="source-over";
+   box(0,0,744,H,linear(0,0,744,0,"#0a1724","#091421fb","#08141fca","#08141f00"));
+   grain(5);
+  }
+  if(index===1){
+   box(0,0,W,H,linear(0,0,0,300,"#061426","#0d2846","#17405b","#97604a","#df9e53","#13273a"));
+   stars(460,"#ffe4a3");
+   const sx=928,sy=146;
+   glow(sx,sy,270,200,"#ffc356c9");
+   for(let l=0;l<5;l++){
+    c.strokeStyle=l===0?"#ffda82a4":"#ffda8255";c.lineWidth=l%3===0?1.15:.5;
+    c.beginPath();c.arc(sx,sy,97+l*14,0,tau);c.stroke()
+   }
+   for(let l=0;l<120;l++){
+    const a=l*pi/60,s=102+(l%5===0?8:3);
+    path([sx+101*cos(a),sy+101*sin(a),sx+s*cos(a),sy+s*sin(a)],"#ffdc96",.7)
+   }
+   disc(sx,sy,87,linear(0,55,0,203,"#fff2be","#ffca69","#ef8731"));
+   for(let l=0;l<100;l++){
+    let xx=rand()*W,b=rand()*135+72;
+    box(xx,b,rand()*178,rand()*1.6,"#ffe2a355")
+   }
+   hills(179,12,.5,"#aa6b4696");hills(187,13,.9,"#744b3caa");
+   for(let i=0;i<385;i++){
+     let u=rand()*W,v=165+rand()*48+sin(u*.03)*10;
+     box(u,v,rand()*22+6,56,"#44353b");box(u,v,rand()*17+3,1,"#d18a51");
+   }
+   function wall(x,y,w,h,lit,top){
+    box(x,y,w,h,linear(0,y,0,y+h,lit?"#9a5835":"#2b2b36",lit?"#a6653e":"#152431",lit?"#543d35":"#142333"));
+    for(let d=0;d<w;d+=7){box(x+d,y-3,4,4,lit?"#b6733e":"#2a2a31");box(x+d,y-3,4,1,"#ffcf7a")}
+    box(x,y,w,2.3,"#fac479");box(x,y+4,w,1,"#bf8046");box(x,y+h-3,w,1.3,"#dd9a4d");
+    for(let d=3;d<w-4;d+=top?9:14){
+      box(x+d,y+7,3,h-11,"#1321338e");box(x+d+3,y+7,1.2,h-11,"#fbbd6b86");
+      if(rand()>.41)box(x+d+1,y+8,1.5,3.4,"#ffce6d");
+    }
+   }
+   for(let j=0;j<4;j++){
+     let w=294-j*66,xx=903-w/2,yy=198-j*27;
+     wall(xx,yy,w,29,false,j>1);wall(xx+w,yy,63-j*13,29,true,j>1)
+   }
+   wall(867,88,72,31,false,true);wall(939,88,18,31,true,true);
+   box(883,84,40,4,"#f2b251");box(885,81,36,3,"#3a3740");box(890,78,26,3,"#ca8741");
+   box(895,94,16,25,"#130f18");box(899,99,8,20,"#ffb241");
+   glow(902,109,15,23,"#fe9a3dab");
+   path([890,119,916,119,955,228,849,228],"#112232");
+   for(let y=120;y<228;y+=3.5){let w=(y-119)*.35+11;box(903-w,y,2*w,1.2,"#c68950")}
+   path([890,119,849,228],"#dea55e",3);path([916,119,955,228],"#dea55e",3);
+   wall(481,215,330,25,false);wall(989,215,240,25,false);
+   for(let x of [671,766,1013,1110]){
+    wall(x,190,41,53,false);wall(x+41,190,11,53,true);
+    box(x+11,211,19,31,"#0e1b2a");disc(x+20,212,9,"#0e1b2a");
+    for(let u of [x+5,x+35]){glow(u,204,11,13,"#ffc440c1");disc(u,204,1.7,"#ffe5a8")}
+   }
+   box(0,239,W,61,linear(0,239,0,300,"#6c6052","#214159","#0b2339","#0b1c2e"));
+   for(let i=0;i<1500;i++){
+     const x=rand()*W,y=239+rand()*63;
+     box(x,y,rand()*37,rand()*1.5,Math.abs(x-893)<rand()*180?"#f3b45799":"#dfb37632")
+   }
+   function palm(x,y,h){
+    const s=h/82;c.save();c.translate(x,y);c.scale(s,s);
+    path([0,0,3,-22,1,-51,-4,-80],"#081728",5);
+    for(let d of [-1,1]){
+     for(let k=0;k<5;k++){
+       const a=d*(k*.38+.17),b=44+rand()*23;
+       for(let j=0;j<24;j++){
+        let t=j/23,px=-4+sin(a)*b*t,py=-80-cos(a)*b*t+t*t*25;
+        path([px,py,px+d*7*(1-t),py+13*(1-t)+2],"#091929",2.3);
+        disc(px,py,1.8,"#091929");
+       }
+     }
+    }c.restore();
+   }
+   palm(1112,263,107);palm(1168,264,148);palm(740,261,59);palm(691,259,81);palm(631,270,114);
+   path([1200,223,1143,239,1101,242,1083,269,970,294,974,300,1200,300],"#091928");
+   path([510,232,706,236,725,248,763,254,814,277,869,300,500,300],"#0c1b29");
+   box(0,0,825,H,linear(0,0,825,0,"#0c1d32","#0c1d32","#0c1d32f7","#0c1d32bb","#0c1d3200"));
+   for(let top of [10,H-10]){
+    for(let i=0;i<W;i+=20){path([i,top,i+5,top-3.5,i+10,top,i+5,top+3.5,i,top],"#f4c66e73",.9);disc(i+15,top,1,"#efc48390")}
+    box(0,top===10?17:H-17,W,1,"#e5bf785a")
+   }
+   grain(8)
+  }
+  if(index===2){
+   box(0,0,W,H,linear(0,0,0,H,"#f7f2e9","#f5eee2","#f6e7d5","#d6c6b2"));
+   const ink="#373339";
+   disc(354,300,78,linear(0,222,0,387,"#b73237","#dc5947","#f58762"));
+   for(let i=0;i<85;i++){
+    const xx=rand()*W,yy=238+rand()*142;
+    box(xx,yy,rand()*116,rand()*2,"#fcf4e45e")
+   }
+   hills(372,20,.5,"#b6a494",2);
+   hills(377,16,1.4,"#c7b3a6",1.2);
+   let summit=215;
+   const slope=x=>300+Math.pow(Math.max(0,Math.abs(summit-x)-13),.82)*1.6+Math.sin((x-summit)/12)*2+Math.sin(x/8)*1.3;
+   let ridge=[0,H];
+   for(let x=0;x<=W;x+=2)ridge.push(x,slope(x)+rand()*3);
+   ridge.push(W,H);path(ridge,linear(0,305,0,448,"#6f7175","#9c918d","#e5d7c5"));
+   for(let i=0;i<400;i++){
+    let x=summit-76+rand()*151,y=slope(x)+1;
+    const l=rand()*Math.max(0,1-Math.abs(x-summit)/76)*41;
+    const d=(x-summit)/45;
+    path([x,y,x+4,y+2,x+d*l*.4,y+l*.6,x+d*l,y+l],"#fff8e7aa");
+   }
+   for(let i=0;i<150;i++){
+    const x=rand()*W,y=351+rand()*107;oval(x,y,6+rand()*97,rand()*4,0,"#faf5e934")
+   }
+   hills(433,17,.4,"#858482",2.1);
+   hills(449,15,.8,"#535659",1.9);
+   function pine(x,y,h,col){
+    path([x,y-h,x,y],col,Math.max(1,h*.034));
+    for(let b=0;b<18;b++){
+     let t=(b+1)/18,u=y-h+t*h*.88,v=(rand()*.07+.13)*h*t+.6;
+     path([x,u-h*.12,x-v,u+3,x-v*.37,u,x,u+4,x+v,u+1],col)
+    }
+   }
+   for(let j=0;j<235;j++){let x=rand()*W;pine(x,455+16*sin(x*.017),rand()*27+11,"#515459")}
+   const px=394,py=339;
+   box(px-1.1,py-35,2.2,55,ink);
+   for(let j=0;j<7;j++)oval(px,py-21+j*3,j*.45+1.4,1.2,0,ink);
+   for(let i=0;i<5;i++){
+    let y=py+20*i,w=28+i*5;
+    box(px-w*.54,y+7,w*1.08,25,ink);
+    box(px-w*.47,y+15,w*.94,7,"#ab6550");
+    for(let t=-3;t<4;t++)box(px+t*w*.14,y+14,2.2,9,"#3c3131");
+    path([px-w,y+7,px-w*.79,y+8,px-w*.37,y+3,px-3,y-4,px+3,y-4,px+w*.37,y+3,px+w*.79,y+8,px+w,y+7,px+w*.85,y+12,px+w*.35,y+15,px-w*.35,y+15,px-w*.85,y+12],"#302e32");
+    path([px-w*1.04,y+4,px-w*.81,y+11,px+w*.8,y+11,px+w*1.04,y+4],ink,1.8)
+   }
+   box(0,462,W,98,linear(0,462,0,560,"#e2cfc1","#aead9f","#7e7774"));
+   for(let i=0;i<520;i++){box(rand()*W,462+rand()*99,rand()*71,rand()*1.2,"#f3e8d694")}
+   path([560,389,507,414,461,421,427,439,378,436,339,447,289,461,267,470,207,474,560,487],"#353a3a");
+   for(let j=0;j<66;j++){let x=440+rand()*129;pine(x,446-(x-440)*.34,rand()*76+11,"#373835")}
+   for(let j=0;j<80;j++){let x=rand()*160;pine(x,550-x*.23,rand()*64+35,"#333337")}
+   path([0,495,52,466,85,503,172,485,200,524,371,560,0,560],"#343238");
+   for(let i=0;i<6;i++){
+     let x=238+rand()*85,y=241+rand()*42,s=rand()*5+3;
+     path([x-s,y-2,x-2,y-1,x,y+1,x+2,y-2,x+s,y-4],ink,1.2)
+   }
+   function twig(x,y,dx,dy,deep){
+    let len=Math.hypot(dx,dy),endX=x+dx,endY=y+dy;
+    let kneeX=x+dx*.59+rand()*7,kneeY=y+dy*.35+rand()*7;
+    path([x,y,kneeX,kneeY,endX,endY],deep>=2?ink:"#6c4847",Math.max(.75,deep*deep*.45));
+    if(deep===0){
+      for(let b=0;b<10;b++){
+       let px=endX+rand()*31-15,py=endY+rand()*26-13,s=rand()*4+1;
+       let shade=["#d88683","#e8aba0","#fee3cb","#f3c9be","#ffebd9","#b9555b"][b%6];
+       for(let j=0;j<5;j++){let a=j*tau/5;oval(px+s*cos(a),py+s*sin(a),s,.58*s,a,shade)}
+       disc(px,py,s*.44,"#ae4c46")
+      }
+    }else{
+     const a=Math.atan2(dy,dx);
+     for(let k=-1;k<=1;k+=2){
+       const theta=a+k*(rand()*.55+.15),l=len*(.55+rand()*.29);
+       twig(endX,endY,l*cos(theta),l*sin(theta),deep-1)
+     }
+    }
+   }
+   twig(583,48,-57,61,4);twig(582,81,-53,-6,3);
+   twig(-32,545,74,-42,3);
+   for(let i=0;i<57;i++){
+     let x=130+rand()*430,y=210+rand()*350;
+     oval(x,y,1+rand()*3,.8+rand(),rand()*pi,"#f7b9adcc")
+   }
+   grain(14)
+  }
+ }
+  return Object.freeze({valid,base,isCustom,choose,choices,decorate,thumbnails,mountEye,makeEye,paint});
+})();
+
 /* ================================================================================================
    Gabara Z0 Node — dashboard v7 (Phase 18, v2.2.0-rc1)
    A single-page local control panel. Bundled locally: no CDN, no external fonts, no analytics, no
@@ -291,6 +896,18 @@ const S = {
   // Generation of the Stake Z0 dialog: bumped on open, close and every preview start so an
   // in-flight preview never writes into a dialog that was closed or reopened meanwhile.
   stakeGen: 0,
+  // v3.2.0 vote-journal recovery: the Review dialog state (memory only) and the per-kind banner
+  // dismissal (this session only — never persisted).
+  vj: null,
+  vjDismissed: {},
+  // v3.2.0 additional scope: read-only live balance snapshot (/api/watch/status), automatic staking
+  // (/api/autostake/status) and wallet notifications (/api/alerts/status). All optional endpoints:
+  // absent/404 responses fall back to off/none so the dashboard works against older backends.
+  watch: null,
+  auto: null,
+  alerts: null,
+  storageForecast: null,
+  autoModal: null,
 };
 const PREF_COOKIE = "z0ui";
 
@@ -315,7 +932,7 @@ function loadPrefs() {
     if (!raw) return;
     const j = JSON.parse(raw);
     if (j && typeof j === "object") {
-      if (j.theme === "light" || j.theme === "dark") S.prefs.theme = j.theme;
+      if (GabaraLooks.valid(j.theme)) S.prefs.theme = j.theme;
       if (typeof j.collapsed === "boolean") S.prefs.collapsed = j.collapsed;
       if (j.alerts && typeof j.alerts === "object") Object.assign(S.prefs.alerts, j.alerts);
     }
@@ -327,17 +944,25 @@ function savePrefs() {
   } catch (e) {}
 }
 function applyTheme() {
-  const t = S.prefs.theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", t);
+  // data-theme stays light/dark (base); custom themes add data-gabara="<theme>" and token blocks.
+  const t = GabaraLooks.base(S.prefs.theme);
+  GabaraLooks.choose(S.prefs.theme);
   const ic = $("themeIc");
   if (ic) ic.innerHTML = icon(t === "light" ? "moon" : "sun");
 }
 function toggleTheme() {
-  S.prefs.theme = S.prefs.theme === "light" ? "dark" : "light";
+  // The top-bar button keeps alternating the base dark/light theme: from a custom theme it
+  // switches to the opposite base (eclipse/nineveh -> light, kyoto -> dark).
+  S.prefs.theme = GabaraLooks.base(S.prefs.theme) === "light" ? "dark" : "light";
   savePrefs();
   applyTheme();
   renderTopbar();
-  paintCharts();
+  if (S.tab === "settings" && (S.sub.settings || "wallet") === "appearance") {
+    renderView(true);
+  } else {
+    paintCharts();
+    syncWalletEye({ force: true });
+  }
 }
 function toggleSidebar() {
   S.prefs.collapsed = !S.prefs.collapsed;
@@ -1137,8 +1762,24 @@ function refreshPermSoon() {
     rerenderLive(["access"]);
   }, 300);
 }
+/* v3.2.0 Phase 2: the notification permission may have changed in Android settings while the
+   app was in the background. Besides the access panel permission status, re-read
+   /api/alerts/status so the Settings -> Alerts blocked banner (#alertsBlocked) reflects the
+   permission the NodeService poller reports, and re-render the Alerts sub-tab when it is open. */
+function refreshAlertsStatusSoon() {
+  setTimeout(async () => {
+    try {
+      const al = await softGet("/api/alerts/status");
+      if (al && typeof al === "object") {
+        S.alerts = al;
+        if (S.tab === "settings" && (S.sub.settings || "wallet") === "alerts") renderView(true);
+      }
+    } catch (e) {}
+  }, 400);
+}
 window.z0PermRefresh = function () {
   refreshPermSoon();
+  refreshAlertsStatusSoon();
 };
 /* WP2 C4 (F098): text for an update report whose versions could not be compared
    (update_available === null). Strips the updater's "could not compare versions: " prefix so the
@@ -1398,6 +2039,726 @@ function activateRestoredSigning() {
     if (b) b.disabled = false;
     toast("Activation could not start", "bad");
   }
+}
+
+/* ------------------------------------------------------------------------------------------------
+   5c. v3.2.0 vote-journal recovery: guided banner, redacted details and review modal.
+   Detection uses the typed status only (wallet.vote_journal.recoverable on the wallet screen,
+   voter.vote_journal.recoverable on Staking & Voting). Error and log text is never inspected.
+   Nothing here touches any journal file; the native helper owns the write.
+   ------------------------------------------------------------------------------------------------ */
+const VJ_COPY = {
+  title: "Automatic attestations stopped",
+  body: "This wallet's voting history belongs to another device. Confirm the previous signer has stopped before reviewing recovery.",
+  review: "Review recovery",
+  details: "View redacted details",
+  cancel: "Cancel",
+  recover: "Recover voting history",
+  checkbox: "The previous signer has stopped and automatic restart mechanisms are retired (I closed its wallet/daemon and disabled any automatic restart — autostart, service, scheduled task or auto-launch — on that device; closing its window only is not enough).",
+  recovered: "Recovered. Start automatic attestations from Staking & Voting when ready.",
+  lockedNote: "Starting automatic attestations locks spending and blocks sends while restricted attestation continues",
+  noReward: "Epochs without an attestation or vote earn nothing. No reward is promised.",
+  redactedFooter: "The full diary, file names and hashes are not shown here; the redacted daemon log is under Staking & Voting → Advanced.",
+};
+const VJ_SIGN_REASON_LABELS = {
+  wallet_locked: "wallet locked",
+  wallet_not_full: "wallet mode is not full",
+  restore_pending: "restore pending",
+  update_pending: "update pending",
+  busy_job: "wallet operation running",
+  daemon_starting: "staking daemon starting",
+  daemon_running: "staking daemon running",
+  journal_host_mismatch_wallet: "wallet voting history belongs to another device",
+  journal_host_mismatch_voter: "voter voting history belongs to another device",
+  journal_not_verified: "voting history not verified",
+  node_not_synced: "node not synced",
+  node_offline: "node offline",
+  wallet_sync_stale: "wallet scan stale",
+  keystore_missing: "staking keystore missing",
+  archive_pre_existing: "a different preserved archive exists",
+  backup_not_current: "backup not current",
+  recovery_running: "recovery in progress",
+};
+/* Short, safe per-code wording and the next safe action. The helper's raw message (which may
+   carry paths or file names) is never shown; nothing here suggests manual file work. */
+const VJ_BLOCKED = {
+  not_host_mismatch: ["The voting history does not show a confirmed device mismatch.", "Refresh the status, then open Review recovery again."],
+  missing: ["The voting history file is missing.", "Check that this is the right wallet and device — nothing was changed."],
+  damaged: ["The voting history file appears damaged.", "Keep the device as it is and seek help before trying again — nothing was changed."],
+  wrong_format: ["The voting history file has an unsupported format.", "Keep the device as it is and seek help — nothing was changed."],
+  wrong_chain: ["The voting history belongs to a different chain.", "Check that this wallet and node are on the same network, then retry."],
+  inconsistent_history: ["The voting history contains conflicting records.", "Keep the device as it is and seek help — nothing was changed."],
+  untagged_history: ["The voting history contains older records that cannot be verified.", "Keep the device as it is and seek help — nothing was changed."],
+  target_below_floor: ["The voting history would lower the recorded finality floor.", "Nothing was changed. Seek help before trying again."],
+  identity_unavailable: ["The staking keys needed to verify this voting history are not available on this device.", "Run Recover bonds (Staking → My Bonds) first, then retry."],
+  identity_mismatch: ["The voting history does not match this wallet's keys.", "Check that this is the right wallet and device — nothing was changed."],
+  stale_history: ["This device's copy of the voting history is older than what the network has already counted.", "Keep the device as it is and seek help — nothing was changed."],
+  pre_existing_archive: ["A different preserved copy already exists.", "Nothing was changed. Seek help before trying again."],
+  writer_locked: ["Another process is still using the voting history.", "Wait for it to stop, then retry."],
+  writer_running: ["A recovery is already running.", "Wait for it to finish, then refresh the status."],
+  recovery_running: ["A recovery is already running.", "Wait for it to finish, then refresh the status."],
+  state_changed: ["The voting history changed while you were reviewing it.", "Close and open Review recovery again to review the current state."],
+  confirmation_required: ["The confirmation that the previous signer has stopped is required.", "Tick the confirmation box, then retry."],
+  wallet_upgrade_required: ["This wallet needs an app update before recovery.", "Update the app, then retry."],
+  node_unavailable: ["The node is not answering.", "Wait for the node to start, then retry."],
+  chain_mismatch: ["The node is on a different chain than this wallet.", "Check the node network settings, then retry."],
+  node_not_synced: ["The node is not synced yet.", "Wait for the node to finish syncing, then retry."],
+  backup_not_current: ["The current backup is missing or out of date.", "Tap Export app backup on the Review recovery screen, then retry."],
+  backup_missing: ["The current backup is missing.", "Tap Export app backup on the Review recovery screen, then retry."],
+  backup_manifest_missing: ["The current backup has no verified manifest for this journal.", "Tap Export app backup on the Review recovery screen, then retry."],
+  no_space: ["There is not enough free storage for recovery.", "Free some storage, then retry."],
+  io: ["Recovery stopped because of a storage error.", "Check free storage, then retry. The original voting history is never deleted."],
+};
+function vjSafeCode(c) {
+  const t = String(c == null ? "" : c).toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
+  return t || "unknown";
+}
+/* Redaction helper for free-text probe fields (the reason): never emits a 64-hex token or any
+   path-like token. All other redacted details are fixed labels or numbers. */
+function vjSafeText(s) {
+  let t = String(s == null ? "" : s);
+  t = t.replace(/[0-9a-fA-F]{64}/g, "[redacted]");
+  t = t.replace(/[^\s]*[\/\\][^\s]*/g, "[redacted]");
+  return t.replace(/\s+/g, " ").trim();
+}
+function vjProbe(kind) {
+  const s = S.status || {};
+  const block = kind === "voter" ? s.voter : s.wallet;
+  const vj = block && typeof block === "object" ? block.vote_journal : null;
+  return vj && typeof vj === "object" ? vj : null;
+}
+function vjRecoverable(kind) {
+  const vj = vjProbe(kind);
+  return !!(vj && vj.recoverable === true);
+}
+function vjInProgress(kind) {
+  const vj = vjProbe(kind);
+  if (!vj) return false;
+  return vj.recoverable === true || vj.recovery_phase === "reviewable" || vj.recovery_phase === "in_progress";
+}
+function vjActive(kind) {
+  const vj = vjProbe(kind);
+  return !!(vj && (vj.recoverable === true || vj.recovery_phase === "done"));
+}
+function vjBalanceCached(ws) {
+  const wl = (ws && ws.wl) || {};
+  if (vjInProgress("wallet")) return true;
+  if (wl.recovery_at != null && wl.balance_fresh_after_recovery === false) return true;
+  return false;
+}
+function vjDismiss(kind) {
+  if (kind !== "wallet" && kind !== "voter") return;
+  S.vjDismissed = S.vjDismissed || {};
+  S.vjDismissed[kind] = true;
+  renderView(true);
+}
+function vjStatusLabel(status) {
+  switch (status) {
+    case "ok": return "Matches this device";
+    case "host_mismatch": return "Written on a different device/installation";
+    case "unbound": return "Not bound yet";
+    case "host_unverifiable": return "Cannot check";
+    case "missing": return "Missing";
+    case "damaged": return "Damaged";
+    case "wrong_format": return "Wrong format";
+    case "wrong_chain": return "Wrong chain";
+    case "too_large": return "Too large";
+    case "unreadable": return "Unreadable";
+    case "unavailable": return "Not available";
+    case "inconsistent": return "Conflicting records";
+    default: return vjSafeText(status) || "Unknown";
+  }
+}
+function vjHostStateLabel(h) {
+  switch (h) {
+    case "matches": return "matches this device";
+    case "differs": return "different device/installation";
+    case "unbound": return "not bound";
+    case "here_unavailable": return "this device's binding unavailable";
+    case "invalid": return "invalid";
+    case null:
+    case undefined:
+    case "": return "not checked";
+    default: return vjSafeCode(h);
+  }
+}
+function vjAsideLabel(a) {
+  switch (a) {
+    case "absent": return "absent";
+    case "ok": return "ok";
+    case "damaged": return "damaged";
+    case "wrong_format": return "wrong format";
+    case "wrong_chain": return "wrong chain";
+    case "too_large": return "too large";
+    case "unreadable": return "unreadable";
+    default: return vjSafeCode(a);
+  }
+}
+function vjConsistencyLabel(status) {
+  switch (status) {
+    case "ok":
+    case "host_mismatch": return "consistent";
+    case "damaged":
+    case "wrong_format":
+    case "unreadable":
+    case "too_large": return "damaged";
+    case "wrong_chain": return "wrong chain";
+    case "missing": return "missing";
+    case "unbound": return "not bound";
+    case "host_unverifiable": return "cannot check";
+    default: return "unknown";
+  }
+}
+function vjPhaseLabel(vj) {
+  const phase = vj.recovery_phase;
+  if (!phase) return "not started";
+  if (phase === "reviewable") return "needs review";
+  if (phase === "in_progress") return "in progress";
+  if (phase === "done") return "completed" + (vj.recovery_at != null ? " at " + fmtDateTime(vj.recovery_at) : "");
+  if (phase === "blocked") return "blocked";
+  return vjSafeCode(phase);
+}
+function vjPhaseShort(vj) {
+  if (!vj || typeof vj !== "object") return "—";
+  if (vj.recoverable === true) return "needs review — belongs to another device";
+  switch (vj.recovery_phase) {
+    case "done": return "recovered" + (vj.recovery_at != null ? " at " + fmtDateTime(vj.recovery_at) : "");
+    case "in_progress": return "recovery in progress";
+    case "reviewable": return "needs review";
+    case "blocked": return "blocked";
+    default: return vj.status === "ok" ? "ok" : vjStatusLabel(vj.status);
+  }
+}
+function vjBackupInfo(kind) {
+  const b = S.status && S.status.backup;
+  const last = b && typeof b === "object" ? b.last : null;
+  if (!last || typeof last !== "object") return { has: false, match: null, at: null };
+  const m = last.manifest_journal_match && typeof last.manifest_journal_match === "object" ? last.manifest_journal_match[kind] : null;
+  return { has: true, match: m === true ? true : m === false ? false : null, at: numOrNull(last.at) };
+}
+function vjBackupSummary(kind) {
+  const b = vjBackupInfo(kind);
+  if (!b.has) return "none recorded yet";
+  const m = b.match === true ? "matches this journal (verified current)" : b.match === false ? "not current" : "not recorded in the manifest";
+  return (b.at != null ? fmtDateTime(b.at) + " · " : "") + "this journal: " + m;
+}
+/* Redacted details: whitelisted probe fields only (no digest, path, key, raw log or error text). */
+function vjRedactedRows(kind) {
+  const vj = vjProbe(kind) || {};
+  const a = vj.aside && typeof vj.aside === "object" ? vj.aside : {};
+  const status = typeof vj.status === "string" ? vj.status : "unavailable";
+  const numTxt = (v) => (typeof v === "number" && isFinite(v) ? String(v) : "—");
+  const rows = [];
+  rows.push(["Journal", kind === "voter" ? "finality voter journal (votes)" : "wallet vote journal (z0-wallet.votes)"]);
+  rows.push(["Status", vjStatusLabel(status) + " (" + vjSafeCode(status) + ")"]);
+  rows.push(["Confirmed", vj.confirmed === true ? "yes" : "no"]);
+  rows.push(["Reason", vjSafeText(vj.reason) || "—"]);
+  rows.push(["This device's binding", vjHostStateLabel(vj.host_state)]);
+  rows.push(["Chain", vj.chain_matches === true ? "matches this wallet's chain" : vj.chain_matches === false ? "does not match" : "not checked"]);
+  rows.push(["Records", numTxt(vj.records) + " (bond-tagged: " + numTxt(vj.bond_tagged) + ", untagged: " + numTxt(vj.untagged) + ")"]);
+  rows.push(["Finality floor", typeof vj.floor === "number" && isFinite(vj.floor) ? "slot " + vj.floor : "not recorded"]);
+  rows.push(["History consistency", vjConsistencyLabel(status)]);
+  rows.push(["Writer", vj.writer_locked === true ? "another writer is using the journal" : "stopped"]);
+  rows.push(["Preserved archive", a.present === true ? "a preserved archive exists (" + vjAsideLabel(a.status) + (a.identical_to_live === true ? ", identical" : a.identical_to_live === false ? ", different" : "") + ")" : "no preserved archive yet"]);
+  rows.push(["Archive status", vjAsideLabel(a.status)]);
+  rows.push(["Archive host binding", vjHostStateLabel(a.host_state)]);
+  rows.push(["Archive records", numTxt(a.records)]);
+  rows.push(["Archive floor", typeof a.floor === "number" && isFinite(a.floor) ? "slot " + a.floor : "—"]);
+  rows.push(["Recovery", vjPhaseLabel(vj)]);
+  rows.push(["Last app backup", vjBackupSummary(kind)]);
+  return rows;
+}
+function vjFinishModal() {
+  const o = $("overlay");
+  const md = o && o.querySelector(".modal");
+  if (!md) return;
+  const h2 = md.querySelector(".modal-h h2");
+  if (h2) {
+    h2.id = "vjModalTitle";
+    md.setAttribute("aria-labelledby", h2.id);
+  }
+  md.setAttribute("tabindex", "-1");
+  setTimeout(() => {
+    try {
+      const md2 = document.querySelector("#overlay .modal");
+      if (!md2) return;
+      const inp = md2.querySelector("input:not([type=hidden]):not([disabled]),textarea:not([disabled]),select:not([disabled])");
+      if (inp && !md2.contains(document.activeElement)) inp.focus();
+      else if (!md2.contains(document.activeElement)) md2.focus();
+    } catch (e) {}
+  }, 35);
+}
+function vjOpenDetails(kind) {
+  kind = kind === "voter" ? "voter" : "wallet";
+  const rows = vjRedactedRows(kind);
+  const html = `${modalHead(VJ_COPY.details, "shield", (kind === "voter" ? "Finality voter voting history" : "Wallet voting history") + " — only safe summary fields are listed.")}
+    <div class="modal-body vj-details">
+      <div class="rows tight vj-detail-rows">${rows.map(([k, v]) => krow(esc(k), esc(v))).join("")}</div>
+      <div class="note mt12">${esc(VJ_COPY.redactedFooter)}</div>
+    </div>
+    <div class="modal-foot"><button type="button" class="btn btn-primary" onclick="closeOverlay()">Close</button></div>`;
+  openOverlay(html, "wide vj-modal");
+  vjFinishModal();
+}
+function vjBannerHtml(kind) {
+  if (!vjRecoverable(kind)) return "";
+  if (S.vjDismissed && S.vjDismissed[kind]) return "";
+  const id = kind === "voter" ? "vjBannerVoter" : "vjBannerWallet";
+  const also = kind === "voter" && vjRecoverable("wallet") ? `<div class="note mt8 vj-also">Also: the finality voter's history belongs to another device.</div>` : "";
+  return `<div class="banner bad vj-banner" id="${id}" data-vj-kind="${kind}" role="alert" aria-labelledby="${id}Title">${icon("alert")}<div class="bn-body"><b id="${id}Title">${esc(VJ_COPY.title)}</b><div class="vj-banner-body">${esc(VJ_COPY.body)}</div>${also}<div class="rowf mt8 vj-actions"><button type="button" class="btn btn-primary" onclick="vjOpenReview('${kind}')">${esc(VJ_COPY.review)}</button><button type="button" class="btn btn-ghost" onclick="vjOpenDetails('${kind}')">${esc(VJ_COPY.details)}</button><button type="button" class="btn btn-ghost" onclick="vjDismiss('${kind}')">${esc(VJ_COPY.cancel)}</button></div></div></div>`;
+}
+function vjBannerBlock(kind) {
+  const b = vjBannerHtml(kind);
+  return b ? `<div class="mb12 vj-banner-wrap">${b}</div>` : "";
+}
+function vjSignReasonLabel(r) {
+  return VJ_SIGN_REASON_LABELS[r] || vjSafeCode(r);
+}
+function vjSignEligibility() {
+  const se = S.status && S.status.signing_eligibility;
+  if (!se || typeof se !== "object") return null;
+  const reasons = Array.isArray(se.reasons) ? se.reasons.map((r) => vjSignReasonLabel(r)) : [];
+  return { eligible: se.eligible === true, reasons };
+}
+function vjDaemonHealth(s) {
+  const wl = (s && s.wallet) || {};
+  const dp = wl.daemon_progress && typeof wl.daemon_progress === "object" ? wl.daemon_progress : {};
+  const epoch = S.node && S.node.stake && S.node.stake.epoch != null ? S.node.stake.epoch : s && s.node && s.node.epoch != null ? s.node.epoch : null;
+  if (wl.daemon_starting === true) return { tone: "warn", text: "starting" };
+  if (wl.daemon_running !== true) return { tone: "mut", text: "stopped" };
+  const lastEp = numOrNull(dp.last_attested_epoch);
+  if (lastEp != null && epoch != null && lastEp === epoch) return { tone: "ok", text: "attested this epoch (" + lastEp + ")" };
+  if (dp.registration_pending === true) return { tone: "warn", text: "running — registration pending — the new installation can vote from the next registration window" };
+  if (lastEp != null) return { tone: "warn", text: "running — last attested epoch " + lastEp + (epoch != null ? " (current epoch " + epoch + ") — not yet attested this epoch" : "") };
+  return { tone: "warn", text: "running — no attestation recorded this epoch yet" };
+}
+function vjHealthPairs(kind) {
+  const s = S.status || {};
+  const wl = s.wallet || {};
+  const v = s.voter || {};
+  const ws = walletState();
+  const se = vjSignEligibility();
+  const dh = vjDaemonHealth(s);
+  const bonds = S.bonds;
+  const activeN = bonds && Array.isArray(bonds.list) ? bonds.list.filter((b) => b.status === "active").length : null;
+  const bondTxt = bonds ? activeN + " active / " + bonds.count + " total · " + fmtZ0(bonds.active, 2) : ws.unlocked ? "not loaded yet" : "not loaded — unlock to load";
+  const spendTxt = ws.stakingLocked ? "locked — restricted attestations running" : ws.unlocked ? "unlocked — sending allowed" : "locked";
+  const ns = nodeSyncState(s);
+  const nodeTxt = ns === "synced" ? "synced · height " + fmtN(s.node && s.node.height) : syncLabel(ns);
+  const vjV = v.vote_journal && typeof v.vote_journal === "object" ? v.vote_journal : null;
+  const voterTxt = (v.running ? "running" : "stopped") + (vjV ? " · voting history: " + vjPhaseShort(vjV) : "");
+  const eligTxt = se ? (se.eligible ? "eligible" : "blocked: " + (se.reasons.length ? se.reasons.join("; ") : "not eligible")) : "not reported";
+  const rows = [];
+  rows.push(["Bonds", esc(bondTxt), ""]);
+  rows.push(["Spending", esc(spendTxt), ""]);
+  rows.push(["Node", esc(nodeTxt), ""]);
+  rows.push(["Finality voter", esc(voterTxt), ""]);
+  rows.push(["Staking daemon", esc(dh.text), dh.tone === "ok" ? "ok" : dh.tone === "warn" ? "warn" : "mut"]);
+  rows.push(["Signing eligibility", esc(eligTxt), se && !se.eligible ? "warn" : se && se.eligible ? "ok" : ""]);
+  return rows;
+}
+function vjHealthRowsHtml(kind) {
+  return vjHealthPairs(kind).map(([k, v, cls]) => krow(esc(k), `<span class="${cls || ""}">${v}</span>`)).join("");
+}
+function vjStatusBlockHtml(kind) {
+  const s = S.status || {};
+  const vj = vjProbe(kind) || {};
+  const ws = walletState();
+  const v = s.voter || {};
+  const vjV = v.vote_journal && typeof v.vote_journal === "object" ? v.vote_journal : null;
+  const phase = vj.recoverable === true ? "needs review — belongs to another device" : vj.recovery_phase === "done" ? "recovered" + (vj.recovery_at != null ? " at " + fmtDateTime(vj.recovery_at) : "") : vjPhaseShort(vj);
+  const chipTxt = vj.recoverable === true ? "needs review" : vj.recovery_phase === "done" ? "recovered" : "voting history";
+  const chipTone = vj.recoverable === true ? "bad" : vj.recovery_phase === "done" ? "ok" : "neutral";
+  const who = kind === "voter" ? "Finality voter voting history" : "Wallet voting history";
+  const rows = vjHealthPairs(kind)
+    .filter(([k]) => !(k === "Finality voter" && kind === "voter" && !vjV && !v.running))
+    .map(([k, val, cls]) => krow(esc(k), `<span class="${cls || ""}">${val}</span>`));
+  return `<div class="card vj-status-card" id="vjStatus${kind === "voter" ? "Voter" : "Wallet"}" role="group" aria-label="Recovery and signing status">
+    <div class="card-h"><div class="card-ic">${icon("shield")}</div><h2>Recovery &amp; signing status</h2><span class="sp"></span><span class="chip ${chipTone}">${esc(chipTxt)}</span></div>
+    <div class="rows tight">
+      ${krow(esc(who), esc(phase))}
+      ${rows.join("")}
+    </div>
+    <div class="note mt8">Automatic attestations, registration and attestations are shown separately: a running process alone does not mean an attestation was made. Spending is only locked while restricted automatic attestations run.</div>
+  </div>`;
+}
+
+/* ---- review modal ---- */
+function vjCodeMessage(code) {
+  const raw = vjSafeCode(code);
+  const hit = Object.prototype.hasOwnProperty.call(VJ_BLOCKED, raw) ? VJ_BLOCKED[raw] : null;
+  const message = hit ? hit[0] : "Recovery was blocked.";
+  const next = hit ? hit[1] : "Nothing was changed. Close and review again; if it keeps happening, seek help.";
+  return { code: raw, message, next, noChange: raw !== "io" };
+}
+function vjDeviceCredState() {
+  if (nativeHas("deviceSecure")) {
+    let ok = false;
+    try { ok = nativeDeviceSecure(); } catch (e) { ok = false; }
+    return ok ? { ok: true, text: "ready — device lock confirmed when you tap Recover" } : { ok: false, text: "no device screen lock — set one in Android Settings first" };
+  }
+  if (nativeHas("recoverVoteJournal")) return { ok: true, text: "ready — checked in the app when you tap Recover" };
+  return { ok: false, text: "available in the Gabara Z0 Node app (device lock required)" };
+}
+function vjPreconditions(kind) {
+  const s = S.status || {};
+  const wl = s.wallet || {};
+  const ws = walletState();
+  const n = s.node || {};
+  const v = s.voter || {};
+  const vj = vjProbe(kind) || {};
+  const rows = [];
+  let blocked = false;
+  const add = (key, label, value, tone, html) => {
+    rows.push({ key, label, value, tone, html });
+  };
+  const dc = vjDeviceCredState();
+  add("device", "Owner authentication (device credential)", dc.text, dc.ok ? "ok" : "bad");
+  if (!dc.ok) blocked = true;
+  const rec = vjRecoverable(kind);
+  add("journal", "Voting history binding", rec ? "written on a different device/installation — confirmed" : "not recoverable here (" + vjStatusLabel(vj.status) + ")", rec ? "ok" : "bad");
+  if (!rec) blocked = true;
+  if (kind === "wallet") {
+    const modeOk = ws.mode === "full";
+    add("wallet", "Wallet", ws.unlocked ? (modeOk ? "unlocked" : "unlocked — wallet mode must be full (now " + vjSafeCode(ws.mode) + ")") : "locked — unlock the wallet first", ws.unlocked && modeOk ? "ok" : "bad");
+    if (!ws.unlocked || !modeOk) blocked = true;
+    const sy = walletSyncInfo(ws);
+    const syncBad = sy.errorActive || sy.stale;
+    add("sync", "Wallet scan", syncBad ? (sy.stale ? "stale — wait for the next successful scan" : "error — wait for the next successful scan") : "fresh", syncBad ? "bad" : "ok");
+    if (syncBad) blocked = true;
+    const freshLeft = num(wl.fresh_secs_left, 0);
+    const freshOk = freshLeft > 1 || !!(S.freshUntil && S.freshUntil > Date.now() / 1000 + 1);
+    add("fresh", "Wallet passphrase confirmation", freshOk ? "fresh — " + Math.max(1, Math.floor(freshLeft)) + " s left" : "needs confirmation — you will be asked for the wallet passphrase when you tap Recover", freshOk ? "ok" : "warn");
+  } else {
+    add("fresh", "Wallet passphrase confirmation", "not applicable (no wallet passphrase needed for the voter path)", "neutral");
+  }
+  const bk = vjBackupInfo(kind);
+  const bkBtn = `<button type="button" class="btn btn-ghost btn-sm vj-export-btn" onclick="vjExportBackup()">Export app backup</button>`;
+  // v3.2.0 (live tablet finding): when the backup is missing or not current, the status text is a
+  // keyboard-reachable button too, so a tap anywhere on the "Current backup" value (not only on the
+  // small Export app backup button) opens the export dialog.
+  const tapAct = `role="button" tabindex="0" onclick="vjExportBackup()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();vjExportBackup();}"`;
+  const bkHtml = bk.match === true ? `<span class="ok">verified for this journal</span> ${bkBtn}` : `<span class="warn vj-export-tap" ${tapAct} title="Export a current app backup">${bk.has ? "not current" : "missing"} — export an app backup</span> ${bkBtn}`;
+  add("backup", "Current backup", "", bk.match === true ? "ok" : "warn", bkHtml);
+  if (bk.match !== true) blocked = true;
+  const ns = nodeSyncState(s);
+  add("node", "Node synced", ns === "synced" ? "synced · height " + fmtN(n.height) : syncLabel(ns), ns === "synced" ? "ok" : "bad");
+  if (ns !== "synced") blocked = true;
+  const starting = wl.daemon_starting === true;
+  if (kind === "wallet") {
+    add("writers", "Staking daemon", starting ? "starting" : wl.daemon_running === true ? "running — it will be stopped before recovery" : "stopped", starting ? "bad" : wl.daemon_running === true ? "warn" : "ok");
+  } else {
+    add("writers", "Node & voter", n.running === true || v.running === true ? "will be paused during recovery" : "stopped", "warn");
+  }
+  if (starting) blocked = true;
+  const busy = wl.busy_job != null || ws.busy;
+  add("busy", "Wallet operations", busy ? "a wallet operation is running — wait for it to finish" : "none running", busy ? "bad" : "ok");
+  if (busy) blocked = true;
+  const restore = ws.restorePending === true;
+  const upd = wl.update_pending === true;
+  add("pending", "Restore / update", restore ? "restore pending — finish that first" : upd ? "app update pending — finish the update first" : "none pending", restore || upd ? "bad" : "ok");
+  if (restore || upd) blocked = true;
+  const inProg = vj.recovery_phase === "in_progress";
+  const aside = vj.aside && typeof vj.aside === "object" ? vj.aside : {};
+  add("archive", "Preserved archive", inProg ? "recovery in progress — wait for it to finish or retry" : aside.present === true ? (aside.identical_to_live === true ? "identical copy present (resume)" : "a preserved archive exists") : "none", inProg ? "warn" : "neutral");
+  if (inProg) blocked = true;
+  const st = s.system || {};
+  const availKb = numOrNull(st.storage_avail_kb);
+  const size = numOrNull(vj.size);
+  const availB = availKb != null ? availKb * 1024 : null;
+  const needB = (size != null ? size * 3 : 0) + 4 * 1048576;
+  const stTxt = availB == null ? "free space not reported" : availB >= needB ? "enough free space (" + fmtBytes(availB) + " free)" : "low — free some storage first (" + fmtBytes(availB) + " free)";
+  add("storage", "Storage", stTxt, availB == null ? "neutral" : availB >= needB ? "ok" : "warn");
+  return { rows, blocked };
+}
+function vjReviewDigest(kind) {
+  const vj = vjProbe(kind) || {};
+  const hex64 = (v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  if (hex64(vj.digest)) return vj.digest;
+  const aside = vj.aside && typeof vj.aside === "object" ? vj.aside : {};
+  if (hex64(aside.digest)) return aside.digest;
+  const st = S.vj && S.vj.preflight && S.vj.preflight.result;
+  if (st && typeof st === "object" && hex64(st.digest)) return st.digest;
+  return null;
+}
+function vjPreflightOutcome(r) {
+  if (!r || typeof r !== "object") return { state: "error", ok: false, code: "unknown", message: "No response from the preflight check.", next: "Close and review again, then retry." };
+  const res = r.result && typeof r.result === "object" ? r.result : typeof r.result === "string" ? parseNativeJson(r.result) : null;
+  if (res && res.ok === true && res.status === "prepared") {
+    return {
+      state: "ok",
+      ok: true,
+      would: res.would === "already_migrated" ? "already_migrated" : "migrate",
+      records: numOrNull(res.records),
+      floor: numOrNull(res.floor),
+      writer_locked: res.writer_locked === true,
+      continuity: res.continuity && typeof res.continuity === "object" ? res.continuity : null,
+    };
+  }
+  if (res && res.ok === false) {
+    const code = res.error && typeof res.error === "object" ? res.error.code : null;
+    return Object.assign({ state: "blocked", ok: false }, vjCodeMessage(code));
+  }
+  if (r.ok === true && !res) return { state: "error", ok: false, code: "unknown", message: "The preflight check returned no result.", next: "Close and review again, then retry." };
+  const msg = vjSafeText(r.error || (res && res.error && res.error.message) || "");
+  return { state: "error", ok: false, code: "preflight_failed", message: msg ? "Preflight could not run: " + msg : "The preflight check could not run.", next: "Close and review again; check the wallet, node and backup, then retry." };
+}
+async function vjPrepare(kind) {
+  if (nativeHas("preflightVoteJournal")) {
+    let raw;
+    try {
+      raw = await Promise.resolve(Z0Native.preflightVoteJournal(kind));
+    } catch (e) {
+      return { ok: false, result: null, error: "The app could not run the preflight check" };
+    }
+    const j = parseNativeJson(raw);
+    return j && typeof j === "object" ? j : { ok: false, result: null, error: "Unexpected preflight response from the app" };
+  }
+  try {
+    return await postJ("/api/wallet/vote-journal/prepare", { kind });
+  } catch (e) {
+    return { ok: false, result: null, error: (e && e.message) || "Preflight failed" };
+  }
+}
+function vjCanRecover() {
+  const st = S.vj;
+  if (!st || st.recovering) return false;
+  if (!st.confirm) return false;
+  if (!st.preflight || vjPreflightOutcome(st.preflight).ok !== true) return false;
+  return !vjPreconditions(st.kind).blocked;
+}
+function vjUpdateReviewButtons() {
+  const b = $("vjRecoverBtn");
+  if (b) b.disabled = !vjCanRecover();
+}
+function vjUpdateReviewPreflight() {
+  const el = $("vjPreflight");
+  if (!el) return;
+  const st = S.vj || {};
+  if (st.state !== "done") {
+    el.innerHTML = `<div class="loading"><span class="spinner"></span>Checking the recovery preflight…</div>`;
+    vjUpdateReviewButtons();
+    return;
+  }
+  const o = vjPreflightOutcome(st.preflight);
+  let html;
+  if (o.ok && o.would === "already_migrated") {
+    html = `<div class="banner ok" role="status">${icon("check-circle")}<div class="bn-body"><b>Preflight passed:</b> this voting history is already recovered on this device — no changes are needed.</div></div>`;
+  } else if (o.ok) {
+    const c = o.continuity || {};
+    const cont = [c.checked_periods != null ? c.checked_periods + " period(s) checked" : "", c.unchecked_periods != null ? c.unchecked_periods + " unchecked" : "", c.links_checked != null ? c.links_checked + " link(s) checked" : ""].filter(Boolean).join(" · ");
+    html = `<div class="banner ok" role="status">${icon("check-circle")}<div class="bn-body"><b>Preflight passed: ready to migrate</b> — ${o.records != null ? esc(String(o.records)) + " record(s)" : "records counted"}${o.floor != null ? ", floor slot " + esc(String(o.floor)) : ""}.${cont ? " Continuity: " + esc(cont) + "." : ""}${o.writer_locked ? " A writer still holds the journal; recovery waits for it to stop." : ""}</div></div>`;
+  } else {
+    const cls = o.state === "blocked" ? "bad" : "warn";
+    html = `<div class="banner ${cls}" role="alert">${icon("alert")}<div class="bn-body"><b>Preflight blocked (${esc(o.code)}):</b> ${esc(o.message)}<div class="note mt8">Next safe action: ${esc(o.next || "Close and review again.")}</div></div></div>`;
+  }
+  el.innerHTML = html;
+  vjUpdateReviewButtons();
+}
+function vjExportBackup() {
+  openExportBackupModal();
+}
+function vjRenderReview() {
+  const st = S.vj;
+  if (!st) return;
+  const kind = st.kind;
+  const voter = kind === "voter";
+  const liveName = voter ? "votes" : "z0-wallet.votes";
+  const oldName = voter ? "votes.old" : "z0-wallet.votes.old";
+  const otherKind = voter ? "wallet" : "voter";
+  const pc = vjPreconditions(kind);
+  const rowHtml = (r) => `<div class="krow vj-pre vj-pre-${esc(r.key)}" data-vj-pre="${esc(r.key)}" data-tone="${esc(r.tone || "neutral")}"><span class="kk">${esc(r.label)}</span><span class="kv">${r.html != null ? r.html : `<span class="${r.tone === "bad" ? "bad" : r.tone === "warn" ? "warn" : r.tone === "ok" ? "ok" : "mut"}">${esc(r.value)}</span>`}</span></div>`;
+  const otherNote = vjRecoverable(otherKind) ? ` The ${voter ? "wallet's" : "finality voter's"} voting history also belongs to another device and needs its own review.` : "";
+  const html = `${modalHead(VJ_COPY.review, "shield", (voter ? "Finality voter voting history" : "Wallet voting history") + " — read-only until you confirm the recovery at the end.")}
+    <div class="modal-body vj-review">
+      <div class="banner bad vj-blocker" role="alert">${icon("alert")}<div class="bn-body"><b>${esc(VJ_COPY.title)}</b><div>${esc(VJ_COPY.body)}</div><div class="note mt8">${voter ? "The finality voter stopped because its voting history was written on a different device or installation." : "The staking daemon stopped because the wallet's voting history was written on a different device or installation."} Nothing has been changed.${esc(otherNote)}</div><div class="rowf mt8"><button type="button" class="btn btn-ghost" onclick="vjOpenDetails('${kind}')">${esc(VJ_COPY.details)}</button></div></div></div>
+
+      <h3 class="vj-h">Owner confirmation</h3>
+      <label class="check vj-check" for="vjConfirm"><input type="checkbox" id="vjConfirm" ${st.confirm ? "checked" : ""} onchange="S.vj.confirm=this.checked;vjUpdateReviewButtons()"><span>${esc(VJ_COPY.checkbox)}</span></label>
+      <div class="note">Closing the previous signer's window is not enough: disable autostart, the daemon service and any scheduled task or auto-launch on that device. The app cannot verify this — it is your confirmation. A valid older copy does not prove no later votes exist; the signing history is cross-checked with the node before anything changes.</div>
+
+      <h3 class="vj-h">What will change</h3>
+      <div class="rows tight">
+        ${krow("New installation id", "A new voting history for this device is created with a new installation id, bound to this device.")}
+        ${krow("Records and floor", "Every vote record and the finality floor are carried over unchanged.")}
+        ${krow("Original kept", `The original <code>${esc(liveName)}</code> is kept byte-for-byte under its <code>${esc(oldName)}</code> name.`)}
+        ${krow("Nothing started automatically", "Automatic attestations stay stopped; you start them later from Staking &amp; Voting after confirming consent.")}
+        ${krow("Current-period key", "The current-period key remains the old registration until the next registration window; the new installation can vote from the next registration window.")}
+        ${krow("Rewards", "No reward is promised. " + esc(VJ_COPY.noReward))}
+        ${krow("Preserved archive", "The preserved <code>.old</code> file is never overwritten; the recovery cannot be undone by hand.")}
+      </div>
+      <h3 class="vj-h">What does not change</h3>
+      <div class="note">The wallet, staking keystore, staking journal (<code>.stakesign</code>), registrations, staking log, voter key and journal (unless the voter history is recovered too), bonds, spending lock state, settings and chain data are not changed. Recovery never unlocks spending and never moves funds.</div>
+
+      <h3 class="vj-h">Preconditions</h3>
+      <div class="rows tight vj-pc">${pc.rows.map(rowHtml).join("")}</div>
+      <div class="note mt8">${esc(VJ_COPY.lockedNote)}.</div>
+
+      <h3 class="vj-h">Preflight check</h3>
+      <div id="vjPreflight" class="vj-preflight" aria-live="polite"></div>
+
+      <h3 class="vj-h">Current health (independent of this voting history)</h3>
+      <div class="rows tight" id="vjHealthRows">${vjHealthRowsHtml(kind)}</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" onclick="closeOverlay()">${esc(VJ_COPY.cancel)}</button>
+      <button type="button" class="btn btn-ghost" onclick="vjOpenDetails('${kind}')">${esc(VJ_COPY.details)}</button>
+      <span class="sp"></span>
+      <button type="button" class="btn btn-primary" id="vjRecoverBtn" disabled onclick="vjRecoverClick()">${icon("shield")}${esc(VJ_COPY.recover)}</button>
+    </div>`;
+  openOverlay(html, "wide vj-modal");
+  vjFinishModal();
+  vjUpdateReviewPreflight();
+  vjUpdateReviewButtons();
+}
+function vjOpenReview(kind) {
+  kind = kind === "voter" ? "voter" : "wallet";
+  S.vj = { kind, confirm: false, preflight: null, state: "checking", recovering: false, seq: (S.vj && S.vj.seq ? S.vj.seq : 0) + 1 };
+  vjRenderReview();
+  vjPrepareRun(kind);
+}
+async function vjPrepareRun(kind) {
+  const st = S.vj;
+  if (!st || st.kind !== kind) return;
+  const seq = (st.seq = (st.seq || 0) + 1);
+  st.state = "checking";
+  st.preflight = null;
+  vjUpdateReviewPreflight();
+  let r;
+  try {
+    r = await vjPrepare(kind);
+  } catch (e) {
+    r = { ok: false, result: null, error: (e && e.message) || "Preflight failed" };
+  }
+  if (!S.vj || S.vj !== st || st.kind !== kind || st.seq !== seq) return;
+  st.preflight = r;
+  st.state = "done";
+  vjUpdateReviewPreflight();
+}
+function vjShowProgress(kind) {
+  const html = `${modalHead("Recovery in progress", "refresh", kind === "voter" ? "Finality voter voting history" : "Wallet voting history")}
+    <div class="modal-body"><div class="banner info" role="status">${icon("refresh")}<div class="bn-body"><b>Recovering the voting history…</b><div class="note mt8">Confirm the device credential if Android asks. Keep the app open — this can take a few seconds.</div></div></div>
+    <div class="loading mt12"><span class="spinner"></span>Working…</div></div>`;
+  openOverlay(html, "wide vj-modal");
+  vjFinishModal();
+}
+function vjShowSuccess(kind, result) {
+  const already = result && result.status === "already_migrated";
+  const records = numOrNull(result && result.records);
+  const floor = numOrNull(result && result.floor);
+  const oldName = kind === "voter" ? "votes.old" : "z0-wallet.votes.old";
+  const se = vjSignEligibility();
+  const startBtn = se && se.eligible ? `<button type="button" class="btn btn-primary" onclick="closeOverlay();startDaemonFlow()">${icon("layers")}Start automatic attestations</button>` : "";
+  const html = `${modalHead("Voting history recovered", "check-circle", kind === "voter" ? "Finality voter voting history" : "Wallet voting history")}
+    <div class="modal-body">
+      <div class="banner ok" role="status">${icon("check-circle")}<div class="bn-body"><b>${esc(VJ_COPY.recovered)}</b></div></div>
+      ${already ? `<div class="banner info mt8">${icon("info")}<div class="bn-body">This voting history was already recovered on this device — no changes were needed.</div></div>` : ""}
+      <div class="rows tight mt12">
+        ${krow("Original preserved", `kept byte-for-byte as <code>${esc(oldName)}</code>`)}
+        ${records != null ? krow("Records carried", esc(String(records))) : ""}
+        ${floor != null ? krow("Finality floor carried", "slot " + esc(String(floor))) : ""}
+        ${krow("Automatic attestations", "not started — start them from Staking &amp; Voting when ready")}
+        ${krow("Current-period key", "remains the old registration until the next registration window")}
+      </div>
+      <div class="note mt8">${esc(VJ_COPY.noReward)}</div>
+    </div>
+    <div class="modal-foot"><button type="button" class="btn btn-ghost" onclick="closeOverlay()">Close</button>${startBtn}</div>`;
+  openOverlay(html, "wide vj-modal");
+  vjFinishModal();
+}
+function vjShowFailure(kind, info, result) {
+  const html = `${modalHead("Recovery not completed", "alert", kind === "voter" ? "Finality voter voting history" : "Wallet voting history")}
+    <div class="modal-body">
+      <div class="banner bad" role="alert">${icon("alert")}<div class="bn-body"><b>${esc(info.message)}</b>${info.noChange ? `<div class="note mt8">Nothing was changed.</div>` : ""}</div></div>
+      <div class="rows tight mt12">
+        ${krow("Result code", `<code>${esc(info.code)}</code>`)}
+        ${krow("Next safe action", esc(info.next))}
+      </div>
+      <div class="note mt8">${esc(VJ_COPY.noReward)}</div>
+    </div>
+    <div class="modal-foot"><button type="button" class="btn btn-ghost" onclick="vjOpenDetails('${kind}')">${esc(VJ_COPY.details)}</button><span class="sp"></span><button type="button" class="btn btn-ghost" onclick="closeOverlay()">Close</button><button type="button" class="btn btn-primary" onclick="vjOpenReview('${kind}')">Retry</button></div>`;
+  openOverlay(html, "wide vj-modal");
+  vjFinishModal();
+}
+async function vjRecoverClick() {
+  const st = S.vj;
+  if (!st || st.recovering) return;
+  if (!vjCanRecover()) return;
+  const kind = st.kind;
+  const digest = vjReviewDigest(kind);
+  if (!digest) {
+    vjShowFailure(kind, { code: "state_changed", message: "The voting history could not be identified for recovery.", next: "Close and open Review recovery again.", noChange: true }, null);
+    return;
+  }
+  st.recovering = true;
+  const btn = $("vjRecoverBtn");
+  if (btn) btn.disabled = true;
+  if (kind === "wallet") {
+    const wl = (S.status && S.status.wallet) || {};
+    const freshLeft = num(wl.fresh_secs_left, 0);
+    const freshOk = freshLeft > 1 || !!(S.freshUntil && S.freshUntil > Date.now() / 1000 + 1);
+    if (!freshOk) {
+      const ok = await reauth("Confirm your wallet passphrase to recover the voting history.");
+      if (!ok) {
+        st.recovering = false;
+        vjRenderReview();
+        return;
+      }
+    }
+  }
+  await vjRunRecover(kind, digest, 1);
+}
+async function vjRunRecover(kind, digest, attempt) {
+  const st = S.vj;
+  if (st) st.recovering = true;
+  vjShowProgress(kind);
+  await sleep(40);
+  let raw;
+  try {
+    if (nativeHas("recoverVoteJournal")) raw = await Promise.resolve(Z0Native.recoverVoteJournal(kind, digest));
+    else raw = await postJ("/api/wallet/vote-journal/recover", { kind, expect_digest: digest, confirm: true });
+  } catch (e) {
+    raw = null;
+  }
+  const res = parseNativeJson(raw);
+  if (S.vj) S.vj.recovering = false;
+  if (!res || typeof res !== "object") {
+    try { await refreshStatus(true); } catch (e) {}
+    renderView(false);
+    vjShowFailure(kind, { code: "io", message: "The app did not return a recovery result.", next: "Close and try again.", noChange: false }, null);
+    return;
+  }
+  const result = res.result && typeof res.result === "object" ? res.result : typeof res.result === "string" ? parseNativeJson(res.result) : null;
+  const errText = typeof res.error === "string" ? res.error : "";
+  if (kind === "wallet" && attempt < 2 && /reauth required/i.test(errText)) {
+    const ok = await reauth("Confirm your wallet passphrase to recover the voting history.");
+    if (ok) {
+      await vjRunRecover(kind, vjReviewDigest(kind) || digest, attempt + 1);
+      return;
+    }
+    vjOpenReview(kind);
+    return;
+  }
+  try { await refreshStatus(true); } catch (e) {}
+  renderView(false);
+  if (res.ok === true && result && result.ok === true) {
+    vjShowSuccess(kind, result);
+    return;
+  }
+  if (result && result.ok === false) {
+    const code = result.error && typeof result.error === "object" ? result.error.code : null;
+    vjShowFailure(kind, vjCodeMessage(code), result);
+    return;
+  }
+  // Local bridge/app refusal without a helper result ({ok:false,error,code}): known helper codes
+  // keep their short safe wording; anything else shows the sanitized short reason.
+  const bridgeCode = typeof res.code === "string" ? vjSafeCode(res.code) : "";
+  if (bridgeCode && Object.prototype.hasOwnProperty.call(VJ_BLOCKED, bridgeCode)) {
+    vjShowFailure(kind, vjCodeMessage(bridgeCode), null);
+    return;
+  }
+  const msg = vjSafeText(errText);
+  vjShowFailure(kind, { code: "bridge", message: msg || "The recovery did not complete.", next: "Nothing was changed. Close and review again, then retry.", noChange: true }, null);
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -2519,6 +3880,13 @@ function walletSyncInfo(ws) {
   const ok = nn(s.last_ok_unix);
   const synced = nn(s.synced_unix);
   const lastOk = ok != null ? ok : synced != null && synced > 0 ? synced : null;
+  // v3.2.0: when read-only live balances are enabled the lock alone no longer makes the balance
+  // cached — the watch snapshot's own balance_state decides (live / stale / cached / unavailable).
+  // With monitoring off the original rule (locked => cached) is preserved unchanged.
+  const w = S.watch && typeof S.watch === "object" ? S.watch : null;
+  const wOn = !!(w && w.watch === true);
+  const wState = wOn ? String(w.balance_state || "").toLowerCase() : "";
+  const cached = wOn ? wState === "cached" || wState === "stale" : s.balance_cached === true || (!!ws && ws.exists && !ws.unlocked);
   return {
     has: !!(wl.sync && typeof wl.sync === "object"),
     error: s.sync_error ? String(s.sync_error).trim() : "",
@@ -2534,7 +3902,9 @@ function walletSyncInfo(ws) {
     balanceHeight: nn(s.balance_height),
     stale: s.balance_stale === true,
     staleReason: s.stale_reason ? String(s.stale_reason) : "",
-    cached: s.balance_cached === true || (!!ws && ws.exists && !ws.unlocked),
+    cached,
+    watch: wOn,
+    watchState: wState,
     nodeSyncState: s.node_sync_state ? String(s.node_sync_state) : null,
   };
 }
@@ -2567,6 +3937,11 @@ function walletChainTail(state) {
    the wallet is unlocked and serving is present tense; an error kept after locking is history. */
 function walletSyncBanner(ws) {
   if (!ws || !ws.exists || ws.mode === "voting-only") return "";
+  // v3.2.0: with live balances while locked enabled, the read-only watch snapshot decides the
+  // state (Live green / catching-up or stale yellow / failed or disconnected red / cached yellow)
+  // instead of inferring "cached" from the spending lock. Monitoring off keeps the original path.
+  const w = typeof watchStatus === "function" ? watchStatus() : S.watch && typeof S.watch === "object" ? S.watch : null;
+  if (w && w.watch === true && typeof watchSyncBannerHtml === "function") return watchSyncBannerHtml(ws, w);
   const y = walletSyncInfo(ws);
   const lastHeight = y.height != null ? y.height : y.balanceHeight;
   const lastTxt = y.lastOk ? fmtAgo(y.lastOk) + " (" + fmtDateTime(y.lastOk) + ")" : "never";
@@ -2596,6 +3971,12 @@ function walletSyncBanner(ws) {
   return `<div class="rowf mt8" id="walletSyncStatus" data-sync="cached"><span class="chip neutral">${icon("lock")}Cached balance</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${y.balanceHeight != null ? " · cached snapshot at height " + fmtN(y.balanceHeight) : ""}${y.height != null ? " · wallet height " + fmtN(y.height) : ""}</span></div>`;
 }
 function balanceStaleChip(ws) {
+  // v3.2.0: with live balances while locked enabled the watch snapshot's state is authoritative.
+  const w = typeof watchStatus === "function" ? watchStatus() : S.watch && typeof S.watch === "object" ? S.watch : null;
+  if (w && w.watch === true) {
+    const st = String(w.balance_state || "").toLowerCase();
+    return st === "stale" ? `<span class="chip warn" id="balanceStaleChip" style="margin-left:4px">stale</span>` : "";
+  }
   return walletSyncInfo(ws).stale ? `<span class="chip bad" id="balanceStaleChip" style="margin-left:4px">stale</span>` : "";
 }
 function overlayOpen() {
@@ -3265,7 +4646,7 @@ function renderTopbar() {
     <div class="sp"></div>
     <div class="tb-item tb-hide-sm" title="Battery">${icon(charging ? "zap" : "battery")}<span class="tnum">${bat != null ? bat + "%" : "—"}</span></div>
     <div class="tb-item tb-hide-sm" id="tbClock">${fmtTime(s.now || Date.now() / 1000)}</div>
-    <button class="icon-btn" onclick="toggleTheme()" id="themeBtn" title="Switch to ${S.prefs.theme === "light" ? "dark" : "light"} theme" aria-label="Toggle theme"><span id="themeIc">${icon(S.prefs.theme === "light" ? "moon" : "sun")}</span></button>
+    <button class="icon-btn" onclick="toggleTheme()" id="themeBtn" title="Switch to ${GabaraLooks.base(S.prefs.theme) === "light" ? "dark" : "light"} theme" aria-label="Toggle theme"><span id="themeIc">${icon(GabaraLooks.base(S.prefs.theme) === "light" ? "moon" : "sun")}</span></button>
     <button class="status-chip tb-wallet ${walCls}" onclick="openTab('wallet')" title="Open the wallet">${icon(walIc)}<span>${esc(walTxt)}</span>${icon("chev-down")}</button>`;
 }
 function renderSideFoot() {
@@ -3406,6 +4787,7 @@ function renderView(force) {
   v.innerHTML = html;
   const newEye = v.querySelector("[data-wallet-eye-host]");
   if (oldEye && oldEye === walletEyeHostEl && newEye) newEye.replaceWith(oldEye);
+  GabaraLooks.decorate(v, S.prefs.theme);
   paintCharts();
   syncWalletEye();
   if (tab === "system" && (S.sub.system || "resources") === "diagnostics" && S.logs.data) renderLogViewer();
@@ -3419,16 +4801,21 @@ let walletEyeApi = null;
 let walletEyeHostEl = null;
 let walletEyeLastState = null;
 let walletEyeSuspended = false;
+// v3.2.0 theme pack: true only while the large kit eye (.gz-real-eye) is mounted in the eclipse
+// theme. Set after a successful kit mount and false on the classic eye/fallback path.
+let renderedEclipseEye = false;
 function syncWalletEye(opts) {
   opts = opts || {};
   const host = document.querySelector("[data-wallet-eye-host]");
-  if (walletEyeApi && walletEyeHostEl !== host) {
+  const eclipse = S.prefs.theme === "eclipse";
+  if (walletEyeApi && (walletEyeHostEl !== host || renderedEclipseEye !== eclipse)) {
     try {
       walletEyeApi.destroy();
     } catch (e) {}
     walletEyeApi = null;
     walletEyeHostEl = null;
     walletEyeLastState = null;
+    renderedEclipseEye = false;
   }
   const lbl = document.querySelector("[data-wallet-eye-label]");
   if (walletEyeSuspended || document.hidden) {
@@ -3448,11 +4835,23 @@ function syncWalletEye(opts) {
   }
   if (!walletEyeApi) {
     try {
-      walletEyeApi = window.GabaraWalletEye.mount(host);
+      if (eclipse) {
+        try {
+          walletEyeApi = GabaraLooks.mountEye(host);
+          renderedEclipseEye = true;
+        } catch (e) {
+          renderedEclipseEye = false;
+          walletEyeApi = window.GabaraWalletEye.mount(host);
+        }
+      } else {
+        renderedEclipseEye = false;
+        walletEyeApi = window.GabaraWalletEye.mount(host);
+      }
       walletEyeHostEl = host;
       walletEyeLastState = null;
     } catch (e) {
       walletEyeApi = null;
+      renderedEclipseEye = false;
       return;
     }
   }
@@ -3507,6 +4906,24 @@ function walletEyeStateFor(connected, status) {
   if (!connected || !status) return "unknown";
   const wl = status.wallet || {};
   if ((wl.mode || "voting-only") !== "full" || !wl.wallet_exists) return "locked";
+  const w = S.watch && typeof S.watch === "object" ? S.watch : null;
+  // v3.2.0: the eye opens ONLY when the read-only watch snapshot itself confirms an open eye with
+  // spending unlocked, screen unlocked and a fresh live canonical full-view scan. A locked
+  // spending session (spending_locked / screen_locked) or a stale/unavailable snapshot keeps the
+  // eye closed, whatever the unlocked flag says. Watch off keeps the original confirmed-state rule.
+  if (w && w.watch === true) {
+    const spLocked = w.spending_locked !== false;
+    const scrLocked = w.screen_locked === true;
+    const live = String(w.balance_state || "").toLowerCase() === "live" && String(w.indicator || "").toLowerCase() === "green";
+    if (w.eye_open === true && !spLocked && !scrLocked && live && wl.unlocked === true) return "unlocked";
+    if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";
+    return "locked";
+  }
+  // Even with monitoring disabled, a reported spending/screen lock always keeps the eye closed.
+  if (w && (w.spending_locked === true || w.screen_locked === true)) {
+    if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";
+    return "locked";
+  }
   if (wl.unlocked === true) return "unlocked";
   if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";
   return "locked";
@@ -3591,6 +5008,7 @@ function viewOverview() {
   const fin = S.node.finality || f;
   const h = holdings();
   const rd = rewardsData();
+  const snap = balanceSnapshot();
   const syncSt = nodeSyncState(s);
   const sync = syncLabel(syncSt, numOrNull(s.core_replay_percent));
   let html = migrationBannerHtml(s) + replayBannerHtml(s);
@@ -3608,7 +5026,7 @@ function viewOverview() {
   const mode = ws.mode;
   let hero = "";
   if (mode === "voting-only") {
-    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("check-circle")} Local chain height</div><div class="hero-total">${fmtN(n.height)}</div><div class="hero-verified">${esc(n.network || "z0-main")} · ${esc(sync)} · voting-only mode (no wallet on this device)</div></div></div>
+    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("check-circle")} Local chain height</div><div class="hero-total">${fmtN(n.height)}</div><div class="hero-verified">${esc(n.network || "z0-main")} · ${esc(sync)} · voting-only mode (no wallet on this device)</div><div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div></div></div>
       <div class="hero-break">
         ${hb("","server","Node", n.running && n.rpc_ok ? "Online" : n.running ? "Starting" : "Stopped", (n.peers && n.peers.count != null ? n.peers.count + " peer(s)" : ""), n.running && n.rpc_ok ? "em" : "amber")}
         ${hb("","layers","Epoch", n.epoch != null ? String(n.epoch) : "—", n.epoch != null ? "next " + (n.epoch + 1) : "", "blue")}
@@ -3624,31 +5042,41 @@ function viewOverview() {
         <button class="btn btn-ghost btn-lg" onclick="openTab('settings')">${icon("settings")}Settings</button>
       </div></div>`;
   } else if (!ws.exists) {
-    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("wallet")} No wallet on this device yet</div><div class="hero-total">${ws.watchOnly ? "Watch-only" : "Set up wallet"}</div><div class="hero-verified">${ws.watchOnly ? "Import a view key to watch balances without spending keys." : "Create a new wallet or import your existing one to see holdings and stake."}</div></div></div>
+    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("wallet")} No wallet on this device yet</div><div class="hero-total">${ws.watchOnly ? "Watch-only" : "Set up wallet"}</div><div class="hero-verified">${ws.watchOnly ? "Import a view key to watch balances without spending keys." : "Create a new wallet or import your existing one to see holdings and stake."}</div><div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div></div></div>
       <div class="hero-break">${hb("","server","Node", n.running && n.rpc_ok ? "Online" : "—", "height " + fmtN(n.height), "em")}${hb("","layers","Epoch", n.epoch != null ? String(n.epoch) : "—", "", "blue")}${hb("","users","Voter", v.running ? "Running" : "Stopped", "", v.running ? "violet" : "amber")}</div></div>
       <div class="qa-grid"><button class="btn btn-primary btn-lg" onclick="openTab('wallet')">${icon("wallet")}${ws.watchOnly ? "Import view key" : "Create or import wallet"}</button><button class="btn btn-ghost btn-lg" onclick="openTab('node')">${icon("server")}Node &amp; storage</button><button class="btn btn-ghost btn-lg" onclick="openTab('system')">${icon("activity")}System</button><button class="btn btn-ghost btn-lg" onclick="openTab('settings')">${icon("settings")}Settings</button></div></div>`;
   } else {
     const locked = !ws.unlocked;
-    const stale = !S.extra.balance && !!(ws.wl.balance);
+    const stale = snap.watch ? false : !S.extra.balance && !!(ws.wl.balance);
     const sy = walletSyncInfo(ws);
-    const totalTxt = h.total != null ? fmtZ0(h.total, 4) : locked ? "Locked" : "…";
+    const totalTxt = snap.watch ? (snap.live ? fmtAtomsZ0(snap.total) : "—") : h.total != null ? fmtZ0(h.total, 4) : locked ? "Locked" : "…";
     const verified = !S.connected
       ? "Connection lost — wallet state unknown"
-      : locked
-        ? ws.stakingLocked
-          ? "Automatic attestations running · spending locked · snapshot at height " + fmtN(h.b && h.b.height)
-          : "Wallet locked · " + (h.b ? "cached snapshot at height " + fmtN(h.b.height) : "unlock to load balances")
-        : "Verified on chain" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "");
+      : snap.watch
+        ? snap.live
+          ? "Live balance — read-only full view key · scan height " + fmtN(snap.scanHeight) + " / node height " + fmtN(snap.nodeHeight) + (snap.spendingLocked ? " · spending locked" : "")
+          : snap.state === "stale"
+            ? "Balance stale — " + (snap.staleReason || snap.statusText || "catching up")
+            : snap.state === "cached"
+              ? "Cached snapshot — live balances while locked are off"
+              : "Balance unavailable — " + (snap.staleReason || snap.statusText || "not available")
+        : locked
+          ? ws.stakingLocked
+            ? "Automatic attestations running · spending locked · snapshot at height " + fmtN(h.b && h.b.height)
+            : "Wallet locked · " + (h.b ? "cached snapshot at height " + fmtN(h.b.height) : "unlock to load balances")
+          : "Verified on chain" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "");
+    const ovSnapChip = snap.watch ? (snap.live ? ` <span class="chip ok" style="margin-left:4px">Live</span>` : snap.state === "unavailable" ? ` <span class="chip bad" style="margin-left:4px">Unavailable</span>` : snap.state === "cached" ? ` <span class="chip neutral" style="margin-left:4px">cached</span>` : "") : "";
     hero = `<div class="hero"><div class="hero-inner">
       <div class="hero-left">${heroRingHtml()}<div>
-        <div class="hero-label">${icon("check-circle")} Verified Holdings${balanceStaleChip(ws)}</div>
+        <div class="hero-label">${icon("check-circle")} Verified Holdings${ovSnapChip}${balanceStaleChip(ws)}</div>
         <div class="hero-total">${esc(totalTxt)}</div>
         <div class="hero-verified">${esc(verified)}${stale ? " · " + icon("refresh", "sm") + " cached" : ""}</div>
+        <div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div>
       </div></div>
       <div class="hero-break">
-        ${hb("wallet","wallet","Available Balance", h.spendable != null ? fmtZ0(h.spendable, 4) : "—", "spendable now", "em")}
-        ${hb("layers","layers","Bonded Balance", h.bonded != null ? fmtZ0(h.bonded, 4) : "—", h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
-        ${hb("gift","gift","Immature Balance", h.immature != null ? fmtZ0(h.immature, 4) : "—", "rewards maturing", "violet")}
+        ${hb("wallet","wallet","Available Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.spendable) : "—") : h.spendable != null ? fmtZ0(h.spendable, 4) : "—", snap.watch ? (snap.live ? "spendable now" : "—") : "spendable now", "em")}
+        ${hb("layers","layers","Bonded Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.bonded) : "—") : h.bonded != null ? fmtZ0(h.bonded, 4) : "—", snap.watch ? (snap.live ? (snap.bondCount != null ? snap.bondCount + " bonds" : "bond count unavailable") : "—") : h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
+        ${hb("gift","gift","Immature Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.immature) : "—") : h.immature != null ? fmtZ0(h.immature, 4) : "—", snap.watch ? (snap.live ? "rewards maturing" : "—") : "rewards maturing", "violet")}
         ${hb("zap","zap","Active Stake", h.active != null ? fmtZ0(h.active, 4) : "—", h.bondsKnown ? h.bonds.list.filter((b) => b.status === "active").length + " bond(s) earning" : "—", "amber")}
         ${hb("layers","layers","Pending Stake", h.pending != null ? fmtZ0(h.pending, 4) : "—", h.bondsKnown ? h.bonds.list.filter((b) => b.status === "pending").length + " bond(s) activating" : "—", "blue")}
         ${hb("gift","gift","Recorded Rewards", h.recorded != null ? fmtZ0(h.recorded, 6) : "—", h.recorded != null ? "not added again" : "—", "em")}
@@ -3665,6 +5093,7 @@ function viewOverview() {
   }
   html += hero;
   html += walletSyncBanner(ws);
+  html += overviewSnapshotHtml();
 
   // STATUS CARDS
   const peers = n.peers && n.peers.count != null ? n.peers.count : null;
@@ -3674,15 +5103,50 @@ function viewOverview() {
   const finalityActive = f.mode && f.mode !== "none";
   const voteTxt = !v.running ? "Not running" : finalityActive ? "Voting active" : "Ready";
   const voteSub = v.running ? "Voter running · " + offences + " offence" + (offences === 1 ? "" : "s") : "Voter process is not running";
-  const storeTxt = est.low_storage_stop ? "Low-storage stop" : dl != null ? (dl < 3 ? "Critical" : dl < 5 ? "Monitor" : "Healthy") : y.storage_avail_kb != null ? "Free " + fmtKb(y.storage_avail_kb) : "—";
+  // v3.2.0: the Storage tile is phase-aware and never shows the old linear lifespan; the tone
+  // comes from the low-storage hold or the reserve-first warning only.
+  const ovFc = fcOf(st);
   const ovSaver = saverInfo(st, s);
-  const storeLead = dl != null ? daysLeftText(dl, true) + " to safe stop" : syncPhaseOv === "syncing" ? "Calculating after synchronisation" : "storage forecast warming up";
-  const storeSub = storeLead + " · " + saverShortLabel(ovSaver);
+  const ovTimeDays = ovFc && ovFc.time_to_reserve && ovFc.time_to_reserve.state === "estimate" ? numOrNull(ovFc.time_to_reserve.days) : null;
+  const ovReserveDays = ovFc ? numOrNull(ovFc.reserve_first_time_days) : null;
+  const storeTxt = est.low_storage_stop
+    ? "Low-storage stop"
+    : !ovFc
+      ? (dl != null ? (dl < 3 ? "Critical" : dl < 5 ? "Monitor" : "Healthy") : y.storage_avail_kb != null ? "Free " + fmtKb(y.storage_avail_kb) : "—")
+      : ovFc.phase === "paused_blocked"
+        ? "Paused or blocked"
+        : ovFc.phase === "insufficient_data"
+          ? "Insufficient data"
+          : ovFc.reserve_first === true && (ovFc.phase === "filling" || ovFc.phase === "eligible")
+            ? "Reserve before fill"
+            : "Healthy";
+  let ovLead;
+  if (ovFc) {
+    if (ovFc.phase === "filling") {
+      ovLead = ovFc.reserve_first === true
+        ? "Reserve reached before fill" + (ovReserveDays != null ? " — ~" + fcDays2(ovReserveDays) + " days" : "")
+        : (numOrNull(ovFc.eligibility_eta_days) != null ? "Filling — ~" + fcDays2(ovFc.eligibility_eta_days) + " days to full window" : "Filling retention window");
+    } else if (ovFc.phase === "eligible") {
+      ovLead = "Eligible for pruning";
+    } else if (ovFc.phase === "reclaiming") {
+      ovLead = "Reclaiming space";
+    } else if (ovFc.phase === "steady_growth") {
+      ovLead = ovTimeDays != null ? "~" + fcDays2(ovTimeDays) + " days to stop reserve (measured)" : "Steady growth measured";
+    } else if (ovFc.phase === "off") {
+      ovLead = "Archive mode — nothing pruned";
+    } else {
+      ovLead = String(ovFc.phase_label || ovFc.phase);
+    }
+  } else {
+    ovLead = syncPhaseOv === "syncing" ? "Calculating after synchronisation" : "storage forecast unavailable";
+  }
+  const storeSub = ovLead + " · " + saverShortLabel(ovSaver);
+  const storeTone = est.low_storage_stop || (ovFc && ovFc.reserve_first === true && ovReserveDays != null && ovReserveDays < 3) ? "red" : (ovFc && (ovFc.reserve_first === true || (ovTimeDays != null && ovTimeDays < 5)) || (dl != null && !ovFc && dl < 3)) ? "amber" : "";
   html += `<div class="stats mt16">
     ${statCard({ icon: "server", k: "Node Sync", v: esc(sync), s: "Height " + fmtN(n.height) + (peers != null ? " · " + peers + " peer" + (peers === 1 ? "" : "s") : ""), tone: syncTone(syncSt) })}
     ${statCard({ icon: "layers", k: "Staking Daemon", v: daemonTxt, s: ws.daemonPaused ? "paused for the running wallet operation — resumes automatically" : ws.staking ? (S.bonds ? S.bonds.count + " bonds · epoch " + (n.epoch != null ? n.epoch : "—") : "epoch " + (n.epoch != null ? n.epoch : "—")) + (ws.stakingLocked ? " · spending locked" : "") : "automatic attestations off", tone: ws.daemonPaused ? "amber" : ws.staking ? "blue" : "neutral" })}
     ${statCard({ icon: "users", k: "Voting Readiness", v: esc(voteTxt), s: esc(voteSub), tone: v.running ? (finalityActive ? "" : "violet") : "amber" })}
-    ${statCard({ icon: "drive", k: "Storage", v: esc(storeTxt), s: fmtKb(y.storage_avail_kb) + " free · " + esc(storeSub), tone: est.low_storage_stop || (dl != null && dl < 3) ? "red" : dl != null && dl < 5 ? "amber" : "" })}
+    ${statCard({ icon: "drive", k: "Storage", v: esc(storeTxt), s: fmtKb(y.storage_avail_kb) + " free · " + esc(storeSub), tone: storeTone })}
   </div>`;
 
   // CHARTS
@@ -3712,7 +5176,7 @@ function viewOverview() {
   if (spLog.length >= 2) ovSeries.push({ points: spLog.map((p) => [p.t, p.chain_logical / 1e9]), color: chartColors().blue, fill: spPhys.length < 2 });
   S.charts["ovStorage"] = { kind: "line", spec: { series: ovSeries, leftFmt: (v) => v.toFixed(1) + " GB", zero: false } };
   const ovPg = saverGrowthPhysical(st, est, syncPhaseOv);
-  const stLegend = `<span><i style="background:var(--emerald)"></i> Physical (GB)</span><span><i style="background:var(--blue,#5b9dff)"></i> Logical (GB)</span><span style="color:var(--fg-2);font-weight:600">${esc(ovPg.text)}</span>`;
+  const stLegend = `<span><i style="background:var(--emerald)"></i> Physical (GB)</span><span><i style="background:var(--blue,#5b9dff)"></i> Logical (GB)</span><span style="color:var(--fg-2);font-weight:600">${esc(ovPg.text)} · ${esc(ovPg.sub)}</span>`;
   chartHtml += chartCard("ovStorage", "Data Growth", "database", "", sp.length >= chartMin, `<span class="spinner"></span><span>Collecting storage data… (${sp.length}/${chartMin} samples)</span>`, stLegend, "");
   // system health chart
   const hs = hist.filter((p) => p && p.t != null && (p.cpu != null || p.bat_temp != null));
@@ -3867,11 +5331,14 @@ function viewWallet() {
   const ws = walletState();
   const wl = ws.wl;
   const head = pageHead("Z0 Wallet", "Manage your Z0, send and receive payments, and view your transactions.", walletStatusChip());
+  // v3.2.0: the guided recovery banner comes from the typed status only and is shown before any
+  // other content/diagnostic on this screen.
+  const headVj = head + vjBannerBlock("wallet");
   if (ws.mode === "voting-only") {
-    return head + `<div class="card"><div class="empty">${icon("shield-plain")}<b>Voting-only mode</b><span>This node runs without a wallet: no spending keys exist on this device. To create or import a wallet, choose <b>Full local wallet</b> in Settings → Wallet security.</span><button class="btn btn-primary" onclick="openTab('settings','wallet')">Open wallet settings</button></div></div>`;
+    return headVj + walletLockStripHtml() + `<div class="card"><div class="empty">${icon("shield-plain")}<b>Voting-only mode</b><span>This node runs without a wallet: no spending keys exist on this device. To create or import a wallet, choose <b>Full local wallet</b> in Settings → Wallet security.</span><button class="btn btn-primary" onclick="openTab('settings','wallet')">Open wallet settings</button></div></div>`;
   }
   if (!ws.exists && ws.mode === "external") {
-    return head + `<div class="banner info mb12">${icon("eye")}<div class="bn-body"><b>External (watch-only) wallet.</b> Spending keys stay on your signing wallet (for example on a PC). Import a view key exported there to see balances and history here; this device cannot send, stake or claim.</div></div>
+    return headVj + walletLockStripHtml() + `<div class="banner info mb12">${icon("eye")}<div class="bn-body"><b>External (watch-only) wallet.</b> Spending keys stay on your signing wallet (for example on a PC). Import a view key exported there to see balances and history here; this device cannot send, stake or claim.</div></div>
       <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Import a view key</h2></div>
         <div class="field"><label for="vk.text">View key (from <code>z0-wallet export-view-key --out viewkey.txt</code> on the signing wallet; <code>--full</code> also sees spends and derives subaddresses)</label><textarea id="vk.text" class="textarea mono" oninput="S.forms['vk.text']=this.value" placeholder="z0view…">${esc(S.forms["vk.text"] || "")}</textarea></div>
         <div class="frow mt12"><div class="field"><label for="vk.pass">New passphrase for the watch-only file (≥ 8 characters)</label><input id="vk.pass" class="input" type="password" oninput="S.forms['vk.pass']=this.value" value="${esc(S.forms["vk.pass"] || "")}"></div><div class="field"><label for="vk.pass2">Repeat passphrase</label><input id="vk.pass2" class="input" type="password" oninput="S.forms['vk.pass2']=this.value" value="${esc(S.forms["vk.pass2"] || "")}"></div></div>
@@ -3879,7 +5346,7 @@ function viewWallet() {
       </div>`;
   }
   if (!ws.exists) {
-    return head + `<div class="grid g2">
+    return headVj + walletLockStripHtml() + `<div class="grid g2">
       <div class="card"><div class="card-h"><div class="card-ic">${icon("wallet")}</div><h2>Create a new wallet</h2></div>
         <div class="note mb12">A new 24-word recovery phrase is generated by the official <code>z0-wallet create</code> and shown <b>once</b>. Write it down on paper and store it offline. The wallet file is encrypted with your passphrase (Argon2id + AES-256-GCM).</div>
         <div class="frow"><div class="field"><label for="cw.pass">Wallet passphrase (≥ 8 characters)</label><input id="cw.pass" class="input" type="password" oninput="S.forms['cw.pass']=this.value" value="${esc(S.forms["cw.pass"] || "")}"></div><div class="field"><label for="cw.pass2">Repeat passphrase</label><input id="cw.pass2" class="input" type="password" oninput="S.forms['cw.pass2']=this.value" value="${esc(S.forms["cw.pass2"] || "")}"></div></div>
@@ -3901,13 +5368,16 @@ function viewWallet() {
   // wallet exists
   const h = holdings();
   const unlocked = ws.unlocked;
-  const live = !!S.extra.balance && unlocked;
+  const snap = balanceSnapshot();
+  // v3.2.0: while the wallet voting history is blocked the balance is shown as cached even when
+  // the wallet is unlocked; after recovery it stays cached until a scan newer than recovery_at.
+  const live = !!S.extra.balance && unlocked && !vjBalanceCached(ws);
   const addr = S.extra.addr || null;
   const long = addr ? addr.long_address || addr.address || "" : "";
   const shortA = addr ? addr.short_address || "" : "";
   const showAddr = long ? shortAddr(long, 10, 8) : null;
   const rd = rewardsData();
-  let html = head;
+  let html = headVj;
 
   if (ws.stakingLocked) {
     html += `<div class="banner ok mb12">${icon("layers")}<div class="bn-body"><b>Automatic attestations are running — spending is locked.</b> The official staking daemon runs with restricted signing: it keeps only the staking keystore key (attest, not spend) and the wallet passphrase + hot wallet were wiped from memory. Attestations and claims continue; unlock below to send, stake or change bonds. <button class="link-btn" onclick="openTab('staking','overview')">Staking controls</button></div></div>`;
@@ -3920,30 +5390,64 @@ function viewWallet() {
 
   // HERO
   const sy = walletSyncInfo(ws);
-  const totalTxt = h.total != null ? fmtZ0(h.total, 4) : "—";
+  const totalTxt = snap.watch ? (snap.live ? fmtAtomsZ0(snap.total) : "—") : h.total != null ? fmtZ0(h.total, 4) : "—";
+  const recAt = wl.recovery_at != null;
+  const recFresh = recAt && wl.balance_fresh_after_recovery === true;
+  const vjBlocked = vjInProgress("wallet");
+  // v3.2.0: with live balances while locked enabled the hero text comes from the read-only watch
+  // snapshot (Live / Stale / Cached / Unavailable) instead of the locked => cached inference.
+  const watchHeightTxt = snap.watch
+    ? snap.live
+      ? "Live balance — read-only full view key · scan height " + fmtN(snap.scanHeight) + " / node height " + fmtN(snap.nodeHeight) + (snap.spendingLocked ? " · spending locked" : "")
+      : snap.state === "stale"
+        ? "Balance stale — " + (snap.staleReason || snap.statusText || "catching up")
+        : snap.state === "cached"
+          ? "Cached snapshot — live balances while locked are off"
+          : "Balance unavailable — " + (snap.staleReason || snap.statusText || "not available")
+    : null;
   const heightTxt = !S.connected
     ? "Connection lost — wallet state unknown"
-    : sy.stale
-      ? h.b && h.b.height != null
-        ? "Balance stale — last updated at height " + fmtN(h.b.height)
-        : "Balance may be stale — wallet sync is delayed"
-      : !unlocked
-        ? h.b && h.b.height != null
-          ? "Cached snapshot at height " + fmtN(h.b.height) + " · unlock to refresh"
-          : "Wallet locked — unlock to load balances"
-        : h.b && h.b.height != null
-          ? "Verified on chain (height " + fmtN(h.b.height) + ")"
-          : "Waiting for the hot wallet…";
+    : watchHeightTxt != null
+      ? watchHeightTxt
+      : vjBlocked
+        ? "Balance shown as cached — automatic attestations are stopped and the voting history needs review"
+        : recAt && !recFresh
+          ? "Balance cached — refreshes at the next scan" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "")
+          : recFresh
+            ? h.b && h.b.height != null
+              ? "Verified on chain (height " + fmtN(h.b.height) + ") — scanned after recovery"
+              : "Scanned after recovery"
+            : sy.stale
+              ? h.b && h.b.height != null
+                ? "Balance stale — last updated at height " + fmtN(h.b.height)
+                : "Balance may be stale — wallet sync is delayed"
+              : !unlocked
+                ? h.b && h.b.height != null
+                  ? "Cached snapshot at height " + fmtN(h.b.height) + " · unlock to refresh"
+                  : "Wallet locked — unlock to load balances"
+                : h.b && h.b.height != null
+                  ? "Verified on chain (height " + fmtN(h.b.height) + ")"
+                  : "Waiting for the hot wallet…";
+  const wHeroChip = snap.watch
+    ? snap.live
+      ? `<span class="chip ok" style="margin-left:4px">Live</span>`
+      : snap.state === "unavailable"
+        ? `<span class="chip bad" style="margin-left:4px">Unavailable</span>`
+        : snap.state === "cached"
+          ? `<span class="chip neutral" style="margin-left:4px">cached</span>`
+          : ""
+    : live ? "" : h.b ? `<span class="chip neutral" style="margin-left:4px">cached</span>` : "";
   html += `<div class="hero"><div class="hero-inner">
     <div class="hero-left">${heroRingHtml()}<div>
-      <div class="hero-label">${icon("check-circle")} Total Holdings ${live ? "" : h.b ? `<span class="chip neutral" style="margin-left:4px">cached</span>` : ""}${balanceStaleChip(ws)}</div>
+      <div class="hero-label">${icon("check-circle")} Total Holdings ${wHeroChip}${balanceStaleChip(ws)}</div>
       <div class="hero-total">${esc(totalTxt)}</div>
-      <div class="hero-verified">${esc(heightTxt)}${h.stale ? " · last synced snapshot" : ""}${ws.watchOnly ? " · watch-only" : ""}</div>
+      <div class="hero-verified">${esc(heightTxt)}${!snap.watch && h.stale ? " · last synced snapshot" : ""}${ws.watchOnly ? " · watch-only" : ""}</div>
+      <div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div>
     </div></div>
     <div class="hero-break">
-      ${hb("", "wallet", "Spendable Balance", h.spendable != null ? fmtZ0(h.spendable, 4) : "—", h.pendingOut ? "pending out " + fmtZ0(h.pendingOut, 4) : "available now", "em")}
-      ${hb("", "layers", "Bonded (Staked)", h.bonded != null ? fmtZ0(h.bonded, 4) : "—", h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
-      ${hb("", "gift", "Immature Balance", h.immature != null ? fmtZ0(h.immature, 4) : "—", h.recorded != null ? "incl. " + fmtZ0(h.recorded, 4) + " rewards" : "rewards maturing", "violet")}
+      ${hb("", "wallet", "Spendable Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.spendable) : "—") : h.spendable != null ? fmtZ0(h.spendable, 4) : "—", snap.watch ? (snap.live ? (snap.pendingOut ? "pending out " + fmtAtomsZ0(snap.pendingOut) : "available now") : "—") : h.pendingOut ? "pending out " + fmtZ0(h.pendingOut, 4) : "available now", "em")}
+      ${hb("", "layers", "Bonded (Staked)", snap.watch ? (snap.live ? fmtAtomsZ0(snap.bonded) : "—") : h.bonded != null ? fmtZ0(h.bonded, 4) : "—", snap.watch ? (snap.live ? (snap.bondCount != null ? snap.bondCount + " bonds" : "bond count unavailable") : "—") : h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
+      ${hb("", "gift", "Immature Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.immature) : "—") : h.immature != null ? fmtZ0(h.immature, 4) : "—", snap.watch ? (snap.live ? "rewards maturing" : "—") : h.recorded != null ? "incl. " + fmtZ0(h.recorded, 4) + " rewards" : "rewards maturing", "violet")}
     </div>
   </div>
   <div class="qa-grid five">
@@ -3963,10 +5467,17 @@ function viewWallet() {
         ${unlocked ? `<button onclick="closeMenus();doLockSpending()">${icon("lock")}Lock spending${ws.staking ? " (keep staking)" : ""}</button>` : `<button onclick="closeMenus();openUnlockModal()">${icon("unlock")}Unlock wallet</button>`}
       </div></div>
   </div></div>`;
+  // v3.2.0: exact balance snapshot (same snapshot object as Overview, Staking and Rewards), the
+  // spending lock text and the per-field sources. Shown locked and unlocked, before the early
+  // return of the locked layout below.
+  html += walletSnapshotHtml();
   const busyMsg = /wallet operation is running|try again shortly/i;
   if (S.walletErr && !busyMsg.test(S.walletErr)) html += `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(S.walletErr)}</div></div>`;
-  if (wl.last_error && wl.last_error !== S.walletErr && !(ws.busy && busyMsg.test(wl.last_error))) html += `<div class="banner bad mt12">${icon("alert")}<div class="bn-body"><b>Wallet service:</b> ${esc(wl.last_error)}</div></div>`;
+  // v3.2.0: for the typed vote-journal blocker the guided banner above replaces the raw service
+  // error text; every other wallet service error keeps its existing banner.
+  if (wl.last_error && wl.last_error !== S.walletErr && !(ws.busy && busyMsg.test(wl.last_error)) && !vjRecoverable("wallet")) html += `<div class="banner bad mt12">${icon("alert")}<div class="bn-body"><b>Wallet service:</b> ${esc(wl.last_error)}</div></div>`;
   html += proverReadinessHtml(ws);
+  if (vjActive("wallet")) html += `<div class="mt12">${vjStatusBlockHtml("wallet")}</div>`;
 
   if (!unlocked) {
     // unlock panel + cached address/security
@@ -3976,7 +5487,7 @@ function viewWallet() {
         <div class="rowf mt12"><button class="btn btn-primary" onclick="doUnlock()" ${ws.busy ? "disabled" : ""}>${icon("unlock")}Unlock wallet</button>
         ${nativeSealed() ? `<button class="btn btn-soft" onclick="deviceUnseal()">${icon("shield-plain")}Unlock with device lock</button><button class="btn btn-ghost btn-sm" onclick="forgetSealed()">Forget saved passphrase</button>` : nativeHas("sealPassphrase") && nativeDeviceSecure() ? "" : ""}</div>
         ${nativeSealed() ? `<div class="note mt8">${esc(vaultSavedNoteHtml())}</div>` : nativeHas("sealPassphrase") ? `<div class="note mt8">Tip: after unlocking you can save the passphrase sealed by an Android Keystore key bound to the device lock (saving asks for the device lock once)${nativeDeviceSecure() ? "" : " (set a device screen lock first)"}.</div>` : ""}
-        ${wl.last_error ? `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(wl.last_error)}</div></div>` : ""}
+        ${wl.last_error && !vjRecoverable("wallet") ? `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(wl.last_error)}</div></div>` : ""}
         <div class="note mt8">Provers: ${wl.prover_pa2 ? `<span class="ok">payment (pa2) ready</span>` : `<span class="warn">payment prover missing</span>`} · ${wl.prover_sa2 ? `<span class="ok">staking (sa2) ready</span>` : `<span class="warn">staking prover missing</span>`}${wl.prover_key_dir ? " · keys " + esc(wl.prover_key_dir) : ""}</div>
       </div>
       <div class="card"><div class="card-h"><div class="card-ic blue">${icon("shield")}</div><h2>Security &amp; backup</h2></div>
@@ -4180,9 +5691,18 @@ async function refreshStatus(force) {
         applyPerf();
       }
     }
+    // v3.2.0: optional read-only snapshot / autostake / alerts endpoints (tolerant: absent
+    // endpoints fall back to off/none so older backends and fixture selftests keep working).
+    let auxChanged = false;
+    try {
+      auxChanged = await refreshAuxStatus(j);
+    } catch (e) {
+      auxChanged = false;
+    }
+    if (seq !== statusSeq) return;
     renderChrome();
     checkAlerts(j);
-    if (txt !== S.lastStatusRaw || force) {
+    if (txt !== S.lastStatusRaw || force || auxChanged) {
       S.lastStatusRaw = txt;
       renderView(!!force);
     }
@@ -4855,6 +6375,7 @@ function viewStaking() {
 }
 function daemonChip() {
   const ws = walletState();
+  if (vjRecoverable("wallet")) return `<span class="chip bad">${icon("alert")}Stopped — voting history belongs to another device</span>`;
   if (ws.daemonPaused) return `<span class="chip warn">${icon("layers")}Paused — wallet operation in progress</span>`;
   if (ws.starting) return `<span class="chip warn"><span class="spinner" style="width:11px;height:11px"></span>Starting…</span>`;
   if (ws.staking) return `<span class="chip ok">${icon("check")}Running${ws.wl.daemon_uptime_secs != null ? " · " + fmtDur(ws.wl.daemon_uptime_secs) : ""}</span>`;
@@ -4876,7 +6397,11 @@ function stakingOverview() {
   const aw = stake && stake.attestation_window ? stake.attestation_window : null;
   const nextReg = keyRegistrationNext();
   const recorded = rd.recorded != null ? rd.recorded : h.recorded;
-  let html = "";
+  // v3.2.0: guided recovery banners and the compact recovery/signing status block come first,
+  // from the typed status only (wallet screen shows the wallet journal, this screen the voter's
+  // as well as the wallet's on the Overview where the staking daemon lives).
+  let html = vjBannerBlock("wallet") + vjBannerBlock("voter");
+  if (vjActive("wallet") || vjActive("voter")) html += `<div class="mb12">${vjStatusBlockHtml(vjActive("wallet") ? "wallet" : "voter")}</div>`;
   if (!stake) html += `<div class="banner info mb12"><span class="spinner"></span><div class="bn-body">Loading staking information from the node…</div></div>`;
 
   // stats row
@@ -4887,6 +6412,10 @@ function stakingOverview() {
     ${statCard({ icon: "rotate-ccw", k: "Unbonding", v: bonds ? fmtZ0(bonds.unbonding, 2) : "—", s: bonds ? `${unbondCount} bond${unbondCount === 1 ? "" : "s"} in the exit wait` : "—", tone: "violet" })}
     ${statCard({ icon: "gift", k: "Recorded Rewards", v: recorded != null ? fmtZ0(recorded, 6) : "—", s: rd.recordedNoteCount != null ? `${rd.recordedNoteCount} attestation note${rd.recordedNoteCount === 1 ? "" : "s"}` : "staking rewards recorded", tone: "blue" })}
   </div>`;
+
+  // v3.2.0: automatic staking card (state, approval banner, pending proposal, history) and the
+  // spending lock text. Additive: the existing staking content below is unchanged.
+  html += autoStakeCardHtml();
 
   // finality banner
   html += `<div class="mt12">${votingExplanationBanner()}</div>`;
@@ -4910,7 +6439,7 @@ function stakingOverview() {
     </div>
     <div class="card"><div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Staking Daemon</h2><span class="sp"></span>${daemonChip()}</div>
       <div class="rows tight">
-        ${krow("Status", ws.daemonPaused ? `<span class="warn">Paused — wallet operation in progress</span> <span class="note">(resumes automatically)</span>` : ws.starting ? `<span class="warn">Starting…</span>` : ws.staking ? `<span class="ok">Running</span> · ${fmtDur(ws.wl.daemon_uptime_secs)}` : `<span class="mut">Stopped</span>`)}
+        ${krow("Status", vjRecoverable("wallet") ? `<span class="bad">Stopped — voting history belongs to another device</span> <button type="button" class="link-btn" onclick="vjOpenReview('wallet')">${esc(VJ_COPY.review)}</button>` : ws.daemonPaused ? `<span class="warn">Paused — wallet operation in progress</span> <span class="note">(resumes automatically)</span>` : ws.starting ? `<span class="warn">Starting…</span>` : ws.staking ? `<span class="ok">Running</span> · ${fmtDur(ws.wl.daemon_uptime_secs)}` : `<span class="mut">Stopped</span>`)}
         ${krow("Mode", ws.stakingLocked ? `<span class="chip blue">${icon("lock")}Restricted signing · spending locked</span>` : ws.staking ? `<span class="chip ok">restricted signing</span>` : "—")}
         ${krow("Wallet", ws.unlocked ? `<span class="ok">unlocked for spending</span>` : ws.staking ? "locked for spending" : "locked")}
       </div>
@@ -5053,13 +6582,16 @@ function stakingVoting() {
   const fm = fin.mode || s.finality && s.finality.mode || "none";
   const offenses = Array.isArray(fin.offences) ? fin.offences : Array.isArray(s.finality && s.finality.offences) ? s.finality.offences : [];
   const canPair = ws.mode === "full" && ws.exists && ws.unlocked && !ws.busy && !ws.starting;
-  let html = votingExplanationBanner();
+  // v3.2.0: guided voter banner from the typed status only, above any diagnostic text.
+  let html = vjBannerBlock("voter");
+  if (vjActive("voter") || vjActive("wallet")) html += `<div class="mb12">${vjStatusBlockHtml(vjActive("voter") ? "voter" : "wallet")}</div>`;
+  html += votingExplanationBanner();
   html += `<div class="split mt12">
     <div class="card"><div class="card-h"><div class="card-ic blue">${icon("users")}</div><h2>Voter Process</h2><span class="sp"></span>${v.running ? `<span class="chip ok">${icon("check")}Running · pid ${esc(String(v.pid || ""))}</span>` : `<span class="chip bad">${icon("x")}Not running</span>`}</div>
       <div class="rows tight">
         ${krow("Uptime", fmtDur(v.uptime_secs))}
         ${krow("Voter identity", v.key_exists ? `<span class="ok">present</span> · existing identity preserved` : `<span class="warn">not created</span>`)}
-        ${krow("Vote journal", v.initialized ? `<span class="ok">present</span> · journal lock held by the voter` : `<span class="warn">not initialised</span>`)}
+        ${krow("Vote journal", vjRecoverable("voter") ? `<span class="bad">blocked — written on another device</span>` : v.initialized ? `<span class="ok">present</span> · journal lock held by the voter` : `<span class="warn">not initialised</span>`)}
         ${krow("Votes reported (local log)", fmtN(v.votes_reported || 0) + " line(s)")}
         ${krow("Last vote line", v.last_vote_line ? `<span class="mono tiny">${esc(String(v.last_vote_line))}</span>` : "—")}
         ${krow("Wait for node", v.waiting_for_node ? `<span class="warn">waiting</span>` : "no")}
@@ -5220,6 +6752,12 @@ function stopDaemonFlow() {
 }
 function startDaemonFlow() {
   const ws = walletState();
+  // v3.2.0: a confirmed typed vote-journal blocker never opens the consent dialog or starts the
+  // daemon; the guided Review recovery dialog is the only path instead (typed status only).
+  if (vjRecoverable("wallet")) {
+    vjOpenReview("wallet");
+    return;
+  }
   if (ws.restorePending) {
     toast("Signing is locked on this restored installation — confirm the previous device is retired in Settings → Backup & recovery first.", "bad");
     return;
@@ -5288,6 +6826,17 @@ async function startDaemonGo() {
           return;
         }
       }
+      return;
+    }
+    // A failed start may be the first sign of a typed vote-journal blocker: refresh the status
+    // and, when the typed status now says recoverable, close the consent dialog and open Review.
+    try {
+      await refreshStatus(true);
+    } catch (e3) {}
+    renderView(false);
+    if (vjRecoverable("wallet")) {
+      closeOverlay();
+      vjOpenReview("wallet");
       return;
     }
     if (errEl()) errEl().textContent = e.message;
@@ -5769,6 +7318,9 @@ function viewRewards() {
   const rew = S.extra.reward || null;
   let html = pageHead("Rewards", "See where every reward comes from: staking attestations, mining credits and reward-account claims.", "");
   html += `<div class="banner info mb12">${icon("info")}<div class="bn-body"><b>How rewards work:</b> <b>staking rewards</b> are minted inside the attestation transaction of each epoch (the staking daemon claims them automatically while it runs) and arrive as reward notes after the reward maturity. <b>Mining rewards</b> are pool credits held by the node in a reward account and turned into a note by an official claim request. <b>Finality voting pays no separate reward</b> under the current protocol. No figure here is a promise.</div></div>`;
+  // v3.2.0: the same wallet snapshot summary as Overview and Wallet (rewards are subsets of
+  // the total snapshot and are not added again).
+  html += rewardsSnapshotHtml();
   if (ws.mode === "voting-only") {
     return html + `<div class="card"><div class="empty">${icon("gift")}<b>Wallet mode is voting-only</b><span>Reward notes belong to the wallet address. Enable the wallet (full or watch-only) to see them here, or check your PC wallet.</span><button class="btn btn-primary" onclick="openTab('settings','wallet')">Wallet settings</button></div></div>`;
   }
@@ -6188,12 +7740,91 @@ function storageSyncPhase(st, y) {
   if (ph === "synced" || ph === "syncing" || ph === "offline") return ph;
   return nodeSyncState(S.status || {}) === "offline" ? "offline" : ((S.status && S.status.node && S.status.node.running) ? "syncing" : "offline");
 }
+// ---- v3.2.0 Storage Saver forecast presentation (formatting only; the model is in main.rs) ----
+// The server computes storage.forecast (phase, cutoff/eligibility, fill plan, reserve-first
+// warning, post-fill rate, time to the stop reserve, constant-rate scenario, summary). The UI
+// never does rate arithmetic: it formats these fields. The old linear "days to reserve" is no
+// longer a headline anywhere; it only appears as the labelled constant-rate scenario.
+function fcOf(st) {
+  return st && st.forecast && typeof st.forecast === "object" ? st.forecast : null;
+}
+// Days text for a forecast duration: under a day in words, otherwise ~X days (2 decimals < 10).
+function fcDays(d) {
+  const v = numOrNull(d);
+  if (v == null || v < 0) return "Unknown";
+  if (v === 0) return "Reserve reached";
+  if (v < 1) return "Less than a day";
+  return "~" + Number(v).toFixed(v >= 10 ? 1 : 2) + " days";
+}
+function fcDays2(d) {
+  const v = numOrNull(d);
+  if (v == null || v < 0) return "unknown";
+  if (v === 0) return "0";
+  if (v >= 10) return Number(v).toFixed(1);
+  return Number(v).toFixed(2);
+}
+// Growth text: a tiny measured rate keeps the estimate state and says "Below 1 MB/day".
+function fcRate(bytes) {
+  const b = numOrNull(bytes);
+  if (b == null || b < 0) return "Unknown";
+  if (b < 1048576) return "Below 1 MB/day";
+  return fmtBytes(b) + "/day";
+}
+const FC_PHASE_META = {
+  off: { tone: "neutral", dot: "⚪" },
+  paused_blocked: { tone: "bad", dot: "🔴" },
+  insufficient_data: { tone: "warn", dot: "🟡" },
+  saver_enabled: { tone: "info", dot: "🔵" },
+  filling: { tone: "info", dot: "🔵" },
+  eligible: { tone: "warn", dot: "🟡" },
+  reclaiming: { tone: "ok", dot: "🟢" },
+  steady_growth: { tone: "ok", dot: "🟢" },
+};
+function fcMeta(phase) {
+  return FC_PHASE_META[phase] || { tone: "neutral", dot: "⚪" };
+}
+function fcChipCls(tone) {
+  return tone === "ok" ? "ok" : tone === "bad" ? "bad" : tone === "warn" ? "warn" : tone === "info" ? "blue" : "neutral";
+}
+const FC_BASIS = { depth: "prune depth", reorg_base: "reorganisation horizon bound", checkpoint_cap: "assume-valid checkpoint cap", none: "unknown" };
+const FC_TIME_BASIS = {
+  reserve_first: "reserve reached first at the current measured rate",
+  measured_post_fill: "measured post-fill rate",
+  fill_then_measured_post_fill: "fill, then measured post-fill rate",
+  none: "post-fill rate unknown",
+};
+// App-wide measured allocated growth (StoragePolicy, data directory). Used by the Storage Saver
+// card, the Overview legend and the device views; a forecast-first formatter with a legacy
+// fallback for payloads without storage.forecast.
 function saverGrowthPhysical(st, est, syncPhase) {
+  const fc = fcOf(st);
+  if (syncPhase === "syncing" && !fc) return { tone: "info", text: "Calculating after synchronisation", sub: "measured allocated growth appears after the initial sync" };
+  if (syncPhase === "offline" && !fc) return { tone: "warn", text: "Waiting for node", sub: "storage growth is measured once the node is running and synced" };
+  if (fc) {
+    if (["syncing", "node_unavailable", "no_chain_tip"].indexOf(String(fc.reason || "")) >= 0 && (fc.phase === "insufficient_data" || fc.phase === "paused_blocked")) {
+      return { tone: "info", text: "Calculating after synchronisation", sub: "storage growth is measured once the node is running and synced" };
+    }
+    if (fc.phase === "paused_blocked" && ["replaying", "node_paused", "pending_restart"].indexOf(String(fc.reason || "")) >= 0) {
+      return { tone: "info", text: "Calculating after synchronisation", sub: "storage growth is measured once the node is running and synced" };
+    }
+    const aw = fc.app_wide || {};
+    const state = String(aw.forecast_state || "");
+    const b = numOrNull(aw.physical_bytes_per_day);
+    if (state === "estimate" && b != null) {
+      const tiny = b < 1048576;
+      return { tone: "ok", text: tiny ? "Below 1 MB/day" : fmtBytes(b) + "/day", sub: "measured allocated growth (app-wide)" + (numOrNull(aw.window_min) != null ? " · " + aw.window_min + " min window" : "") };
+    }
+    if (state === "variable") return { tone: "warn", text: "Growth varies", sub: "allocation trend too variable for a daily rate" };
+    if (state === "flat or shrinking") return { tone: "ok", text: "Not growing", sub: "allocated data size flat or shrinking" };
+    if (state === "unavailable") return { tone: "warn", text: "Unavailable", sub: "allocation reading unavailable" };
+    if (state === "stale") return { tone: "warn", text: "Collecting samples", sub: "no recent allocation sample (stale telemetry)" };
+    if (state === "temporary write") return { tone: "warn", text: "Collecting samples", sub: "checkpoint write in progress — sample unstable" };
+    if (state === "insufficient") return { tone: "warn", text: "Collecting samples", sub: "3 stable samples over 20 min needed" };
+    return { tone: "warn", text: "Unknown", sub: "app telemetry not reported or stale — no app-wide rate" };
+  }
   const state = String(st.growth_measured_physical_state || (est && est.forecast_state) || "");
   const val = mbToBytes(st.growth_measured_physical_mb_per_day);
   const win = num(est && est.physical_window_min) || num(st.growth_window_min);
-  if (syncPhase === "syncing") return { tone: "info", text: "Calculating after synchronisation", sub: "measured allocated growth appears after the initial sync" };
-  if (syncPhase === "offline") return { tone: "warn", text: "Waiting for node", sub: "storage growth is measured once the node is running and synced" };
   // F076: tiny measured rates keep the estimate state and say "Below 1 MB/day" instead of
   // rounding to 0 or falling through to "Collecting samples".
   if (state === "estimate" && val != null) {
@@ -6207,21 +7838,233 @@ function saverGrowthPhysical(st, est, syncPhase) {
   if (state === "temporary write") return { tone: "warn", text: "Collecting samples", sub: "checkpoint write in progress — sample unstable" };
   return { tone: "warn", text: "Collecting samples", sub: "3 stable samples over 20 min needed" };
 }
-// Estimated remaining storage lifespan from measured physical (allocated) growth only.
-function saverLifespan(st, est, syncPhase) {
-  const state = String((est && est.forecast_state) || st.growth_measured_physical_state || "");
-  const days = num(est && est.days_to_stop_physical);
-  if (syncPhase === "syncing") return { tone: "info", text: "Calculating after synchronisation", sub: "estimated remaining lifespan appears after the initial sync" };
-  if (syncPhase === "offline") return { tone: "warn", text: "Waiting for node", sub: "lifespan appears when the node is running and synced" };
-  // F076: 0 days (at/below the reserve) and fractions under a day are valid estimates.
-  if (state === "estimate" && days != null && days >= 0) {
-    const txt = days < 1 ? "Less than a day" : "~" + Number(days).toFixed(1) + " days";
-    return { tone: "ok", text: txt, sub: "measured physical growth to the " + fmtBytes(5120 * 1048576) + " stop reserve — estimate, not a guarantee" };
+// One formatted view of storage.forecast: tiles, warnings, scenario and details text. Returns
+// null when the payload has no forecast object (older backend) — the caller then shows the
+// legacy explanation with an "unavailable" note instead of inventing numbers.
+function saverForecastView(st, s) {
+  const fc = fcOf(st);
+  if (!fc) return null;
+  const phase = String(fc.phase || "");
+  const reason = String(fc.reason || "");
+  const meta = fcMeta(phase);
+  const label = String(fc.phase_label || phase || "Unknown");
+  const freeB = numOrNull(fc.free_bytes);
+  const reserveB = numOrNull(fc.reserve_bytes);
+  const reserveS = reserveB != null ? fmtBytes(reserveB) : "—";
+  const fill = fc.fill || {};
+  const tt = fc.time_to_reserve || {};
+  const sc = fc.scenario || {};
+  const pf = fc.post_fill || {};
+  const aw = fc.app_wide || {};
+  const pr = fc.prune || {};
+  const rg = fc.reorg || {};
+  const ck = fc.checkpoint || {};
+  const pol = fc.policy || {};
+  const firstWhole = numOrNull(fc.first_whole_height);
+  const cutoff = numOrNull(fc.cutoff);
+  const eligH = numOrNull(fc.eligibility_height);
+  const eligB = numOrNull(fc.eligibility_blocks);
+  const eligDays = numOrNull(fc.eligibility_eta_days);
+  const days = numOrNull(tt.days);
+  const lowD = numOrNull(tt.low_days);
+  const highD = numOrNull(tt.high_days);
+  const projFree = numOrNull(fc.projected_free_bytes);
+  const rf = numOrNull(fc.reserve_first_time_days);
+  const activePhases = ["filling", "eligible", "reclaiming", "steady_growth"];
+
+  // ---- time to the configured stop reserve (headline; never the linear fill rate)
+  let timeText = "Not estimable yet";
+  let timeSub = FC_TIME_BASIS[tt.basis || "none"] || "post-fill rate unknown";
+  let timeTone = "neutral";
+  if (phase === "off" || phase === "paused_blocked" || phase === "insufficient_data" || phase === "saver_enabled") {
+    timeText = "No forecast";
+    timeSub = phase === "off" ? "archive mode keeps every proof" : "no retention forecast while " + label.toLowerCase();
+  } else if (fc.reserve_first) {
+    timeText = rf != null ? fcDays(rf) : "Time unknown";
+    timeSub = rf != null ? "stop reserve reached before the retention window fills — at the current measured rate" : "stop reserve reached before the retention window fills — no measured allocation rate";
+    timeTone = "warn";
+  } else if (tt.state === "estimate" && days != null) {
+    timeText = fcDays(days);
+    timeTone = "ok";
+    if (tt.basis === "fill_then_measured_post_fill") {
+      timeSub = "fill ≈" + fcDays2(eligDays) + " days, then measured post-fill rate " + fcRate(pf.measured_bytes_per_day);
+    } else if (tt.basis === "measured_post_fill") {
+      timeSub = "measured post-fill rate " + fcRate(pf.measured_bytes_per_day) + (lowD != null && highD != null ? " · range " + fcDays(lowD) + "–" + fcDays(highD) + " at the measured rate quartiles" : " · uncertainty not quantified");
+    } else {
+      timeSub = FC_TIME_BASIS[tt.basis || "none"] || "";
+    }
+  } else if (phase === "steady_growth") {
+    timeText = pf.rate_state === "measured" ? "Not estimable yet" : "No countdown";
+    timeSub = pf.rate_state === "measured" ? "post-fill rate measured but not positive" : "post-fill growth is " + (String(pf.measured_state || "") === "variable" ? "variable (no countdown)" : "flat or shrinking");
+  } else if (phase === "filling") {
+    const bits = ["post-fill rate unknown"];
+    if (eligDays != null) bits.push("fills in ≈" + fcDays2(eligDays) + " days");
+    if (projFree != null) bits.push("≈" + fmtBytes(projFree) + " free when full");
+    if (sc.applicable && numOrNull(sc.days) != null) bits.push("constant-rate scenario ~" + fcDays2(sc.days) + " days (not a forecast)");
+    timeSub = bits.join(" · ");
+    timeTone = "info";
+  } else if (phase === "eligible") {
+    timeSub = "fill complete — post-fill growth not measured yet";
+    timeTone = "info";
+  } else if (phase === "reclaiming") {
+    timeSub = "growth measurement paused while prune passes settle";
+    timeTone = "info";
   }
-  if (state === "flat or shrinking") return { tone: "ok", text: "Not growing", sub: "allocated data size flat or shrinking" };
-  if (state === "variable") return { tone: "warn", text: "Growth varies", sub: "allocation trend too variable for a countdown" };
-  if (state === "unavailable") return { tone: "warn", text: "Unavailable", sub: "allocation reading unavailable" };
-  return { tone: "warn", text: "Collecting samples", sub: "3 stable allocated samples over 20 min needed" };
+
+  // ---- retention phase tile
+  let phaseSub = "";
+  if (activePhases.indexOf(phase) >= 0) {
+    phaseSub = "cutoff " + (cutoff != null ? fmtN(cutoff) : "unknown") + " (" + (FC_BASIS[fc.cutoff_basis] || "unknown") + ") · oldest full proof " + (firstWhole != null ? fmtN(firstWhole) : "unknown");
+  } else if (phase === "off") {
+    phaseSub = "archive mode";
+  } else {
+    phaseSub = reason ? String(reason).replace(/_/g, " ") : "";
+  }
+
+  // ---- eligibility tile
+  let eligText = "Unknown";
+  let eligSub = reason ? String(reason).replace(/_/g, " ") : "no eligibility data";
+  if (phase === "filling" && eligH != null) {
+    eligText = "Eligible at tip " + fmtN(eligH);
+    eligSub = "oldest full proof " + fmtN(firstWhole) + " + " + fmtN(pol.lag_blocks) + " blocks · ≈" + fmtN(eligB) + " blocks · " + (eligDays != null ? "≈" + fcDays2(eligDays) + " days" : "time unknown");
+  } else if (phase === "eligible") {
+    if (cutoff != null && firstWhole != null && cutoff >= firstWhole) {
+      eligText = "Eligible now (≤ " + fmtN(cutoff) + ")";
+      eligSub = "oldest full proof " + fmtN(firstWhole) + " · " + (reason === "awaiting_pass" ? "z0d runs a prune pass every 10 minutes" : "last pass reported nothing new");
+    } else {
+      eligText = eligH != null ? "Next eligible at tip " + fmtN(eligH) : "Unknown";
+      eligSub = "oldest retained full proof " + (firstWhole != null ? fmtN(firstWhole) : "unknown") + (eligB != null ? " · ≈" + fmtN(eligB) + " blocks" : "") + (eligDays != null ? " · ≈" + fcDays2(eligDays) + " days" : "");
+    }
+  } else if (phase === "reclaiming" || phase === "steady_growth") {
+    eligText = cutoff != null ? "Eligible ≤ " + fmtN(cutoff) : "Unknown";
+    eligSub = "oldest full proof " + (firstWhole != null ? fmtN(firstWhole) : "unknown") + " · " + (FC_BASIS[fc.cutoff_basis] || "unknown");
+  } else if (phase === "paused_blocked" && reason === "checkpoint_bound") {
+    eligSub = "every stored full proof is above the assume-valid checkpoint " + (ck.bundled_height != null ? fmtN(ck.bundled_height) : "unknown") + " — nothing prunable in this profile";
+  }
+
+  // ---- additional fill tile
+  let fillText = "—";
+  let fillSub = "only while the retention window fills";
+  if (phase === "filling") {
+    if (numOrNull(fill.bytes) != null) {
+      fillText = "≈" + fmtBytes(fill.bytes);
+      if (fill.source === "measured_rate") fillSub = "measured allocated rate" + (numOrNull(fill.window_min) ? " · " + fill.window_min + " min window" : "");
+      else if (fill.source === "whole_record_model") fillSub = "projection: recent whole-record mean" + (numOrNull(fill.whole_record_mean_bytes) != null ? " (" + fmtBytes(fill.whole_record_mean_bytes) + "/block)" : "") + " — projection, not measured";
+      else fillSub = "source unknown";
+      if (fill.model_disagrees === true) fillSub += " · whole-record cross-check differs by more than 35 %";
+    } else {
+      fillText = "Unknown";
+      fillSub = "no measured allocated rate and no whole-record mean — no number invented";
+    }
+  }
+
+  // ---- free space now → at fill end
+  let freeText = freeB != null ? fmtBytes(freeB) : "Unknown";
+  if (projFree != null) freeText += " → ≈" + fmtBytes(projFree);
+  let freeSub = "stop reserve " + reserveS + " (configured)";
+  if (projFree != null) {
+    const above = numOrNull(fc.projected_free_above_reserve_bytes);
+    freeSub += " · " + (above != null && above < 0 ? "below reserve by " + fmtBytes(-above) : "above reserve by " + fmtBytes(above != null ? above : 0));
+  }
+  if (phase === "filling" && numOrNull(fill.bytes) == null) freeSub += " · additional fill unknown";
+
+  // ---- app-wide measured allocated growth tile
+  const pg = saverGrowthPhysical(st, null, "synced");
+  let growthSub = pg.sub;
+  if (phase === "filling" && String(aw.forecast_state || "") === "estimate") growthSub += " · fill-phase rate (not post-fill)";
+  if (numOrNull(aw.rate_low_mib_per_day) != null && numOrNull(aw.rate_high_mib_per_day) != null) {
+    growthSub += " · range " + fcRate(aw.rate_low_mib_per_day * 1048576) + "–" + fcRate(aw.rate_high_mib_per_day * 1048576);
+  }
+
+  // ---- post-fill growth tile
+  let pfText = "Unknown";
+  let pfSub = "not measured yet — needs a post-fill window (3 stable samples over 20 min) after the window is full and a reclaim pass";
+  let pfTone = "neutral";
+  if (pf.rate_state === "measured") {
+    if (String(pf.measured_state || "") === "flat or shrinking") {
+      pfText = "Not growing";
+      pfSub = "measured, post-fill · allocated size flat or shrinking";
+    } else if (String(pf.measured_state || "") === "variable") {
+      pfText = "Growth varies";
+      pfSub = "measured, post-fill · trend too variable for a countdown";
+    } else {
+      pfText = fcRate(pf.measured_bytes_per_day);
+      pfSub = "measured, post-fill · " + (numOrNull(pf.measured_window_min) || 0) + " min window · " + (numOrNull(pf.measured_samples) || 0) + " samples";
+      if (numOrNull(pf.measured_low_bytes_per_day) != null && numOrNull(pf.measured_high_bytes_per_day) != null) {
+        pfSub += " · range " + fcRate(pf.measured_low_bytes_per_day) + "–" + fcRate(pf.measured_high_bytes_per_day);
+      } else {
+        pfSub += " · uncertainty not quantified";
+      }
+      pfTone = "ok";
+    }
+  } else if (pf.rate_state === "projection") {
+    pfText = "≈" + fmtBytes(pf.model_bytes_per_day) + "/day";
+    const capNote = pf.cache_capped ? "statements capped: 0 extra growth" : (pf.model_source === "all_digest" ? "older cohort · unbounded statements index" : "unbounded statements index");
+    pfSub = "model projection (digest records · " + capNote + ") — projection, not measured";
+    if (numOrNull(pf.reduction_pct_projection) != null) pfSub += " · ≈" + Number(pf.reduction_pct_projection).toFixed(1) + " % below the current fill rate (projection, not measured)";
+  }
+
+  // ---- chain-only file tile
+  const chainAllocB = numOrNull(st && st.chain_allocated_bytes);
+  const chainLogB = numOrNull(st && st.chain_logical_bytes);
+  const chainText = chainAllocB != null ? fmtBytes(chainAllocB) + " allocated" : (chainLogB != null ? fmtBytes(chainLogB) + " logical" : "Unknown");
+  const chainSub = "logical " + fmtBytes(chainLogB != null ? chainLogB : 0) + " · punched " + fmtBytes(numOrNull(st && st.reclaimed_bytes) || 0) + " · chain file only (blocks.z0), separate from the app-wide figure";
+
+  // ---- prune passes reported tile
+  const reported = numOrNull(pr.reported_bytes) || 0;
+  const pruneText = fmtBytes(reported) + (pr.zero_normal === true ? " (normal while filling)" : "");
+  let pruneSub = String(pr.zero_text || "0 B reported in the current log tail") + " · separate figure, never added to punched bytes";
+  if (numOrNull(pr.last_success_blocks) != null) {
+    pruneSub += " · last pass: " + fmtN(pr.last_success_blocks) + " blocks, " + fmtBytes(numOrNull(pr.last_success_bytes) || 0) + " reported" + (numOrNull(pr.last_success_at) != null ? " (observed " + fmtDateTime(pr.last_success_at) + ")" : "");
+  } else if (numOrNull(pr.gave_back_bytes) != null) {
+    pruneSub += " · startup reclaim gave back " + fmtBytes(pr.gave_back_bytes);
+  } else {
+    pruneSub += " · no successful prune observed yet";
+  }
+
+  // ---- reserve-first warning (visible, never collapsed)
+  const reserveWarn = fc.reserve_first === true && activePhases.indexOf(phase) >= 0
+    ? `<div class="banner ${phase === "filling" ? "warn" : "bad"} mt8" data-saver-warning="reserve">${icon("alert")}<div class="bn-body"><b>Stop reserve reached before the retention window fills.</b> ${rf != null ? "At the current measured rate the " + reserveS + " stop reserve is reached in " + esc(fcDays(rf)) + (eligDays != null && phase === "filling" ? " (the window itself needs ≈" + esc(fcDays2(eligDays)) + " days)" : "") + "." : "The remaining time is unknown because no measured allocation rate is available."} Low-storage protection stops the node gracefully below the reserve; the retention forecast does not change it.</div></div>`
+    : "";
+  const pruneWarn = pr.last_error
+    ? `<div class="saver-reason bad" data-saver-warning="prune">Prune error: ${esc(String(pr.last_error))}</div>`
+    : "";
+
+  // ---- constant-rate scenario (subordinate, explicitly not a forecast or an expiry date)
+  let scenarioHtml = "";
+  if (sc.applicable === true && numOrNull(sc.days) != null) {
+    const range = numOrNull(sc.low_days) != null && numOrNull(sc.high_days) != null ? " (range ~" + fcDays2(sc.low_days) + "–" + fcDays2(sc.high_days) + " days at the measured rate quartiles)" : "";
+    scenarioHtml = `<div class="saver-scenario" data-saver-scenario><b>Constant-rate scenario:</b> ~${esc(fcDays2(sc.days))} days to the ${esc(reserveS)} stop reserve${esc(range)} — assumes the current ${esc(fcRate(sc.rate_bytes_per_day))} fill rate continues unchanged. It is not a forecast, a projection of post-fill growth, or an expiry date.</div>`;
+  }
+
+  // ---- details rows
+  const rightNow = fc.finalized_height != null ? " · finalized height " + fmtN(fc.finalized_height) : "";
+  const reorgRow = "horizon " + fmtN(numOrNull(rg.horizon_blocks) || 0) + " blocks · derived base " + fmtN(numOrNull(rg.base_derived) || 0) + " = max(tip − horizon, finalized)" + rightNow + (numOrNull(rg.rpc_horizon_blocks) != null ? " · z0d reorg stats horizon " + fmtN(rg.rpc_horizon_blocks) : "") + (numOrNull(rg.beyond_horizon) != null ? " · beyond-horizon reorgs reported " + fmtN(rg.beyond_horizon) : "") + (numOrNull(rg.deepest) != null ? " · deepest " + fmtN(rg.deepest) : "");
+  const ckRow = ck.known === true
+    ? "height " + fmtN(ck.bundled_height) + " (bundled core checkpoint; cap " + fmtN(ck.cap != null ? ck.cap : 0) + " for checkpoint-only profiles)"
+    : "unknown — the running core version does not match the bundled core, so no checkpoint height is claimed";
+  const basisRow = (FC_BASIS[fc.cutoff_basis] || "unknown") + (pol.depth != null ? " · depth " + fmtN(pol.depth) + " blocks" : "") + " · window full: " + (fc.window_full === true ? "yes" : "no") + " · fill complete observed: " + (fc.fill_complete === true ? "yes" : "no") + (fc.scan_age_secs != null ? " · store scan " + fc.scan_age_secs + " s old" : "");
+  const postFillDetail = pf.rate_state === "measured"
+    ? "measured over the post-fill window (" + (numOrNull(pf.measured_window_min) || 0) + " min, " + (numOrNull(pf.measured_samples) || 0) + " samples)"
+    : pf.rate_state === "projection"
+      ? "projection from digest records (" + (pf.cache_capped ? "statements cache at its cap: no statements growth modelled" : "statements index growth modelled") + ") — not measured"
+      : "unknown — no comparable post-fill measurement yet";
+  const fcLimitNote = "The oldest full-proof height comes from the scanned blocks.z0 records, never from the compiled checkpoint list (a checkpoint list upgrade does not establish which local proofs are present). Prune-log lines carry no z0d timestamps: observed times are when the dashboard first saw the change. Saved bytes are never added together.";
+
+  return {
+    fc, phase, reason, label, meta,
+    tone: meta.tone, dot: meta.dot, chipCls: fcChipCls(meta.tone),
+    summary: String(fc.summary || ""),
+    headline: String(fc.headline || ""),
+    reserveS, reserveWarn, pruneWarn, scenarioHtml,
+    timeText, timeSub, timeTone,
+    phaseSub, eligText, eligSub, fillText, fillSub, freeText, freeSub,
+    pg, growthSub, pfText, pfSub, pfTone,
+    chainText, chainSub, pruneText, pruneSub,
+    reorgRow, ckRow, basisRow, postFillDetail, fcLimitNote,
+    cutoffText: cutoff != null ? "≤ " + fmtN(cutoff) + " (tip " + fmtN(numOrNull(fc.tip_height) || 0) + ")" : null,
+    prefillText: pf.rate_state === "projection" && numOrNull(pf.model_bytes_per_day) != null ? "≈" + fmtBytes(pf.model_bytes_per_day) + "/day" : "unknown",
+  };
 }
 function saverGrowthLogical(st) {
   const val = mbToBytes(st.growth_measured_logical_mb_per_day != null ? st.growth_measured_logical_mb_per_day : st.growth_mb_per_day);
@@ -6233,21 +8076,33 @@ function saverBytesMiB(bytes) {
   const b = num(bytes);
   return b != null && b >= 0 ? (b / 1048576).toFixed(1) : null;
 }
-function saverCacheInfo(st) {
+function saverCacheInfo(st, fc) {
   const capMb = num(st.statements_cache_limit_mb);
   const sizeB = num(st.statements_bytes);
   const on = st.statements_cache_enabled === true;
+  const c = fc && fc.cache ? fc.cache : null;
+  const saturated = !!(c && c.saturated === true);
+  const failed = !!(c && c.failed === true);
   if (!on) {
     const sizeMiB = sizeB != null ? saverBytesMiB(sizeB) : null;
     return { on: false, tone: "neutral", text: "Unbounded", sub: sizeMiB != null ? "current statements index " + sizeMiB + " MiB · no limit (stock)" : "no limit (stock)" };
   }
   const sizeMiB = sizeB != null ? saverBytesMiB(sizeB) : null;
-  const pct = sizeB != null && capMb && capMb > 0 ? (sizeB / (capMb * 1048576)) * 100 : null;
+  if (failed) {
+    // The node confirmed at startup that the bounded cache could not be compacted and runs the
+    // stock unbounded index until its next start: never claim the 256 MiB bound is active.
+    return { on: true, tone: "warn", text: "Unbounded (fallback)", sub: "startup compaction failed: running unbounded until the next node start" + (sizeMiB != null ? " · current statements index " + sizeMiB + " MiB" : "") + " · one-time compaction is separate" };
+  }
+  const pct = sizeB != null && capMb && capMb > 0 ? (sizeB / (capMb * 1048576)) * 100 : (c && c.pct != null ? Number(c.pct) : null);
+  let sub = (pct != null ? pct.toFixed(1) + "% of limit" : "limit " + fmtN(capMb) + " MiB") + " · oldest entries dropped first";
+  if (saturated) sub += " · at limit — write amplification, not growth";
+  if (sizeMiB != null) sub += " · startup compaction is separate";
+  if (failed) sub += " · startup compaction failed: running unbounded until the next node start";
   return {
     on: true,
     tone: pct != null && pct >= 90 ? "warn" : "ok",
     text: (sizeMiB != null ? sizeMiB + " / " : "") + fmtN(capMb) + " MiB",
-    sub: (pct != null ? pct.toFixed(1) + "% of limit" : "limit " + fmtN(capMb) + " MiB") + (sizeMiB != null ? " · startup compaction is separate" : ""),
+    sub,
   };
 }
 // WP2 C3 (F077): hole-punch capability is tri-state: true supported, false unsupported, null /
@@ -6451,114 +8306,123 @@ function saverInfo(st, s) {
 function storageSaverHtml(st, opts) {
   opts = opts || {};
   const s = opts.status || S.status || {};
-  const y = s.system || {};
-  const est = y.storage_est || {};
-  const syncPhase = storageSyncPhase(st, y);
   const info = saverInfo(st, s);
   info.short = saverShortLabel(info);
-  const z = storageStats(st, y);
-  const pg = saverGrowthPhysical(st, est, syncPhase);
-  const life = saverLifespan(st, est, syncPhase);
-  const lg = saverGrowthLogical(st);
-  const ca = saverCacheInfo(st);
-  const optB = mbToBytes(st.growth_optimised_mb_per_day);
-  const optSrc = String(st.growth_optimised_source || "");
-  let optText = "—", optSub = "No growth projection available", optTone = "neutral";
-  if (optB != null && optSrc.indexOf("model") === 0) {
-    optText = fmtBytes(optB) + "/day";
-    optSub = "Projection (" + growthSourceLabel(optSrc) + ") — model estimate, not measured";
-  } else if (optB != null && optSrc === "measured_physical") {
-    optText = fmtBytes(optB) + "/day";
-    optSub = "Measured allocated trend";
-    optTone = "ok";
-  } else if (optB != null) {
-    optText = fmtBytes(optB) + "/day";
-    optSub = growthSourceLabel(optSrc);
-  }
-  const chipCls = info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral";
+  const fv = saverForecastView(st, s);
+  const chipCls = fcChipCls(info.tone);
   const finChip = `<span class="chip ${info.finalityOn ? "ok" : "neutral"}" data-saver-finality title="Network finality is a network-wide protocol state, separate from Gabara Storage Saver and never required for it.">Network finality · ${info.finalityOn ? "Active" : "Inactive"}</span>`;
-  const metric = (k, v, sub, tone, attr) =>
-    `<div class="saver-metric ${tone || ""}"><span class="sk">${esc(k)}</span><span class="sv"${attr ? " " + attr : ""}>${esc(v)}</span><span class="ss">${esc(sub || "")}</span></div>`;
-  const allocB = num(st.chain_allocated_bytes);
-  const logicalB = num(st.chain_logical_bytes);
-  const physSizeB = allocB != null ? allocB : logicalB;
-  const metrics = [
-    metric("Available storage", fmtBytes(z.availB), z.totalB != null ? "of " + fmtBytes(z.totalB) + " total" : "app storage", "", 'data-saver-free'),
-    metric("Physical blockchain size", fmtBytes(physSizeB), allocB != null ? "allocated (st_blocks) of blocks.z0 · logical " + fmtBytes(logicalB) : "logical size (allocation not reported on this platform)", "", 'data-saver-size'),
-    metric("Actual space reclaimed", fmtBytes(st.reclaimed_bytes || 0), "blocks.z0 logical − allocated (punched); prune logs report " + fmtBytes(st.reclaimed_logged_bytes || 0) + " separately", (st.reclaimed_bytes || 0) > 0 ? "ok" : "", 'data-saver-reclaimed'),
-    metric("Measured daily growth", pg.text, pg.sub, pg.tone === "ok" ? "ok" : pg.tone === "info" ? "info" : "warn", 'data-saver-growth'),
-    metric("Estimated remaining lifespan", life.text, life.sub, life.tone === "ok" ? "ok" : life.tone === "info" ? "info" : "warn", 'data-saver-lifespan'),
-    metric("Storage Saver status", info.dot + " " + info.label, info.sub === "active" ? info.policyText : (info.detail || info.policyText), info.tone, 'data-saver-status-metric'),
-    metric("Statements cache", ca.text, ca.sub, ca.tone, 'data-saver-cache'),
-    metric("Prune passes reported", fmtBytes(st.reclaimed_logged_bytes || 0), "bytes reported in prune logs — separate figure, never added", "", 'data-saver-logged'),
-    metric("Logical growth (blocks.z0)", lg.text, lg.sub, "", 'data-saver-logical'),
-    metric("Optimised growth (projection)", optText, optSub, optTone, 'data-saver-opt'),
-  ].join("");
-  const standdown = info.customPolicy === true && info.state === "disabled";
-  // WP2 C3 review (F025): while the running policy is unconfirmed (no current startup banner,
-  // replaying, or the node stopped) the dashboard's running fields only echo the configured
-  // policy back; never present that as the running node's policy.
+  const setupChip = `<span class="chip ${chipCls}" data-saver-status title="${esc(info.policyText)}" aria-label="${esc(STORAGE_SAVER_NAME + " status: " + info.label)}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span>`;
+  const metric = (k, v, sub, tone, attr, valAttr) =>
+    `<div class="saver-metric ${tone || ""}"><span class="sk">${esc(k)}</span><span class="sv"${attr ? " " + attr : ""}>${valAttr ? `<span ${valAttr}>${esc(v)}</span>` : esc(v)}</span><span class="ss">${esc(sub || "")}</span></div>`;
   const pendingRows = info.state === "pending"
     ? `${krow("Saved profile", esc(saverPolicyText(info.cfg)) + " — not yet loaded by the node")}${krow("Running node", info.known ? esc(saverPolicyText(info.run)) : "not confirmed yet (no current startup banner / replaying)")}`
-    : standdown
+    : info.customPolicy === true && info.state === "disabled"
       ? krow("Configured vs running", info.known ? (info.pending ? "different — Storage Saver does not restart the node; restart it yourself to apply the hand-edited policy" : "running node matches the custom policy") : "running node policy not confirmed")
       : krow("Configured vs running", info.known ? (info.pending ? "different — restart required" : "running node matches the saved profile") : "running node policy not confirmed");
-  const details = `<details class="saver-details" ${detAttr("saver-recovery")}>
+  const ca = saverCacheInfo(st, fv ? fv.fc : null);
+  const errLine = info.errNote ? `<div class="saver-reason bad" data-saver-error>${esc(info.errNote)}</div>` : "";
+  const riskLine = "Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed — see <b>How pruning affects recovery</b>.";
+  const recovery = `<details class="saver-details saver-recovery" ${detAttr("saver-recovery")}>
     <summary>How pruning affects recovery</summary>
     <div class="saver-note" style="margin-top:8px"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Independent verification of those proofs requires a backup containing them or an available peer that still has them.</div>
     <div class="saver-note"><b>Equivocation evidence:</b> attestation and registration proofs in blocks older than the retention depth are removed, so slashing evidence for those blocks cannot be built from this node's store; run an archive node or obtain the proofs from a peer. Attesting, claiming, exiting and withdrawing are unaffected.</div>
-    <div class="rows tight">
+    <div class="saver-note">A reorganisation deeper than the retention window (reorg horizon in the details above) is not followed. The ON/OFF switch (here, in Settings → Storage and in Node &amp; Storage → Storage) controls the Storage Saver profile. If a change needs a restart, the app performs one controlled, graceful restart when no wallet operation or voting duty is in progress. Technical details: <code>docs/PRUNING.md</code>.</div>
+  </details>`;
+  if (!fv) {
+    return `<section class="saver-card mt16" data-storage-saver data-saver-state="${esc(info.state)}" data-saver-sub="${esc(info.sub)}" data-saver-phase="" role="region" aria-label="Gabara Storage Saver">
+    <div class="saver-head">
+      <div class="card-ic">${icon("filter")}</div>
+      <h2>${STORAGE_SAVER_NAME}</h2>
+      <span class="sp"></span>
+      <div class="saver-badges">${setupChip}${finChip}</div>
+    </div>
+    <p class="saver-explain" data-saver-summary data-saver-explain>${esc(info.explanation)}</p>
+    <div class="saver-reason info" data-saver-forecast-unavailable>Forecast unavailable — the dashboard did not report a retention forecast (older backend). No numbers are shown.</div>
+    ${saverForecastV2Html(st)}
+    ${info.reason && info.reason !== info.explanation ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-reason>${esc(info.reason)}</div>` : ""}
+    ${errLine}
+    <div class="saver-note">${riskLine}</div>
+    ${recovery}
+  </section>`;
+  }
+  const tiles = [
+    metric("Retention phase", fv.label, fv.phaseSub, fv.tone === "bad" ? "bad" : fv.tone, "data-saver-phase-metric", ""),
+    metric("Time to the " + fv.reserveS + " stop reserve", fv.timeText, fv.timeSub, fv.timeTone === "ok" ? "ok" : fv.timeTone === "warn" ? "warn" : fv.timeTone === "info" ? "info" : "", "data-saver-reserve", "data-saver-headline"),
+    metric("Eligibility", fv.eligText, fv.eligSub, "", "data-saver-elig", ""),
+    metric("Additional fill", fv.fillText, fv.fillSub, "", "data-saver-fill", ""),
+    metric("Free space now → at fill end", fv.freeText, fv.freeSub, fv.fc.reserve_first === true ? "warn" : "", "data-saver-free", ""),
+    metric("Measured allocated growth (app-wide)", fv.pg.text, fv.growthSub, fv.pg.tone === "ok" ? "ok" : fv.pg.tone === "info" ? "info" : fv.pg.tone === "warn" ? "warn" : "", "data-saver-growth", ""),
+    metric("Post-fill growth", fv.pfText, fv.pfSub, fv.pfTone, "data-saver-postfill", ""),
+    metric("Chain file (blocks.z0 only)", fv.chainText, fv.chainSub, "", "data-saver-chain", ""),
+    metric("Prune passes reported", fv.pruneText, fv.pruneSub, "", "data-saver-logged", ""),
+    metric("Statements cache", ca.text, ca.sub, ca.tone, "data-saver-cache", ""),
+  ].join("");
+  const details = `<details class="saver-details" open>
+    <summary>Retention, pruning &amp; forecast details</summary>
+    <div class="rows tight" style="margin-top:8px">
       ${krow("Effective policy", esc(info.policyText))}
       ${krow("CLI flags", `<code>${esc(info.flagsText)}</code>`)}
       ${krow("z0d.json keys", "<code>prune_depth</code>, <code>prune_without_finality</code>, <code>statements_cache_mb</code> (and <code>archive</code>) in <code>data/z0d.json</code>")}
-      ${krow("Eligible height", esc(info.eligText))}
+      ${krow("Eligible height", esc(fv.cutoffText || info.eligText))}
+      ${krow("Eligibility basis", esc(fv.basisRow))}
+      ${krow("Reorg horizon / base", esc(fv.reorgRow))}
+      ${krow("Assume-valid checkpoint", esc(fv.ckRow))}
       ${krow("Network finality", (info.finalityOn ? "Active" : "Inactive") + (info.finHeight ? " · finalized height " + fmtN(info.finHeight) : " · finalized height 0") + " — not required for Storage Saver")}
       ${krow("Filesystem", esc(String(st.fs_type || "—")) + " · hole punch " + punchText(st.punch_supported))}
+      ${krow("Post-fill measurement", esc(fv.postFillDetail))}
       ${pendingRows}
       ${krow("Prune events in log", fmtN(st.prune_events_in_log) + (st.last_prune_event ? " · last: " + String(st.last_prune_event).trim() : ""))}
       ${st.last_prune_error ? krow("Last prune error", esc(String(st.last_prune_error)), "bad") : ""}
-      ${krow("Statements cache", ca.on ? esc(ca.text) + " — oldest entries dropped first, misses rebuilt from blocks.z0; startup compaction is one-time and not added to reclaimed bytes" : "unbounded (stock)")}
+      ${krow("Statements cache", ca.on ? esc(ca.text) + " — " + esc(ca.sub) + "; misses rebuilt from blocks.z0; the one-time startup compaction is not added to reclaimed bytes" : "unbounded (stock)")}
+      ${krow("App-wide vs chain-only", "Measured allocated growth is the whole app data directory (StoragePolicy samples); the Chain file tile is blocks.z0 alone (logical length, allocated blocks, punched bytes). Separate scopes, shown separately, never added.")}
+      ${krow("Forecast limits", esc(fv.fcLimitNote))}
       ${krow("Upstream distinction", "Gabara Storage Saver is Gabara's own local storage feature layered on the official z0 node's pruning and statements index. It does not change consensus, proof verification, block ids or protocol rules and is not an official Z0 feature; long-term reliability is not guaranteed.")}
     </div>
-    <div class="saver-note">The ON/OFF switch (here, in Settings → Storage and in Node &amp; Storage → Storage) controls the Storage Saver profile. If a change needs a restart, the app performs one controlled, graceful restart when no wallet operation or voting duty is in progress. Technical details: <code>docs/PRUNING.md</code>.</div>
   </details>`;
-  const riskLine = "Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed — see <b>How pruning affects recovery</b>.";
-  const errLine = info.errNote ? `<div class="saver-reason bad" data-saver-error>${esc(info.errNote)}</div>` : "";
-  return `<section class="saver-card mt16" data-storage-saver data-saver-state="${esc(info.state)}" data-saver-sub="${esc(info.sub)}" role="region" aria-label="Gabara Storage Saver">
+  return `<section class="saver-card mt16" data-storage-saver data-saver-state="${esc(info.state)}" data-saver-sub="${esc(info.sub)}" data-saver-phase="${esc(fv.phase)}" role="region" aria-label="Gabara Storage Saver">
     <div class="saver-head">
       <div class="card-ic">${icon("filter")}</div>
       <h2>${STORAGE_SAVER_NAME}</h2>
       <span class="sp"></span>
       <div class="saver-badges">
-        <span class="chip ${chipCls}" data-saver-status title="${esc(info.policyText)}" aria-label="${esc(STORAGE_SAVER_NAME + " status: " + info.label)}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span>
+        <span class="chip ${fv.chipCls}" data-saver-phase-chip title="${esc(fv.phaseSub || fv.label)}"><span class="sv-dot" data-saver-phase-dot="${esc(fv.phase)}">${fv.dot}</span> ${esc(fv.label)}</span>
+        ${setupChip}
         ${finChip}
       </div>
     </div>
-    <p class="saver-explain" data-saver-explain>${esc(info.explanation)}</p>
-    ${info.reason && info.reason !== info.explanation ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-reason>${esc(info.reason)}</div>` : ""}
+    <p class="saver-explain" data-saver-summary${info.state === "active" ? " data-saver-explain" : ""}>${esc(fv.summary)}</p>
+    ${info.state !== "active" && info.detail && info.detail !== fv.summary ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-detail data-saver-explain>${esc(info.detail)}</div>` : ""}
+    ${fv.reserveWarn}
+    ${fv.pruneWarn}
     ${errLine}
-    <div class="saver-metrics">${metrics}</div>
-    <div class="saver-note">Physical savings, prune-log-reported bytes and the one-time statements-cache startup compaction are distinct figures and are never added together. Logical growth is labelled separately. Model estimates are projections, not guarantees.</div>
+    ${fv.scenarioHtml}
+    <div class="saver-metrics">${tiles}</div>
+    ${saverForecastV2Html(st)}
+    <div class="saver-note">Punched allocation bytes, prune-log-reported bytes and the one-time statements-cache startup compaction are separate figures and are never added together. A model projection is labelled as a projection, not a measurement. A checkpoint list upgrade does not establish which local proofs are stored.</div>
     <div class="saver-note">${riskLine}</div>
     ${details}
+    ${recovery}
   </section>`;
 }
 
 // Permanent ON/OFF switch for Gabara Storage Saver (rc11): shown in Settings → Storage and in
 // Node & Storage → Storage / Pruning. Status uses the five coloured-dot states; the switch posts
-// the user's explicit decision to /api/storage/saver.
+// the user's explicit decision to /api/storage/saver. One line: the forecast summary (or the
+// legacy explanation); the full forecast, policy and recovery details live in the saver card.
 function saverSwitchHtml(st, s) {
   const info = saverInfo(st, s || S.status || {});
+  const fc = fcOf(st);
   const on = info.switchOn === true;
-  const chipCls = info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral";
+  const chipCls = fcChipCls(info.tone);
+  const line = fc && fc.summary ? String(fc.summary) : info.explanation;
   return `<div class="card saver-switch-card mt16" data-saver-switch-card>
     <div class="lrow wrap">
       <div class="lr-ic neutral">${icon("filter")}</div>
       <div class="lr-main">
         <div class="lr-t">${STORAGE_SAVER_NAME}</div>
         <div class="lr-s"><span class="chip ${chipCls}" data-saver-status><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span></div>
-        <div class="lr-s mt8" data-saver-switch-detail>${esc(info.explanation)}</div>
-        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Enabling keeps the latest 20,160 blocks of full proofs (seven days) and limits the statements cache to 256 MiB. In z0 3.0.0 proofs are pruned past the assume-valid checkpoint; disabling switches to the stock retention profile (40,320 blocks, pruned only below the checkpoint). A change is applied with one graceful node restart when safe — never during a wallet operation or voting duty.${info.customPolicy ? " Your data/z0d.json storage configuration is a custom or archive policy: Storage Saver never overwrites it and does not restart the node for it; an explicit, confirmed Storage Saver profile replaces it once." : ""}</div>
+        <div class="lr-s mt8" data-saver-switch-detail>${esc(line)}</div>
+        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> The card below has the retention forecast, policy and recovery details.${info.customPolicy ? " Your data/z0d.json storage configuration is a custom or archive policy: Storage Saver never overwrites it and does not restart the node for it; an explicit, confirmed Storage Saver profile replaces it once." : ""}</div>
       </div>
       <div class="lr-right">
         <button class="switch ${on ? "on" : ""}" id="saverSwitch" role="switch" aria-checked="${on}" aria-label="${STORAGE_SAVER_NAME} on or off" data-saver-switch data-on="${on}" onclick="toggleStorageSaver()"></button>
@@ -6729,14 +8593,11 @@ function nodeStorage() {
   const y = s.system || {};
   const z = storageStats(st, y);
   const hist = (S.history && S.history.points) || [];
-  const pg = saverGrowthPhysical(st, y.storage_est || {}, z.syncPhase);
-  const life = saverLifespan(st, y.storage_est || {}, z.syncPhase);
-  const lg = saverGrowthLogical(st);
-  const ca = saverCacheInfo(st);
+  const fv = saverForecastView(st, s);
   const info = saverInfo(st, s);
   let html = "";
   if (z.lowStop) html += `<div class="banner bad mb12">${icon("alert")}<div class="bn-body"><b>Low-storage stop is active.</b> The node stopped gracefully to protect data. Free space and start it again. <button class="link-btn" onclick="openTab('node','node')">Node controls</button></div></div>`;
-  else if (z.warnTier || (z.daysLeft != null && z.daysLeft < 3)) html += `<div class="banner warn mb12">${icon("alert")}<div class="bn-body"><b>Storage warning${z.warnTier ? " (" + esc(String(z.warnTier)) + ")" : ""}:</b> ${fmtBytes(z.availB != null ? z.availB : null)} free${z.daysLeft != null ? " · " + daysLeftText(z.daysLeft, false) + " to the 5 GiB stop reserve at the measured physical growth" : ""}.</div></div>`;
+  else if (z.warnTier || (fv && fv.fc.reserve_first === true)) html += `<div class="banner warn mb12">${icon("alert")}<div class="bn-body"><b>Storage warning${z.warnTier ? " (" + esc(String(z.warnTier)) + ")" : ""}:</b> ${fmtBytes(z.availB != null ? z.availB : null)} free${fv && fv.fc.reserve_first === true ? " · stop reserve reached before the retention window fills" : ""}.</div></div>`;
   html += saverSwitchHtml(st, s);
   html += saverProfilesHtml(st, s);
   html += storageSaverHtml(st, { status: s });
@@ -6746,14 +8607,6 @@ function nodeStorage() {
     <div class="prog ${pctUsed > 90 ? "red" : pctUsed > 80 ? "amber" : ""}" style="height:12px"><i style="width:${pctUsed}%"></i></div>
     <div class="rowf mt8"><span class="note"><b>${fmtBytes(z.usedB)}</b> used</span><span class="sp"></span><span class="note"><b>${fmtBytes(z.availB)}</b> free of <b>${fmtBytes(z.totalB)}</b></span></div>
     <div class="note mt8">Units are decimal GB (1 GB = 1,000,000,000 bytes) throughout this dashboard, converted from the device's KiB/MiB values. Chain data lives in the app's private storage (<code>data/blocks.z0</code>).</div>
-  </div>`;
-  // stat cards — measured physical growth, free space, allocation reclaimed by pruning and the
-  // bounded statements cache come first; logical size lives in the Database card and the saver panel.
-  html += `<div class="stats mt16">
-    ${statCard({ icon: "activity", k: "Measured Daily Growth", v: pg.text, s: pg.sub, tone: pg.tone === "ok" ? "" : pg.tone === "warn" ? "amber" : "neutral" })}
-    ${statCard({ icon: "drive", k: "Available Storage", v: fmtBytes(z.availB), s: z.totalB != null ? "of " + fmtBytes(z.totalB) + " total" : "app storage", tone: "" })}
-    ${statCard({ icon: "filter", k: "Reclaimed by Pruning", v: fmtBytes(st.reclaimed_bytes || 0), s: "allocated released · log reports " + fmtBytes(st.reclaimed_logged_bytes || 0) + " separately", tone: (st.reclaimed_bytes || 0) > 0 ? "" : "neutral" })}
-    ${statCard({ icon: "database", k: "Statements Cache", v: ca.text, s: ca.sub, tone: ca.tone === "warn" ? "amber" : ca.tone === "ok" ? "" : "neutral" })}
   </div>`;
   // growth history chart: physical allocated first, logical kept as a separately labelled series
   const ptsLog = hist.filter((p) => p && p.chain_logical != null && p.t != null);
@@ -6769,23 +8622,10 @@ function nodeStorage() {
     ${chartCard("nsGrowth", "Data Growth History", "database", "", pts.length >= 3, `<b>Collecting storage history</b><span>Samples: ${pts.length}/3. The dashboard records one sample per minute (and imported the existing soak log).</span>`, `<span><i style="background:var(--emerald)"></i> Physical allocated (GB), last 24 h</span><span><i style="background:var(--blue,#5b9dff)"></i> Logical file size (GB)</span>`, "")}
     ${chartCard("nsFree", "Free Space History", "drive", "", freePts.length >= 3, `<b>Collecting free-space history</b><span>Samples: ${freePts.length}/3.</span>`, `<span>${icon("drive", "sm")} Device free space (GB), last 24 h</span>`, "")}
   </div>`;
-  // projections + filesystem
+  // One forecast lives in the Storage Saver card above; the old duplicate "Storage Forecast &
+  // Safe-Stop" card and the four stat cards are merged into it. Only the file-level database
+  // facts stay here, kept separate from the app-wide forecast.
   html += `<div class="split mt16">
-    <div class="card"><div class="card-h"><div class="card-ic amber">${icon("clock")}</div><h2>Storage Forecast &amp; Safe-Stop</h2></div>
-      <div class="rows tight">
-        ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? ` <span class="mut">of ${fmtBytes(z.totalB)} total</span>` : ""))}
-        ${krow("Physical blockchain size", fmtBytes(st.chain_allocated_bytes != null ? st.chain_allocated_bytes : st.chain_logical_bytes) + (st.chain_allocated_bytes != null ? ` allocated <span class="mut">· logical ${fmtBytes(st.chain_logical_bytes)}</span>` : " logical"))}
-        ${krow("Actual space reclaimed", fmtBytes(st.reclaimed_bytes || 0) + ` <span class="mut">punched in blocks.z0 · prune logs report ${fmtBytes(st.reclaimed_logged_bytes || 0)} separately</span>`, (st.reclaimed_bytes || 0) > 0 ? "ok" : "")}
-        ${krow("Measured daily growth", `<span data-forecast-growth>${esc(pg.text)}</span> <span class="mut">— ${esc(pg.sub)}</span>`, pg.tone === "warn" ? "warn" : pg.tone === "ok" ? "ok" : "")}
-        ${krow("Estimated remaining storage lifespan", `<span data-forecast-life>${esc(life.text)}</span> <span class="mut">— ${esc(life.sub)}</span>`, life.tone === "ok" ? "ok" : life.tone === "warn" ? "warn" : "")}
-        ${krow("Storage Saver status", `<span data-saver-inline="${esc(info.state)}">${info.dot} ${esc(info.label)}</span> <span class="mut">— ${esc(info.explanation)}</span>`, info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : "")}
-        ${krow("Warning tier", z.warnTier ? `<span class="warn">${esc(String(z.warnTier))}</span>` : "none")}
-        ${krow("Physical forecast samples", esc(physStateLabel(z)) + (z.allocSrc ? " · " + esc(String(z.allocSrc)) : "") + (z.physWindow ? " · " + esc(String(z.physWindow)) + " min window" : "") + (z.physSamples ? " · " + esc(String(z.physSamples)) + " samples" : ""))}
-        ${krow("Data dir allocated / logical", fmtMiB(z.allocMB) + " / " + fmtMiB(z.logicalMB))}
-        ${krow("Logical growth (blocks.z0, secondary)", esc(lg.text) + " — " + esc(lg.sub))}
-      </div>
-      <div class="note mt8">Daily growth and remaining lifespan come only from <b>measured physical (allocated)</b> samples of the data directory (3 stable samples over 20 min). Before the first full synchronisation the panel shows “Calculating after synchronisation”; with too little history it shows “Collecting samples” or “Growth varies” instead of a number. Logical file length and model projections are labelled separately and are never presented as measured results. The Android service stops the node gracefully below the 5 GiB safe-stop reserve.</div>
-    </div>
     <div class="card"><div class="card-h"><div class="card-ic">${icon("database")}</div><h2>Database &amp; Filesystem</h2></div>
       <div class="rows tight">
         ${krow("Chain file", `<span class="mono">${esc(String(st.chain_file || "data/blocks.z0"))}</span>`)}
@@ -6795,12 +8635,23 @@ function nodeStorage() {
         ${krow("Statements index", fmtBytes(st.statements_bytes || 0))}
         ${krow("Checkpoint file", fmtBytes(st.checkpoint_bytes || 0))}
         ${krow("Prune journal", fmtBytes(st.prune_journal_bytes || 0))}
-        ${krow("Filesystem", `${esc(String(st.fs_type || "—"))} · hole punch ${st.punch_supported === true ? `<span class="ok">supported</span>` : st.punch_supported === false ? `<span class="warn">unsupported</span>` : `<span class="warn">unknown (checking)</span>`}`)}
+        ${krow("Filesystem", `${esc(String(st.fs_type || "—"))} · hole punch ${punchText(st.punch_supported)}`)}
         ${krow("Whole / digest block records", fmtN(st.whole_blocks) + " / " + fmtN(st.digest_blocks) + (st.scan_truncated === true ? ` <span class="warn">(scan truncated)</span>` : ""))}
         ${krow("Digest records up to height", st.digest_blocks > 0 && st.max_digest_height != null ? fmtN(st.max_digest_height) : "—")}
         ${krow("Earliest whole block", st.min_whole_height != null ? fmtN(st.min_whole_height) : "—")}
       </div>
-      <div class="note mt8"><b>Logical</b> is the file length; <b>physical</b> is what the filesystem actually allocated (st_blocks). On filesystems with hole punching (F2FS, ext4) the difference is space released by pruning.</div>
+      <div class="note mt8"><b>Logical</b> is the file length; <b>physical</b> is what the filesystem actually allocated (st_blocks). On filesystems with hole punching (F2FS, ext4) the difference is space released by pruning. These are chain-file facts; measured allocated growth for the whole data directory is in the Storage Saver card.</div>
+    </div>
+    <div class="card"><div class="card-h"><div class="card-ic amber">${icon("clock")}</div><h2>Storage Signals &amp; Filesystem Notes</h2></div>
+      <div class="rows tight">
+        ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? ` <span class="mut">of ${fmtBytes(z.totalB)} total</span>` : ""))}
+        ${krow("Warning tier", z.warnTier ? `<span class="warn">${esc(String(z.warnTier))}</span>` : "none")}
+        ${krow("Physical forecast samples", esc(physStateLabel(z)) + (z.allocSrc ? " · " + esc(String(z.allocSrc)) : "") + (z.physWindow ? " · " + esc(String(z.physWindow)) + " min window" : "") + (z.physSamples ? " · " + esc(String(z.physSamples)) + " samples" : ""))}
+        ${krow("Data dir allocated / logical", fmtMiB(z.allocMB) + " / " + fmtMiB(z.logicalMB))}
+        ${krow("Logical growth (blocks.z0, chain-only)", esc(saverGrowthLogical(st).text) + " — " + esc(saverGrowthLogical(st).sub))}
+        ${krow("Storage Saver status", `<span data-saver-inline="${esc(info.state)}">${info.dot} ${esc(info.label)}</span> <span class="mut">— ${esc(fv ? fv.label : info.explanation)}</span>`, info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : "")}
+      </div>
+      <div class="note mt8">The Android service keeps its low-storage protection unchanged: warnings at 30 / 20 / 10 / 5 GiB, one graceful stop below 5 GiB and a hold until free space is 8 GiB or more. Measured growth comes from <b>measured allocated</b> samples of the data directory (3 stable samples over 20 min); projections are labelled and never presented as measurements. The forecast never changes the profile or runs pruning.</div>
     </div>
   </div>`;
   // external storage
@@ -6810,7 +8661,7 @@ function nodeStorage() {
 function nodePruning() {
   const s = S.status || {};
   const st = s.storage || {};
-  return saverSwitchHtml(st, s) + saverProfilesHtml(st, s) + storageSaverHtml(st, { status: s }) + `<div class="note mt12"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> The switch above (also in Node &amp; Storage → Storage and Settings → Storage) saves the Storage Saver profile (<code>prune_depth 20160</code>, <code>prune_without_finality true</code>, <code>statements_cache_mb 256</code>) to <code>data/z0d.json</code> and requests one graceful node restart when safe. Technical details, upstream distinction and validation history are in <code>docs/PRUNING.md</code>.</div>`;
+  return saverSwitchHtml(st, s) + saverProfilesHtml(st, s) + storageSaverHtml(st, { status: s }) + `<div class="note mt12">The switch above (also in Node &amp; Storage → Storage and Settings → Storage) saves the chosen Storage Saver profile to <code>data/z0d.json</code> and requests one graceful node restart when safe — the forecast itself never changes the profile, restarts the node or runs pruning. Forecast, policy, recovery and upstream-distinction details are in the Storage Saver card above; technical details and validation history are in <code>docs/PRUNING.md</code>.</div>`;
 }
 function nodeUpdates() {
   const s = S.status || {};
@@ -7096,6 +8947,8 @@ function settingsWallet() {
   html += `<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("shield")}</div><h2>Device Lock &amp; Saved Passphrase</h2></div>${nativeHas("sealPassphrase")
     ? `<div class="note">${esc(vaultCardNoteHtml())}</div><div class="rows tight mt8">${krow("Device screen lock", nativeDeviceSecure() ? `<span class="ok">set</span>` : `<span class="warn">not set — set one in Android Settings to enable this</span>`)}${krow("Saved passphrase", vaultSavedRowHtml())}</div>${nativeSealed() ? `<div class="rowf mt12"><button class="btn btn-ghost" onclick="forgetSealed()">${icon("trash")}Forget saved passphrase</button></div>` : ""}`
     : `<div class="note">Available in the Gabara Z0 Node Android app: the passphrase can be saved sealed by an Android Keystore key bound to the device lock; saving asks for the device lock once and unsealing always requires confirming the device lock in the app right before it. In a browser the passphrase is only ever held in the dashboard's memory while unlocked.</div>`}</div>`;
+  // v3.2.0: read-only live balances while the spending session stays locked (optional endpoint).
+  html += liveBalancesCardHtml();
   return html;
 }
 function settingsStaking() {
@@ -7106,7 +8959,7 @@ function settingsStaking() {
     <div class="rowf mt12"><button class="btn btn-primary" onclick="startDaemonFlow()" ${ws.staking || ws.starting || ws.mode !== "full" || !ws.unlocked || ws.busy || ws.restorePending ? "disabled" : ""}>${icon("play")}Start automatic attestations</button><button class="btn btn-ghost" onclick="stopDaemonFlow()" ${!ws.staking ? "disabled" : ""}>${icon("square")}Stop daemon</button><button class="btn btn-ghost" onclick="openTab('staking','overview')">${icon("layers")}Open Staking &amp; Voting</button></div>
     ${ws.restorePending ? `<div class="note mt8"><b>Restored from backup — signing locked:</b> confirm the previous device is retired in Settings → Backup &amp; recovery before starting automatic attestations.</div>` : ""}
     <div class="banner warn mt12">${icon("alert")}<div class="bn-body"><b>Never run the same staking keys on two machines.</b> Keep the PC wallet closed while the tablet daemon runs: two signers can sign different checkpoints for the same epoch and the bond is forfeited.</div></div>
-  </div>`;
+  </div>` + autoStakeSettingsCardHtml();
 }
 function settingsNode() {
   const s = S.status || {};
@@ -7128,26 +8981,21 @@ function settingsStorage() {
   const y = s.system || {};
   const z = storageStats(st, y);
   const info = saverInfo(st, s);
-  const pg = saverGrowthPhysical(st, y.storage_est || {}, z.syncPhase);
-  const life = saverLifespan(st, y.storage_est || {}, z.syncPhase);
-  const ca = saverCacheInfo(st);
+  const fv = saverForecastView(st, s);
+  const ca = saverCacheInfo(st, fv ? fv.fc : null);
   return `${saverSwitchHtml(st, s)}${saverProfilesHtml(st, s)}<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Settings &amp; Estimator</h2></div>
     <div class="rows tight">
-      ${krow(STORAGE_SAVER_NAME, `<span class="chip ${info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral"}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span> — ${esc(info.explanation)}`)}
+      ${krow(STORAGE_SAVER_NAME, `<span class="chip ${fcChipCls(info.tone)}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span>${fv ? ` — <span data-saver-summary>${esc(fv.label)}</span>` : ""}`)}
       ${krow("Storage Saver profile", saverProfileRowHtml(info))}
-      ${krow("Network finality", info.finalityOn ? "Active" : "Inactive" + " — not required for Storage Saver")}
-      ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? " of " + fmtBytes(z.totalB) + " total" : ""))}
-      ${krow("Physical blockchain size", fmtBytes(st.chain_allocated_bytes != null ? st.chain_allocated_bytes : st.chain_logical_bytes) + (st.chain_allocated_bytes != null ? " allocated · logical " + fmtBytes(st.chain_logical_bytes) : " logical"))}
-      ${krow("Actual space reclaimed", fmtBytes(st.reclaimed_bytes || 0) + " punched (prune logs: " + fmtBytes(st.reclaimed_logged_bytes || 0) + " separately)")}
-      ${krow("Measured daily growth", esc(pg.text) + " — " + esc(pg.sub))}
-      ${krow("Estimated remaining storage lifespan", esc(life.text) + " — " + esc(life.sub))}
+      ${krow("Time to the stop reserve", fv ? `<span data-saver-headline>${esc(fv.timeText)}</span> — ${esc(fv.timeSub)}` : "Forecast unavailable — no forecast reported by the dashboard")}
       ${krow("Statements cache", esc(ca.text) + " — " + esc(ca.sub))}
       ${krow("Low-storage stop threshold", z.stopThresholdB != null ? fmtBytes(z.stopThresholdB) : "—")}
       ${krow("Warning tier", z.warnTier ? `<span class="warn">${esc(String(z.warnTier))}</span>` : "none")}
       ${krow("Low-storage stop active", z.lowStop ? `<span class="bad">yes</span>` : "no")}
     </div>
-    <div class="note mt8">Daily growth and remaining lifespan use measured physical (allocated) samples only. During the initial synchronisation the panel shows “Calculating after synchronisation”; until 3 stable samples over 20 min exist it shows “Collecting samples”. Thresholds are compiled into the Android service.</div>
+    <div class="note mt8">Storage Saver keeps full proofs for the chosen retention window; the forecast, eligibility, fill plan and post-fill measurement are on the Storage Saver card. Low-storage protection warns at 30 / 20 / 10 / 5 GiB, stops the node gracefully below the configured stop reserve and resumes above the resume threshold.</div>
     <div class="rowf mt12"><button class="btn btn-soft" onclick="openTab('node','storage')">${icon("drive")}Storage details &amp; history</button><button class="btn btn-ghost" onclick="openTab('node','pruning')">${icon("filter")}Gabara Storage Saver</button></div>
+    ${saverForecastV2Html(st)}
   </div>`;
 }
 function settingsMining() {
@@ -7168,13 +9016,13 @@ function settingsMining() {
   </div>`;
 }
 function settingsAppearance() {
-  const t = S.prefs.theme === "light" ? "light" : "dark";
+  const t = S.prefs.theme;
   return `<div class="split"><div class="card"><div class="card-h"><div class="card-ic">${icon("sun")}</div><h2>Appearance</h2></div>
-    <div class="note">Dark theme is the default. The light theme is optional and tuned for daylight readability. The choice is saved on this device (cookie), not on any server.</div>
-    <div class="rowf mt12"><button class="btn ${t === "dark" ? "btn-primary" : "btn-ghost"}" onclick="setThemeChoice('dark')">${icon("moon")}Dark</button><button class="btn ${t === "light" ? "btn-primary" : "btn-ghost"}" onclick="setThemeChoice('light')">${icon("sun")}Light</button></div>
-    <div class="rows tight mt12">${krow("Sidebar (desktop)", `<button class="btn btn-ghost btn-sm" onclick="toggleSidebar();renderView(true)">${S.prefs.collapsed ? "Expand sidebar" : "Collapse sidebar"}</button>`)}${krow("Motion", "Animations are short and light; the system 'reduce motion' setting is respected automatically.")}${krow("Assets", "All icons, styles and charts are bundled locally — no CDN, no external fonts, no internet requests.")}</div>
+    <div class="note">Dark is the default. Eclipse, Nineveh and Kyoto are optional illustrated themes with their own locally drawn artwork; Dark and Light stay classic. The choice is saved on this device in the dashboard's existing preferences cookie, not on any server, and older app builds fall back to Dark for a custom theme name. The top-bar sun/moon button switches between the base Light and Dark themes.</div>
+    ${GabaraLooks.choices(t)}
+    <div class="rows tight mt12">${krow("Sidebar (desktop)", `<button class="btn btn-ghost btn-sm" onclick="toggleSidebar();renderView(true)">${S.prefs.collapsed ? "Expand sidebar" : "Collapse sidebar"}</button>`)}${krow("Motion", "Animations are short and light; the system 'reduce motion' setting is respected automatically.")}${krow("Assets", "All icons, theme artwork, styles and charts are bundled locally — no CDN, no external fonts, no internet requests.")}</div>
   </div>
-  <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Layout</h2></div><div class="rows tight">${krow("Desktop", "Fixed sidebar (collapsible to an icon rail) + top status bar")}${krow("Tablet", "Sidebar or bottom navigation depending on width; touch targets at least 40 px (primary actions 50–52 px)")}${krow("Phone", "Bottom navigation with all eight sections; single-column cards")}${krow("Accessibility", "WCAG AA text contrast in both themes, visible focus rings, semantic buttons and radio cards, ARIA labels on icon buttons, aria-current on the active navigation item")}</div></div></div>`;
+  <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Layout</h2></div><div class="rows tight">${krow("Desktop", "Fixed sidebar (collapsible to an icon rail) + top status bar")}${krow("Tablet", "Sidebar or bottom navigation depending on width; touch targets at least 40 px (primary actions 50–52 px)")}${krow("Phone", "Bottom navigation with all eight sections; single-column cards")}${krow("Accessibility", "WCAG AA text contrast in all five themes (Dark, Light, Eclipse, Nineveh and Kyoto), visible focus rings, native toggle buttons with aria-pressed for the theme picker, radio-card option controls for wallet mode, performance and wizard choices, ARIA labels on icon buttons, aria-current on the active navigation item")}</div></div></div>`;
 }
 function settingsAlerts() {
   const a = S.prefs.alerts || {};
@@ -7182,7 +9030,7 @@ function settingsAlerts() {
   return `<div class="card"><div class="card-h"><div class="card-ic">${icon("bell")}</div><h2>Notifications &amp; In-app Alerts</h2></div>
     <div class="note">The dashboard raises in-app toast alerts when a state changes while it is open. These preferences are stored on this device only. Device-level notifications are the Android service's persistent status notification (managed by Android).</div>
     <div class="list mt12">${rowT("storage", "Storage warnings", "Warning tier reached, under 3 days left, or the low-storage stop activates")}${rowT("offline", "Node or voter offline", "Node stops, RPC stops answering, or the voter exits")}${rowT("daemon", "Staking daemon stopped", "Automatic attestations stop (offline epoch — no reward)")}</div>
-  </div>`;
+  </div>` + walletAlertsCardHtml();
 }
 function settingsUpdates() {
   const s = S.status || {};
@@ -7692,8 +9540,8 @@ function systemDevice() {
   </div>`;
   html += `<div class="split mt16">
     <div class="card"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Sizing</h2></div>
-      <div class="rows tight">${krow("Chain data now", chainGb != null ? fmtBytes(chainGb * 1e9) + " logical" + (st.chain_allocated_bytes != null ? " · " + fmtBytes(st.chain_allocated_bytes) + " allocated" : "") : "—")}${krow("Measured daily growth", sizing.growthB != null ? (sizing.growthB < 1048576 ? "Below 1 MB/day (measured physical)" : fmtBytes(sizing.growthB) + "/day (measured physical)") : sizing.syncPhase === "syncing" ? "Calculating after synchronisation" : "— (collecting samples)")}${krow("Available storage", freeGb != null ? fmtBytes(freeGb * 1e9) : "—")}${krow("Estimated remaining lifespan", daysLeft != null ? (daysLeft < 1 ? "Less than a day to the 5 GiB safe-stop reserve (measured physical growth)" : `≈ ${Number(daysLeft).toFixed(1)} days to the 5 GiB safe-stop reserve (measured physical growth)`) : sizing.syncPhase === "syncing" ? "Calculating after synchronisation" : "—")}</div>
-      <div class="note mt8">Requirement for an unpruned full node: 60 GB or more free — requirements grow as the blockchain grows. Storage estimates come from measured physical (allocated) growth after the initial synchronisation; model projections are never shown as measurements. The storage guard warns at 30 / 20 / 10 / 5 GB and stops z0d gracefully below 5 GB free (it resumes above 8 GB); your keys and chain data are never deleted.</div>
+      <div class="rows tight">${krow("Chain data now", chainGb != null ? fmtBytes(chainGb * 1e9) + " logical" + (st.chain_allocated_bytes != null ? " · " + fmtBytes(st.chain_allocated_bytes) + " allocated" : "") : "—")}${krow("Measured daily growth", sizing.growthB != null ? (sizing.growthB < 1048576 ? "Below 1 MB/day (measured physical)" : fmtBytes(sizing.growthB) + "/day (measured physical)") : sizing.syncPhase === "syncing" ? "Calculating after synchronisation" : "— (collecting samples)")}${krow("Available storage", freeGb != null ? fmtBytes(freeGb * 1e9) : "—")}${krow("Time to the stop reserve", (() => { const fv = saverForecastView(st, S.status || {}); if (!fv) return "Forecast unavailable"; return `${esc(fv.timeText)} — ${esc(fv.timeSub)}` + (fv.fc.scenario && fv.fc.scenario.applicable === true && numOrNull(fv.fc.scenario.days) != null ? " · constant-rate scenario ~" + esc(fcDays2(fv.fc.scenario.days)) + " days (not a forecast or an expiry date)" : ""); })())}</div>
+      <div class="note mt8">Requirement for an unpruned full node: 60 GB or more free — requirements grow as the blockchain grows. Time to the stop reserve comes from the retention forecast (measured post-fill growth only; the constant-rate scenario is labelled and is not a forecast). Model projections are never shown as measurements. The storage guard warns at 30 / 20 / 10 / 5 GB and stops z0d gracefully below the configured stop reserve (it resumes above 8 GB); your keys and chain data are never deleted.</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic amber">${icon("battery")}</div><h2>Background Reliability — ${esc(guide.name)}</h2></div>
       <div class="note">The app already uses an Android foreground service, START_STICKY restart, a 15-minute watchdog alarm and boot restart. Some manufacturers still freeze or kill background apps; use these settings for this device:</div>
@@ -7705,11 +9553,14 @@ function systemDevice() {
 }
 
 async function setThemeChoice(t) {
-  S.prefs.theme = t === "light" ? "light" : "dark";
+  if (!GabaraLooks.valid(t)) return;
+  S.prefs.theme = t;
   savePrefs();
   applyTheme();
   renderTopbar();
   renderView(true);
+  const b = document.querySelector('[data-gz-choice="' + t + '"]');
+  if (b) b.focus({ preventScroll: true });
 }
 function toggleAlert(k) {
   if (!S.prefs.alerts) S.prefs.alerts = {};
@@ -8127,6 +9978,2458 @@ async function wizFinish() {
 }
 
 /* ------------------------------------------------------------------------------------------------
+   20b. v3.2.0: live locked-wallet snapshot, automatic staking, wallet notifications, forecast v2
+   ------------------------------------------------------------------------------------------------ */
+/* Exact atom -> decimal Z0 text: integer string math only (no floating point rounding), trailing
+   zeros trimmed, at most 8 decimals, no thousands separators: 4329800000 -> "43.298 Z0",
+   10999999999 -> "109.99999999 Z0", 0 -> "0 Z0". Null/undefined/invalid -> "—". */
+function atomsDecimalText(atoms) {
+  if (atoms == null || atoms === "") return null;
+  let s;
+  if (typeof atoms === "bigint") s = atoms.toString();
+  else if (typeof atoms === "number") {
+    if (!isFinite(atoms) || Math.floor(atoms) !== atoms) return null;
+    s = String(atoms);
+    if (/e/i.test(s)) {
+      try {
+        s = BigInt(atoms).toString();
+      } catch (e) {
+        return null;
+      }
+    }
+  } else if (typeof atoms === "string") s = atoms.trim();
+  else return null;
+  if (!/^-?\d+$/.test(s)) return null;
+  let neg = s.charAt(0) === "-";
+  if (neg) s = s.slice(1);
+  s = s.replace(/^0+(?=\d)/, "");
+  let whole, frac;
+  if (s.length <= 8) {
+    whole = "0";
+    frac = s.padStart(8, "0");
+  } else {
+    whole = s.slice(0, s.length - 8);
+    frac = s.slice(-8);
+  }
+  frac = frac.replace(/0+$/, "");
+  const out = whole + (frac ? "." + frac : "");
+  return (neg && out !== "0" ? "-" : "") + out;
+}
+function fmtAtomsZ0(atoms) {
+  const t = atomsDecimalText(atoms);
+  return t == null ? "—" : t + " Z0";
+}
+/* Exact decimal Z0 string -> atoms (up to 8 decimals); null when the text is not a valid amount. */
+function z0ToAtomsExact(z0) {
+  const t = String(z0 == null ? "" : z0).trim();
+  const m = /^(\d+)(?:\.(\d{0,8}))?$/.exec(t);
+  if (!m) return null;
+  const whole = m[1].replace(/^0+(?=\d)/, "");
+  if (whole.length > 8) return null;
+  const frac = ((m[2] || "") + "00000000").slice(0, 8);
+  const n = Number(whole) * 1e8 + Number(frac);
+  return Number.isSafeInteger(n) ? n : null;
+}
+function snapNum(v) {
+  if (typeof v === "number") return isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "" && isFinite(Number(v))) return Number(v);
+  return null;
+}
+/* Atom fields stay in their exact integer form (number or digit string) for fmtAtomsZ0. */
+function snapAtoms(v) {
+  return v != null && v !== "" && atomsDecimalText(v) != null ? v : null;
+}
+/* Tolerant GET for the optional v3.2.0 endpoints: 404 / non-JSON / network errors return null and
+   never throw, log or reject (existing fixture selftests run against backends without them). */
+async function softGet(path) {
+  try {
+    const r = await fetch(path, { method: "GET" });
+    if (!r || r.status === 401 || !r.ok) return null;
+    let j = null;
+    try {
+      j = await r.json();
+    } catch (e) {
+      return null;
+    }
+    return j && typeof j === "object" ? j : null;
+  } catch (e) {
+    return null;
+  }
+}
+function watchStatus() {
+  return S.watch && typeof S.watch === "object" ? S.watch : { watch: false };
+}
+function autoStatus() {
+  const a = S.auto && typeof S.auto === "object" ? S.auto : {};
+  return Object.assign({}, a, {
+    auto: a.auto === true,
+    auto_state: a.auto_state != null ? String(a.auto_state) : "",
+    history: Array.isArray(a.history) ? a.history : [],
+    pending: a.pending && typeof a.pending === "object" ? a.pending : null,
+    approval_required: a.approval_required === true,
+  });
+}
+function alertsStatus() {
+  const a = S.alerts && typeof S.alerts === "object" ? S.alerts : {};
+  return Object.assign({}, a, {
+    notifications: a.notifications === true,
+    permission: a.permission != null ? String(a.permission) : "",
+    system_blocked: a.system_blocked === true,
+    history: Array.isArray(a.history) ? a.history : [],
+    // v3.2.0 Phase 2 additions (all optional; an older backend or fixture without them renders
+    // as before: no categories object means every category is on, counters default to null/0).
+    categories: a.categories && typeof a.categories === "object" && !Array.isArray(a.categories) ? a.categories : {},
+    acked_seq: snapNum(a.acked_seq),
+    outbox_seq: snapNum(a.outbox_seq),
+    pending: snapNum(a.pending),
+    last_event_at: snapNum(a.last_event_at),
+    baseline_pending: a.baseline_pending === true,
+    monitor_state: a.monitor_state != null ? String(a.monitor_state) : "",
+  });
+}
+/* Fetch the optional v3.2.0 status objects once per status refresh. Missing endpoints fall back
+   to {watch:false,...} / off / empty history. Returns true when any stored object changed. */
+async function refreshAuxStatus(statusObj) {
+  const st = statusObj && typeof statusObj === "object" ? statusObj : S.status || {};
+  let w = null, a = null, al = null, sf = null;
+  try {
+    const res = await Promise.all([softGet("/api/watch/status"), softGet("/api/autostake/status"), softGet("/api/alerts/status"), softGet("/api/storage/forecast")]);
+    w = res[0];
+    a = res[1];
+    al = res[2];
+    sf = res[3];
+  } catch (e) {}
+  const embW = st.watch && typeof st.watch === "object" && !Array.isArray(st.watch) ? st.watch : null;
+  const embA = (st.autostake && typeof st.autostake === "object" ? st.autostake : null) || (st.auto_stake && typeof st.auto_stake === "object" && !Array.isArray(st.auto_stake) ? st.auto_stake : null);
+  const embAl = st.alerts && typeof st.alerts === "object" && !Array.isArray(st.alerts) ? st.alerts : null;
+  const nextW = w || embW || { watch: false };
+  const nextA = a || embA || { auto: false, auto_state: "off", history: [] };
+  const nextAl = al || embAl || { notifications: false, history: [] };
+  const nextSf = sf && typeof sf === "object" ? sf : null;
+  const before = JSON.stringify([S.watch, S.auto, S.alerts, S.storageForecast]);
+  S.watch = nextW;
+  S.auto = nextA;
+  S.alerts = nextAl;
+  S.storageForecast = nextSf;
+  return before !== JSON.stringify([S.watch, S.auto, S.alerts, S.storageForecast]);
+}
+function toastApiErr(e, fallback) {
+  const msg = String((e && e.message) || "");
+  if ((e && e.code === "http_404") || /Unexpected response|\(404\)|http_404|not found/i.test(msg)) toast("Not available in this preview", "info", 3000);
+  else toast(msg || fallback || "Request failed", "bad");
+}
+function snapIndTone(ind) {
+  const s = String(ind || "").toLowerCase();
+  return s === "green" ? "ok" : s === "yellow" || s === "amber" ? "warn" : "bad";
+}
+function snapIndicatorText(ind) {
+  const t = snapIndTone(ind);
+  return t === "ok" ? "Green — Live" : t === "warn" ? "Yellow — Catching up or cached" : "Red — Failed or disconnected";
+}
+function snapStateLabel(state) {
+  const s = String(state || "").toLowerCase();
+  return s === "live" ? "Live" : s === "stale" ? "Stale" : s === "cached" ? "Cached" : "Unavailable";
+}
+/* Spending lock: the watch snapshot's spending_locked flag when reported, otherwise the wallet's
+   unlocked state. Without a full local wallet spending is always locked. */
+function spendingLockedNow() {
+  const ws = walletState();
+  if (ws.mode !== "full" || !ws.exists) return true;
+  const w = S.watch && typeof S.watch === "object" ? S.watch : null;
+  if (w && typeof w.spending_locked === "boolean") return w.spending_locked;
+  return !ws.unlocked;
+}
+function spendLockStateText() {
+  return "Spending: " + (spendingLockedNow() ? "Locked" : "Unlocked");
+}
+function eyeStateTextNow() {
+  return walletEyeState() === "unlocked" ? "Eye open" : "Eye closed — spending locked";
+}
+/* ONE snapshot object for Overview, Wallet, Staking and Rewards. With live balances while locked
+   enabled (watch === true) every field comes from /api/watch/status; stale or unavailable states
+   never present numbers as live ("—"). With monitoring off the original wallet-held display is
+   kept (live while unlocked, the cached snapshot while locked). */
+function balanceSnapshot() {
+  const ws = walletState();
+  const h = holdings();
+  const w = watchStatus();
+  const watching = w.watch === true;
+  const connected = !!S.connected;
+  const hasWallet = ws.mode !== "voting-only" && ws.exists;
+  if (watching) {
+    const st0 = String(w.balance_state || "").toLowerCase();
+    let state = st0 === "live" || st0 === "stale" || st0 === "cached" ? st0 : "unavailable";
+    const ind0 = String(w.indicator || "").toLowerCase();
+    let ind = ind0 === "green" || ind0 === "yellow" || ind0 === "red" ? ind0 : state === "live" ? "green" : state === "unavailable" ? "red" : "yellow";
+    if (!connected) {
+      if (state === "live") state = "unavailable";
+      ind = "red";
+    }
+    const live = connected && state === "live" && ind === "green";
+    return {
+      watch: true,
+      connected,
+      hasWallet,
+      state,
+      stateLabel: snapStateLabel(state),
+      indicator: ind,
+      indicatorText: snapIndicatorText(ind),
+      tone: snapIndTone(ind),
+      live,
+      statusText: String(w.status_text || ""),
+      staleReason: String(w.stale_reason || ""),
+      eyeOpen: w.eye_open === true && live && w.spending_locked !== true && w.screen_locked !== true,
+      spendingLocked: typeof w.spending_locked === "boolean" ? w.spending_locked : !ws.unlocked,
+      screenLocked: w.screen_locked === true,
+      spendable: live ? snapAtoms(w.spendable_atoms) : null,
+      immature: live ? snapAtoms(w.immature_atoms) : null,
+      bonded: live ? snapAtoms(w.bonded_atoms) : null,
+      total: live ? snapAtoms(w.total_atoms) : null,
+      bondCount: live ? snapNum(w.bond_count) : null,
+      pendingChange: live ? snapAtoms(w.pending_change_atoms) : null,
+      pendingOut: live ? snapAtoms(w.pending_out_atoms) : null,
+      deposits: live ? snapAtoms(w.deposits_atoms) : null,
+      miningRewards: live ? snapAtoms(w.mining_rewards_atoms) : null,
+      stakingRewards: live ? snapAtoms(w.staking_rewards_atoms) : null,
+      scanHeight: snapNum(w.scan_height),
+      nodeHeight: snapNum(w.node_height),
+      fields: Array.isArray(w.fields) ? w.fields : [],
+      lastSuccessAt: snapNum(w.last_success_at),
+      source: "watch",
+    };
+  }
+  const sy = walletSyncInfo(ws);
+  const extraLive = !!S.extra.balance && ws.unlocked && !vjBalanceCached(ws);
+  let state, ind;
+  if (!connected) {
+    state = "unavailable";
+    ind = "red";
+  } else if (!hasWallet) {
+    state = "unavailable";
+    ind = "red";
+  } else if (sy.errorActive) {
+    state = "stale";
+    ind = "red";
+  } else if (sy.stale) {
+    state = "stale";
+    ind = "yellow";
+  } else if (extraLive || (ws.unlocked && h.b)) {
+    state = "live";
+    ind = "green";
+  } else if (h.b) {
+    state = "cached";
+    ind = "yellow";
+  } else {
+    state = "unavailable";
+    ind = "red";
+  }
+  const showVals = state === "live" || state === "cached";
+  const b = h.b || {};
+  const byRole = b.by_role && typeof b.by_role === "object" ? b.by_role : null;
+  const scanHeight = sy.height != null ? sy.height : snapNum(b.height);
+  const nh = S.status && S.status.node && typeof S.status.node === "object" ? snapNum(S.status.node.height) : null;
+  const nodeHeight = sy.nodeHeight != null ? sy.nodeHeight : nh;
+  const statusText = state === "live"
+    ? "Wallet unlocked — balance from the wallet session"
+    : state === "cached"
+      ? "Cached snapshot — live balances while locked are off"
+      : state === "stale"
+        ? sy.staleReason || sy.error || (sy.errorActive ? "Wallet synchronization error" : "Wallet balance may be stale")
+        : !connected
+          ? "Connection to the dashboard lost"
+          : !hasWallet
+            ? "No wallet on this device"
+            : "No balance available yet";
+  return {
+    watch: false,
+    connected,
+    hasWallet,
+    state,
+    stateLabel: snapStateLabel(state),
+    indicator: ind,
+    indicatorText: snapIndicatorText(ind),
+    tone: snapIndTone(ind),
+    live: state === "live",
+    statusText,
+    staleReason: sy.staleReason || "",
+    eyeOpen: walletEyeState() === "unlocked" && state === "live",
+    spendingLocked: spendingLockedNow(),
+    screenLocked: false,
+    spendable: showVals ? snapAtoms(h.spendable) : null,
+    immature: showVals ? snapAtoms(h.immature) : null,
+    bonded: showVals ? snapAtoms(h.bonded) : null,
+    total: showVals ? snapAtoms(h.total) : null,
+    bondCount: showVals ? (S.bonds && S.bonds.count != null ? S.bonds.count : snapNum(b.bond_count)) : null,
+    pendingChange: showVals ? snapAtoms(b.pending_change != null ? b.pending_change : b.pending_change_atoms) : null,
+    pendingOut: showVals ? snapAtoms(h.pendingOut) : null,
+    deposits: showVals ? snapAtoms(b.deposits) : null,
+    miningRewards: showVals && byRole ? snapAtoms(byRole.miner) : null,
+    stakingRewards: showVals && byRole ? snapAtoms(byRole.staking) : null,
+    scanHeight,
+    nodeHeight,
+    fields: [],
+    lastSuccessAt: sy.lastOk != null ? sy.lastOk : null,
+    source: "wallet",
+  };
+}
+function snapItem(label, id, val) {
+  return `<div class="snap-item"><span class="snap-k">${esc(label)}</span><span class="snap-v tnum" id="${id}">${esc(val)}</span></div>`;
+}
+function snapStateChip(id, snap) {
+  return `<span class="chip ${snap.tone}" id="${id}">${esc(snap.stateLabel)}</span>`;
+}
+function snapIndicatorSpan(id, snap) {
+  return `<span class="snap-ind ${snap.tone}" id="${id}">${esc(snap.indicatorText)}</span>`;
+}
+function fieldSourceLabel(src) {
+  const raw = src == null ? "" : String(src).trim();
+  const k = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  if (!k) return "unavailable";
+  if (/unavail|missing|not_available|unknown|unreadable|incoming/.test(k)) return "unavailable";
+  if (/full/.test(k)) return "full view key";
+  if (/verified|read|separate|rpc|bond|attest|source|ledger/.test(k)) return "separately verified read-only source";
+  return raw;
+}
+function fieldSourcesHtml(snap) {
+  const list = Array.isArray(snap.fields) ? snap.fields : [];
+  if (!list.length) {
+    return `<div class="snap-sources" id="wFieldSources"><div class="snap-src-k">Field sources</div><div class="note">${snap.watch ? "No field sources reported by the read-only monitor." : "Live balances while locked are off — values come from the wallet session."}</div></div>`;
+  }
+  const rows = list
+    .map((f) => {
+      // Accepts {field, source} objects (API contract) and [field, source] pairs (watch JSON).
+      let field = "";
+      let raw = "";
+      if (Array.isArray(f)) {
+        field = f[0] == null ? "" : String(f[0]);
+        raw = f[1] == null ? "" : String(f[1]);
+      } else if (f && typeof f === "object") {
+        const fv = f.field != null ? f.field : f.name;
+        const sv = f.source != null ? f.source : f.src;
+        field = fv == null ? "" : String(fv);
+        raw = sv == null ? "" : String(sv);
+      } else {
+        field = String(f == null ? "" : f);
+      }
+      const lab = fieldSourceLabel(raw);
+      const tone = lab === "full view key" ? "ok" : lab === "unavailable" ? "bad" : "blue";
+      return `<li data-field="${esc(field)}" data-source="${esc(raw)}"><span class="snap-src-f">${esc(field || "—")}</span><span class="chip ${tone}">${esc(lab)}</span></li>`;
+    })
+    .join("");
+  return `<div class="snap-sources" id="wFieldSources"><div class="snap-src-k">Field sources</div><ul>${rows}</ul></div>`;
+}
+/* Overview snapshot card: exact spendable/total, balance state, indicator and watch status text. */
+function overviewSnapshotHtml() {
+  const snap = balanceSnapshot();
+  return `<div class="card snap-card mt12" id="ovSnapshot" aria-label="Live wallet snapshot">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Wallet Balance Snapshot</h2><span class="sp"></span>${snapStateChip("ovBalanceState", snap)}${snapIndicatorSpan("ovIndicator", snap)}<span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span></div>
+    <div class="snap-grid">
+      ${snapItem("Spendable (exact)", "ovSpendableExact", fmtAtomsZ0(snap.spendable))}
+      ${snapItem("Total (exact)", "ovTotalExact", fmtAtomsZ0(snap.total))}
+    </div>
+    <div class="note mt8" id="ovWatchStatus">${esc(snap.statusText || "—")}</div>
+  </div>`;
+}
+/* Wallet snapshot card: every exact field, pending change kept separate from spendable, bond
+   count, heights and the per-field source list of the read-only watch snapshot. */
+function walletSnapshotHtml() {
+  const snap = balanceSnapshot();
+  const bondTxt = snap.bondCount != null ? snap.bondCount + " active bond" + (snap.bondCount === 1 ? "" : "s") : "—";
+  return `<div class="card snap-card mt12" id="wSnapshot" aria-label="Wallet balance snapshot">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Balance Snapshot</h2><span class="sp"></span>${snapStateChip("wBalanceState", snap)}${snapIndicatorSpan("wIndicator", snap)}<span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span></div>
+    <div class="snap-grid">
+      ${snapItem("Spendable (exact)", "wSpendableExact", fmtAtomsZ0(snap.spendable))}
+      ${snapItem("Immature (exact)", "wImmatureExact", fmtAtomsZ0(snap.immature))}
+      ${snapItem("Bonded (exact)", "wBondedExact", fmtAtomsZ0(snap.bonded))}
+      ${snapItem("Total (exact)", "wTotalExact", fmtAtomsZ0(snap.total))}
+      ${snapItem("Pending change", "wPendingChangeExact", fmtAtomsZ0(snap.pendingChange))}
+      ${snapItem("Pending out", "wPendingOutExact", fmtAtomsZ0(snap.pendingOut))}
+      ${snapItem("Bonds", "wBondCount", bondTxt)}
+      ${snapItem("Deposits", "wDeposits", fmtAtomsZ0(snap.deposits))}
+      ${snapItem("Mining rewards", "wMiningRewards", fmtAtomsZ0(snap.miningRewards))}
+      ${snapItem("Staking rewards", "wStakingRewards", fmtAtomsZ0(snap.stakingRewards))}
+      ${snapItem("Scan height", "wScanHeight", snap.scanHeight != null ? String(snap.scanHeight) : "—")}
+      ${snapItem("Node height", "wNodeHeight", snap.nodeHeight != null ? String(snap.nodeHeight) : "—")}
+    </div>
+    <div class="note mt8" id="wStatusText">${esc(snap.statusText || "—")}</div>
+    ${snap.staleReason && snap.state !== "live" ? `<div class="note mt8" id="wStaleReason">${esc(snap.staleReason)}</div>` : ""}
+    ${fieldSourcesHtml(snap)}
+  </div>`;
+}
+/* Rewards view summary strip: the same snapshot object as Overview and Wallet. */
+function rewardsSnapshotHtml() {
+  const snap = balanceSnapshot();
+  return `<div class="card snap-card snap-strip mt12" id="rwSnapshot" aria-label="Wallet balance snapshot">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Balance Snapshot</h2><span class="sp"></span>${snapStateChip("rwBalanceState", snap)}${snapIndicatorSpan("rwIndicator", snap)}</div>
+    <div class="snap-grid">
+      ${snapItem("Spendable (exact)", "rwSpendableExact", fmtAtomsZ0(snap.spendable))}
+      ${snapItem("Total (exact)", "rwTotalExact", fmtAtomsZ0(snap.total))}
+    </div>
+    <div class="note mt8">Rewards are subsets of the total snapshot and are not added again.</div>
+  </div>`;
+}
+function walletLockStripHtml() {
+  return `<div class="rowf mt8" id="walletLockStrip"><span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span><span class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</span></div>`;
+}
+/* Watch-mode wallet sync line: a locked wallet with a fresh canonical full-view scan reads Live
+   (green) instead of "Cached balance"; stale yellow, failed/disconnected or unavailable red. */
+function watchSyncBannerHtml(ws, w) {
+  const snap = balanceSnapshot();
+  const lastTxt = w.last_success_at ? fmtAgo(w.last_success_at) + " (" + fmtDateTime(w.last_success_at) + ")" : "never";
+  const hts = (snap.scanHeight != null ? "scan height " + fmtN(snap.scanHeight) : "scan height —") + (snap.nodeHeight != null ? " / node height " + fmtN(snap.nodeHeight) : "");
+  const txt = snap.statusText || snap.staleReason || "";
+  const tone = snap.tone;
+  const chipCls = tone === "ok" ? "ok" : tone === "warn" ? "warn" : "bad";
+  let word, sync, tail;
+  if (tone === "ok" && snap.state === "live") {
+    word = "Live";
+    sync = "live";
+    tail = "Live balance from the read-only full view key · " + hts;
+  } else if (snap.state === "stale" && tone !== "bad") {
+    word = "Catching up — stale";
+    sync = "stale";
+    tail = "Balance stale — catching up" + (txt ? ": " + txt : "") + " · " + hts;
+  } else if (snap.state === "cached" && tone !== "bad") {
+    word = "Cached balance";
+    sync = "cached";
+    tail = "Cached snapshot" + (txt ? ": " + txt : "") + " · last successful live scan " + lastTxt;
+  } else if (snap.state === "unavailable") {
+    word = "Unavailable — failed or disconnected";
+    sync = "unavailable";
+    tail = (txt || "the live balance is not available") + " · " + hts;
+  } else {
+    word = "Disconnected or failed";
+    sync = "failed";
+    tail = (txt || "the live balance failed or the node is disconnected") + " · " + hts;
+  }
+  return `<div class="rowf mt8" id="walletSyncStatus" data-sync="${sync}" data-watch-state="${esc(snap.state)}"><span class="chip ${chipCls}">${icon(tone === "ok" ? "check" : tone === "warn" ? "refresh" : "alert")}${esc(word)}</span><span class="note">${esc(tail)} · last successful scan <b id="walletLastSync">${esc(lastTxt)}</b></span></div>`;
+}
+
+/* ---- Automatic staking (approval path: nothing is ever signed while spending is locked) ---- */
+const AUTO_STATE_LABELS = {
+  off: "Off",
+  waiting: "Waiting",
+  paused: "Paused",
+  approval: "Approval required",
+  pending: "Pending",
+  confirmed: "Confirmed",
+  failed: "Failed",
+  // Phase 3 additive sub-states (never reported by older backends/fixtures). The #asState chip
+  // keeps the coarse engine prefix (Pending) so state-name readers stay compatible; the
+  // #asUnresolved block carries the precise sub-state label and the recovery actions. A manual
+  // conflict maps to the existing "paused" key (warn tone) with its own #asUnresolved label.
+  prep_paid: "Pending — prep paid, bond missing",
+  unknown: "Pending — outcome unknown",
+  dismissed: "Dismissed",
+  late_bond: "Late bond",
+};
+/* Precise state labels for the #asUnresolved recovery block (Phase 3 only). */
+const AUTO_UNRESOLVED_LABELS = {
+  conflict: "Manual conflict — review",
+  prep_paid: "Prep paid — bond missing",
+  unknown: "Outcome unknown — reconcile",
+  submitting: "Submitting — awaiting broadcast",
+  broadcast: "Broadcasting — awaiting confirmation",
+  pending: "Pending confirmation",
+  confirmed: "Confirmed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  stopped: "Stopped",
+};
+const AUTO_UNRESOLVED_ACTION_KEYS = ["submitting", "broadcast", "pending", "unknown", "prep_paid", "conflict"];
+function autoStateKey(a) {
+  a = a || autoStatus();
+  const raw = String(a.auto_state || "").toLowerCase().trim();
+  const pend = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  const pstate = String((pend && pend.state) || a.pending_state || "").toLowerCase().trim();
+  const phase = String(a.approval_phase || (ap && ap.phase) || "").toLowerCase().trim();
+  const conflictText = !!((pend && pend.conflict != null && pend.conflict !== "") || (ap && ap.conflict != null && ap.conflict !== "") || (typeof a.conflict === "string" && a.conflict.trim() !== "") || (ap && String(ap.reason || "").toLowerCase() === "manual_conflict"));
+  const inFlight = pstate === "pending" || pstate === "unknown" || pstate === "prep_paid" || phase === "pending" || phase === "unknown" || phase === "prep_paid_bond_missing" || phase === "broadcast" || phase === "submitting";
+  // Phase 3 additive sub-states (only when the backend reports a pending intent / approval phase).
+  // A manual conflict is surfaced as a paused/warn state (the #asUnresolved block shows the
+  // precise "Manual conflict — review" label and the conflict text).
+  if (conflictText && inFlight) return "paused";
+  if (phase === "prep_paid_bond_missing" || pstate === "prep_paid" || (ap && ap.prep_paid_bond_missing === true) || a.prep_paid_bond_missing === true) return "prep_paid";
+  if (pstate === "unknown" || phase === "unknown") return "unknown";
+  if (AUTO_STATE_LABELS[raw] && raw !== "pending") return raw;
+  // Submitting / approved / broadcast / pending all stay "pending" (in flight, awaiting an outcome).
+  if (inFlight || raw === "pending") return "pending";
+  const lab = String(a.state_label || "").toLowerCase().trim();
+  for (const k in AUTO_STATE_LABELS) if (AUTO_STATE_LABELS[k].toLowerCase() === lab) return k;
+  if (a.auto !== true) return "off";
+  if (a.approval_required === true) return "approval";
+  if (a.pending) return "approval";
+  return "waiting";
+}
+function autoStateLabel(a) {
+  return AUTO_STATE_LABELS[autoStateKey(a)] || "Off";
+}
+function autoStateTone(k) {
+  return k === "confirmed" ? "ok" : k === "failed" ? "bad" : k === "approval" || k === "paused" || k === "conflict" || k === "prep_paid" || k === "unknown" ? "warn" : k === "pending" || k === "waiting" ? "blue" : "neutral";
+}
+/* A queued proposal awaits approval when the pending intent is still Proposed (or carries no
+   sub-state). An already approved/broadcast/confirmed pending intent is NOT awaiting approval. */
+function autoPendingAwaitingApproval(a) {
+  if (!a || !a.pending || typeof a.pending !== "object") return false;
+  const ps = String(a.pending.state || "").toLowerCase();
+  return ps === "" || ps === "proposed";
+}
+function autoNeedsApproval(a) {
+  a = a || autoStatus();
+  const pend = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  const pstate = String((pend && pend.state) || a.pending_state || "").toLowerCase().trim();
+  const phase = String(a.approval_phase || (ap && ap.phase) || "").toLowerCase().trim();
+  // Phase 3: ONLY a Proposed proposal awaits the owner's approval. An in-flight, unresolved or
+  // decided intent (submitting/broadcast/pending/unknown/prep_paid/conflict/confirmed/failed/...)
+  // never shows the approval banner or the review/confirm controls.
+  if (pstate && pstate !== "proposed" && pstate !== "none") return false;
+  if (phase && phase !== "proposed" && phase !== "none") return false;
+  if (a.prep_paid_bond_missing === true) return false;
+  const k = autoStateKey(a);
+  if (k === "unknown" || k === "prep_paid" || k === "conflict") return false;
+  if (a.approval_required === true) return true;
+  if (k === "approval") return true;
+  return autoPendingAwaitingApproval(a);
+}
+function autoNum(v) {
+  return v == null || v === "" || !isFinite(Number(v)) ? null : Number(v);
+}
+/* Plan/preview values: a prepare response (full object with the top-level Phase 3 fields) and its
+   plan win, then the preview plan, then a queued pending proposal (intent.plan + plan.approval
+   terms), then the additive approval evidence object and finally the autostake status fields.
+   Tolerates the alternative field names the backend may use. Every Phase 3 field defaults to
+   null/false when the backend/fixture does not report it, so legacy previews and statuses render
+   exactly as before. */
+function autoPlanView(previewPlan, extra) {
+  const a = autoStatus();
+  const ex = extra && typeof extra === "object" ? extra : {};
+  const res = ex.res && typeof ex.res === "object" && !Array.isArray(ex.res) ? ex.res : null;
+  const p = previewPlan && typeof previewPlan === "object" ? previewPlan : a.pending && typeof a.pending === "object" ? a.pending : a;
+  // Ordered sources; nested .plan and .plan.approval objects are included (a pending intent
+  // carries its BondPlan under .plan and the full approval terms under .plan.approval).
+  const srcs = [];
+  const add = (o) => {
+    if (o && typeof o === "object" && !Array.isArray(o) && srcs.indexOf(o) < 0) srcs.push(o);
+  };
+  const addWithPlan = (o) => {
+    add(o);
+    if (o && typeof o === "object" && !Array.isArray(o) && o.plan && typeof o.plan === "object" && !Array.isArray(o.plan)) {
+      add(o.plan);
+      if (o.plan.approval && typeof o.plan.approval === "object" && !Array.isArray(o.plan.approval)) add(o.plan.approval);
+    }
+  };
+  addWithPlan(res);
+  addWithPlan(previewPlan);
+  addWithPlan(a.pending);
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  // The status always carries an `approval` object; the no-pending one has intent_id null, state
+  // "none" and zeroed fee fields, so it is only searched when it holds real evidence.
+  if (ap && (ap.intent_id != null || (ap.state != null && String(ap.state) !== "" && String(ap.state).toLowerCase() !== "none") || (ap.phase != null && String(ap.phase) !== "" && String(ap.phase).toLowerCase() !== "none") || ap.result_present === true || ap.prep_paid_bond_missing === true)) add(ap);
+  add(a);
+  const pick = (keys) => {
+    for (const o of srcs) {
+      for (const k of keys) {
+        if (o[k] != null && o[k] !== "") return o[k];
+      }
+    }
+    return null;
+  };
+  const pickNum = (keys) => autoNum(pick(keys));
+  const pickArr = (keys) => {
+    for (const o of srcs) {
+      for (const k of keys) {
+        if (Array.isArray(o[k])) return o[k];
+      }
+    }
+    return null;
+  };
+  const pickStr = (keys) => {
+    const v = pick(keys);
+    return v == null ? null : String(v);
+  };
+  const pickBool = (keys) => {
+    for (const o of srcs) {
+      for (const k of keys) {
+        if (typeof o[k] === "boolean") return o[k];
+      }
+    }
+    return null;
+  };
+  const bondAtoms = pickNum(["bond_atoms", "bond_amount_atoms", "amount_atoms", "bond"]);
+  const feeAtoms = pickNum(["fee_atoms", "estimated_fee_atoms", "fee"]);
+  const maxFeeAtoms = pickNum(["max_fee_atoms", "fee_limit_atoms"]);
+  const remainingAfterAtoms = pickNum(["remaining_after_atoms", "remaining_atoms", "after_atoms"]);
+  const prepRaw = pick(["prep_required", "preparation_required", "needs_preparation", "requires_preparation"]);
+  // A prepare plan carries the preparation itself as plan.prep ({input_atoms,to_self_atoms,...}).
+  let prepObj = null;
+  for (const o of srcs) {
+    if (o.prep && typeof o.prep === "object" && !Array.isArray(o.prep)) {
+      prepObj = o.prep;
+      break;
+    }
+  }
+  const prepRequired = prepRaw === true || prepRaw === "true" || !!prepObj;
+  const exDisc = ex.disclosure_text != null ? String(ex.disclosure_text) : "";
+  const disclosure = exDisc || String(extra && extra.fee_disclosure === true && previewPlan && previewPlan.disclosure_text ? previewPlan.disclosure_text : (res && res.disclosure_text) || (p && p.disclosure_text) || (a.pending && a.pending.disclosure_text) || a.disclosure_text || "");
+  const feeDisclosure = ex.fee_disclosure === true || disclosure !== "";
+  // ---- Phase 3 additive plan fields (exact atoms; null when the backend does not report them) ----
+  const bondFeeAtoms = pickNum(["bond_fee_atoms"]);
+  const sendFeeAtoms = pickNum(["send_fee_atoms"]);
+  const prepFeeRaw = pickNum(["prep_fee_atoms", "prep_payment_fee_atoms"]);
+  const prepFeeAtoms = prepFeeRaw != null ? prepFeeRaw : prepObj ? autoNum(prepObj.fee_atoms) : null;
+  const mergeFeeRaw = pickNum(["merge_fee_atoms"]);
+  const mergeFeeAtoms = mergeFeeRaw != null ? mergeFeeRaw : prepObj ? autoNum(prepObj.merge_fee_atoms) : null;
+  const totalFeeRaw = pickNum(["total_fee_atoms"]);
+  const totalFeeAtoms = totalFeeRaw != null ? totalFeeRaw : feeAtoms;
+  const feeLimitRaw = pickNum(["fee_limit_atoms", "max_total_fee_atoms"]);
+  const feeLimitAtoms = feeLimitRaw != null ? feeLimitRaw : maxFeeAtoms;
+  const maxTotalRaw = pickNum(["max_total_fee_atoms"]);
+  const maxTotalFeeAtoms = maxTotalRaw != null ? maxTotalRaw : feeLimitAtoms;
+  const prepInputsRaw = pickArr(["prep_inputs"]);
+  const prepInputs = prepInputsRaw ? prepInputsRaw.filter((it) => it && typeof it === "object" && !Array.isArray(it)) : null;
+  const atomList = (arr) => (Array.isArray(arr) ? arr.map((x) => autoNum(x)).filter((x) => x != null) : null);
+  const prepInputAtomsRaw = pickArr(["prep_input_atoms"]);
+  const prepInputAtoms = prepInputAtomsRaw ? atomList(prepInputAtomsRaw) : prepObj && Array.isArray(prepObj.input_atoms) ? atomList(prepObj.input_atoms) : null;
+  const prepInputCountRaw = pickNum(["prep_input_count"]);
+  const prepInputCount = prepInputCountRaw != null ? prepInputCountRaw : prepInputs && prepInputs.length ? prepInputs.length : prepInputAtoms && prepInputAtoms.length ? prepInputAtoms.length : null;
+  const prepInputTotalRaw = pickNum(["prep_input_total_atoms"]);
+  let prepInputTotalAtoms = prepInputTotalRaw;
+  if (prepInputTotalAtoms == null && prepInputs && prepInputs.length) {
+    let s = 0;
+    let all = true;
+    for (const it of prepInputs) {
+      const n = autoNum(it.amount_atoms);
+      if (n == null) {
+        all = false;
+        break;
+      }
+      s += n;
+    }
+    if (all) prepInputTotalAtoms = s;
+  }
+  if (prepInputTotalAtoms == null && prepInputAtoms && prepInputAtoms.length) prepInputTotalAtoms = prepInputAtoms.reduce((s, n) => s + n, 0);
+  // prep_to_self_atoms (prepare/approval terms) wins; then the plan's own prep.to_self_atoms (so a
+  // preview plan is never shadowed by a stale status estimate); then the status estimate.
+  const prepToSelfExplicit = pickNum(["prep_to_self_atoms"]);
+  const prepToSelfPlan = prepObj ? autoNum(prepObj.to_self_atoms) : null;
+  const prepToSelfAtoms = prepToSelfExplicit != null ? prepToSelfExplicit : prepToSelfPlan != null ? prepToSelfPlan : pickNum(["prep_self_payment_atoms"]);
+  const prepPaymentFeeRaw = pickNum(["prep_payment_fee_atoms"]);
+  const prepPaymentFeeAtoms = prepPaymentFeeRaw != null ? prepPaymentFeeRaw : prepFeeAtoms;
+  const prepFeeFloorRaw = pickNum(["prep_fee_floor_atoms"]);
+  const prepFeeFloorAtoms = prepFeeFloorRaw != null ? prepFeeFloorRaw : prepObj ? autoNum(prepObj.fee_floor_atoms) : null;
+  const prepChangeRaw = pickNum(["prep_change_atoms"]);
+  const prepChangeAtoms = prepChangeRaw != null ? prepChangeRaw : prepObj ? autoNum(prepObj.change_atoms) : null;
+  const prepDestRaw = pickStr(["prep_destination"]);
+  const prepDestination = prepDestRaw != null ? prepDestRaw : prepObj && prepObj.destination != null ? String(prepObj.destination) : null;
+  const mergeCountRaw = pickNum(["merge_count"]);
+  const mergeCount = mergeCountRaw != null ? mergeCountRaw : prepObj ? autoNum(prepObj.merge_count) : null;
+  const mergeInputCount = pickNum(["merge_input_count"]);
+  const mergeFeeFloorAtoms = pickNum(["merge_fee_floor_atoms"]);
+  const mergeInputTotalRaw = pickNum(["merge_input_total_atoms"]);
+  const mergeInputTotalAtoms = mergeInputTotalRaw != null ? mergeInputTotalRaw : prepObj ? autoNum(prepObj.merge_input_total_atoms) : null;
+  const feeFloorBaseAtoms = pickNum(["fee_floor_base_atoms"]);
+  const feeFloorPerItemAtoms = pickNum(["fee_floor_per_item_atoms"]);
+  const notesAfterAtoms = pickArr(["notes_after_atoms", "notes_after"]);
+  const runId = pickStr(["run_id"]);
+  const planDigest = pickStr(["plan_digest"]);
+  const ownerConfirmedFeeRequired = pickBool(["owner_confirmed_fee_required"]);
+  const preparationAllowed = pickBool(["preparation_allowed", "allow_preparation_acknowledged"]);
+  return {
+    bondAtoms, feeAtoms, maxFeeAtoms, remainingAfterAtoms, prepRequired, disclosure, feeDisclosure,
+    bondFeeAtoms, sendFeeAtoms, prepFeeAtoms, mergeFeeAtoms, totalFeeAtoms, feeLimitAtoms, maxTotalFeeAtoms,
+    prepInputCount, prepInputs, prepInputAtoms, prepInputTotalAtoms, prepToSelfAtoms, prepPaymentFeeAtoms,
+    prepFeeFloorAtoms, prepChangeAtoms, prepDestination,
+    mergeCount, mergeInputCount, mergeFeeFloorAtoms, mergeInputTotalAtoms,
+    feeFloorBaseAtoms, feeFloorPerItemAtoms, notesAfterAtoms, runId, planDigest,
+    ownerConfirmedFeeRequired, preparationAllowed,
+  };
+}
+/* Normalised fee view of a plan/preview: Phase 3 fields with legacy fallbacks (bond fee = fee when
+   the backend only reports fee_atoms; total fee = fee when total_fee_atoms is absent). */
+function autoFeeView(pv) {
+  const v = pv && typeof pv === "object" ? pv : {};
+  const bondFee = v.bondFeeAtoms != null ? v.bondFeeAtoms : v.feeAtoms;
+  const prepFee = v.prepFeeAtoms != null ? v.prepFeeAtoms : v.prepPaymentFeeAtoms != null ? v.prepPaymentFeeAtoms : null;
+  const mergeCount = v.mergeCount != null ? v.mergeCount : 0;
+  const mergeFee = v.mergeFeeAtoms != null ? v.mergeFeeAtoms : null;
+  const mergeShown = Number(mergeCount) > 0 || (mergeFee != null && Number(mergeFee) > 0);
+  const totalFee = v.totalFeeAtoms != null ? v.totalFeeAtoms : v.feeAtoms != null ? v.feeAtoms : null;
+  const feeLimit = v.feeLimitAtoms != null ? v.feeLimitAtoms : v.maxFeeAtoms != null ? v.maxFeeAtoms : null;
+  const maxTotalFee = v.maxTotalFeeAtoms != null ? v.maxTotalFeeAtoms : feeLimit;
+  const prepShown = v.prepRequired === true || (prepFee != null && Number(prepFee) > 0);
+  const prepFeeShown = prepFee != null ? prepFee : v.prepRequired === true ? 0 : null;
+  const overLimit = totalFee != null && feeLimit != null && Number(totalFee) > Number(feeLimit);
+  const hasBreakdown = v.bondFeeAtoms != null || (prepFee != null && Number(prepFee) > 0) || (mergeFee != null && Number(mergeFee) > 0) || (v.totalFeeAtoms != null && v.feeAtoms != null && v.totalFeeAtoms !== v.feeAtoms);
+  return {
+    bondFee, prepFee, prepFeeShown, prepShown, mergeCount, mergeFee, mergeShown, totalFee, feeLimit, maxTotalFee, overLimit, hasBreakdown,
+    prepToSelf: v.prepToSelfAtoms != null ? v.prepToSelfAtoms : null,
+    prepChange: v.prepChangeAtoms != null ? v.prepChangeAtoms : null,
+    prepFloor: v.prepFeeFloorAtoms != null ? v.prepFeeFloorAtoms : null,
+    prepDestination: v.prepDestination != null ? String(v.prepDestination) : "",
+    mergeFloor: v.mergeFeeFloorAtoms != null ? v.mergeFeeFloorAtoms : null,
+    mergeInputTotal: v.mergeInputTotalAtoms != null ? v.mergeInputTotalAtoms : null,
+  };
+}
+/* Inputs count / total / change summary of a same-wallet preparation (null-safe). */
+function autoPrepSummary(pv) {
+  const v = pv && typeof pv === "object" ? pv : {};
+  const inputs = Array.isArray(v.prepInputs) && v.prepInputs.length ? v.prepInputs.filter((it) => it && typeof it === "object" && !Array.isArray(it)) : null;
+  const atoms = Array.isArray(v.prepInputAtoms) && v.prepInputAtoms.length ? v.prepInputAtoms.map((x) => autoNum(x)).filter((x) => x != null) : null;
+  let count = v.prepInputCount != null ? v.prepInputCount : null;
+  if (count == null && inputs && inputs.length) count = inputs.length;
+  if (count == null && atoms && atoms.length) count = atoms.length;
+  let total = v.prepInputTotalAtoms != null ? v.prepInputTotalAtoms : null;
+  if (total == null && inputs && inputs.length) {
+    let s = 0;
+    let all = true;
+    for (const it of inputs) {
+      const n = autoNum(it.amount_atoms);
+      if (n == null) {
+        all = false;
+        break;
+      }
+      s += n;
+    }
+    if (all) total = s;
+  }
+  if (total == null && atoms && atoms.length) total = atoms.reduce((s, n) => s + n, 0);
+  return { count, total, inputs, atoms };
+}
+function planReasonText(plan) {
+  const s = plan && typeof plan === "object" ? plan : {};
+  // Prefer the human message over the short machine reason code.
+  const why = s.message || s.reason || s.waiting_reason || s.error || s.next_action || "";
+  return why ? String(why) : "";
+}
+/* Explicit negative plan flags only: a refreshed preview after preview_changed stays confirmable
+   (the warning asks the owner to confirm again); an ineligible / not-approvable plan disables it. */
+function planIneligibleReason(plan) {
+  const s = plan && typeof plan === "object" ? plan : {};
+  const st = String(s.status || "").toLowerCase();
+  const neg = s.eligible === false || s.ok === false || s.can_approve === false || s.approval_required === false || s.eligible_now === false || st === "not_eligible" || st === "ineligible" || st === "below_threshold" || st === "changed" || st === "failed" || st === "error";
+  if (!neg) return "";
+  return planReasonText(s) || "Not eligible right now or the inputs changed below the threshold — no bond was created. Review the refreshed status and approve again.";
+}
+function autoConfirmedCount(a) {
+  if (a.confirmed_new_bonds != null && isFinite(Number(a.confirmed_new_bonds))) return Math.max(0, Math.trunc(Number(a.confirmed_new_bonds)));
+  return a.history.filter((h) => String((h && (h.state || h.status)) || "").toLowerCase() === "confirmed").length;
+}
+function autoHistoryHtml(a) {
+  const hist = a.history;
+  if (!hist.length) return `<div class="note" id="asHistoryEmpty">No automatic bonds yet.</div>`;
+  return hist
+    .map((h, i) => {
+      const e = h && typeof h === "object" ? h : { note: String(h == null ? "" : h) };
+      const amt = e.amount_atoms != null ? e.amount_atoms : e.bond_atoms != null ? e.bond_atoms : e.amount;
+      const fee = e.fee_atoms != null ? e.fee_atoms : e.fee;
+      const stRaw = String(e.state != null ? e.state : e.status != null ? e.status : "").trim();
+      const height = e.confirm_height != null ? e.confirm_height : e.confirmed_height != null ? e.confirmed_height : e.confirmation_height != null ? e.confirmation_height : e.height != null ? e.height : null;
+      const next = e.next_action || e.next || "";
+      const stLab = AUTO_STATE_LABELS[stRaw.toLowerCase()] || (stRaw ? stRaw.replace(/_/g, " ") : "—");
+      const amtTxt = amt != null ? fmtAtomsZ0(amt) : "—";
+      const feeTxt = fee != null ? fmtAtomsZ0(fee) : "—";
+      // Phase 3 additive history fields (absent on legacy entries): bond index/id/reference,
+      // total/prep/merge fees and preparing/merge payment ids. Every value is escaped.
+      const extra = [];
+      if (e.bond_index != null) extra.push("bond #" + esc(fmtN(e.bond_index)));
+      if (e.bond_id != null && String(e.bond_id) !== "") extra.push("bond id " + esc(String(e.bond_id)));
+      if (e.bond_reference != null) extra.push("reference height " + esc(fmtN(e.bond_reference)));
+      const totalFeeN = autoNum(e.total_fee_atoms);
+      const feeN = autoNum(fee);
+      const prepFeeN = autoNum(e.prep_fee_atoms);
+      const mergeFeeN = autoNum(e.merge_fee_atoms);
+      if (totalFeeN != null && (feeN == null || totalFeeN !== feeN || (prepFeeN != null && prepFeeN > 0) || (mergeFeeN != null && mergeFeeN > 0))) extra.push("total fee " + esc(fmtAtomsZ0(e.total_fee_atoms)));
+      if (prepFeeN != null && prepFeeN > 0) extra.push("preparation fee " + esc(fmtAtomsZ0(e.prep_fee_atoms)));
+      if (mergeFeeN != null && mergeFeeN > 0) extra.push("merge fees " + esc(fmtAtomsZ0(e.merge_fee_atoms)));
+      const pid = Array.isArray(e.prep_payment_ids) ? e.prep_payment_ids.filter((x) => x != null && String(x) !== "") : [];
+      if (pid.length) extra.push("prep payments " + esc(pid.map((x) => String(x)).join(", ")));
+      const mid = Array.isArray(e.merge_payment_ids) ? e.merge_payment_ids.filter((x) => x != null && String(x) !== "") : [];
+      if (mid.length) extra.push("merge payments " + esc(mid.map((x) => String(x)).join(", ")));
+      const noteTxt = e.note != null && String(e.note) !== "" ? String(e.note) : "";
+      return `<div class="as-hist-row" data-as-history-index="${i}" data-as-history-state="${esc(stRaw)}">
+        <span class="as-hist-ic">${icon("layers", "sm")}</span>
+        <div class="as-hist-main">
+          <div class="as-hist-t">Bond ${esc(amtTxt)} · fee ${esc(feeTxt)} · state ${esc(stRaw || "—")}${height != null ? " · confirmation height " + esc(fmtN(height)) : ""}</div>
+          <div class="note">${esc(stLab)}${next ? " · Next action: " + esc(String(next)) : ""}</div>
+          ${extra.length ? `<div class="note as-hist-extra" style="overflow-wrap:anywhere">${extra.join(" · ")}</div>` : ""}
+          ${noteTxt ? `<div class="note as-hist-note" style="overflow-wrap:anywhere">${esc(noteTxt)}</div>` : ""}
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+/* Phase 3 recovery view: derive the approval evidence object and the top-level flags from the
+   status (tolerant of older backends/fixtures where none of these fields exist). */
+function autoUnresolvedInfo(a) {
+  a = a || autoStatus();
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  const pend = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const out = pend && pend.outcome && typeof pend.outcome === "object" ? pend.outcome : null;
+  const pstate = String((pend && pend.state) || a.pending_state || "").toLowerCase().trim();
+  const phase = String(a.approval_phase || (ap && ap.phase) || "").toLowerCase().trim();
+  const apState = String((ap && ap.state) || "").toLowerCase().trim();
+  const state = pstate || apState;
+  const conflictText = String((ap && ap.conflict) || (pend && pend.conflict) || (out && out.conflict) || (typeof a.conflict === "string" ? a.conflict : "") || "").trim();
+  const manualConflict = conflictText !== "" || (ap && String(ap.reason || "").toLowerCase() === "manual_conflict");
+  const conflictable = state === "pending" || state === "unknown" || state === "prep_paid" || phase === "pending" || phase === "unknown" || phase === "prep_paid_bond_missing" || String(a.auto_state || "").toLowerCase() === "pending";
+  const prepPaid = phase === "prep_paid_bond_missing" || state === "prep_paid" || (ap && ap.prep_paid_bond_missing === true) || a.prep_paid_bond_missing === true;
+  const unknown = state === "unknown" || phase === "unknown";
+  let key = "";
+  if (manualConflict && conflictable) key = "conflict";
+  else if (prepPaid) key = "prep_paid";
+  else if (unknown) key = "unknown";
+  else if (state === "approved" || state === "submitting" || phase === "submitting") key = "submitting";
+  else if (state === "broadcast" || phase === "broadcast") key = "broadcast";
+  else if (state === "pending" || phase === "pending") key = "pending";
+  else if (state === "confirmed" || phase === "confirmed") key = "confirmed";
+  else if (state === "failed" || phase === "failed") key = "failed";
+  else if (state === "cancelled" || phase === "cancelled") key = "cancelled";
+  else if (state === "stopped" || phase === "stopped") key = "stopped";
+  const resultPresent = !!((ap && ap.result_present === true) || (out && typeof out.phase === "string" && out.phase !== ""));
+  // Only show the recovery block when something is unresolved or a result/evidence exists; a
+  // Proposed proposal awaiting approval (or an empty/off status) never shows it.
+  const show = key !== "" && !!(
+    (state && state !== "none" && state !== "proposed") ||
+    (phase && phase !== "none" && phase !== "proposed") ||
+    prepPaid || unknown || manualConflict || resultPresent ||
+    (ap && (ap.can_reconcile === true || ap.can_dismiss === true))
+  );
+  const canDismiss = a.can_dismiss === true || (ap && ap.can_dismiss === true);
+  const canReconcile = a.can_reconcile === true || (ap && ap.can_reconcile === true) || (ap && Array.isArray(ap.allowed_actions) && ap.allowed_actions.indexOf("reconcile") >= 0);
+  const intentId = pend && pend.id != null ? pend.id : ap && ap.intent_id != null ? ap.intent_id : null;
+  const dismissReason = String((ap && ap.dismiss_reason) || "").trim() || (!canDismiss ? "verified evidence that no bond was created is missing" : "");
+  return {
+    show, key, label: AUTO_UNRESOLVED_LABELS[key] || "",
+    state, phase, intentId, conflictText, manualConflict, prepPaid, unknown, resultPresent,
+    canDismiss, canReconcile, dismissReason,
+    busy: S.autoBusy === true,
+    showActions: AUTO_UNRESOLVED_ACTION_KEYS.indexOf(key) >= 0 || canReconcile || canDismiss,
+    ap, pend, out,
+  };
+}
+/* #asUnresolved recovery block: evidence for an unresolved / in-flight / result-bearing intent,
+   with Reconcile (#asReconcileBtn) and Dismiss proposal (#asDismissBtn, disabled unless the
+   server reports can_dismiss) actions. Never rendered for a Proposed proposal. Every dynamic
+   value is escaped. */
+function autoUnresolvedHtml(a) {
+  a = a || autoStatus();
+  const info = autoUnresolvedInfo(a);
+  if (!info.show) return "";
+  const ap = info.ap || {};
+  const pend = info.pend || {};
+  const out = info.out || {};
+  const pv = autoPlanView(null, null);
+  const rows = [];
+  // ---- intent identity ----
+  const runId = ap.run_id != null && String(ap.run_id) !== "" ? String(ap.run_id) : pend.run_id != null && String(pend.run_id) !== "" ? String(pend.run_id) : "";
+  const digest = ap.plan_digest != null && String(ap.plan_digest) !== "" ? String(ap.plan_digest) : pend.plan && pend.plan.plan_digest ? String(pend.plan.plan_digest) : pend.plan && pend.plan.approval && pend.plan.approval.plan_digest ? String(pend.plan.approval.plan_digest) : "";
+  if (info.intentId != null) rows.push(krow("Intent", `<span id="asUnresolvedIntent" class="mono tiny">#${esc(String(info.intentId))}${runId ? " · run " + esc(shortHash(runId, 10)) : ""}${digest ? " · plan " + esc(shortHash(digest, 8)) : ""}</span>`));
+  const reasonCode = String(ap.reason || a.reason || "").trim();
+  if (reasonCode && reasonCode.toLowerCase() !== info.key) rows.push(krow("Reason", `<span id="asUnresolvedReason" class="mono tiny">${esc(reasonCode)}</span>`));
+  // ---- bond ids / index / reference / commitment ----
+  const bondObjs = Array.isArray(out.bonds) ? out.bonds.filter((b) => b && typeof b === "object") : [];
+  const b0 = bondObjs.length ? bondObjs[0] : null;
+  const bondIds = Array.isArray(ap.bond_ids) && ap.bond_ids.length ? ap.bond_ids.map((x) => String(x)).filter((x) => x !== "") : bondObjs.map((b) => (b.id != null ? String(b.id) : "")).filter((x) => x !== "");
+  const bondIndex = ap.bond_index != null ? ap.bond_index : b0 && b0.index != null ? b0.index : null;
+  const bondRef = ap.bond_reference_height != null ? ap.bond_reference_height : b0 && b0.reference_height != null ? b0.reference_height : null;
+  const bondCommit = ap.bond_commitment != null && ap.bond_commitment !== "" ? String(ap.bond_commitment) : b0 && b0.commitment ? String(b0.commitment) : "";
+  if (bondIds.length) rows.push(krow("Bond id" + (bondIds.length === 1 ? "" : "s"), `<span id="asUnresolvedBondIds" class="mono tiny">${esc(bondIds.join(", "))}</span>`));
+  if (bondIndex != null) rows.push(krow("Bond index", `<span id="asUnresolvedBondIndex">#${esc(String(bondIndex))}</span>`));
+  if (bondRef != null) rows.push(krow("Bond reference height", `<span id="asUnresolvedBondRef">${esc(fmtN(bondRef))}</span>`));
+  if (bondCommit) rows.push(krow("Bond commitment", `<span id="asUnresolvedBondCommitment" class="mono tiny">${esc(bondCommit)}</span>`));
+  if (pend.broadcast_txid != null && String(pend.broadcast_txid) !== "") rows.push(krow("Broadcast txid", `<span class="mono tiny">${esc(String(pend.broadcast_txid))}</span>`));
+  if ((b0 && b0.unconfirmed === true) || ap.bond_unconfirmed === true) rows.push(krow("Unconfirmed bond", `<span id="asUnresolvedBondUnconfirmed">The bond creation is unconfirmed (awaiting inclusion or expiry).</span>`));
+  // ---- preparing / merge payments ----
+  const payHtml = (list, id) => {
+    const items = list.map((p, idx) => {
+      if (!p || typeof p !== "object") return `<span class="mono tiny">${esc(String(p == null ? "" : p))}</span>`;
+      const bits = [];
+      if (p.kind != null && String(p.kind) !== "") bits.push(String(p.kind));
+      if (p.id != null && String(p.id) !== "") bits.push(String(p.id));
+      if (p.amount_atoms != null) bits.push("amount " + fmtAtomsZ0(p.amount_atoms));
+      if (p.fee_atoms != null) bits.push("fee " + fmtAtomsZ0(p.fee_atoms));
+      if (p.change_atoms != null) bits.push("change " + fmtAtomsZ0(p.change_atoms));
+      if (p.reference_height != null) bits.push("ref height " + fmtN(p.reference_height));
+      if (p.unconfirmed === true) bits.push("unconfirmed");
+      return `<span class="mono tiny" data-as-payment="${idx}">${esc(bits.join(" · "))}</span>`;
+    });
+    return `<span id="${id}">${items.join("<br>")}</span>`;
+  };
+  const prepPays = Array.isArray(ap.prep_payments) && ap.prep_payments.length ? ap.prep_payments : Array.isArray(out.prep_payments) ? out.prep_payments : [];
+  const mergePays = Array.isArray(ap.merges) && ap.merges.length ? ap.merges : Array.isArray(out.merges) ? out.merges : [];
+  const prepIds = prepPays.length ? prepPays.map((p) => (p && p.id != null ? String(p.id) : "")).filter((s) => s !== "") : Array.isArray(ap.prep_payment_ids) ? ap.prep_payment_ids.map((x) => String(x)).filter((s) => s !== "") : [];
+  const mergeIds = mergePays.length ? mergePays.map((p) => (p && p.id != null ? String(p.id) : "")).filter((s) => s !== "") : Array.isArray(ap.merge_payment_ids) ? ap.merge_payment_ids.map((x) => String(x)).filter((s) => s !== "") : [];
+  if (prepPays.length) rows.push(krow("Preparing payment" + (prepPays.length === 1 ? "" : "s"), payHtml(prepPays, "asUnresolvedPrepPayments")));
+  else if (prepIds.length) rows.push(krow("Preparing payment id" + (prepIds.length === 1 ? "" : "s"), `<span id="asUnresolvedPrepPayments" class="mono tiny">${esc(prepIds.join(", "))}</span>`));
+  if (mergePays.length) rows.push(krow("Merge payment" + (mergePays.length === 1 ? "" : "s"), payHtml(mergePays, "asUnresolvedMergePayments")));
+  else if (mergeIds.length) rows.push(krow("Merge payment id" + (mergeIds.length === 1 ? "" : "s"), `<span id="asUnresolvedMergePayments" class="mono tiny">${esc(mergeIds.join(", "))}</span>`));
+  // ---- fees ----
+  const prepFee = autoNum(ap.prep_fee_atoms);
+  const mergeFee = autoNum(ap.merge_fee_atoms);
+  // Fees paid: the recorded outcome, the pending outcome or the result file (the highest known
+  // value wins so an early zeroed outcome never hides the fees the result file discloses).
+  const feeCandidates = [ap.fees_paid_atoms, out.fees_paid_atoms, ap.result_fees_paid_atoms].map((x) => autoNum(x)).filter((x) => x != null);
+  const feesPaid = feeCandidates.length ? Math.max.apply(null, feeCandidates) : null;
+  const planTotal = pv.totalFeeAtoms;
+  const prepToSelfN = autoNum(ap.prep_to_self_atoms);
+  const hasPendingPlan = !!(pend && pend.plan && typeof pend.plan === "object");
+  if (prepFee != null && (prepFee > 0 || prepPays.length || prepIds.length)) rows.push(krow("Preparation fees paid", `<span id="asUnresolvedPrepFee">${esc(fmtAtomsZ0(prepFee))}</span>`));
+  if (mergeFee != null && (mergeFee > 0 || mergePays.length || mergeIds.length)) rows.push(krow("Merge fees paid", `<span id="asUnresolvedMergeFee">${esc(fmtAtomsZ0(mergeFee))}</span>`));
+  if (hasPendingPlan && planTotal != null) rows.push(krow("Total fee (approved plan)", `<span id="asUnresolvedPlanTotalFee">${esc(fmtAtomsZ0(planTotal))}</span>`));
+  if (feesPaid != null && (feesPaid > 0 || prepPays.length || mergePays.length || ap.result_fees_paid_atoms != null || out.fees_paid_atoms != null)) rows.push(krow("Fees paid", `<span id="asUnresolvedFeesPaid">${esc(fmtAtomsZ0(feesPaid))}</span>`));
+  if (prepToSelfN != null && prepToSelfN > 0) rows.push(krow("Preparation returned to this wallet", `<span id="asUnresolvedPrepToSelf">${esc(fmtAtomsZ0(prepToSelfN))} (same-wallet funds return minus the burned fees)</span>`));
+  // ---- stake result recorded for this intent ----
+  const resPresent = ap.result_present === true || !!(out && typeof out.phase === "string" && out.phase !== "");
+  const resPhase = ap.result_phase != null ? String(ap.result_phase) : out && out.phase != null ? String(out.phase) : "";
+  const resError = ap.result_error != null && String(ap.result_error) !== "" ? String(ap.result_error) : out && out.error != null && String(out.error) !== "" ? String(out.error) : "";
+  const resSubmitted = typeof ap.result_submitted === "boolean" ? ap.result_submitted : out && typeof out.submitted === "boolean" ? out.submitted : null;
+  const resComplete = typeof ap.result_complete === "boolean" ? ap.result_complete : out && typeof out.complete === "boolean" ? out.complete : null;
+  const resOk = typeof ap.result_ok === "boolean" ? ap.result_ok : out && typeof out.ok === "boolean" ? out.ok : null;
+  if (resPresent) {
+    const bits = [];
+    if (resPhase) bits.push("phase " + resPhase);
+    if (resSubmitted != null) bits.push("submitted " + (resSubmitted ? "yes" : "no"));
+    if (resComplete != null) bits.push("complete " + (resComplete ? "yes" : "no"));
+    if (resOk != null) bits.push("ok " + (resOk ? "yes" : "no"));
+    if (ap.result_present === true && ap.result_valid === false) bits.push("unreadable result");
+    rows.push(krow("Stake result", `<span id="asUnresolvedResult">${esc(bits.length ? bits.join(" · ") : "present")}</span>`));
+  }
+  if (resError) rows.push(krow("Result error", `<span id="asUnresolvedResultError">${esc(resError)}</span>`));
+  if (ap.result_present === true && ap.result_valid === true && ap.result_plan_digest_matches === false) rows.push(krow("Plan digest", `<span id="asUnresolvedDigestMismatch">The stake result plan digest does not match the approved plan — review before dismissing.</span>`));
+  // ---- creation deadline / node tip / payment window ----
+  const deadline = ap.bond_deadline_height != null ? ap.bond_deadline_height : out.bond_deadline_height != null ? out.bond_deadline_height : null;
+  const tip = ap.node_tip_height != null ? ap.node_tip_height : null;
+  const deadlinePassed = typeof ap.deadline_passed === "boolean" ? ap.deadline_passed : deadline != null && tip != null ? Number(tip) > Number(deadline) : false;
+  if (deadline != null) rows.push(krow("Bond creation deadline", `<span id="asUnresolvedDeadline">height ${esc(fmtN(deadline))} · ${deadlinePassed ? "passed (node tip is past the deadline)" : "not passed yet"}</span>`));
+  if (tip != null) rows.push(krow("Node tip height", `<span id="asUnresolvedNodeTip">${esc(fmtN(tip))}</span>`));
+  if (ap.node_payment_window != null) rows.push(krow("Payment window", `<span id="asUnresolvedPaymentWindow">${esc(fmtN(ap.node_payment_window))} blocks</span>`));
+  // ---- cached bonds list / baseline ----
+  if (ap.cache_fresh != null || ap.baseline_known != null || Array.isArray(ap.cache_idx_100) || Array.isArray(ap.new_bond_indices)) {
+    const cbits = [];
+    cbits.push(ap.cache_fresh === true ? "fresh (scanned after approval" + (ap.cache_at != null ? " at " + fmtDateTime(ap.cache_at) : "") + ")" : "missing or older than the approval");
+    cbits.push(ap.baseline_known === true ? "baseline 100 Z0 bond indices [" + (Array.isArray(ap.baseline_idx) ? ap.baseline_idx.join(", ") : "") + "]" : "baseline unknown");
+    if (Array.isArray(ap.cache_idx_100)) cbits.push("cached 100 Z0 indices [" + ap.cache_idx_100.join(", ") + "]");
+    if (Array.isArray(ap.new_bond_indices)) cbits.push("new indices " + (ap.new_bond_indices.length ? "[" + ap.new_bond_indices.join(", ") + "]" : "none"));
+    rows.push(krow("Cached bonds list", `<span id="asUnresolvedCache">${esc(cbits.join(" · "))}</span>`));
+  }
+  // ---- conflict text ----
+  if (info.conflictText) rows.push(krow("Conflict", `<span id="asUnresolvedConflict">${esc(info.conflictText)}</span>`));
+  else if (info.manualConflict) rows.push(krow("Conflict", `<span id="asUnresolvedConflict">Manual conflict flagged — review the bond list before any dismissal.</span>`));
+  // ---- actions ----
+  const actionsHtml = info.showActions
+    ? `<div class="rowf mt12">
+        <button type="button" class="btn btn-soft btn-sm" id="asReconcileBtn" onclick="reconcileAutoStake()" ${info.busy ? "disabled" : ""}>${icon("refresh")}Reconcile</button>
+        <button type="button" class="btn btn-danger btn-sm" id="asDismissBtn" onclick="dismissAutoStake()" ${info.canDismiss && !info.busy ? "" : "disabled"}>${icon("x")}Dismiss proposal</button>
+      </div>
+      ${!info.canDismiss ? `<div class="note mt8" id="asDismissReason">Dismiss disabled: ${esc(info.dismissReason || "verified evidence that no bond was created is missing")}</div>` : ""}
+      <div class="note mt8">Reconcile only checks the cached bonds list and the wallet state — it never broadcasts and never creates a replacement bond. Dismiss is offered only with verified evidence that no bond was created: preparing/merge payment funds return to this wallet minus the burned fees, and a bond that appears later is surfaced as a late bond (never counted twice).</div>`
+    : "";
+  const tone = info.key === "confirmed" ? "ok" : info.key === "failed" ? "bad" : info.key === "unknown" || info.key === "prep_paid" || info.key === "conflict" ? "warn" : "blue";
+  return `<div class="as-pending" id="asUnresolved" data-as-unresolved-state="${esc(info.key)}" role="status">
+    <div class="rowf"><span class="chip ${tone}" id="asUnresolvedState">${icon("alert", "sm")}${esc(info.label || info.key)}</span><span class="sp"></span>${info.intentId != null ? `<b class="tiny">Intent #${esc(String(info.intentId))}</b>` : ""}</div>
+    ${rows.length ? `<div class="rows tight mt8">${rows.join("")}</div>` : ""}
+    ${actionsHtml}
+  </div>`;
+}
+/* Staking view card #asCard: auto switch reflection, state label, reason, next action, confirmed
+   count, fee info, unresolved recovery block (#asUnresolved), pending proposal block, review
+   button and history. Phase 3 fee/plan rows are additive: without the new fields the card is
+   byte-for-byte the previous layout. */
+function autoStakeCardHtml() {
+  const a = autoStatus();
+  const k = autoStateKey(a);
+  const label = AUTO_STATE_LABELS[k] || "Off";
+  const autoOn = a.auto === true;
+  const needs = autoNeedsApproval(a);
+  const pending = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const pv = autoPlanView(null, null);
+  const fv = autoFeeView(pv);
+  const ps = autoPrepSummary(pv);
+  const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  const thresholdAtoms = a.threshold_atoms != null && isFinite(Number(a.threshold_atoms)) ? Number(a.threshold_atoms) : 11000000000;
+  const conf = autoConfirmedCount(a);
+  const reason = String(a.message || a.reason || "").trim() || "—";
+  const next = String(a.next_action || "").trim() || "—";
+  let feeInfo = "Fee: " + fmtAtomsZ0(pv.feeAtoms) + " · Fee limit: " + fmtAtomsZ0(pv.maxFeeAtoms) + " · Bond size: " + fmtAtomsZ0(bondAtoms) + " · Trigger threshold: " + fmtAtomsZ0(thresholdAtoms);
+  // Phase 3 additive fee breakdown (only when the backend reports the new plan fields).
+  if (fv.hasBreakdown) {
+    feeInfo += " · Bond fee: " + fmtAtomsZ0(fv.bondFee);
+    if (fv.prepShown) feeInfo += " · Preparation fee: " + fmtAtomsZ0(fv.prepFeeShown != null ? fv.prepFeeShown : 0) + (fv.prepFloor != null && fv.prepFloor > 0 ? " (chain fee floor " + fmtAtomsZ0(fv.prepFloor) + ")" : "");
+    if (fv.mergeShown) feeInfo += " · Merge fees: " + fmtAtomsZ0(fv.mergeFee != null ? fv.mergeFee : 0);
+    feeInfo += " · Total fee: " + fmtAtomsZ0(fv.totalFee);
+  }
+  const extraRows = [];
+  if (pending || needs) {
+    if (pv.bondFeeAtoms != null) extraRows.push(krow("Bond fee", `<span id="asPendingBondFee">${esc(fmtAtomsZ0(pv.bondFeeAtoms))}</span>`));
+    if (pv.prepFeeAtoms != null && (pv.prepRequired || pv.prepFeeAtoms > 0)) extraRows.push(krow("Preparation fee", `<span id="asPendingPrepFee">${esc(fmtAtomsZ0(pv.prepFeeAtoms))}</span>` + (pv.prepFeeFloorAtoms != null && pv.prepFeeFloorAtoms > 0 ? " (includes chain fee floor " + esc(fmtAtomsZ0(pv.prepFeeFloorAtoms)) + ")" : "")));
+    if (fv.mergeShown) extraRows.push(krow("Merge fees", `<span id="asPendingMergeFee">${esc(fmtAtomsZ0(pv.mergeFeeAtoms != null ? pv.mergeFeeAtoms : 0))}</span>` + (pv.mergeCount != null && pv.mergeCount > 0 ? " (" + esc(String(pv.mergeCount)) + " merge" + (Number(pv.mergeCount) === 1 ? "" : "s") + (pv.mergeInputTotalAtoms != null ? ", inputs " + esc(fmtAtomsZ0(pv.mergeInputTotalAtoms)) : "") + ")" : "")));
+    if (pv.totalFeeAtoms != null && pv.feeAtoms != null && pv.totalFeeAtoms !== pv.feeAtoms) extraRows.push(krow("TOTAL fee", `<b id="asPendingTotalFee">${esc(fmtAtomsZ0(pv.totalFeeAtoms))}</b>`));
+    if (pv.prepRequired) {
+      if (ps.count != null) extraRows.push(krow("Preparing inputs", `<span id="asPendingPrepInputs">${esc(String(ps.count) + " input note" + (Number(ps.count) === 1 ? "" : "s") + (ps.total != null ? " totalling " + fmtAtomsZ0(ps.total) : ""))}</span>`));
+      if (pv.prepToSelfAtoms != null) extraRows.push(krow("To-self payment", `<span id="asPendingPrepToSelf">${esc(fmtAtomsZ0(pv.prepToSelfAtoms))} to this wallet only</span>`));
+      if (pv.prepChangeAtoms != null) extraRows.push(krow("Preparation change", `<span id="asPendingPrepChange">${esc(fmtAtomsZ0(pv.prepChangeAtoms))}</span>`));
+    }
+  }
+  const overNote = (pending || needs) && fv.overLimit ? `<div class="banner warn mt8" id="asPendingFeeOver" role="status">${icon("alert")}<div class="bn-body">The total fee of <b>${esc(fmtAtomsZ0(fv.totalFee))}</b> exceeds the fee limit of <b>${esc(fmtAtomsZ0(fv.feeLimit))}</b>. A validated Phase 3 plan above the fee limit is refused by the backend — raise the fee limit in Settings → Staking automation and prepare again.</div></div>` : "";
+  const pendingHtml = pending || needs
+    ? `<div class="as-pending" id="asPending">
+        <div class="don-label">Pending bond proposal</div>
+        <div class="rows tight">
+          ${krow("Bond amount", esc(fmtAtomsZ0(bondAtoms)))}
+          ${krow("Owner", "This wallet")}
+          ${krow("Fee", esc(fmtAtomsZ0(pv.feeAtoms)))}
+          ${krow("Total fee limit", esc(fmtAtomsZ0(pv.maxFeeAtoms)))}
+          ${krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms)))}
+          ${krow("Preparation", pv.prepRequired ? "Same-wallet preparation required (moves " + esc(fmtAtomsZ0(bondAtoms)) + " into one note for this wallet only — no external payment)" : "Not required")}${extraRows.length ? "\n          " + extraRows.join("") : ""}
+        </div>${overNote ? "\n        " + overNote : ""}
+        ${pv.disclosure ? `<div class="note mt8">${esc(pv.disclosure)}</div>` : ""}
+        <div class="note mt8">Nothing is signed while spending is locked. A fresh authentication is required for each bond.</div>
+      </div>`
+    : "";
+  const unresolvedHtml = autoUnresolvedHtml(a);
+  return `<div class="card mt16" id="asCard">
+    <div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Automatic Staking</h2><span class="sp"></span><span class="chip ${autoStateTone(k)}" id="asState">${esc(label)}</span><span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span><span class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</span></div>
+    <div class="lrow wrap">
+      <div class="lr-ic neutral">${icon("layers")}</div>
+      <div class="lr-main">
+        <div class="lr-t">Automatic staking — ${esc(fmtAtomsZ0(bondAtoms))} bond at ${esc(fmtAtomsZ0(thresholdAtoms))} confirmed spendable</div>
+        <div class="lr-s">While spending is locked a proposal is queued and you approve it with fresh authentication; nothing is signed while locked.</div>
+      </div>
+      <div class="lr-right"><span class="switch as-ro ${autoOn ? "on" : ""}" id="asAutoSwitch" role="switch" aria-checked="${autoOn}" aria-readonly="true" aria-label="Automatic staking ${autoOn ? "on" : "off"}" title="Automatic staking is ${autoOn ? "on" : "off"} — change it in Settings → Staking automation"></span></div>
+    </div>
+    <div class="rows tight mt12">
+      ${krow("Reason", `<span id="asReason">${esc(reason)}</span>`)}
+      ${krow("Next action", `<span id="asNext">${esc(next)}</span>`)}
+      ${krow("Confirmed", `<span id="asConfirmedCount">Confirmed new bonds: ${esc(String(conf))}</span>`)}
+      ${krow("Fees", `<span id="asFeeInfo">${esc(feeInfo)}</span>`)}
+    </div>
+    ${needs ? `<div class="banner warn mt12" id="asApprovalBanner">${icon("alert")}<div class="bn-body"><b>Approval required</b> — a bond proposal is waiting. Nothing is signed while spending is locked; approve it with fresh authentication. <button type="button" class="btn btn-primary btn-sm" id="asReviewBtn" onclick="openAutoStakeModal()">${icon("layers")}Review bond proposal</button></div></div>` : ""}
+    ${unresolvedHtml ? unresolvedHtml + "\n    " : ""}${pendingHtml}
+    <div class="mt12"><div class="don-label">Automatic bond history</div><div id="asHistory" class="as-hist">${autoHistoryHtml(a)}</div></div>
+    <div class="note mt8">Background signing is not available: while spending is locked every bond needs your approval with fresh authentication. Disabling automatic staking stops new signatures immediately. The wallet relocks after each bond. Fails closed on restore, recovery or identity change; never makes ordinary sends.</div>
+  </div>`;
+}
+/* Settings → Staking automation card #autoStakeCard. */
+function autoStakeSettingsCardHtml() {
+  const a = autoStatus();
+  const k = autoStateKey(a);
+  const autoOn = a.auto === true;
+  const needs = autoNeedsApproval(a);
+  const termRaw = String(a.term || (autoOn || a.term_approved === true ? "open" : "")).trim();
+  const termApproved = a.term_approved !== false && !!termRaw;
+  const termLabel = termRaw === "open" || termRaw === "" ? "Open-ended" : termRaw;
+  const termTxt = termApproved ? "Approved term: " + termLabel + " (" + (termRaw || "open") + ")" : "Approved term: not approved";
+  const idRaw = a.identity || a.wallet_binding || a.owner_identity || a.binding || a.wallet_fingerprint || a.identity_fingerprint || a.owner_fingerprint || "";
+  const idTxt = typeof idRaw === "string" ? idRaw : idRaw && typeof idRaw === "object" ? String(idRaw.fingerprint || idRaw.id || idRaw.hash || idRaw.binding || "") : "";
+  const idShort = idTxt ? (idTxt.length > 22 ? idTxt.slice(0, 10) + "…" + idTxt.slice(-8) : idTxt) : a.identity_bound === true ? "bound (fingerprint not reported)" : a.identity_bound === false ? "not bound" : "—";
+  const feeNow = a.max_fee_atoms != null && isFinite(Number(a.max_fee_atoms)) ? Number(a.max_fee_atoms) : 0;
+  const feeVal = formOr("as.fee", atomsDecimalText(feeNow) || "0");
+  const bgPerm = "Background signing: not available — every bond needs your approval while spending is locked";
+  const needTxt = String(a.message || a.reason || "").trim() || "a 100 Z0 bond proposal is waiting for your approval.";
+  return `<div class="card mt16" id="autoStakeCard">
+    <div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Automatic Staking</h2><span class="sp"></span><span class="chip ${autoStateTone(k)}" id="asSettingsState">${esc(AUTO_STATE_LABELS[k] || "Off")}</span></div>
+    <div class="note">When enabled, automatic staking proposes one 100 Z0 bond owned by this wallet whenever confirmed spendable funds reach 110 Z0. Off by default.</div>
+    ${needs ? `<div class="banner warn mt12" id="asApprovalNeeded" role="status">${icon("alert")}<div class="bn-body"><b>Approval required</b> — ${esc(needTxt)} <button type="button" class="btn btn-primary btn-sm" id="asReviewBtnSettings" onclick="openAutoStakeModal()">${icon("layers")}Review bond proposal</button></div></div>` : ""}
+    <div class="lrow wrap mt8">
+      <div class="lr-ic neutral">${icon("layers")}</div>
+      <div class="lr-main"><div class="lr-t">Automatic staking</div><div class="lr-s">100 Z0 bond at 110 Z0 confirmed spendable · fees capped · fresh authentication each time</div></div>
+      <div class="lr-right"><button type="button" class="switch ${autoOn ? "on" : ""}" id="setAutoStake" role="switch" aria-checked="${autoOn}" aria-label="Automatic staking" onclick="toggleAutoStake()"></button></div>
+    </div>
+    <div class="rows tight mt12">
+      ${krow("Term", `<span id="asTerm">${esc(termTxt)}</span>`)}
+      ${krow("Fee limit (Z0)", `<div class="rowf as-inline"><input id="asFeeLimit" class="input as-num" inputmode="decimal" aria-label="Fee limit in Z0" value="${esc(feeVal)}" oninput="S.forms['as.fee']=this.value"><button type="button" class="btn btn-soft btn-sm" id="asFeeSave" onclick="saveAutoFee()">${icon("check")}Save fee limit</button></div>`)}
+    </div>
+    <div class="note mt8" id="asBgPerm">${esc(bgPerm)}</div>
+    <div class="rows tight mt8">
+      ${krow("Approved wallet binding", `<span class="mono tiny" id="asIdentity" title="${esc(idTxt || "no wallet binding reported")}">${esc(idShort)}</span>`)}
+    </div>
+    <div class="rowf mt12"><button type="button" class="btn btn-ghost" id="asRevoke" onclick="revokeAutoStake()" ${autoOn || a.authorised === true ? "" : "disabled"}>${icon("x")}Revoke automatic staking</button></div>
+    <div class="note mt8" id="asHelp">Automatic staking never signs while spending is locked: it queues a proposal and you approve it with fresh authentication. Every bond is exactly 100 Z0 owned by this wallet; confirmed spendable funds of 110 Z0 or more trigger one proposal at a time. Fees are capped at the fee limit you set, and a fee above the limit or a remainder below 10 Z0 is shown for your explicit approval. Disabling stops new signatures immediately. Automatic staking fails closed on restore, recovery or identity change, and it never makes ordinary sends.</div>
+  </div>`;
+}
+function autoModalState() {
+  if (!S.autoModal || typeof S.autoModal !== "object") {
+    S.autoModal = { preview: null, previewRes: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false, runId: "", planDigest: "", totalFeeAtoms: null, prepRequired: false };
+  }
+  return S.autoModal;
+}
+/* Bond approval modal #asApprovalModal (opened from Staking #asReviewBtn and Settings
+   #asReviewBtnSettings). Nothing is signed while spending is locked: fresh authentication
+   refreshes the preview (POST /api/autostake/approve/prepare) and the owner must then press
+   Confirm & create bond (confirm dialog, then POST /api/autostake/approve/commit). Phase 3 adds
+   the accurate same-wallet preparation fee preview (bond fee, preparation fee incl. chain fee
+   floor, merge fees, TOTAL fee, fee limit, remaining after, inputs/to-self/change), and hides
+   Confirm whenever the status reports an unresolved/in-flight intent (never for Proposed). */
+function renderAutoStakeModal() {
+  const m = autoModalState();
+  const pv = autoPlanView(m.preview, { res: m.previewRes, disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const fv = autoFeeView(pv);
+  const ps = autoPrepSummary(pv);
+  const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  const hasPreview = !!m.preview;
+  const ineligibleReason = hasPreview ? planIneligibleReason(m.preview) : "";
+  const stNow = autoStatus();
+  const unresNow = autoUnresolvedInfo(stNow);
+  const unresolvedNow = unresNow.show && !autoPendingAwaitingApproval(stNow);
+  const stWhy = String(stNow.message || stNow.reason || "").trim();
+  const notApprovalReason = hasPreview && m.approvalRequired !== true ? planReasonText(m.preview) || stWhy || "No bond approval is required right now." : "";
+  const unresReason = hasPreview && m.approvalRequired === true && unresolvedNow ? "This bond intent is unresolved (" + (unresNow.label || unresNow.key) + ") — it cannot be approved again. Reconcile or dismiss it from the Staking card." : "";
+  const reasonText = ineligibleReason || notApprovalReason || unresReason;
+  const confirmShown = hasPreview && m.approvalRequired === true && !unresolvedNow;
+  const confirmDisabled = !confirmShown || !!ineligibleReason || m.loading === true;
+  const changedWarn = m.previewChanged || m.changed ? `<div class="banner warn mt8" id="asPreviewChanged" role="status">${icon("alert")}<div class="bn-body">Inputs or fees changed — review the refreshed preview and confirm again</div></div>` : "";
+  const errHtml = m.error ? `<div class="banner bad mt8" id="asModalErr" role="alert">${icon("alert")}<div class="bn-body">${esc(m.error)}</div></div>` : "";
+  const reasonHtml = reasonText ? `<div class="banner warn mt8" id="asPlanReason" role="status">${icon("info")}<div class="bn-body">${esc(reasonText)}</div></div>` : "";
+  // Phase 3 fee rows (additive): bond fee (#asPlanFee kept), prep fee, merge fees, TOTAL fee.
+  const prepFeeRows = [];
+  if (fv.prepShown) prepFeeRows.push(krow("Preparation fee" + (fv.prepFloor != null && Number(fv.prepFloor) > 0 ? " (incl. chain fee floor " + esc(fmtAtomsZ0(fv.prepFloor)) + ")" : ""), `<span id="asPlanPrepFee">${esc(fmtAtomsZ0(fv.prepFeeShown != null ? fv.prepFeeShown : 0))}</span>`));
+  if (fv.mergeShown) prepFeeRows.push(krow("Merge fees" + (Number(fv.mergeCount) > 0 ? " (" + esc(String(fv.mergeCount)) + " merge" + (Number(fv.mergeCount) === 1 ? "" : "s") + (fv.mergeInputTotal != null ? ", inputs " + esc(fmtAtomsZ0(fv.mergeInputTotal)) : "") + (fv.mergeFloor != null && Number(fv.mergeFloor) > 0 ? ", chain fee floor " + esc(fmtAtomsZ0(fv.mergeFloor)) : "") + ")" : ""), `<span id="asPlanMergeFee">${esc(fmtAtomsZ0(fv.mergeFee != null ? fv.mergeFee : 0))}</span>`));
+  const overBanner = fv.overLimit ? `<div class="banner warn mt8" id="asPlanFeeExceeded" role="status">${icon("alert")}<div class="bn-body"><b>Total fee exceeds the fee limit.</b> The total fee of ${esc(fmtAtomsZ0(fv.totalFee))} is above the fee limit of ${esc(fmtAtomsZ0(fv.feeLimit))}. A validated Phase 3 plan above the fee limit is refused by the backend — raise the fee limit in Settings → Staking automation and prepare again. An older disclosure-only engine requires explicit confirmation of the disclosed fee.</div></div>` : "";
+  const prepDetailRows = [];
+  let prepInputsLine = "";
+  if (pv.prepRequired) {
+    if (ps.count != null) prepDetailRows.push(krow("Preparing inputs", `<span id="asPlanPrepCount">${esc(String(ps.count) + " input note" + (Number(ps.count) === 1 ? "" : "s"))}${ps.total != null ? " totalling " + esc(fmtAtomsZ0(ps.total)) : ""}</span>`));
+    if (pv.prepToSelfAtoms != null) prepDetailRows.push(krow("To-self payment", `<span id="asPlanPrepToSelf">${esc(fmtAtomsZ0(pv.prepToSelfAtoms))} to this wallet only</span>`));
+    if (pv.prepChangeAtoms != null) prepDetailRows.push(krow("Change returned to this wallet", `<span id="asPlanPrepChange">${esc(fmtAtomsZ0(pv.prepChangeAtoms))}</span>`));
+    if (pv.prepFeeFloorAtoms != null) prepDetailRows.push(krow("Chain fee floor (preparation)", `<span id="asPlanPrepFloor">${esc(fmtAtomsZ0(pv.prepFeeFloorAtoms))} (included in the preparation fee)</span>`));
+    prepDetailRows.push(krow("Destination", `<span id="asPlanPrepDest">${esc(String(pv.prepDestination || "same_wallet_only") === "same_wallet_only" ? "This wallet only — no external payment" : String(pv.prepDestination))}</span>`));
+    const ins = ps.inputs;
+    const atoms = ps.atoms;
+    if (ins && ins.length) {
+      const parts = ins.map((it) => {
+        const amtTxt = it.amount_atoms != null ? fmtAtomsZ0(it.amount_atoms) : "—";
+        const hTxt = it.height != null ? " at height " + fmtN(it.height) : "";
+        const cTxt = it.commitment != null && String(it.commitment) !== "" ? " (" + shortHash(String(it.commitment), 8) + ")" : "";
+        return esc(amtTxt + hTxt + cTxt);
+      });
+      prepInputsLine = `<div class="note mt8" id="asPlanPrepInputs">Input notes: ${parts.join(", ")}</div>`;
+    } else if (atoms && atoms.length) {
+      prepInputsLine = `<div class="note mt8" id="asPlanPrepInputs">Input notes: ${esc(atoms.map((x) => fmtAtomsZ0(x)).join(", "))}</div>`;
+    }
+  }
+  const prepBanner = pv.prepRequired ? `<div class="banner info mt8" id="asPlanPrep">${icon("info")}<div class="bn-body">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.${prepDetailRows.length ? `<div class="rows tight mt8">${prepDetailRows.join("")}</div>` : ""}${prepInputsLine}</div></div>` : "";
+  const mergeNote = fv.mergeShown ? `<div class="note mt8" id="asPlanMergeNote">Consolidation: ${esc(String(fv.mergeCount || 0))} merge payment${Number(fv.mergeCount) === 1 ? "" : "s"}${fv.mergeInputTotal != null ? ", total inputs " + esc(fmtAtomsZ0(fv.mergeInputTotal)) : ""}${fv.mergeFloor != null && Number(fv.mergeFloor) > 0 ? ", chain fee floor " + esc(fmtAtomsZ0(fv.mergeFloor)) : ""}.</div>` : "";
+  const html = `<div id="asApprovalModal">
+    ${modalHead("Approve automatic bond proposal", "layers", "One automatic bond of exactly " + esc(fmtAtomsZ0(bondAtoms)) + " owned by this wallet. Nothing is signed while spending is locked.")}
+    <div class="modal-body">
+      <div class="rows tight">
+        ${krow("Bond amount", `<b id="asPlanBond">${esc(fmtAtomsZ0(bondAtoms))}</b>`)}
+        ${krow("Owner", `<span id="asPlanOwner">This wallet</span>`)}
+        ${krow("Bond fee", `<span id="asPlanFee">${esc(fmtAtomsZ0(fv.bondFee))}</span>`)}
+        ${prepFeeRows.join("")}
+        ${krow("TOTAL fee", `<b id="asPlanTotalFee" style="font-size:14.5px;font-weight:750">${esc(fmtAtomsZ0(fv.totalFee))}</b>`)}
+        ${krow("Fee limit", `<span id="asPlanFeeLimit">${esc(fmtAtomsZ0(fv.feeLimit))}</span>`)}
+        ${krow("Total fee limit", `<span id="asPlanMaxFee">${esc(fmtAtomsZ0(pv.maxFeeAtoms))}</span>`)}
+        ${krow("Remaining spendable after", `<span id="asPlanRemaining">${esc(fmtAtomsZ0(pv.remainingAfterAtoms))}</span>`)}
+      </div>
+      ${overBanner}
+      ${prepBanner}
+      ${mergeNote}
+      ${pv.disclosure ? `<div class="banner warn mt8" id="asPlanDisclosure" role="status">${icon("alert")}<div class="bn-body">${esc(pv.disclosure)}</div></div>` : ""}
+      ${changedWarn}
+      ${reasonHtml}
+      ${errHtml}
+      <div class="note mt8" id="asLockNote">${icon("lock", "sm")} Nothing is signed while spending is locked. A fresh authentication is required for each bond.</div>
+      ${m.loading ? `<div class="loading mt8" id="asModalBusy"><span class="spinner"></span>${hasPreview ? "Confirming…" : "Refreshing the bond preview…"}</div>` : ""}
+      ${!hasPreview && !m.loading ? `<div class="note mt8" id="asPreviewHint">Press Approve with fresh authentication to refresh the exact plan, fee and remaining balance. The confirmation button appears after the backend refreshes the preview.</div>` : ""}
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" onclick="closeOverlay()">Close</button>
+      <span class="sp"></span>
+      <button type="button" class="btn btn-soft" id="asApproveBtn" onclick="asApprovePrepare()" ${m.loading ? "disabled" : ""}>${icon("shield-plain")}Approve with fresh authentication</button>
+      ${confirmShown ? `<button type="button" class="btn btn-primary" id="asConfirmBondBtn" onclick="asConfirmBondCommit()" ${confirmDisabled ? "disabled" : ""}>${icon("check")}Confirm &amp; create bond</button>` : ""}
+    </div>
+  </div>`;
+  openOverlay(html, "wide");
+  overlayOnClose = null;
+}
+function openAutoStakeModal() {
+  S.autoModal = { preview: null, previewRes: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false, runId: "", planDigest: "", totalFeeAtoms: null, prepRequired: false };
+  const mine = S.autoModal;
+  renderAutoStakeModal();
+  // Quietly refresh the status so the plan shown before approval is current; never clobber an
+  // approval that started meanwhile (loading) or a preview that already arrived.
+  refreshAuxStatus()
+    .then(() => {
+      if (S.autoModal === mine && !mine.preview && !mine.loading && overlayKind === "dialog" && overlayOpen()) renderAutoStakeModal();
+    })
+    .catch(() => {});
+}
+/* ---- Approval flow: fresh auth -> prepare -> owner confirms -> commit; never signs while locked ---- */
+async function asApprovePrepare() {
+  const m = autoModalState();
+  if (m.loading) return;
+  m.error = "";
+  m.changed = false;
+  m.loading = true;
+  renderAutoStakeModal();
+  const ok = await reauth("Approve the automatic bond proposal: confirm your wallet passphrase to refresh the exact plan and fee.");
+  if (!ok) {
+    m.loading = false;
+    renderAutoStakeModal();
+    return;
+  }
+  await asPrepareRequest(true);
+}
+async function asPrepareRequest(mayReauth) {
+  const m = autoModalState();
+  m.loading = true;
+  m.error = "";
+  renderAutoStakeModal();
+  let res = null;
+  try {
+    // allow_preparation is an informational acknowledgement only: the server plans a same-wallet
+    // preparation from the validated plan when one is required. Fees, caps and paths are never sent.
+    res = await postJ("/api/autostake/approve/prepare", { allow_preparation: true });
+  } catch (e) {
+    const msg = String((e && e.message) || "");
+    if (/reauth required/i.test(msg) && mayReauth) {
+      const ok = await reauth("Confirm your wallet passphrase again to refresh the automatic bond preview.");
+      if (!ok) {
+        m.loading = false;
+        renderAutoStakeModal();
+        return;
+      }
+      return await asPrepareRequest(false);
+    }
+    m.loading = false;
+    m.preview = null;
+    m.previewRes = null;
+    m.approvalRequired = false;
+    m.runId = "";
+    m.planDigest = "";
+    m.totalFeeAtoms = null;
+    m.error = (e && e.code === "http_404") || /Unexpected response|\(404\)|not found/i.test(msg) ? "Not available in this preview" : msg || "Could not prepare the bond preview";
+    renderAutoStakeModal();
+    return;
+  }
+  m.loading = false;
+  const plan = res && res.plan && typeof res.plan === "object" ? res.plan : res && res.preview && typeof res.preview === "object" ? res.preview : null;
+  if (!plan) {
+    m.preview = null;
+    m.previewRes = null;
+    m.approvalRequired = false;
+    m.error = "The bond preview response did not include a plan.";
+    renderAutoStakeModal();
+    return;
+  }
+  m.preview = plan;
+  m.previewRes = res && typeof res === "object" && !Array.isArray(res) ? res : null;
+  m.intentId = res && res.intent_id != null ? res.intent_id : null;
+  m.previewChanged = !!(res && res.preview_changed === true);
+  m.changed = false;
+  const disc = res && res.disclosure_text != null ? String(res.disclosure_text) : "";
+  const planDisc = plan && plan.disclosure_text != null ? String(plan.disclosure_text) : "";
+  m.disclosureText = disc || planDisc || m.disclosureText || "";
+  m.feeDisclosure = !!(res && res.fee_disclosure === true) || m.disclosureText !== "";
+  const hasAR = !!(res && Object.prototype.hasOwnProperty.call(res, "approval_required") && res.approval_required != null);
+  m.approvalRequired = hasAR ? res.approval_required === true : !planIneligibleReason(plan);
+  // Phase 3: keep run_id, plan digest and total fee for the commit payload and confirm dialog
+  // (additive; empty/null when an older backend does not report them).
+  const pv = autoPlanView(plan, { res: m.previewRes, disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  m.runId = (res && res.run_id != null ? String(res.run_id) : "") || (pv.runId != null ? String(pv.runId) : "");
+  m.planDigest = pv.planDigest != null ? String(pv.planDigest) : "";
+  m.totalFeeAtoms = pv.totalFeeAtoms != null ? pv.totalFeeAtoms : null;
+  m.prepRequired = pv.prepRequired === true;
+  m.error = "";
+  // Refresh the status first so a not-approvable preview can show the backend's refreshed reason.
+  try {
+    await refreshAuxStatus();
+  } catch (e) {}
+  renderAutoStakeModal();
+}
+async function asConfirmBondCommit() {
+  const m = autoModalState();
+  if (m.loading || !m.preview || m.approvalRequired !== true || planIneligibleReason(m.preview)) return;
+  // Never confirm an unresolved / in-flight intent (only a Proposed proposal can be confirmed).
+  const stNow = autoStatus();
+  if (autoUnresolvedInfo(stNow).show && !autoPendingAwaitingApproval(stNow)) {
+    renderAutoStakeModal();
+    return;
+  }
+  const pv = autoPlanView(m.preview, { res: m.previewRes, disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const fv = autoFeeView(pv);
+  const ps = autoPrepSummary(pv);
+  const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  // Confirmation dialog: the full fee disclosure the owner confirms (bond fee, preparation fee
+  // incl. chain floor, merge fees, TOTAL fee, fee limit, max total fee cap, remaining after and
+  // the same-wallet preparation inputs/change).
+  const confirmRows = [];
+  confirmRows.push(krow("Bond amount", esc(fmtAtomsZ0(bondAtoms))));
+  confirmRows.push(krow("Bond fee", esc(fmtAtomsZ0(fv.bondFee))));
+  if (fv.prepShown) confirmRows.push(krow("Preparation fee" + (fv.prepFloor != null && Number(fv.prepFloor) > 0 ? " (incl. chain fee floor " + esc(fmtAtomsZ0(fv.prepFloor)) + ")" : ""), esc(fmtAtomsZ0(fv.prepFeeShown != null ? fv.prepFeeShown : 0))));
+  if (fv.mergeShown) confirmRows.push(krow("Merge fees" + (Number(fv.mergeCount) > 0 ? " (" + esc(String(fv.mergeCount)) + " merge" + (Number(fv.mergeCount) === 1 ? "" : "s") + (fv.mergeInputTotal != null ? ", inputs " + esc(fmtAtomsZ0(fv.mergeInputTotal)) : "") + (fv.mergeFloor != null && Number(fv.mergeFloor) > 0 ? ", chain fee floor " + esc(fmtAtomsZ0(fv.mergeFloor)) : "") + ")" : ""), esc(fmtAtomsZ0(fv.mergeFee != null ? fv.mergeFee : 0))));
+  confirmRows.push(krow("TOTAL fee", `<b>${esc(fmtAtomsZ0(fv.totalFee))}</b>`));
+  confirmRows.push(krow("Fee limit", esc(fmtAtomsZ0(fv.feeLimit))));
+  confirmRows.push(krow("Max total fee cap", esc(fmtAtomsZ0(fv.maxTotalFee))));
+  confirmRows.push(krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms))));
+  if (fv.prepShown) {
+    if (ps.count != null) confirmRows.push(krow("Preparing inputs", esc(String(ps.count) + " input note" + (Number(ps.count) === 1 ? "" : "s") + (ps.total != null ? " totalling " + fmtAtomsZ0(ps.total) : ""))));
+    if (fv.prepToSelf != null) confirmRows.push(krow("To-self payment", esc(fmtAtomsZ0(fv.prepToSelf)) + " to this wallet only"));
+    if (fv.prepChange != null) confirmRows.push(krow("Change to this wallet", esc(fmtAtomsZ0(fv.prepChange))));
+  }
+  const overNote = fv.overLimit ? `<p class="note mt8" id="cfFeeOver"><b>Total fee exceeds the fee limit</b> — the total fee of ${esc(fmtAtomsZ0(fv.totalFee))} is above the fee limit of ${esc(fmtAtomsZ0(fv.feeLimit))}. Confirm only if you accept the disclosed fee; a validated Phase 3 plan above the fee limit is refused by the backend.</p>` : "";
+  const body = `<p>Create one automatic bond of <b>${esc(fmtAtomsZ0(bondAtoms))}</b> owned by this wallet?</p>
+    <div class="rows tight">
+      ${confirmRows.join("")}
+    </div>
+    ${pv.prepRequired ? `<p class="note mt8">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.${ps.total != null ? " Inputs totalling " + esc(fmtAtomsZ0(ps.total)) + " are spent; the to-self payment and any change return to this wallet." : ""}</p>` : ""}
+    ${pv.disclosure ? `<p class="note mt8">${esc(pv.disclosure)}</p>` : ""}
+    ${overNote}
+    <p class="note mt8">Funds leave spendable balance and are locked in the bond(s); unbonding exits 7 epochs after the request epoch. The wallet relocks after the bond is created.</p>`;
+  const ok = await confirmDlg({ title: "Confirm automatic bond", icon: "layers", danger: true, confirmText: "Confirm & create bond", cancelText: "Cancel", body });
+  if (!ok) {
+    renderAutoStakeModal();
+    return;
+  }
+  m.loading = true;
+  m.error = "";
+  renderAutoStakeModal();
+  // Payload: only run_id (when the backend prepared one), the informational allow_preparation
+  // acknowledgement and the owner's fee confirmation. Fees, send_fee, max_fee_atoms and paths are
+  // never sent (the server rejects them).
+  const wantsFeeConfirm = (pv.totalFeeAtoms != null && Number(pv.totalFeeAtoms) > 0) || m.feeDisclosure === true || String(m.disclosureText || "").trim() !== "" || pv.feeDisclosure === true || pv.ownerConfirmedFeeRequired === true;
+  const runId = m.runId || (pv.runId != null ? pv.runId : "");
+  const payload = { allow_preparation: true };
+  if (runId) payload.run_id = String(runId);
+  if (wantsFeeConfirm) payload.owner_confirmed_fee = true;
+  let res = null;
+  try {
+    res = await postJ("/api/autostake/approve/commit", payload);
+  } catch (e) {
+    const msg = String((e && e.message) || "");
+    m.loading = false;
+    if (/reauth required/i.test(msg)) {
+      // Fresh window expired: authenticate again and retry PREPARE only (never auto-commit).
+      m.preview = null;
+      m.previewRes = null;
+      m.approvalRequired = false;
+      m.previewChanged = false;
+      renderAutoStakeModal();
+      const ok2 = await reauth("Confirm your wallet passphrase again to refresh the automatic bond preview.");
+      if (ok2) return await asPrepareRequest(false);
+      renderAutoStakeModal();
+      return;
+    }
+    if (/changed|no longer eligible|proposal cancelled/i.test(msg)) {
+      // Inputs or fees changed on the backend: a new fresh approval is required; never auto-commit.
+      m.preview = null;
+      m.previewRes = null;
+      m.approvalRequired = false;
+      m.previewChanged = true;
+      m.changed = true;
+      m.error = msg;
+      renderAutoStakeModal();
+      try {
+        await refreshAuxStatus();
+      } catch (e2) {}
+      renderView(false);
+      return;
+    }
+    m.error = (e && e.code === "http_404") || /Unexpected response|\(404\)|not found/i.test(msg) ? "Not available in this preview" : msg || "Could not create the bond";
+    renderAutoStakeModal();
+    return;
+  }
+  m.loading = false;
+  m.preview = null;
+  m.previewRes = null;
+  m.approvalRequired = false;
+  m.previewChanged = false;
+  m.changed = false;
+  m.intentId = res && res.intent_id != null ? res.intent_id : m.intentId;
+  // Phase 3 commit response states: submitting (normal), pending, prep_paid, unknown (and, for
+  // an older/legacy engine, its own resolved state). Keep the intent id and the submitted
+  // summary; never auto-retry the bond.
+  const cstate = String((res && res.state) || "").toLowerCase().trim();
+  const cphase = String((res && (res.approval_phase || res.pending_state)) || "").toLowerCase().trim();
+  S.autoPendingUntil = Date.now() + 120000;
+  S.autoIntentId = m.intentId;
+  S.autoCommit = { intentId: m.intentId, runId: runId ? String(runId) : "", planDigest: pv.planDigest != null ? String(pv.planDigest) : "", totalFeeAtoms: pv.totalFeeAtoms != null ? pv.totalFeeAtoms : null, state: cstate, at: Date.now() };
+  closeOverlay(true);
+  if (cstate === "prep_paid" || cstate === "prep_paid_bond_missing" || cphase === "prep_paid_bond_missing") {
+    toast("Preparing payment submitted — no bond recorded yet: reconcile or review the unresolved intent", "bad", 5200);
+  } else if (cstate === "unknown" || cphase === "unknown") {
+    toast("Bond submission outcome unknown — reconcile before any retry; no replacement bond will be created", "bad", 5200);
+  } else if (cstate === "failed") {
+    toast("Automatic bond failed — no bond was created", "bad", 5200);
+  } else {
+    toast("Automatic bond submitted — pending confirmation", "ok", 3600);
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {}
+  startAutoPoll();
+}
+let autoPollTimer = null;
+function stopAutoPoll() {
+  if (autoPollTimer) {
+    try {
+      clearInterval(autoPollTimer);
+    } catch (e) {}
+    autoPollTimer = null;
+  }
+}
+/* Phase 3 poll stop states: resolved (confirmed / failed / waiting / off / paused) or unresolved
+   (unknown / prep_paid / conflict — surfaced immediately with the #asUnresolved recovery block). */
+function autoPollStopKey(k) {
+  return k === "confirmed" || k === "failed" || k === "waiting" || k === "off" || k === "paused" || k === "unknown" || k === "prep_paid" || k === "conflict";
+}
+/* After a commit, poll /api/autostake/status until the submitted intent resolves (confirmed,
+   failed, waiting, off or paused), becomes unresolved (unknown / prep_paid / conflict) or the
+   timeout passes, updating the Staking card meanwhile. A fresh Proposal queued after the bond
+   resolved also stops the poll. Each tick refreshes the aux status (and re-renders the card so
+   #asUnresolved appears immediately); never retries or re-signs anything. */
+function startAutoPoll() {
+  stopAutoPoll();
+  const t0 = Date.now();
+  let surfaced = false;
+  autoPollTimer = setInterval(async () => {
+    if (document.hidden) return;
+    try {
+      await refreshAuxStatus();
+    } catch (e) {}
+    try {
+      renderView(false);
+    } catch (e) {}
+    const a = autoStatus();
+    const k = autoStateKey(a);
+    const uk = autoUnresolvedInfo(a).key;
+    const ps = String((a.pending && a.pending.state) || a.pending_state || "").toLowerCase().trim();
+    const freshProposal = k === "approval" && (ps === "" || ps === "none" || ps === "proposed");
+    const unresolvedNow = uk === "unknown" || uk === "prep_paid" || uk === "conflict";
+    if (unresolvedNow && !surfaced) {
+      surfaced = true;
+      try {
+        if (uk === "prep_paid") toast("Preparing payment submitted — bond missing: reconcile or dismiss the unresolved intent", "bad", 5200);
+        else if (uk === "unknown") toast("Automatic bond outcome unknown — reconcile the intent before any retry", "bad", 5200);
+        else toast("Manual conflict on the automatic bond intent — review the bond list and reconcile", "bad", 5200);
+      } catch (e) {}
+    }
+    if (autoPollStopKey(k) || uk === "conflict" || freshProposal) {
+      stopAutoPoll();
+      try {
+        await refreshStatus(true);
+      } catch (e) {}
+    } else if (Date.now() - t0 > 180000) {
+      stopAutoPoll();
+      try {
+        await refreshStatus(true);
+      } catch (e) {}
+    }
+  }, 1500);
+}
+/* Phase 3 recovery: reconcile an unresolved intent against the cached bonds list and wallet
+   state (POST /api/autostake/reconcile). Read-only: never broadcasts, never creates a replacement
+   bond. Refreshes the aux status + view and toasts the outcome. */
+async function reconcileAutoStake() {
+  if (S.autoBusy === true) return null;
+  S.autoBusy = true;
+  try {
+    renderView(false);
+  } catch (e) {}
+  let res = null;
+  let err = null;
+  try {
+    res = await postJ("/api/autostake/reconcile", {});
+  } catch (e) {
+    err = e;
+  }
+  S.autoBusy = false;
+  if (err) {
+    toastApiErr(err, "Could not reconcile the automatic bond intent");
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    try {
+      renderView(true);
+    } catch (e3) {}
+    return null;
+  }
+  try {
+    await refreshAuxStatus();
+  } catch (e) {}
+  // The production reconcile route returns the reconciled status itself; if the follow-up status
+  // GET could not reach the endpoint (fallback object without Phase 3 fields), use that status.
+  const a2 = autoStatus();
+  const refreshedLooksReal = !!S.auto && (S.auto.approval !== undefined || S.auto.pending_state !== undefined || S.auto.fee_atoms !== undefined);
+  if (!refreshedLooksReal && res && typeof res === "object" && res.auto_state != null && res.pending !== undefined && a2.pending == null && res.pending != null) {
+    S.auto = res;
+  }
+  const a3 = autoStatus();
+  const info2 = autoUnresolvedInfo(a3);
+  const outcome = res && res.outcome != null ? String(res.outcome).toLowerCase().trim() : "";
+  let msg = "Reconcile finished";
+  let kind = "info";
+  if (info2.conflictText || info2.key === "conflict") {
+    msg = "Manual conflict flagged — review the bond list before dismissing; nothing was confirmed automatically";
+    kind = "bad";
+  } else if (info2.key === "prep_paid") {
+    msg = "Preparing payment paid, bond still missing — review the evidence; dismiss only when verified";
+    kind = "bad";
+  } else if (info2.key === "unknown") {
+    msg = "Outcome still unknown — reconcile again when the node has the bond list; no replacement bond will be created";
+    kind = "bad";
+  } else if (outcome === "confirmed" || info2.key === "confirmed") {
+    msg = "Bond confirmed — reconciled and counted once";
+    kind = "ok";
+  } else if (outcome === "failed" || info2.key === "failed") {
+    msg = "Intent resolved as failed — no bond was created";
+    kind = "ok";
+  } else if (outcome === "pending" || info2.key === "pending" || info2.key === "broadcast" || info2.key === "submitting") {
+    msg = "Still awaiting confirmation — reconcile again later; no replacement bond will be created";
+    kind = "info";
+  } else if (outcome === "nothing_pending" || !info2.show) {
+    msg = "Nothing pending to reconcile";
+    kind = "info";
+  }
+  toast(msg, kind, kind === "bad" ? 5200 : 3600);
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      renderView(true);
+    } catch (e2) {}
+  }
+  return res;
+}
+/* Phase 3 recovery: dismiss an unresolved (unknown / prep_paid) intent ONLY with verified
+   evidence that no bond was created (POST /api/autostake/dismiss). Never automatic, never a bond
+   retry: requires the owner's explicit danger confirmation dialog AND fresh authentication
+   before the server-side evidence check. */
+async function dismissAutoStake() {
+  if (S.autoBusy === true) return null;
+  const a = autoStatus();
+  const info = autoUnresolvedInfo(a);
+  if (!info.show) return null;
+  if (!info.canDismiss) {
+    toast("Dismiss unavailable: " + (info.dismissReason || "verified evidence that no bond was created is missing"), "bad", 5200);
+    return null;
+  }
+  const intentId = info.intentId;
+  if (intentId == null) {
+    toast("Dismiss unavailable — no pending intent id reported", "bad", 4200);
+    return null;
+  }
+  const ap = info.ap || {};
+  const prepFee = autoNum(ap.prep_fee_atoms);
+  const mergeFee = autoNum(ap.merge_fee_atoms);
+  const feesPaid = autoNum(ap.fees_paid_atoms != null ? ap.fees_paid_atoms : ap.result_fees_paid_atoms);
+  const prepToSelf = autoNum(ap.prep_to_self_atoms);
+  const dismissRows = [];
+  dismissRows.push(krow("Intent", `<b>#${esc(String(intentId))}</b>`));
+  dismissRows.push(krow("Evidence status", esc(info.label || info.key)));
+  if (feesPaid != null) dismissRows.push(krow("Fees already paid (burned)", esc(fmtAtomsZ0(feesPaid))));
+  if (prepFee != null && prepFee > 0) dismissRows.push(krow("Preparation fee (part of the fees paid)", esc(fmtAtomsZ0(prepFee))));
+  if (mergeFee != null && mergeFee > 0) dismissRows.push(krow("Merge fees (part of the fees paid)", esc(fmtAtomsZ0(mergeFee))));
+  if (prepToSelf != null && prepToSelf > 0) dismissRows.push(krow("Returned to this wallet", esc(fmtAtomsZ0(prepToSelf)) + " (same-wallet funds return minus the burned fees)"));
+  const body = `<p>Dismiss the unresolved automatic bond intent <b>#${esc(String(intentId))}</b>?</p>
+    <div class="rows tight">${dismissRows.join("")}</div>
+    <p class="note mt8"><b>Only dismiss when no bond can exist.</b> The server re-checks the fresh cached bonds list (no new 100 Z0 bond) and the stake result or a passed creation deadline before it accepts the dismissal; if that evidence is missing it refuses and the intent stays unresolved.</p>
+    <p class="note mt8">Money already paid: ${feesPaid != null && feesPaid > 0 ? "fees of " + esc(fmtAtomsZ0(feesPaid)) + " were burned and are not recoverable" : "no fees were paid"}. Same-wallet preparing/merge payment funds are returned to this wallet minus those fees. Dismissal never creates a replacement bond and never re-signs; if a bond for this intent appears later it is surfaced as a late bond and counted once.</p>`;
+  const ok = await confirmDlg({ title: "Dismiss unresolved bond intent", icon: "alert", danger: true, confirmText: "Dismiss proposal", cancelText: "Cancel", body });
+  if (!ok) {
+    renderView(false);
+    return null;
+  }
+  let authed = false;
+  try {
+    authed = await reauth("Dismiss the unresolved automatic bond intent? Confirm your wallet passphrase. This does not create a bond.");
+  } catch (e) {
+    authed = false;
+  }
+  if (!authed) {
+    toast("Dismissal cancelled — fresh authentication not given", "info");
+    renderView(false);
+    return null;
+  }
+  S.autoBusy = true;
+  try {
+    renderView(false);
+  } catch (e) {}
+  let res = null;
+  try {
+    res = await postJ("/api/autostake/dismiss", { intent_id: intentId, confirm: true });
+  } catch (e) {
+    S.autoBusy = false;
+    toastApiErr(e, "Could not dismiss the unresolved bond intent");
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    try {
+      await refreshStatus(true);
+    } catch (e3) {
+      try {
+        renderView(true);
+      } catch (e4) {}
+    }
+    return null;
+  }
+  S.autoBusy = false;
+  const dstate = res && res.dismissed_state != null ? String(res.dismissed_state).toLowerCase() : "";
+  if (dstate === "failed") toast("Intent dismissed — recorded as failed; no bond was created and no money moved", "ok", 4200);
+  else if (dstate === "dismissed") toast("Proposal dismissed — fees already paid stay burned; no replacement bond will be created", "ok", 4200);
+  else toast("Proposal dismissed", "ok", 3600);
+  try {
+    await refreshAuxStatus();
+  } catch (e) {}
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      renderView(true);
+    } catch (e2) {}
+  }
+  return res;
+}
+function toggleAutoStake() {
+  const a = autoStatus();
+  return setAutoStake(!(a.auto === true));
+}
+async function revokeAutoStake() {
+  const a = autoStatus();
+  if (a.auto === true) return setAutoStake(false);
+  if (a.authorised !== true) return;
+  try {
+    await postJ("/api/autostake/disable", {});
+    toast("Automatic staking revoked — no new signatures", "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not revoke automatic staking");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    renderView(true);
+  }
+}
+/* Turning automatic staking on FIRST runs the fresh-auth flow (reauth modal); cancelling reverts
+   the switch and sends nothing. On success POST /api/autostake/enable with the open-ended term
+   and the fee limit from #asFeeLimit (default 0). Turning it off POSTs /api/autostake/disable. */
+async function setAutoStake(on) {
+  on = !!on;
+  const a = autoStatus();
+  const cur = a.auto === true;
+  if (on === cur) return;
+  if (on) {
+    const feeDef = a.max_fee_atoms != null && isFinite(Number(a.max_fee_atoms)) ? atomsDecimalText(a.max_fee_atoms) : "0";
+    const rawFee = S.forms["as.fee"] !== undefined && String(S.forms["as.fee"]).trim() !== "" ? String(S.forms["as.fee"]).trim() : feeDef || "0";
+    const feeAtoms = z0ToAtomsExact(rawFee);
+    if (feeAtoms == null) {
+      toast("Enter a fee limit in Z0 with up to 8 decimals", "bad");
+      return;
+    }
+    const ok = await reauth("Enable automatic staking for this wallet? Confirm your wallet passphrase. A 100 Z0 bond is proposed whenever confirmed spendable funds reach 110 Z0; nothing is ever signed while spending is locked.");
+    if (!ok) {
+      toast("Automatic staking not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return;
+    }
+    try {
+      const payload = { term: "open", max_fee_atoms: feeAtoms, max_fee_z0: atomsDecimalText(feeAtoms) || "0" };
+      await withFresh(() => postJ("/api/autostake/enable", payload), "Enable automatic staking");
+      delete S.forms["as.fee"];
+      toast("Automatic staking enabled — open-ended term, 100 Z0 bonds", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not enable automatic staking");
+    }
+  } else {
+    try {
+      await postJ("/api/autostake/disable", {});
+      toast("Automatic staking disabled — no new bonds will be proposed", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not disable automatic staking");
+    }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+async function saveAutoFee() {
+  const a = autoStatus();
+  const raw = S.forms["as.fee"] !== undefined ? S.forms["as.fee"] : atomsDecimalText(a.max_fee_atoms != null ? a.max_fee_atoms : 0);
+  const atoms = z0ToAtomsExact(raw);
+  if (atoms == null) {
+    toast("Enter a fee limit in Z0 with up to 8 decimals", "bad");
+    return;
+  }
+  const z0 = atomsDecimalText(atoms) || "0";
+  const ok = await reauth("Change the automatic staking fee limit? Confirm your wallet passphrase.");
+  if (!ok) {
+    renderView(true);
+    return;
+  }
+  try {
+    try {
+      await postJ("/api/autostake/fee", { max_fee_atoms: atoms, max_fee_z0: z0 });
+    } catch (e) {
+      const msg = String((e && e.message) || "");
+      // Backends without a separate fee endpoint accept the limit through enable (same term).
+      if (/Unexpected response|\(404\)|http_404|not found/i.test(msg) && a.auto === true) await postJ("/api/autostake/enable", { term: a.term || "open", max_fee_atoms: atoms, max_fee_z0: z0 });
+      else throw e;
+    }
+    delete S.forms["as.fee"];
+    toast("Fee limit saved: " + z0 + " Z0", "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not save the fee limit");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    renderView(true);
+  }
+}
+
+/* ---- Live balances while locked: read-only full view key monitoring (Settings -> Wallet) ---- */
+function watchFallbackFromForm() {
+  const w = watchStatus();
+  const cur = w.fallback_seconds != null && isFinite(Number(w.fallback_seconds)) ? Math.round(Number(w.fallback_seconds)) : 60;
+  const raw = S.forms["watch.fallback"] !== undefined && String(S.forms["watch.fallback"]).trim() !== "" ? String(S.forms["watch.fallback"]).trim() : String(cur);
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!isFinite(n) || n < 30 || n > 600) return null;
+  return Math.round(n);
+}
+function toggleWatch() {
+  return setWatch(!(watchStatus().watch === true));
+}
+/* v3.2.0 Phase 1: fresh authentication for the live-balance enrolment in the Android app.
+   /api/auth/fresh needs the spending session unlocked, so when it is locked this helper asks
+   for the wallet passphrase (or the existing device-lock unseal flow) and unlocks it for this
+   gesture only: it resolves { ok:true, unlockedHere:true } and the caller locks again when the
+   enrolment is finished. Cancelling sends nothing ({ ok:false }). */
+function watchFreshAuth(reason) {
+  return new Promise((resolve) => {
+    let done = false;
+    let unlockedHere = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      S.reauthPending = false;
+      overlayOnClose = null;
+      closeOverlay(true);
+      resolve({ ok: !!ok, unlockedHere: !!unlockedHere });
+    };
+    const canDev = nativeHas("unsealPassphrase") && nativeSealed();
+    openOverlay(
+      `${modalHead("Confirm it's you", "shield", esc(reason || "Enter your wallet passphrase again to continue."))}
+       <div class="modal-body">
+         <div class="field"><label for="reauthPass">Wallet passphrase</label><input id="reauthPass" class="input" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')window.__reauthGo()"></div>
+         <div class="note" id="reauthErr" style="color:var(--red);min-height:18px;margin-top:8px"></div>
+         <div class="note">${icon("info", "sm")} The spending session is locked: this unlocks it for the enrolment only and locks it again right afterwards. A confirmation lasts 2 minutes and is never stored in plaintext.</div>
+       </div>
+       <div class="modal-foot">${canDev ? `<button class="btn btn-soft" onclick="window.__reauthDev()">${icon("shield-plain")}Use device lock</button>` : ""}<span class="sp"></span><button class="btn btn-ghost" onclick="window.__reauthDone(false)">Cancel</button><button class="btn btn-primary" id="reauthGo" onclick="window.__reauthGo()">${icon("check")}Confirm</button></div>`,
+      "narrow"
+    );
+    overlayOnClose = () => finish(false);
+    window.__reauthDone = finish;
+    const unlockGo = async (pass) => {
+      try {
+        await postJ("/api/wallet/unlock", { passphrase: pass });
+        unlockedHere = true;
+        S.forms["wu.pass"] = "";
+        S.freshUntil = Date.now() / 1000 + 120;
+        finish(true);
+      } catch (e) {
+        S.reauthPending = false;
+        const btn = $("reauthGo");
+        if (btn) btn.disabled = false;
+        const el = $("reauthErr");
+        if (el) el.textContent = e.message;
+      }
+    };
+    window.__reauthGo = async () => {
+      const inp = $("reauthPass");
+      const pass = inp ? inp.value : "";
+      if (!pass) {
+        $("reauthErr").textContent = "Enter the wallet passphrase.";
+        return;
+      }
+      const btn = $("reauthGo");
+      if (btn) btn.disabled = true;
+      await unlockGo(pass);
+    };
+    window.__reauthDev = () => {
+      if (!canDev) return;
+      S.reauthPending = true;
+      try {
+        Z0Native.unsealPassphrase();
+      } catch (e) {
+        S.reauthPending = false;
+      }
+    };
+    window.__reauthWithPass = async (pass) => {
+      const btn = $("reauthGo");
+      if (btn) btn.disabled = true;
+      await unlockGo(pass || "");
+    };
+  });
+}
+/* Call the synchronous Z0Native.watchEnrol bridge method and parse its JSON reply. Never throws. */
+async function watchEnrolBridge(secs) {
+  let raw = null;
+  try {
+    raw = await Promise.resolve(Z0Native.watchEnrol(String(secs)));
+  } catch (e) {
+    raw = null;
+  }
+  let j = null;
+  if (typeof raw === "string" && raw) {
+    try {
+      j = JSON.parse(raw);
+    } catch (e) {}
+  } else if (raw && typeof raw === "object") j = raw;
+  return j && typeof j === "object" ? j : { ok: false, code: "enroll_failed", error: "The app did not answer the enrolment request." };
+}
+/* Native enrolment: confirm (unlocking first when spending is locked), run Z0Native.watchEnrol,
+   retry once after a reauth_required answer, and relock when this gesture unlocked the session.
+   The watch-wallet passphrase is generated, sent and sealed inside the app; the page never sees it. */
+async function watchNativeEnrol(secs) {
+  let unlockedHere = false;
+  const ws = walletState();
+  if (ws.unlocked === true) {
+    const ok = await reauth("Enable live balances while locked? Confirm your wallet passphrase. Read-only monitoring uses the official full view key and never gets spending keys.");
+    if (!ok) {
+      toast("Live balances not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return false;
+    }
+  } else {
+    const a = await watchFreshAuth("Enable live balances while locked? Enter your wallet passphrase to confirm. Read-only monitoring uses the official full view key and never gets spending keys.");
+    if (!a.ok) {
+      toast("Live balances not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return false;
+    }
+    unlockedHere = !!a.unlockedHere;
+    if (unlockedHere) {
+      try {
+        await refreshStatus(true);
+      } catch (e) {}
+    }
+  }
+  let res = null;
+  try {
+    try {
+      res = await watchEnrolBridge(secs);
+      if (res && res.code === "reauth_required") {
+        // The 120 s fresh window expired between the confirmation and the enrolment: confirm once more.
+        let again = { ok: false, unlockedHere: false };
+        if (walletState().unlocked === true) again = { ok: await reauth("Confirm your wallet passphrase again to finish enabling live balances."), unlockedHere: false };
+        else again = await watchFreshAuth("Confirm your wallet passphrase again to finish enabling live balances.");
+        if (!again.ok) {
+          toast("Live balances not enabled — confirmation cancelled", "info");
+          res = { ok: false, code: "cancelled" };
+        } else {
+          if (again.unlockedHere) {
+            unlockedHere = true;
+            try {
+              await refreshStatus(true);
+            } catch (e) {}
+          }
+          res = await watchEnrolBridge(secs);
+        }
+      }
+    } catch (e) {
+      res = { ok: false, code: "enroll_failed", error: String((e && e.message) || "Live-balance enrolment failed") };
+    }
+    if (res && res.ok) {
+      // Populate the separately verified bond cache WHILE the enrolment session is still
+      // unlocked (review fix: the relock below used to run first, so this background refresh hit
+      // a locked wallet and left a red "wallet is locked" banner in Staking). Best effort: never
+      // surfaces a banner error for this background refresh.
+      if (walletState().unlocked === true && walletState().mode === "full") {
+        const hadBondsErr = S.bondsErr || "";
+        try {
+          await ensureBonds(true);
+        } catch (e) {}
+        // A background refresh after enrolment must never leave a red banner; a manual Refresh
+        // later reports real errors as usual.
+        if (S.bondsErr && S.bondsErr !== hadBondsErr) S.bondsErr = hadBondsErr;
+      }
+    }
+  } finally {
+    if (unlockedHere) {
+      // This gesture unlocked the spending session only for the enrolment: lock it again.
+      try {
+        await postJ("/api/wallet/lock", {});
+        S.extra = {};
+        S.walletAt = 0;
+      } catch (e) {}
+    }
+  }
+  if (res && res.ok) {
+    delete S.forms["watch.fallback"];
+    toast("Live balances while locked enabled", "ok");
+    return true;
+  }
+  const code = res && res.code ? String(res.code) : "";
+  if (code === "cancelled") return false;
+  if (code === "reauth_required") toast("Confirmation expired — tap the switch again to enable live balances", "bad", 3600);
+  else if (code === "invalid_fallback") toast("Fallback interval must be between 30 and 600 seconds", "bad");
+  else toastApiErr({ message: (res && res.error) || "Could not enable live balances" }, "Could not enable live balances");
+  return false;
+}
+/* Native revoke: the app disables monitoring, wipes the sealed watch material and stops the
+   watch-only scanner. Falls back to the dashboard route when the bridge reports a partial result. */
+async function watchNativeRevoke() {
+  let raw = null;
+  try {
+    raw = await Promise.resolve(Z0Native.watchRevoke());
+  } catch (e) {
+    raw = null;
+  }
+  let j = null;
+  if (typeof raw === "string" && raw) {
+    try {
+      j = JSON.parse(raw);
+    } catch (e) {}
+  } else if (raw && typeof raw === "object") j = raw;
+  if (j && j.ok) {
+    toast("Live balances while locked disabled — monitor access removed", "ok");
+    return true;
+  }
+  try {
+    await postJ("/api/watch/disable", {});
+    toast("Live balances while locked disabled — monitor access removed", "ok");
+    return true;
+  } catch (e) {
+    toastApiErr(e, (j && j.error) || "Could not disable live balances");
+    return false;
+  }
+}
+/* Enabling (and changing the interval while enabled) requires the fresh-auth flow; cancelling
+   sends nothing and leaves the switch unchanged. Disabling removes access immediately. In the
+   Android app the enable/revoke go through Z0Native.watchEnrol/watchRevoke (the view material is
+   enrolled and sealed on the device); in a normal browser the existing dashboard routes are used. */
+async function setWatch(on) {
+  on = !!on;
+  const cur = watchStatus().watch === true;
+  if (on === cur) return;
+  if (on) {
+    const secs = watchFallbackFromForm();
+    if (secs == null) {
+      toast("Fallback interval must be between 30 and 600 seconds", "bad");
+      return;
+    }
+    if (nativeHas("watchEnrol")) {
+      await watchNativeEnrol(secs);
+    } else {
+      const ok = await reauth("Enable live balances while locked? Confirm your wallet passphrase. Read-only monitoring uses the official full view key and never gets spending keys.");
+      if (!ok) {
+        toast("Live balances not enabled — confirmation cancelled", "info");
+        renderView(true);
+        return;
+      }
+      try {
+        await withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Enable live balances while locked");
+        delete S.forms["watch.fallback"];
+        toast("Live balances while locked enabled", "ok");
+      } catch (e) {
+        toastApiErr(e, "Could not enable live balances");
+      }
+    }
+  } else {
+    if (nativeHas("watchRevoke")) {
+      await watchNativeRevoke();
+    } else {
+      try {
+        await postJ("/api/watch/disable", {});
+        toast("Live balances while locked disabled — monitor access removed", "ok");
+      } catch (e) {
+        toastApiErr(e, "Could not disable live balances");
+      }
+    }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+async function saveWatchFallback() {
+  const secs = watchFallbackFromForm();
+  if (secs == null) {
+    toast("Fallback interval must be between 30 and 600 seconds", "bad");
+    return;
+  }
+  if (watchStatus().watch !== true) {
+    S.forms["watch.fallback"] = String(secs);
+    toast("Fallback interval saved — it applies when live balances are enabled", "ok");
+    renderView(true);
+    return;
+  }
+  const ok = await reauth("Change the live-balance fallback scan interval? Confirm your wallet passphrase.");
+  if (!ok) {
+    renderView(true);
+    return;
+  }
+  try {
+    await withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Change the live-balance fallback interval");
+    delete S.forms["watch.fallback"];
+    toast("Fallback interval saved: " + secs + " seconds", "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not save the fallback interval");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    renderView(true);
+  }
+}
+/* Honest read-only scanner status from the live-balance status object: "ready" only when the
+   scanner has produced a full-view snapshot (live/catching-up); "not ready" when enabled but no
+   snapshot exists yet (view_level unreadable/unavailable or no heights). Never fabricates one. */
+function watchScannerStatusNow() {
+  const w = watchStatus();
+  if (w.watch !== true) return { tone: "neutral", ready: false, text: "Off — the read-only scanner is not running" };
+  if (!S.connected) return { tone: "warn", ready: false, text: "Scanner status unavailable — connection to the dashboard lost" };
+  const lvl = String(w.view_level || "").toLowerCase();
+  const state = String(w.balance_state || "").toLowerCase();
+  const ind = String(w.indicator || "").toLowerCase();
+  const sc = snapNum(w.scan_height);
+  const nh = snapNum(w.node_height);
+  const hasSnap = lvl === "full" && state !== "unavailable" && sc != null && sc > 0 && nh != null && nh > 0;
+  if (!hasSnap) {
+    // snapshot_missing (additive status field): no snapshot file exists yet (normal while the
+    // first full scan runs) vs an existing snapshot that is unreadable/corrupt (revoke advice).
+    const why = w.snapshot_missing === true ? "no full-view snapshot yet" : lvl === "unreadable" ? "view data is unreadable" : lvl === "incoming" ? "incoming-only view is not exact" : "no full-view snapshot yet";
+    return { tone: "bad", ready: false, text: "Scanner not ready — " + why };
+  }
+  if (state === "live" && (ind === "green" || ind === "")) return { tone: "ok", ready: true, text: "Scanner ready — live full-view snapshot at height " + fmtN(sc) };
+  if (state === "stale") return { tone: "warn", ready: true, text: "Scanner ready — catching up or stale snapshot (scan " + fmtN(sc) + " of node " + fmtN(nh) + ")" };
+  return { tone: "warn", ready: true, text: "Scanner ready — " + snapStateLabel(state) + " snapshot (scan " + fmtN(sc) + " of node " + fmtN(nh) + ")" };
+}
+/* Live snapshot extras shown while monitoring is enabled: bonds / staking rewards from the
+   separately verified bond cache (with honest provenance; unavailable is never shown as zero),
+   unclaimed reward-account diagnostics, and the recent incoming transaction history. Every
+   dynamic value is escaped; amounts are exact integer atoms. */
+function watchLiveSectionHtml() {
+  const w = watchStatus();
+  if (w.watch !== true) return "";
+  if (!S.connected) {
+    return `<div class="note mt8" id="watchLiveUnavailable">Live snapshot details are unavailable while the connection to the dashboard is lost.</div>`;
+  }
+  const live = String(w.balance_state || "").toLowerCase() === "live";
+  const bs = String(w.bonds_source || "");
+  const known = live && w.bonds_known !== false && bs !== "unknown" && bs !== "unavailable" && snapAtoms(w.bonded_atoms) != null;
+  const unavail = "Unavailable";
+  const bondedTxt = known ? fmtAtomsZ0(w.bonded_atoms) : live ? unavail : "—";
+  const bondCountTxt = known && snapAtoms(w.bond_count) != null ? fmtN(snapNum(w.bond_count)) : live ? unavail : "—";
+  const stakingTxt = known && snapAtoms(w.staking_rewards_atoms) != null ? fmtAtomsZ0(w.staking_rewards_atoms) : live ? unavail : "—";
+  let cacheTxt;
+  if (!live) cacheTxt = "Shown only for a Live snapshot";
+  else if (known) cacheTxt = bs === "verified_cache" || bs === "" ? "Verified bond cache (run/wallet.bonds.json)" : bs;
+  else cacheTxt = "Unavailable — verified bond cache absent or stale; unlock and refresh bonds in Staking";
+  const cacheBits = [];
+  const ca = snapNum(w.bond_cache_at);
+  const ch = snapNum(w.bond_cache_height);
+  if (live && known && ca != null && ca > 0) cacheBits.push("updated " + fmtAgo(ca));
+  if (live && known && ch != null && ch > 0) cacheBits.push("cache height " + fmtN(ch));
+  const cacheFull = cacheTxt + (cacheBits.length ? " · " + cacheBits.join(" · ") : "");
+  const rw = w.rewards && typeof w.rewards === "object" ? w.rewards : null;
+  let rwTxt;
+  if (!live) rwTxt = "Shown only for a Live snapshot";
+  else if (!rw) rwTxt = "Unavailable — not reported by the scanner";
+  else if (rw.supported === false) rwTxt = "Not supported on this network";
+  else if (rw.registered === false) rwTxt = "Reward account not registered";
+  else rwTxt = "Claimable " + fmtAtomsZ0(rw.claimable_atoms) + " of " + fmtAtomsZ0(rw.total_atoms) + " unclaimed (diagnostics only — never part of the balance)";
+  const trs = Array.isArray(w.transfers) ? w.transfers : [];
+  let histHtml;
+  if (!live) {
+    histHtml = `<div class="note mt8" id="watchHistoryEmpty">Recent transaction history is shown only for a Live snapshot.</div>`;
+  } else if (!trs.length) {
+    histHtml = `<div class="note mt8" id="watchHistoryEmpty">No incoming transactions in the live snapshot.</div>`;
+  } else {
+    const rows = trs
+      .slice(0, 100)
+      .map((t) => {
+        const side = String((t && (t.type || t.direction)) || "").toLowerCase() === "out" ? "Sent" : "Received";
+        const kind = String((t && t.kind) || "unknown");
+        const amt = fmtAtomsZ0(t && t.amount_atoms);
+        const h = t && t.height != null && snapNum(t.height) != null ? fmtN(snapNum(t.height)) : "—";
+        const conf = t && t.confirmations != null && snapNum(t.confirmations) != null ? fmtN(snapNum(t.confirmations)) : "—";
+        const flags = [];
+        if (t && t.final === true) flags.push("final");
+        if (t && t.spent === true) flags.push("spent");
+        else flags.push("unspent");
+        return `<tr><td>${esc(side)}</td><td>${esc(kind)}</td><td class="num">${esc(amt)}</td><td class="num">${esc(h)}</td><td class="num">${esc(conf)}</td><td>${esc(flags.join(" · "))}</td></tr>`;
+      })
+      .join("");
+    histHtml = `<div class="table-wrap mt8" id="watchHistoryList"><table class="tbl" aria-label="Recent incoming transactions from the live snapshot"><thead><tr><th>Direction</th><th>Kind</th><th class="num">Amount</th><th class="num">Height</th><th class="num">Confirmations</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  return `<div id="watchLiveData" class="mt12">
+    <div class="rows tight">
+      ${krow("Bonded (verified bond cache)", `<span id="watchBondedValue">${esc(bondedTxt)}</span>`)}
+      ${krow("Bonds", `<span id="watchBondCountValue">${esc(bondCountTxt)}</span>`)}
+      ${krow("Staking rewards (claimed)", `<span id="watchStakingValue">${esc(stakingTxt)}</span>`)}
+      ${krow("Bond cache source", `<span id="watchBondSource">${esc(cacheFull)}</span>`)}
+      ${krow("Unclaimed reward account", `<span id="watchRewardsText">${esc(rwTxt)}</span>`)}
+    </div>
+    <div class="note mt8" id="watchHistoryNote">Recent incoming transactions from the read-only live snapshot (exact amounts; no addresses are included).</div>
+    <div id="watchHistory">${histHtml}</div>
+  </div>`;
+}
+function liveBalancesCardHtml() {
+  const w = watchStatus();
+  const on = w.watch === true;
+  const fb = w.fallback_seconds != null && isFinite(Number(w.fallback_seconds)) ? Math.round(Number(w.fallback_seconds)) : 60;
+  const fbVal = formOr("watch.fallback", String(fb));
+  const snap = balanceSnapshot();
+  const scn = watchScannerStatusNow();
+  const stLine = on ? snap.stateLabel + " · " + snap.indicatorText + (snap.statusText ? " — " + snap.statusText : "") : "Off — balances come from the unlocked wallet session only (cached snapshot while locked).";
+  return `<div class="card mt16" id="liveBalancesCard">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Live balances while locked</h2><span class="sp"></span><span class="chip ${snap.tone}" id="watchStateChip">${esc(snap.stateLabel)}</span></div>
+    <div class="lrow wrap">
+      <div class="lr-ic neutral">${icon("eye")}</div>
+      <div class="lr-main"><div class="lr-t">Live balances while locked (read-only full view key)</div><div class="lr-s">Show the exact wallet balance on Overview, Wallet, Staking and Rewards while spending stays locked. Off by default.</div></div>
+      <div class="lr-right"><button type="button" class="switch ${on ? "on" : ""}" id="setWatch" role="switch" aria-checked="${on}" aria-label="Live balances while locked" onclick="toggleWatch()"></button></div>
+    </div>
+    <div class="rows tight mt12">
+      ${krow("Status", `<span id="watchStateText">${esc(stLine)}</span>`)}
+      ${krow("Read-only scanner", `<span id="watchScannerState" class="chip ${scn.tone}">${esc(scn.text)}</span>`)}
+      ${krow("Fallback scan interval (seconds)", `<div class="rowf as-inline"><input id="setWatchFallback" class="input as-num" type="number" min="30" max="600" step="1" inputmode="numeric" aria-label="Fallback scan interval in seconds" value="${esc(fbVal)}" oninput="S.forms['watch.fallback']=this.value"><button type="button" class="btn btn-soft btn-sm" id="setWatchFallbackSave" onclick="saveWatchFallback()">${icon("check")}Save interval</button></div>`)}
+    </div>
+    ${watchLiveSectionHtml()}
+    ${on ? `<div class="rowf mt12"><button type="button" class="btn btn-ghost" id="watchRevoke" onclick="setWatch(false)">${icon("trash")}Revoke live-balance access</button></div>` : ""}
+    <div class="note mt8" id="watchHelp">Uses the official full view key capability, read-only: no spending keys are created or used, no spending RPC is called and there is no public RPC fallback. In the Android app enabling generates a separate watch-only wallet passphrase in the app, seals it with the device Keystore (run/watch.sealed, never exported, logged or notified) and runs an isolated watch-only z0-wallet-rpc (127.0.0.1:9941) that writes the snapshot; the page never sees the passphrase or the view key. Opting out stops that scanner and wipes the sealed material. Live (green) only with a healthy synced node and a fresh canonical full-view scan; yellow means catching up or cached; red means failed or disconnected. Bonds and staking rewards come from the separately verified bond cache and are shown as unavailable (never zero) when it is missing or stale. The same snapshot is shown consistently on Overview, Wallet, Staking and Rewards, and the eye stays closed while spending is locked.</div>
+  </div>`;
+}
+
+/* ---- Wallet notifications (Settings -> Alerts) ---- */
+const ALERT_KIND_TITLES = {
+  deposit: "New deposit",
+  mining_mature: "Mining reward matured",
+  staking_mature: "Staking reward matured",
+  bond_confirmed: "Bond created",
+  bond_failed: "Automatic bond failed",
+  monitor_failed: "Balance monitoring interrupted",
+  mining_reward: "Mining reward received",
+  staking_reward: "Staking reward received",
+  autostake_proposal: "Automatic staking proposal ready",
+  monitor_recovered: "Balance monitoring restored",
+  mining_reward_matured: "Mining reward matured",
+  staking_reward_matured: "Staking reward matured",
+  bondconfirmed: "Bond created",
+  bondfailed: "Automatic bond failed",
+  monitorfailed: "Balance monitoring interrupted",
+  miningreward: "Mining reward received",
+  stakingreward: "Staking reward received",
+  autostakeproposal: "Automatic staking proposal ready",
+  monitorrecovered: "Balance monitoring restored",
+  miningrewardmatured: "Mining reward matured",
+  stakingrewardmatured: "Staking reward matured",
+};
+/* v3.2.0 Phase 2: the ten individual Wallet Notification categories (canonical alert kinds,
+   the keys of POST /api/alerts/settings {"categories":{"<kind>":bool}}), grouped for display.
+   Labels are the user-facing names; the sub line explains each event in plain words. */
+const ALERT_CATEGORY_ROWS = [
+  { k: "deposit", grp: "Payments", label: "Incoming payments", sub: "New deposits to your wallet" },
+  { k: "mining_reward", grp: "Rewards", label: "Mining rewards", sub: "New mining rewards received" },
+  { k: "mining_mature", grp: "Rewards", label: "Matured mining rewards", sub: "Mining rewards that became spendable" },
+  { k: "staking_reward", grp: "Rewards", label: "Staking rewards", sub: "New staking rewards received" },
+  { k: "staking_mature", grp: "Rewards", label: "Matured staking rewards", sub: "Staking rewards that became spendable" },
+  { k: "autostake_proposal", grp: "Automatic staking", label: "Automatic staking proposals", sub: "A 100 Z0 bond proposal is waiting for your approval" },
+  { k: "bond_confirmed", grp: "Automatic staking", label: "Successful bond creation", sub: "An automatic bond was confirmed" },
+  { k: "bond_failed", grp: "Automatic staking", label: "Failed staking attempts", sub: "An automatic bond attempt failed" },
+  { k: "monitor_failed", grp: "Monitoring", label: "Monitoring interruptions", sub: "Balance monitoring stopped or is failing" },
+  { k: "monitor_recovered", grp: "Monitoring", label: "Monitoring recovery", sub: "Balance monitoring is live again" },
+];
+const ALERT_CATEGORY_GROUPS = ["Payments", "Rewards", "Automatic staking", "Monitoring"];
+function alertEntryTitle(e) {
+  if (typeof e === "string") return e;
+  if (!e || typeof e !== "object") return "Wallet alert";
+  if (e.title != null && String(e.title).trim()) return String(e.title);
+  if (e.label != null && String(e.label).trim()) return String(e.label);
+  const k = String(e.kind || e.type || e.event || "").toLowerCase();
+  return ALERT_KIND_TITLES[k] || (k ? k.replace(/_/g, " ") : "Wallet alert");
+}
+function alertEntryTime(e) {
+  if (!e || typeof e !== "object") return null;
+  const t = e.at != null ? e.at : e.time != null ? e.time : e.ts != null ? e.ts : e.unix != null ? e.unix : e.timestamp != null ? e.timestamp : null;
+  const n = snapNum(t);
+  return n != null && n > 0 ? n : null;
+}
+function alertsHistoryDedup(list) {
+  const out = [];
+  const seen = {};
+  (Array.isArray(list) ? list : []).forEach((e) => {
+    const title = alertEntryTitle(e);
+    const time = alertEntryTime(e);
+    const key = e && typeof e === "object" && e.id != null ? "id:" + String(e.id) : "k:" + String((e && (e.kind || e.type || e.event)) || "") + "|" + title + "|" + String(time == null ? "" : time);
+    if (seen[key]) return;
+    seen[key] = true;
+    out.push({ title: title, time: time });
+  });
+  return out;
+}
+/* Per-category switch rows: one .aswitch per canonical alert kind (ids alertCat_<kind>), grouped
+   Payments / Rewards / Automatic staking / Monitoring. Only the master switch and these rows use
+   the .aswitch class; the three legacy dashboard toast toggles above keep .switch, so the
+   selftest's .switch count (3) and switch order on Settings -> Alerts stay unchanged. Effective
+   state = master on AND category not explicitly false (an absent categories object means all
+   categories on, which is what an older backend / fixture returns). */
+function alertCategoryRowsHtml(on, cats) {
+  const c = cats && typeof cats === "object" ? cats : {};
+  let out = "";
+  ALERT_CATEGORY_GROUPS.forEach((grp) => {
+    const rows = ALERT_CATEGORY_ROWS.filter((r) => r.grp === grp);
+    if (!rows.length) return;
+    out += `<div class="don-label mt12">${esc(grp)}</div><div class="list">`;
+    out += rows
+      .map((r) => {
+        const eff = on && c[r.k] !== false;
+        return `<div class="lrow wrap" data-alert-cat="${esc(r.k)}">
+      <div class="lr-ic neutral">${icon("bell")}</div>
+      <div class="lr-main"><div class="lr-t">${esc(r.label)}</div><div class="lr-s">${esc(r.sub)}</div></div>
+      <div class="lr-right"><button type="button" class="aswitch ${eff ? "on" : ""}" id="alertCat_${esc(r.k)}" role="switch" aria-checked="${eff}" aria-label="${esc(r.label)}" onclick="toggleAlertCategory('${esc(r.k)}')" ${on ? "" : "disabled"}></button></div>
+    </div>`;
+      })
+      .join("");
+    out += `</div>`;
+  });
+  return out;
+}
+function alertCategoryLabel(kind) {
+  const r = ALERT_CATEGORY_ROWS.find((x) => x.k === kind);
+  return r ? r.label : String(kind || "");
+}
+/* Blocked-banner actions: use the app bridge when present (requestNotifications asks Android 13+
+   for POST_NOTIFICATIONS; openSecuritySettings opens the Android settings screen); a browser
+   without the bridge gets an explanatory toast instead of a silent no-op. */
+function alertsAllowNotifications() {
+  if (nativeHas("requestNotifications")) {
+    try {
+      Z0Native.requestNotifications();
+      return;
+    } catch (e) {}
+  }
+  toast("Notification permission is requested inside the Android app", "info");
+}
+function alertsOpenAndroidSettings() {
+  if (nativeHas("openSecuritySettings")) {
+    try {
+      Z0Native.openSecuritySettings();
+      return;
+    } catch (e) {}
+  }
+  toast("Notification settings are in Android system settings on the device", "info");
+}
+/* Wallet notifications card: #setAlerts master switch, #alertsBlocked when system notifications
+   are denied (with Allow / Android settings buttons), the ten per-category switches, the
+   lock-screen privacy note, deduplicated #alertsHistory and the private-by-default note. None of
+   these switches use the legacy .switch class so the existing three dashboard alert toggles
+   above stay the only .switch controls on this page. */
+function walletAlertsCardHtml() {
+  const al = alertsStatus();
+  const on = al.notifications === true;
+  const blocked = al.permission === "denied" || al.system_blocked === true;
+  const hist = alertsHistoryDedup(al.history);
+  const cats = al.categories && typeof al.categories === "object" ? al.categories : {};
+  const onCount = ALERT_CATEGORY_ROWS.filter((r) => cats[r.k] !== false).length;
+  const rows = hist.length
+    ? hist
+        .map((h) => `<div class="lrow"><div class="lr-ic neutral">${icon("bell")}</div><div class="lr-main"><div class="lr-t">${esc(h.title)}</div><div class="lr-s">${h.time != null ? esc(fmtDateTime(h.time)) : "time not reported"}</div></div></div>`)
+        .join("")
+    : `<div class="empty">${icon("bell")}<b>No wallet alerts yet</b><span>Deposits, mining and staking rewards, automatic staking proposals and bond results, and monitoring interruptions appear here.</span></div>`;
+  const privNote = "Amounts, addresses and identifiers are hidden on the Android lock screen by default. A locked screen shows only generic text (\"Z0 wallet activity\" and a kind-only sentence); the kind and the amount appear only while the device is unlocked. Notifications never include private keys, view keys, passphrases or transaction secrets.";
+  return `<div class="card mt16" id="alertsCard">
+    <div class="card-h"><div class="card-ic violet">${icon("bell")}</div><h2>Wallet Notifications</h2><span class="sp"></span>${blocked ? "" : `<span class="chip ${on ? "ok" : "neutral"}" id="alertsStateChip">${on ? "On" : "Off"}</span>`}</div>
+    <div class="lrow wrap">
+      <div class="lr-ic neutral">${icon("bell")}</div>
+      <div class="lr-main"><div class="lr-t">Wallet notifications</div><div class="lr-s">Private Android notifications for incoming payments, mining and staking rewards, automatic staking proposals and bond results, and monitoring interruptions or recovery. Off by default.</div></div>
+      <div class="lr-right"><button type="button" class="aswitch ${on ? "on" : ""}" id="setAlerts" role="switch" aria-checked="${on}" aria-label="Wallet notifications" onclick="toggleWalletAlerts()"></button></div>
+    </div>
+    ${blocked ? `<div class="banner warn mt12" id="alertsBlocked" role="status">${icon("alert")}<div class="bn-body"><div>System notifications are blocked — alerts stay in the in-app history.</div><div class="rowf mt8"><button type="button" class="btn btn-soft btn-sm" id="alertsAllowBtn" onclick="alertsAllowNotifications()">Allow notifications</button><button type="button" class="btn btn-ghost btn-sm" id="alertsSettingsBtn" onclick="alertsOpenAndroidSettings()">Android settings</button></div></div></div>` : ""}
+    <div class="mt12" id="alertsCategories"><div class="don-label">Notify me about${on ? " (" + onCount + " of " + ALERT_CATEGORY_ROWS.length + " on)" : ""}</div>
+      ${on ? `<div class="note">Choose which wallet events raise an Android notification. Turning a category off stops its notifications only — the event still appears in the in-app history below, and notifications already skipped are never delivered later.</div>` : `<div class="note">Turn on Wallet notifications above to choose categories. Every category starts on; the switches below take effect once notifications are enabled.</div>`}
+      ${alertCategoryRowsHtml(on, cats)}
+    </div>
+    <div class="note mt8" id="alertsPrivacyNote">${esc(privNote)}</div>
+    <div class="mt12"><div class="don-label">In-app alert history${hist.length ? " (" + hist.length + ")" : ""}</div><div id="alertsHistory" class="list">${rows}</div></div>
+  </div>`;
+}
+function toggleWalletAlerts() {
+  return setWalletAlerts(!(alertsStatus().notifications === true));
+}
+async function setWalletAlerts(on) {
+  on = !!on;
+  const cur = alertsStatus().notifications === true;
+  if (on === cur) return;
+  if (on) {
+    const ok = await reauth("Enable wallet notifications? Confirm your wallet passphrase. Alerts are generic and hide amounts, addresses and identifiers on the lock screen.");
+    if (!ok) {
+      toast("Wallet notifications not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return;
+    }
+    try {
+      if (nativeHas("requestNotifications")) Z0Native.requestNotifications();
+    } catch (e) {}
+    try {
+      await withFresh(() => postJ("/api/alerts/settings", { notifications: true }), "Enable wallet notifications");
+      toast("Wallet notifications enabled", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not enable wallet notifications");
+    }
+  } else {
+    try {
+      await postJ("/api/alerts/settings", { notifications: false });
+      toast("Wallet notifications disabled", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not disable wallet notifications");
+    }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+/* v3.2.0 Phase 2: flip one notification category. The server stores it through
+   POST /api/alerts/settings {"categories":{"<kind>":bool}} (no fresh-auth window needed; the
+   withFresh wrapper still re-prompts and retries once if the dashboard ever answers
+   "reauth required"). The switch is inert while the master switch is off: it only shows a hint
+   then. A failure re-renders from the unchanged server state so the switch never lies. */
+async function toggleAlertCategory(kind) {
+  const k = String(kind || "");
+  const row = ALERT_CATEGORY_ROWS.find((r) => r.k === k);
+  if (!row) return;
+  const al = alertsStatus();
+  if (al.notifications !== true) {
+    toast("Turn on wallet notifications first", "info");
+    return;
+  }
+  const cats = al.categories && typeof al.categories === "object" ? al.categories : {};
+  const want = cats[k] === false; // currently off -> turn on; otherwise turn off
+  try {
+    await withFresh(() => postJ("/api/alerts/settings", { categories: { [k]: want } }), "Change wallet notification categories");
+    toast((want ? "Notifications on: " : "Notifications off: ") + row.label, "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not update wallet notification categories");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+
+/* ---- Storage Saver forecast contract section (#saverForecastV2) ----
+   Contract values come from status.storage_saver.forecast.contract (preferred), then
+   status.storage_saver.contract, then the /api/storage/forecast endpoint response. When none is
+   present the section is not rendered (older backends keep the existing card unchanged). */
+function fcContractOf(st) {
+  const sources = [];
+  if (st && typeof st === "object" && st.storage_saver && typeof st.storage_saver === "object") sources.push(st.storage_saver);
+  if (S.status && S.status.storage_saver && typeof S.status.storage_saver === "object") sources.push(S.status.storage_saver);
+  const looksLikeContract = (o) => !!o && typeof o === "object" && (o.measured_gb_day !== undefined || o.free_after_gb !== undefined || o.model_label !== undefined || o.projected_30d_gb !== undefined || o.days_to_eligibility !== undefined);
+  for (const ss of sources) {
+    const f = ss.forecast && typeof ss.forecast === "object" ? ss.forecast : null;
+    if (f && f.contract && typeof f.contract === "object") return f.contract;
+    if (ss.contract && typeof ss.contract === "object") return ss.contract;
+    if (looksLikeContract(f)) return f;
+  }
+  const top = S.status && S.status.contract && typeof S.status.contract === "object" ? S.status.contract : null;
+  if (looksLikeContract(top)) return top;
+  const g = S.storageForecast;
+  if (g && typeof g === "object") {
+    if (g.contract && typeof g.contract === "object") return g.contract;
+    const gf = g.forecast && typeof g.forecast === "object" ? g.forecast : null;
+    if (gf && gf.contract && typeof gf.contract === "object") return gf.contract;
+    if (looksLikeContract(gf)) return gf;
+    if (looksLikeContract(g)) return g;
+  }
+  return null;
+}
+/* Two-decimal contract string ("6.63") or null; numbers are formatted to two decimals. */
+function fcv2Fmt(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return isFinite(v) ? v.toFixed(2) : null;
+  const t = String(v).trim();
+  if (!/^-?\d+(\.\d+)?$/.test(t)) return null;
+  const n = Number(t);
+  return isFinite(n) ? n.toFixed(2) : null;
+}
+function fcv2Int(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return isFinite(n) ? Math.trunc(n) : null;
+}
+function fcv2Group(n) {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+function saverForecastV2Html(st) {
+  const c = fcContractOf(st);
+  if (!c) return "";
+  const phase = c.phase != null && String(c.phase).trim() !== "" ? String(c.phase) : null;
+  const measured = fcv2Fmt(c.measured_gb_day);
+  const elig = fcv2Int(c.eligibility);
+  const rem = fcv2Int(c.remaining_blocks);
+  const days = fcv2Fmt(c.days_to_eligibility);
+  const extra = fcv2Fmt(c.extra_gb);
+  const freeAfter = fcv2Fmt(c.free_after_gb);
+  const modelLabel = c.model_label != null && String(c.model_label).trim() !== "" ? String(c.model_label) : null;
+  const projMb = fcv2Fmt(c.projected_mb_day);
+  const proj30 = fcv2Fmt(c.projected_30d_gb);
+  const reserveWarn = c.reserve_warning === true;
+  const reclaimWarn = c.reclaim_warning === true;
+  const logical = fcv2Fmt(c.logical_gb_day);
+  const reserveHtml = reserveWarn ? `<div class="banner warn mt8" id="fcReserveWarn" role="status">${icon("alert")}<div class="bn-body">Reserve first: projected free space would fall below the stop reserve.</div></div>` : "";
+  const reclaimHtml = reclaimWarn ? `<div class="banner bad mt8" id="fcReclaimWarn" role="status">${icon("alert")}<div class="bn-body">Reclamation not effective: allocated space is still rising after failed passes — eligibility is not reclamation.</div></div>` : "";
+  const disp = (x) => (x == null ? "—" : x);
+  // Measured (physical allocation) is shown once and never substituted by a model value.
+  const measuredLine = measured != null ? measured + " GB/day" : "Insufficient samples";
+  let logicalText = "—";
+  if (logical != null) logicalText = logical + " GB/day";
+  else if (S.status && S.status.storage && typeof saverGrowthLogical === "function") {
+    try {
+      const lg = saverGrowthLogical(S.status.storage);
+      if (lg && lg.text) logicalText = String(lg.text);
+    } catch (e) {}
+  }
+  const stg = S.status && S.status.storage && typeof S.status.storage === "object" ? S.status.storage : null;
+  const reclaimTxt = c.reclaimed_gb != null && fcv2Fmt(c.reclaimed_gb) != null ? fcv2Fmt(c.reclaimed_gb) + " GB" : stg && stg.reclaimed_bytes != null ? fmtBytes(stg.reclaimed_bytes) : "—";
+  const projectionLine = projMb != null ? projMb + " MB/day" : proj30 != null ? proj30 + " GB over 30 days" : "Insufficient samples";
+  return `<section id="saverForecastV2" class="fcv2" aria-label="Storage forecast verification">
+    <div class="don-label">Storage forecast — measured vs projected</div>
+    <div class="fcv2-grid">
+      <div class="fcv2-row" id="fcPhase">Phase: ${esc(disp(phase))}</div>
+      <div class="fcv2-row" id="fcMeasured">Measured physical growth: ${esc(measured != null ? measured + " GB/day" : "—")}</div>
+      <div class="fcv2-row" id="fcEligible">First eligible block: ${esc(elig != null ? fcv2Group(elig) : "—")}</div>
+      <div class="fcv2-row" id="fcRemaining">Blocks to eligibility: ${esc(rem != null ? String(rem) : "—")}</div>
+      <div class="fcv2-row" id="fcDays">Time to eligibility: ${esc(days != null ? days + " days" : "—")}</div>
+      <div class="fcv2-row" id="fcExtra">Additional growth before eligibility: ${esc(extra != null ? extra + " GB" : "—")}</div>
+      <div class="fcv2-row" id="fcFreeAfter">Free space after growth: ${esc(freeAfter != null ? freeAfter + " GB" : "—")}</div>
+      <div class="fcv2-row" id="fcModel">Model: ${esc(disp(modelLabel))}</div>
+      ${projMb != null ? `<div class="fcv2-row" id="fcProjMb">Projected rate: ${esc(projMb)} MB/day</div>` : ""}
+      <div class="fcv2-row" id="fcProj30">30-day projection: ${esc(proj30 != null ? proj30 + " GB" : "—")}</div>
+    </div>
+    ${reserveHtml}${reclaimHtml}
+    <div class="fcv2-lines">
+      <div id="fcLineMeasured">Measured (physical allocation): ${esc(measuredLine)}</div>
+      <div id="fcLineLogical">Logical growth (not physical): ${esc(logicalText)}</div>
+      <div id="fcLineReclaim">Actual reclamation (reported/punched separate): ${esc(reclaimTxt)}${reclaimWarn ? " — not effective" : ""}</div>
+      <div id="fcLineProjection">Projection (conditional model — not measured): ${esc(projectionLine)}</div>
+    </div>
+  </section>`;
+}
+
+/* ------------------------------------------------------------------------------------------------
    21. Alerts, polling, boot
    ------------------------------------------------------------------------------------------------ */
 function checkAlerts(st) {
@@ -8200,7 +12503,8 @@ function boot() {
   loadPrefs();
   applyTheme();
   const q = new URLSearchParams(location.search);
-  if (q.get("theme") === "light" || q.get("theme") === "dark") {
+  if (GabaraLooks.valid(q.get("theme"))) {
+    // Boot override (capture/test tooling): in memory only, never saved to the preferences cookie.
     S.prefs.theme = q.get("theme");
     applyTheme();
   }
@@ -8223,6 +12527,30 @@ function boot() {
     } catch (err) {}
   });
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      // Keep keyboard focus inside an open dialog (focus trap): Tab from the last focusable
+      // control wraps to the first, Shift+Tab from the first wraps to the last.
+      try {
+        const o = $("overlay");
+        const md = o && overlayKind === "dialog" ? o.querySelector(".modal") : null;
+        if (md) {
+          // HTML controls only (an SVG <use href> is not focusable and must not become the wrap target).
+          const f = Array.from(md.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')).filter((el) => !el.disabled && el.namespaceURI === "http://www.w3.org/1999/xhtml" && el.getClientRects().length > 0);
+          if (f.length) {
+            const first = f[0], last = f[f.length - 1], ae = document.activeElement;
+            if (e.shiftKey) {
+              if (ae === first || !md.contains(ae)) {
+                e.preventDefault();
+                last.focus();
+              }
+            } else if (ae === last || !md.contains(ae)) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+        }
+      } catch (err) {}
+    }
     if (e.key === "Escape") {
       if (S.wizard.open) return;
       closeOverlay();
@@ -8315,6 +12643,27 @@ function boot() {
     walletEyeDebug,
     stopPolling,
     startPolling,
+    // v3.2.0: snapshot, automatic staking and notification helpers (read-only accessors).
+    balanceSnapshot,
+    fmtAtomsZ0,
+    openAutoStakeModal,
+    refreshAuxStatus,
+    // v3.2.0 Phase 3: unresolved-intent recovery helpers (reconcile / dismiss with verified evidence).
+    reconcileAutoStake,
+    dismissAutoStake,
+    autoStateKey,
+    autoUnresolvedInfo,
+    // v3.2.0 Phase 1: read-only live-balance scanner status / extras helpers.
+    watchScannerStatusNow,
+    get watchStatus() {
+      return watchStatus();
+    },
+    get autoStake() {
+      return autoStatus();
+    },
+    get alertsStatus() {
+      return alertsStatus();
+    },
   };
   // clock tick every 15 s (keeps the topbar clock fresh without re-rendering)
   setInterval(() => {

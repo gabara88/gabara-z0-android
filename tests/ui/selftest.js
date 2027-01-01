@@ -153,7 +153,7 @@
     step("shell: 8 primary sections in sidebar", qa("#sideNav .side-link").length === 8, qa("#sideNav .side-link").length);
     step("shell: 8 bottom navigation items", qa("#bottomNav .bn-item").length === 8, qa("#bottomNav .bn-item").length);
     step("shell: topbar shows node online + wallet chip", /Node online/.test(txt("#topbar")) && /Wallet unlocked/.test(txt("#topbar")), txt("#topbar"));
-    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.1\.0 \(34\)/.test(txt("#sideFoot")) && /core 3\.0\.1 \(gdb20455\)/.test(txt("#sideFoot")), txt("#sideFoot"));
+    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.2\.0 \(36\)/.test(txt("#sideFoot")) && /core 3\.0\.2 \(g634501b\)/.test(txt("#sideFoot")), txt("#sideFoot"));
     await until(() => S.bonds && S.bonds.count === 5, 7000);
     await until(() => S.history && S.history.points && S.history.points.length > 50, 6000);
     step("bonds: parsed 5 fixture bonds (500 total, 300 active, 200 pending)", S.bonds && S.bonds.count === 5 && S.bonds.total === 500e8 && S.bonds.active === 300e8 && S.bonds.pending === 200e8, S.bonds ? JSON.stringify({ c: S.bonds.count, t: S.bonds.total, a: S.bonds.active, p: S.bonds.pending }) : "no bonds");
@@ -1332,40 +1332,173 @@
     z.stopPolling(); // storage fixture mutations below must not be overwritten by a background poll
     let stv = txt("#view");
     step("storage: capacity bar + used/free/total in GB", !!q("#view .prog > i") && /GB/.test(stv) && /used/.test(stv) && /free of/.test(stv));
-    step("storage: prioritised measured growth, available storage, reclaimed by pruning and cache cards", /Measured Daily Growth/.test(stv) && /8\.05 GB\/day/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /Available Storage/.test(stv) && /50\.8 GB/.test(stv) && /Reclaimed by Pruning/.test(stv) && /Statements Cache/.test(stv) && /Unbounded/.test(stv) && !/6\.5 GB/.test(stv));
-    step("storage: forecast panel lists available storage, physical size, reclaimed, measured growth, lifespan and saver status", /Storage Forecast & Safe-Stop/.test(stv) && /Available storage/.test(stv) && /Physical blockchain size/.test(stv) && /Actual space reclaimed/.test(stv) && /Measured daily growth/.test(stv) && /Estimated remaining storage lifespan/.test(stv) && /Storage Saver status/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /~5\.2 days/.test(stv) && /Physical forecast samples/.test(stv) && /measured allocated trend/.test(stv) && /lstat/.test(stv) && /Data dir allocated \/ logical/.test(stv) && /Logical growth \(blocks\.z0, secondary\)/.test(stv) && !/Projected full/.test(stv) && !/6\.5 GB/.test(stv));
+    step("storage: duplicate forecast cards and stat cards removed; one Storage Saver card carries the forecast", !/Storage Forecast & Safe-Stop/.test(stv) && qa("#view .stats").length === 0 && qa("#view [data-storage-saver]").length === 1 && !!q("#view [data-saver-summary]") && !!q("#view [data-saver-phase-chip]") && !/Estimated remaining storage lifespan|Estimated remaining lifespan/.test(txt(q("#view [data-storage-saver]"))));
+    step("storage: measured allocated growth, chain file, reclaimed and cache appear once in the saver card; backup signals kept separate", /Measured allocated growth \(app-wide\)/.test(stv) && /Chain file \(blocks\.z0 only\)/.test(stv) && /Statements cache/.test(stv) && /Unbounded/.test(stv) && /Data dir allocated \/ logical/.test(stv) && /Logical growth \(blocks\.z0, chain-only\)/.test(stv) && !/6\.5 GB/.test(stv));
     await until(() => canvasDrawn("canvas[data-chart='nsGrowth']"), 4000);
     step("storage: data growth history chart drawn (physical + logical series)", canvasDrawn("canvas[data-chart='nsGrowth']"));
     step("storage: filesystem compatibility (f2fs + punch supported)", /f2fs · hole punch supported/.test(cardRow("Database & Filesystem", "Filesystem")) && /f2fs/.test(stv) && /hole punch supported/.test(stv));
     step("storage: external storage identified as not implemented", /External Storage/.test(stv) && /Not implemented in this build/.test(stv));
-    step("storage: logical size, physical allocation, reclaimed/punched and prune journal kept separately", /Logical size/.test(stv) && /Physical allocated/.test(stv) && /Reclaimed \(punched\)/.test(stv) && /Prune journal/.test(stv) && /Logical growth \(blocks\.z0\)/.test(stv) && /Actual space reclaimed/.test(stv) && /Prune passes reported/.test(stv) && /Optimised growth \(projection\)/.test(stv));
-    // rc11: Gabara Storage Saver — five displayed states, ON/OFF switch, automatic activation states and estimates
+    step("storage: logical size, physical allocation, reclaimed/punched and prune journal kept separately", /Logical size/.test(stv) && /Physical allocated/.test(stv) && /Reclaimed \(punched\)/.test(stv) && /Prune journal/.test(stv) && /never added/.test(stv));
+
+    // ---- v3.2.0 Storage Saver forecast: ONE summary + expandable details; base = stock legacy
     const _stOrig = JSON.parse(JSON.stringify(S.status.storage));
     const _estOrig = JSON.parse(JSON.stringify(S.status.system.storage_est || {}));
     let baseSaver = q("#view [data-storage-saver]");
-    step("saver: stock defaults show ⚪ Disabled + Network finality · Inactive; irreversible-removal warning shown", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "stock-legacy" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && /Gabara Storage Saver is off\. Stock retention \(z0 2\.2\.0\): full proofs are kept for the latest 40,320 blocks \(two weeks\) and are only pruned below the assume-valid checkpoint; statements cache unbounded\./.test(txt(q("#view [data-saver-explain]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)));
-    step("saver: accessible region/status labels and expandable How pruning affects recovery", !!baseSaver && baseSaver.getAttribute("role") === "region" && baseSaver.getAttribute("aria-label") === "Gabara Storage Saver" && (q("#view [data-storage-saver] [data-saver-status]").getAttribute("aria-label") || "") === "Gabara Storage Saver status: Disabled" && !!q("#view details.saver-details > summary") && /How pruning affects recovery/.test(txt(q("#view details.saver-details > summary"))) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && /backup containing them or an available peer/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /--prune-depth 40320 --prune-checkpoint-only/.test(txt(baseSaver)) && /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)));
+    const baseSum = txt(q("#view [data-saver-summary]"));
+    step("saver v3.2: stock legacy fixture shows ⚪ Disabled setup chip and the forecast phase chip (Eligible for pruning) separately", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "stock-legacy" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && baseSaver.getAttribute("data-saver-phase") === "eligible" && /Eligible for pruning/.test(txt(q("#view [data-saver-phase-chip]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv), baseSaver ? baseSaver.getAttribute("data-saver-phase") : "no card");
+    step("saver v3.2: ONE readable summary (policy + phase + cutoff) appears exactly once; irreversible warning stays visible", /Gabara Storage Saver is off \(stock checkpoint-only retention\)/.test(baseSum) && /assume-valid checkpoint 56,400/.test(baseSum) && /oldest full-proof block stored is 1/.test(baseSum) && /prune cutoff is 7,291 \(prune depth\)/.test(baseSum) && /Pruning is eligible up to the cutoff/.test(baseSum) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && qa("#view [data-saver-summary]").length === 1 && (baseSum.match(/full proofs are kept below the assume-valid checkpoint/g) || []).length === 1 && !/Waiting for eligible blocks/.test(txt(baseSaver)), baseSum.slice(0, 220));
+    step("saver v3.2: expandable details carry policy, flags, keys, eligibility basis, reorg, checkpoint, recovery and equivocation evidence", /Retention, pruning & forecast details/.test(txt(qa("#view details.saver-details")[0])) && /How pruning affects recovery/.test(txt(qa("#view details.saver-details")[1])) && /--prune-depth 40320 --prune-checkpoint-only/.test(txt(baseSaver)) && /prune_depth/.test(txt(baseSaver)) && /prune_without_finality/.test(txt(baseSaver)) && /statements_cache_mb/.test(txt(baseSaver)) && /Eligibility basis/.test(txt(baseSaver)) && /prune depth · depth 40,320 blocks · window full: yes/.test(txt(baseSaver)) && /Reorg horizon \/ base/.test(txt(baseSaver)) && /horizon 20,160 blocks/.test(txt(baseSaver)) && /Assume-valid checkpoint/.test(txt(baseSaver)) && /height 56,400 \(bundled core checkpoint/.test(txt(baseSaver)) && /Equivocation evidence:/.test(txt(baseSaver)) && /cannot be built from this node's store/.test(txt(baseSaver)) && /run an archive node or obtain the proofs from a peer/.test(txt(baseSaver)) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /ON\/OFF switch/.test(txt(baseSaver)));
+    step("saver v3.2: base details show the eligible height from the forecast (≤ 7,291, tip 47,611); no linear lifespan headline", /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)) && !/Estimated remaining lifespan/.test(txt(baseSaver)) && txt(q("#view [data-saver-headline]")) === "Not estimable yet" && /fill complete — post-fill growth not measured yet/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && !!q("#view [data-saver-scenario]") && /Constant-rate scenario: ~5\.64 days/.test(txt(q("#view [data-saver-scenario]"))) && !/Optimised growth/.test(txt(baseSaver)), txt(q("#view [data-saver-reserve]").closest(".saver-metric")));
     step("saver: Node & Storage → Storage shows the permanent ON/OFF switch, OFF for stock defaults", !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && q("#view [data-saver-switch]").getAttribute("data-on") === "false" && !!q("#view [data-saver-switch-card]") && /Older proofs may be permanently removed/.test(txt(q("#view [data-saver-switch-card]"))));
+
+    // ---- owner-device regression fixture (inputs only): filling, 0 B prune result, eligible at tip 73,161
+    await setState("full", "&phase=filling");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    let cardF = q("#view [data-storage-saver]");
+    const sumF = txt(q("#view [data-saver-summary]"));
+    step("forecast filling: phase chip 'Filling retention window' and the 🟢 Active setup chip are separate; finality stays separate", !!cardF && cardF.getAttribute("data-saver-phase") === "filling" && /Filling retention window/.test(txt(q("#view [data-saver-phase-chip]"))) && cardF.getAttribute("data-saver-state") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))), cardF ? cardF.getAttribute("data-saver-phase") : "no card");
+    step("forecast filling: one summary states the fill plan (53,001 → tip 73,161, 15,368 blocks, ≈5.34 days), free 75.0 GB → ≈39.6 GB, reserve 5.37 GB and the unknown post-fill time", /keeps 20,160 blocks of full proofs \(seven days\)/.test(sumF) && /oldest full-proof block stored is 53,001/.test(sumF) && /eligible for pruning at chain height 73,161/.test(sumF) && /15,368 blocks \(≈5\.34 days\)/.test(sumF) && /75\.0 GB/.test(sumF) && /≈39\.6 GB/.test(sumF) && /5\.37 GB stop reserve/.test(sumF) && /Post-fill growth is not measured yet, so the time to the stop reserve after filling is not estimated\./.test(sumF) && /0 B prune result is normal while filling/.test(sumF) && qa("#view [data-saver-summary]").length === 1 && sumF.indexOf("20,160 blocks of full proofs") === sumF.lastIndexOf("20,160 blocks of full proofs"), sumF.slice(0, 240));
+    const headF = txt(q("#view [data-saver-headline]"));
+    const resTileF = txt(q("#view [data-saver-reserve]").closest(".saver-metric"));
+    step("forecast filling: headline time to the 5.37 GB stop reserve is 'Not estimable yet' (post-fill rate unknown), never the linear 10.5 days", headF === "Not estimable yet" && /Time to the 5\.37 GB stop reserve/.test(resTileF) && /post-fill rate unknown/.test(resTileF) && /fills in ≈5\.34 days/.test(resTileF) && /≈39\.6 GB free when full/.test(resTileF) && /constant-rate scenario ~10\.5 days \(not a forecast\)/.test(resTileF), resTileF.slice(0, 220));
+    step("forecast filling: eligibility tile shows tip 73,161, oldest full proof 53,001 + 20,160 blocks, ≈15,368 blocks, ≈5.34 days", /Eligible at tip 73,161/.test(txt(q("#view [data-saver-elig]"))) && /oldest full proof 53,001 \+ 20,160 blocks · ≈15,368 blocks · ≈5\.34 days/.test(txt(q("#view [data-saver-elig]").closest(".saver-metric"))), txt(q("#view [data-saver-elig]").closest(".saver-metric")));
+    step("forecast filling: additional fill ≈35.4 GB from the measured allocated rate (355 min window)", /≈35\.4 GB/.test(txt(q("#view [data-saver-fill]"))) && /measured allocated rate · 355 min window/.test(txt(q("#view [data-saver-fill]").closest(".saver-metric"))), txt(q("#view [data-saver-fill]").closest(".saver-metric")));
+    step("forecast filling: free space 75.0 GB → ≈39.6 GB, reserve 5.37 GB, above reserve by ≈34.3 GB", /75\.0 GB → ≈39\.6 GB/.test(txt(q("#view [data-saver-free]"))) && /stop reserve 5\.37 GB/.test(txt(q("#view [data-saver-free]").closest(".saver-metric"))) && /above reserve by 34\.3 GB/.test(txt(q("#view [data-saver-free]").closest(".saver-metric"))), txt(q("#view [data-saver-free]").closest(".saver-metric")));
+    step("forecast filling: measured allocated growth 6.63 GB/day over 355 min, labelled app-wide and fill-phase (not post-fill)", /6\.63 GB\/day/.test(txt(q("#view [data-saver-growth]"))) && /measured allocated growth \(app-wide\)/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))) && /355 min window/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))) && /fill-phase rate \(not post-fill\)/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))), txt(q("#view [data-saver-growth]").closest(".saver-metric")));
+    step("forecast filling: post-fill growth is labelled as a model projection (digest records, statements capped), not measured", /≈114 MB\/day/.test(txt(q("#view [data-saver-postfill]"))) && /model projection \(digest records · statements capped: 0 extra growth\) — projection, not measured/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+    step("forecast filling: chain file (blocks.z0 only) shown separately from the app-wide figure", /allocated/.test(txt(q("#view [data-saver-chain]"))) && /chain file only \(blocks\.z0\), separate from the app-wide figure/.test(txt(q("#view [data-saver-chain]").closest(".saver-metric"))), txt(q("#view [data-saver-chain]").closest(".saver-metric")));
+    step("forecast filling: 0 B prune result is normal while filling, never an error, never added to punched bytes", /0 B \(normal while filling\)/.test(txt(q("#view [data-saver-logged]"))) && /0 B reported — normal while filling \(oldest full proof 53,001 becomes eligible at tip 73,161\)/.test(txt(q("#view [data-saver-logged]").closest(".saver-metric"))) && /never added to punched bytes/.test(txt(q("#view [data-saver-logged]").closest(".saver-metric"))) && !q("#view [data-saver-error]") && !q("#view [data-saver-warning='prune']"), txt(q("#view [data-saver-logged]").closest(".saver-metric")));
+    const scenF = q("#view [data-saver-scenario]");
+    step("forecast filling: the old ~10.5-day linear figure appears ONLY as the labelled constant-rate scenario (not a forecast or an expiry date)", !!scenF && /Constant-rate scenario: ~10\.5 days to the 5\.37 GB stop reserve/.test(txt(scenF)) && /assumes the current 6\.63 GB\/day fill rate continues unchanged/.test(txt(scenF)) && /It is not a forecast, a projection of post-fill growth, or an expiry date\./.test(txt(scenF)) && !/10\.5 days/.test(txt(q("#view [data-saver-headline]"))) && !/10\.5 days/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric")).replace(/constant-rate scenario ~10\.5 days \(not a forecast\)/, "")) && cardF.getAttribute("data-saver-phase") === "filling", scenF ? txt(scenF).slice(0, 200) : "no scenario");
+    step("forecast filling: statements cache tile shows 224.8 / 256 MiB, 87.8 % of limit, oldest entries dropped first, startup compaction separate", /224\.8 \/ 256 MiB/.test(txt(q("#view [data-saver-cache]"))) && /87\.8% of limit/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /oldest entries dropped first/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /startup compaction is separate/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))), txt(q("#view [data-saver-cache]").closest(".saver-metric")));
+
+    // ---- steady growth measured: time to reserve from the measured post-fill rate, with quartile range
+    await setState("full", "&phase=steady");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const sumS = txt(q("#view [data-saver-summary]"));
+    step("forecast steady: phase chip 'Steady growth measured'; measured post-fill rate 250 MB/day drives the stop-reserve time ≈218.5 days with a quartile range", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "steady_growth" && /Steady growth measured/.test(txt(q("#view [data-saver-phase-chip]"))) && /Post-fill growth is measured at 250 MB\/day over 45 min \(5 stable samples\), rate range 200 MB–300 MB\/day/.test(sumS) && /≈218\.5 days \(range ≈182\.1–273\.2 days/.test(sumS) && txt(q("#view [data-saver-headline]")) === "~218.5 days" && /measured post-fill rate 250 MB\/day/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && /range ~182\.1 days–~273\.2 days/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && /measured, post-fill · 45 min window · 5 samples · range 200 MB\/day–300 MB\/day/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), sumS.slice(0, 240));
+
+    // ---- reclaiming: no countdown while prune passes settle
+    await setState("full", "&phase=reclaiming");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast reclaiming: phase chip 'Reclaiming space', last pass 1 block / 2.10 MB reported, no countdown while passes settle", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "reclaiming" && /Reclaiming space/.test(txt(q("#view [data-saver-phase-chip]"))) && /Reclamation is in progress: the last reported prune pass dropped 1 stored block\(s\) \(2\.10 MB reported reclaimed/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "Not estimable yet" && /growth measurement paused while prune passes settle/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-summary]")).slice(0, 220));
+
+    // ---- reserve-first warning (free 30 GB)
+    await setState("full", "&phase=reservefirst");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const rfw = q("#view [data-saver-warning='reserve']");
+    step("forecast reserve-first: visible warning when free space reaches the stop reserve before the window fills; headline ~3.72 days; scenario hidden", !!rfw && /Stop reserve reached before the retention window fills\./.test(txt(rfw)) && /reached in ~3\.72 days/.test(txt(rfw)) && /the window itself needs ≈5\.34 days/.test(txt(rfw)) && txt(q("#view [data-saver-headline]")) === "~3.72 days" && /stop reserve reached before the retention window fills — at the current measured rate/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]") && /exceeds the usable space above the 5\.37 GB stop reserve, so the reserve is reached before the retention window fills: at the measured fill rate the reserve is reached in ≈3\.72 days/.test(txt(q("#view [data-saver-summary]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "filling", rfw ? txt(rfw).slice(0, 200) : "no warning");
+    await setState("full", "&phase=reservefirstunknown");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast reserve-first without a measured rate: warning still shown with time unknown, fill via whole-record projection, no scenario", !!q("#view [data-saver-warning='reserve']") && /remaining time is unknown because no measured allocation rate is available/.test(txt(q("#view [data-saver-warning='reserve']"))) && txt(q("#view [data-saver-headline]")) === "Time unknown" && /projection: recent whole-record mean/.test(txt(q("#view [data-saver-fill]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-headline]")));
+    // ---- no measured rate: fill via whole-record projection, no scenario, eligibility still shown
+    await setState("full", "&phase=norate");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast norate: fill projected from the recent whole-record mean (not measured), scenario omitted, eligibility height/time still shown", /≈35\.4 GB/.test(txt(q("#view [data-saver-fill]"))) && /projection: recent whole-record mean \(2\.30 MB\/block\) — projection, not measured/.test(txt(q("#view [data-saver-fill]").closest(".saver-metric"))) && /Eligible at tip 73,161/.test(txt(q("#view [data-saver-elig]"))) && !q("#view [data-saver-scenario]") && /Collecting samples/.test(txt(q("#view [data-saver-growth]"))) && txt(q("#view [data-saver-headline]")) === "Not estimable yet", txt(q("#view [data-saver-fill]").closest(".saver-metric")));
+    // ---- cache saturation: at limit — write amplification, not growth
+    await setState("full", "&phase=cachesat");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast cache saturation: statements cache 238.4 / 256 MiB (93.1 %) warns 'at limit — write amplification, not growth'; projection adds no statements growth", /238\.4 \/ 256 MiB/.test(txt(q("#view [data-saver-cache]"))) && /93\.1% of limit/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /at limit — write amplification, not growth/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /statements capped: 0 extra growth/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))), txt(q("#view [data-saver-cache]").closest(".saver-metric")));
+    // ---- digest projection with the statements cache capped (no double counting)
+    await setState("full", "&phase=projection");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast projection: post-fill growth is a labelled digest-records model projection (~114 MB/day); a reduction is quoted only as a projection, never a measured 96–97 % claim", /≈114 MB\/day/.test(txt(q("#view [data-saver-postfill]"))) && /projection, not measured/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && /below the current fill rate \(projection, not measured\)/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && /statements capped: 0 extra growth/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+    // ---- post-fill window still collecting after a reclaim pass
+    await setState("full", "&phase=postfillcollect");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast post-fill collecting: window full and a pass observed, but no post-fill measurement yet -> eligible, no countdown, post-fill row is only the labelled model projection, scenario stays labelled", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "eligible" && txt(q("#view [data-saver-headline]")) === "Not estimable yet" && /≈114 MB\/day/.test(txt(q("#view [data-saver-postfill]"))) && /projection, not measured/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && !!q("#view [data-saver-scenario]") && /not a forecast/.test(txt(q("#view [data-saver-scenario]"))) && /last prune pass reported nothing new/.test(txt(q("#view [data-saver-summary]"))), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+
+    // ---- paused / blocked / insufficient / warming / checkpoint-bound / archive phases
+    await setState("full", "&phase=paused");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast paused: low-storage stop is 'Paused or blocked — low storage' with no forecast and no scenario", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — low storage/.test(txt(q("#view [data-saver-phase-chip]"))) && /Low-storage stop is active/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && !q("#view [data-saver-scenario]") && !q("#view [data-saver-warning='reserve']"));
+    await setState("full", "&phase=pruneerror");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast prune error: 'Paused or blocked — prune error', visible prune-error warning, 0 B is not treated as normal", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — prune error/.test(txt(q("#view [data-saver-phase-chip]"))) && /The last prune pass failed: z0d: proof pruning: disk error \(synthetic fixture\)/.test(txt(q("#view [data-saver-summary]"))) && !!q("#view [data-saver-warning='prune']") && !/normal while filling/.test(txt(q("#view [data-saver-logged]"))), txt(q("#view [data-saver-summary]")).slice(0, 200));
+    await setState("full", "&phase=unsupported");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast unsupported filesystem: 'Paused or blocked — unsupported filesystem', hole punch unsupported, no forecast", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — unsupported filesystem/.test(txt(q("#view [data-saver-phase-chip]"))) && /does not support hole punching/.test(txt(q("#view [data-saver-summary]"))) && /hole punch unsupported/.test(txt(q("#view [data-storage-saver]"))));
+    await setState("full", "&phase=pending");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast pending restart: 'Paused or blocked — restart pending' (no profile change, no forecast)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — restart pending/.test(txt(q("#view [data-saver-phase-chip]"))) && /one graceful restart is required/.test(txt(q("#view [data-saver-summary]"))) && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=saver_enabled");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast saver_enabled: policy confirmed, first store measurement pending -> 'Storage Saver enabled — collecting measurements', eligibility Unknown (no invented numbers)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "saver_enabled" && /Storage Saver enabled — collecting measurements/.test(txt(q("#view [data-saver-phase-chip]"))) && /collecting its first store measurement/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && txt(q("#view [data-saver-elig]")) === "Unknown" && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=insufficient");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast insufficient: fresh store with no full-proof record yet -> 'Insufficient data — no full-proof record stored yet', eligibility Unknown (no invented height)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — no full-proof record stored yet/.test(txt(q("#view [data-saver-phase-chip]"))) && /No full-proof record is stored yet/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-elig]")) === "Unknown" && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=truncated");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast truncated scan: 'Insufficient data — store scan incomplete (truncated)', eligibility Unknown (never max_digest_height as a substitute)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — store scan incomplete \(truncated\)/.test(txt(q("#view [data-saver-phase-chip]"))) && /did not complete \(truncated or unreadable\)/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-elig]")) === "Unknown" && /store scan truncated/.test(txt(q("#view [data-saver-elig]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-elig]").closest(".saver-metric")));
+    await setState("full", "&phase=stale");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast stale telemetry: store scan older than 900 s -> 'Insufficient data — store scan out of date', no eligibility or fill number", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — store scan out of date/.test(txt(q("#view [data-saver-phase-chip]"))) && /store measurement is out of date/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-elig]")) === "Unknown" && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=checkpointbound");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast checkpoint-bound stock profile: every stored full proof is above the checkpoint -> 'Paused or blocked — checkpoint limit', no fill ETA invented", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — checkpoint limit/.test(txt(q("#view [data-saver-phase-chip]"))) && /nothing stored can ever be pruned in this profile, so no fill forecast exists/.test(txt(q("#view [data-saver-summary]"))) && /every stored full proof is above the assume-valid checkpoint 56,400/.test(txt(q("#view [data-saver-elig]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-summary]")).slice(0, 200));
+    await setState("full", "&phase=archive");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast archive (off): 'Storage Saver off (archive)', nothing pruned, no retention forecast", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "off" && /Storage Saver off \(archive\)/.test(txt(q("#view [data-saver-phase-chip]"))) && /nothing is pruned, so no retention forecast is produced/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && !q("#view [data-saver-scenario]"));
+
+    // ---- five setup states with forecast phases
     await setState("full", "&saver=waiting");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
     let svW = txt("#view");
-    step("saver: fresh-install default shows 🔵 Waiting for initial sync with the switch ON and Calculating after synchronisation", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "waiting" && /🔵\s*Waiting for initial sync/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🔵" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "true" && /Waiting for initial sync — the node has not caught up with the network yet\./.test(txt(q("#view [data-saver-explain]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))) && !/6\.5 GB/.test(svW) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))), svW.slice(0, 200));
+    step("saver: fresh-install default shows 🔵 Waiting for initial sync with the switch ON; forecast 'Insufficient data — node not synced yet' and Calculating after synchronisation", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "waiting" && /🔵\s*Waiting for initial sync/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🔵" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "true" && /Waiting for initial sync — the node has not caught up with the network yet\./.test(txt(q("#view [data-saver-explain]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — node not synced yet/.test(txt(q("#view [data-saver-phase-chip]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && !/6\.5 GB/.test(svW) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))), svW.slice(0, 200));
     await setState("full", "&saver=pending");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
-    step("saver: verified and saved profile awaiting the graceful restart shows 🟡 Activation pending", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟡" && /one graceful node restart applies the saved Storage Saver profile/.test(txt(q("#view [data-saver-explain]"))) && /20,160/.test(txt(q("#view [data-storage-saver]"))));
+    step("saver: verified and saved profile awaiting the graceful restart shows 🟡 Activation pending and 'Paused or blocked — restart pending'", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟡" && /one graceful node restart applies the saved Storage Saver profile/.test(txt(q("#view [data-saver-explain]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — restart pending/.test(txt(q("#view [data-saver-phase-chip]"))) && /20,160/.test(txt(q("#view [data-storage-saver]"))));
     await setState("full", "&saver=active");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
     let svA = txt("#view");
     let saverA = q("#view [data-storage-saver]");
-    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && /Full proofs are kept for the latest 20,160 blocks\. Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed\./.test(txt(q("#view [data-saver-explain]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
-    step("saver: metrics show available storage, physical size, reclaimed, measured physical growth, lifespan, status and cache distinctly", /Available storage/.test(svA) && /Physical blockchain size/.test(svA) && /Actual space reclaimed/.test(svA) && /488 MB/.test(svA) && /Measured daily growth/.test(svA) && /8\.05 GB\/day/.test(svA) && /measured physical \(allocated\) growth/.test(svA) && /Estimated remaining lifespan/.test(svA) && /~5\.2 days/.test(svA) && /Storage Saver status/.test(svA) && /🟢 Active/.test(svA) && /Statements cache/.test(svA) && /192\.0 \/ 256 MiB/.test(svA) && /75\.0% of limit/.test(svA) && /Prune passes reported/.test(svA) && /600 MB/.test(svA) && /Logical growth \(blocks\.z0\)/.test(svA) && /Optimised growth \(projection\)/.test(svA) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svA), txt(saverA).slice(0, 260));
-    step("saver: active details carry exact CLI flags, z0d.json keys, eligible height, recovery risk and the switch note", /--prune-depth 20160 --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 7,291 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
+    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately; phase chip 'Eligible for pruning'", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && saverA.getAttribute("data-saver-phase") === "eligible" && /Eligible for pruning/.test(txt(q("#view [data-saver-phase-chip]"))) && /Storage Saver is active and keeps 20,160 blocks of full proofs \(seven days\)/.test(txt(q("#view [data-saver-summary]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
+    step("saver: active metrics show measured allocated growth 8.05 GB/day (60 min window), cache 192.0 / 256 MiB (75.0 %), prune-log bytes 600 MB separately and no linear lifespan headline", /Measured allocated growth \(app-wide\)/.test(svA) && /8\.05 GB\/day/.test(txt(q("#view [data-saver-growth]"))) && /measured allocated growth \(app-wide\) · 60 min window/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))) && /192\.0 \/ 256 MiB/.test(txt(q("#view [data-saver-cache]"))) && /75\.0% of limit/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /600 MB/.test(txt(q("#view [data-saver-logged]"))) && /never added to punched bytes/.test(txt(q("#view [data-saver-logged]").closest(".saver-metric"))) && !/Estimated remaining lifespan/.test(svA) && !/Optimised growth/.test(svA) && !q("#view [data-saver-lifespan]"), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+    step("saver: active details carry exact CLI flags, z0d.json keys, forecast cutoff, configured-vs-running and recovery risk", /--prune-depth 20160 --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 27,451 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
     sub("Pruning");
     await sleep(250);
     let pvA = txt("#view");
@@ -1406,18 +1539,6 @@
     await until(() => hasAction("storage_saver:off"), 3000);
     await sleep(500);
     step("saver switch: confirming sends storage_saver off and shows ⚪ Disabled (switch OFF)", (await hasAction("storage_saver:off")) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false");
-    // no measured growth yet after sync: collecting samples instead of a hardcoded fallback
-    S.status.storage = Object.assign({}, JSON.parse(JSON.stringify(_stOrig)), { growth_measured_physical_state: "insufficient", growth_measured_physical_mb_per_day: null, growth_window_min: 0 });
-    S.status.system.storage_est = Object.assign({}, JSON.parse(JSON.stringify(_estOrig)), { forecast_state: "insufficient", physical_mb_per_day: null, days_to_stop_physical: null, physical_stop_at: null });
-    z.renderView(true);
-    await sleep(60);
-    let svI = txt("#view");
-    step("saver: insufficient physical samples show Collecting samples and keep projections labelled, never a fallback rate", /Collecting samples/.test(svI) && /3 stable samples over 20 min needed/.test(svI) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svI) && !/6\.5 GB/.test(svI) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))) && !/98\s*%/.test(svI), svI.slice(0, 200));
-    S.status.storage.growth_measured_physical_state = "variable";
-    S.status.system.storage_est.forecast_state = "variable";
-    z.renderView(true);
-    await sleep(60);
-    step("saver: variable allocation growth shows Growth varies instead of a countdown", /Growth varies/.test(txt("#view [data-saver-growth]")) && /allocation trend too variable for a daily rate/.test(txt("#view")));
     // v3.0.0: optional storage retention profiles (explicit, consented choices posted to
     // /api/storage/profile) — seven days (20,160), one day (2,880, upstream default), stock.
     // WP1 (F003/F075): owner-managed custom policy — Storage Saver stands down, never rewrites or restarts.
@@ -1469,10 +1590,10 @@
     sub("Overview");
     await sleep(250);
     const rb0 = txt(q("#view [data-core-replay]"));
-    step("replay: replay banner shows the reported percentage (37%) and the running core version", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(rb0) && /z0d log/.test(rb0) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rb0) && /last checkpoint/.test(rb0) && /Proofs already verified are not checked again/.test(rb0) && !/3\.0\.0 core/.test(rb0) && !/validates every stored block/.test(rb0) && !/after the upgrade/.test(rb0) && !/First replay after the core update/.test(rb0), rb0.slice(0, 280));
+    step("replay: replay banner shows the reported percentage (37%) and the running core version", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(rb0) && /z0d log/.test(rb0) && /The z0 3\.0\.2 \(g634501b\) core/.test(rb0) && /last checkpoint/.test(rb0) && /Proofs already verified are not checked again/.test(rb0) && !/3\.0\.0 core/.test(rb0) && !/validates every stored block/.test(rb0) && !/after the upgrade/.test(rb0) && !/First replay after the core update/.test(rb0), rb0.slice(0, 280));
     sub("Storage");
     await sleep(200);
-    step("replay: during the replay storage estimates show Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))), txt(q("#view [data-saver-growth]")));
+    step("replay: during the replay the forecast shows 'Paused or blocked — replaying' and growth stays Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — replaying/.test(txt(q("#view [data-saver-phase-chip]"))) && txt(q("#view [data-saver-headline]")) === "No forecast", txt(q("#view [data-saver-growth]")));
     // WP2 C1 (D1): one synchronisation state drives the Overview Node Sync tile, the Node panel
     // chip/rows, the storage phase, the wallet banner and the voting-only hero. A late tip
     // while catching up is "Catching up", never "Stalled"; a frozen height (900 s) or a stalled
@@ -1614,8 +1735,7 @@
       sub("Storage");
       await sleep(230);
       const sgT = txt("#view [data-saver-growth]");
-      const slT = txt("#view [data-saver-lifespan]");
-      step("sync state (D1): Storage card stays Calculating after synchronisation while " + sv, /Calculating after synchronisation/.test(sgT) && /Calculating after synchronisation/.test(slT) && !/[0-9.]+ GB\/day/.test(sgT), sgT + " | " + slT);
+      step("sync state (D1): Storage card stays Calculating after synchronisation while " + sv, /Calculating after synchronisation/.test(sgT) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — node not synced yet/.test(txt(q("#view [data-saver-phase-chip]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && !/[0-9.]+ GB\/day/.test(sgT), sgT);
     }
     await setState("full", "&sync=catchup");
     z.stopPolling();
@@ -1665,14 +1785,14 @@
     await sleep(250);
     let rpBanner = q("#view [data-core-replay]");
     let rpTxt = txt(rpBanner);
-    step("replay: a plain replay says Replaying saved blocks, not first replay after update", !!rpBanner && !rpBanner.hasAttribute("data-replay-kind") && /Replaying saved blocks — 37%/.test(rpTxt) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rpTxt) && /last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && !/First replay after the core update/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 260));
+    step("replay: a plain replay says Replaying saved blocks, not first replay after update", !!rpBanner && !rpBanner.hasAttribute("data-replay-kind") && /Replaying saved blocks — 37%/.test(rpTxt) && /The z0 3\.0\.2 \(g634501b\) core/.test(rpTxt) && /last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && !/First replay after the core update/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 260));
     const ovReplayTile = txt(qa("#view .stats .stat")[0]);
     step("replay: Overview Node Sync tile shows Replaying saved blocks during the replay", /Replaying saved blocks/.test(ovReplayTile) && !/Synchronized/.test(ovReplayTile), ovReplayTile.slice(0, 160));
     await setState("full", "&replay=37&replaykind=first&sync=replaying");
     await sleep(250);
     rpBanner = q("#view [data-core-replay]");
     rpTxt = txt(rpBanner);
-    step("replay: first replay after the core update uses the marker and version", !!q("#view [data-core-replay][data-replay-kind='first_after_update']") && /First replay after the core update — 37%/.test(rpTxt) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rpTxt) && /reopening the stored chain from the last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && /proofs already verified/i.test(rpTxt) && !/once/.test(rpTxt) && !/upgrade/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 280));
+    step("replay: first replay after the core update uses the marker and version", !!q("#view [data-core-replay][data-replay-kind='first_after_update']") && /First replay after the core update — 37%/.test(rpTxt) && /The z0 3\.0\.2 \(g634501b\) core/.test(rpTxt) && /reopening the stored chain from the last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && /proofs already verified/i.test(rpTxt) && !/once/.test(rpTxt) && !/upgrade/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 280));
     await setState("full", "&sync=base");
     // ---------------------------------------------------------------- WP2 C2: watchdog, keeper, CPU, miner, migration
     // C2 (D3, F043/F014/F030/F059/F082): the keeper watchdog is a tri-state from the heartbeat
@@ -1847,18 +1967,14 @@
     await sleep(200);
     let c3g = txt("#view [data-saver-growth]");
     const c3gm = txt(q("#view [data-saver-growth]").closest(".saver-metric"));
-    let c3l = txt("#view [data-saver-lifespan]");
-    const c3fg = txt("#view [data-forecast-growth]");
-    const c3fl = txt("#view [data-forecast-life]");
-    step("phys=tiny: measured growth shows 'Below 1 MB/day' (not 0 MB/day, never Collecting samples)", /Below 1 MB\/day/.test(c3g) && /measured physical \(allocated\) growth/.test(c3gm) && /Below 1 MB\/day/.test(c3fg) && !/Collecting samples/.test(c3gm) && !/0(\.0+)? (MB|GB)\/day/.test(c3gm), c3g + " | " + c3fg);
-    step("phys=tiny: measured lifespan under a day shows 'Less than a day' (never Collecting samples)", /Less than a day/.test(c3l) && /Less than a day/.test(c3fl) && !/Collecting samples/.test(c3l) && !/~0\.0 days/.test(c3l), c3l + " | " + c3fl);
+    step("phys=tiny: measured allocated growth shows 'Below 1 MB/day' (not 0 MB/day, never Collecting samples)", /Below 1 MB\/day/.test(c3g) && /measured allocated growth \(app-wide\)/.test(c3gm) && !/Collecting samples/.test(c3gm) && !/0(\.0+)? (MB|GB)\/day/.test(c3gm), c3g + " | " + c3gm.slice(0, 120));
+    step("phys=tiny: a tiny measured rate is never turned into a sub-day expiry headline (no ~0.0 days; headline is Not estimable yet)", txt(q("#view [data-saver-headline]")) === "Not estimable yet" && !/~0\.0 days/.test(txt(q("#view [data-storage-saver]"))) && !/Estimated remaining lifespan/.test(txt(q("#view [data-storage-saver]"))), txt(q("#view [data-saver-headline]")));
     await setState("full", "&phys=flat&saver=active");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
     c3g = txt("#view [data-saver-growth]");
-    c3l = txt("#view [data-saver-lifespan]");
-    step("phys=flat: flat forecast shows 'Not growing' for growth and lifespan (no Collecting samples) and stays Active", /Not growing/.test(c3g) && /Not growing/.test(c3l) && !/Collecting samples/.test(c3g + c3l) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active", c3g + " | " + c3l);
+    step("phys=flat: flat allocated growth shows 'Not growing' (no Collecting samples), no constant-rate scenario, stays Active", /Not growing/.test(c3g) && !/Collecting samples/.test(c3g) && !q("#view [data-saver-scenario]") && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active", c3g);
     // C3 (F077): tri-state hole-punch probe: unknown is shown as "unknown (checking)", never unsupported.
     await setState("full", "&punch=unknown&saver=active");
     z.stopPolling();
@@ -1876,9 +1992,11 @@
     // Function-level tri-state rules (pure helpers).
     step("punchText: true/false/null/undefined -> supported / unsupported / unknown (checking)", punchText(true) === "supported" && punchText(false) === "unsupported" && punchText(null) === "unknown (checking)" && punchText(undefined) === "unknown (checking)");
     const c3lg = saverGrowthPhysical({ growth_measured_physical_state: "estimate", growth_measured_physical_mb_per_day: 0.05 }, {}, "synced");
-    const c3ll = saverLifespan({}, { forecast_state: "estimate", days_to_stop_physical: 0 }, "synced");
-    const c3ll2 = saverLifespan({}, { forecast_state: "estimate", days_to_stop_physical: 0.4 }, "synced");
-    step("saverGrowthPhysical/saverLifespan: estimate 0.05 MiB/day -> Below 1 MB/day; days 0 and 0.4 -> Less than a day", c3lg.text === "Below 1 MB/day" && c3ll.text === "Less than a day" && c3ll2.text === "Less than a day", c3lg.text + " | " + c3ll.text + " | " + c3ll2.text);
+    const c3rate = c3lg.text === "Below 1 MB/day" && fcRate(0.05 * 1048576) === "Below 1 MB/day" && fcRate(6_630_000_000) === "6.63 GB/day" && fcRate(0) === "Below 1 MB/day";
+    const c3days = fcDays(0) === "Reserve reached" && fcDays(0.4) === "Less than a day" && fcDays(5.336) === "~5.34 days" && fcDays(10.5025) === "~10.5 days" && fcDays(218.525) === "~218.5 days";
+    step("forecast formatters: tiny measured rate -> Below 1 MB/day; days 0 -> Reserve reached, 0.4 -> Less than a day, 5.34 / 10.5 / 218.5 -> ~ days", c3rate && c3days, c3lg.text + " | " + fcDays(0.4) + " | " + fcDays(10.5025));
+    const c3fcv = saverForecastView({ forecast: { phase: "filling", phase_label: "Filling retention window", reason: "", summary: "s", headline: "h", policy: {}, fill: {}, time_to_reserve: { state: "unknown", basis: "none" }, scenario: {}, post_fill: {}, app_wide: {}, prune: {}, reorg: {}, checkpoint: {}, cache: {}, free_bytes: 75000000000, reserve_bytes: 5368709120, eligibility_height: 73161, first_whole_height: 53001, eligibility_blocks: 15368, eligibility_eta_days: 5.336 } }, {});
+    step("saverForecastView: while filling without a post-fill rate the headline time is 'Not estimable yet' (never the linear 10.5 days)", !!c3fcv && c3fcv.timeText === "Not estimable yet" && /post-fill rate unknown/.test(c3fcv.timeSub) && /fills in ≈5\.34 days/.test(c3fcv.timeSub) && c3fcv.scenarioHtml === "", c3fcv ? c3fcv.timeText + " | " + c3fcv.timeSub : "null");
     const c3sFalse = JSON.parse(JSON.stringify(S.status));
     delete c3sFalse.storage_saver;
     c3sFalse.storage.punch_supported = false;
@@ -1888,7 +2006,7 @@
     const c3iNull = saverInfo(c3sNull.storage, c3sNull);
     step("saverInfo: punch_supported false -> Error unsupported; null (unknown) -> never unsupported", c3iFalse.state === "error" && c3iFalse.sub === "unsupported" && c3iNull.state !== "error" && c3iNull.sub !== "unsupported", c3iFalse.state + "/" + c3iFalse.sub + " | " + c3iNull.state + "/" + c3iNull.sub);
     // C3 (F131): the recovery details explain that slashing evidence for pruned blocks needs an archive node or a peer.
-    step("saver details: How pruning affects recovery explains equivocation evidence for pruned blocks", /Equivocation evidence:/.test(txt("#view details.saver-details")) && /cannot be built from this node's store/.test(txt("#view details.saver-details")) && /run an archive node or obtain the proofs from a peer/.test(txt("#view details.saver-details")) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt("#view details.saver-details")));
+    step("saver details: How pruning affects recovery explains equivocation evidence for pruned blocks", /Equivocation evidence:/.test(txt(qa("#view details.saver-details")[1])) && /cannot be built from this node's store/.test(txt(qa("#view details.saver-details")[1])) && /run an archive node or obtain the proofs from a peer/.test(txt(qa("#view details.saver-details")[1])) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt(qa("#view details.saver-details")[1])));
     // C3 fix (F135/F025 review): Active one-day profile whose startup statements-cache compaction
     // failed: the node runs the unbounded index (statements_cache_running_mb null) and the
     // configured 256 MiB cache still matches. The card stays Active, the details row says the
@@ -1904,7 +2022,7 @@
     const c3cfExpl = txt("#view [data-saver-explain]");
     const c3cfVs = rowIn("#view .saver-details", "Configured vs running");
     const c3cfInfo = saverInfo(S.status.storage, S.status);
-    step("saver cache-failed: Active one-day profile with the confirmed unbounded-cache fallback explains itself as the one-day profile (not 'Storage Saver is off')", !!c3cf && c3cf.getAttribute("data-saver-state") === "active" && /One-day profile \(upstream z0 3\.0\.0 default\): one day of proofs \(2,880 blocks\)/.test(c3cfExpl) && /statements cache could not be compacted at startup, so the node runs the unbounded statements index until the next node start/.test(c3cfExpl) && !/Gabara Storage Saver is off/.test(c3cfExpl) && !/Statements cache bounded to 256 MiB/.test(c3cfExpl), c3cfExpl);
+    step("saver cache-failed: Active one-day profile with the confirmed unbounded-cache fallback explains itself as the one-day profile with the unbounded index (not 'Storage Saver is off', never 'bounded to 256 MiB')", !!c3cf && c3cf.getAttribute("data-saver-state") === "active" && /one-day profile/.test(c3cfExpl) && /2,880 blocks of full proofs/.test(c3cfExpl) && /startup compaction failed: running unbounded until the next node start/.test(txt(c3cf)) && /Unbounded \(fallback\)/.test(txt(q("#view [data-saver-cache]"))) && !/Gabara Storage Saver is off/.test(c3cfExpl) && !/bounded to 256 MiB/i.test(txt(c3cf)), c3cfExpl + " | " + txt(q("#view [data-saver-cache]")));
     step("saver cache-failed: configured 256 MiB cache matches the confirmed fallback (details row 'running node matches the saved profile', no 'different — restart required')", /running node matches the saved profile/.test(c3cfVs) && !/different/.test(c3cfVs) && c3cfInfo.known === true && c3cfInfo.pending === false && c3cfInfo.run.cacheFailed === true && c3cfInfo.run.cacheMb === null && c3cfInfo.state === "active" && c3cfInfo.sub === "active", c3cfVs + " | " + JSON.stringify({ pending: c3cfInfo.pending, cacheMb: c3cfInfo.run.cacheMb, cacheFailed: c3cfInfo.run.cacheFailed }));
     // C3 fix (F025 review): a pending card whose running policy is unconfirmed (prune_running_known
     // false) shows "not confirmed yet" for the running node, never the saved profile echoed as running.
@@ -2049,7 +2167,7 @@
     const devv = txt("#view");
     step("device: hardware detection (manufacturer/model/Android/CPU/RAM/WebView)", /Device Detection/.test(devv) && /gabara DemoTab A11/i.test(devv) && /16 · API 36/.test(devv) && /arm64-v8a/.test(devv) && /RAM total \/ available/.test(devv) && /Android WebView/.test(devv) && /Chromium/.test(devv));
     step("device: feature compatibility verdicts computed", /Feature Compatibility/.test(devv) && /Full node \(z0d\)/.test(devv) && /Supported/.test(devv) && /External storage/.test(devv) && /Not in this build/.test(devv) && /x86_64 emulators/.test(devv) && /Unsupported/.test(devv));
-    step("device: storage sizing from measured physical chain size/growth", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Estimated remaining lifespan/.test(devv) && /≈ 5\.2 days to the 5 GiB safe-stop reserve/.test(devv) && /Available storage/.test(devv) && /60 GB or more/.test(devv) && !/6\.5 GB/.test(devv));
+    step("device: storage sizing from measured physical chain size/growth + forecast time to the stop reserve (no linear lifespan)", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Time to the stop reserve/.test(devv) && /Not estimable yet/.test(cardRow("Storage Sizing", "Time to the stop reserve")) && /constant-rate scenario ~5\.64 days \(not a forecast or an expiry date\)/.test(cardRow("Storage Sizing", "Time to the stop reserve")) && /Available storage/.test(devv) && /60 GB or more/.test(devv) && !/Estimated remaining lifespan/.test(devv) && !/6\.5 GB/.test(devv), cardRow("Storage Sizing", "Time to the stop reserve"));
     step("device: manufacturer-specific background guide for detected brand", /Background Reliability — Other Android devices/.test(devv) && /Unrestricted/.test(devv));
 
     // ---------------------------------------------------------------- settings
@@ -2118,7 +2236,7 @@
     step("settings/node: node configuration + controls", /Node Configuration & Controls/.test(txt("#view")) && !!anyBtn(q("#view"), "Restart"));
     sub("Storage");
     await sleep(250);
-    step("settings/storage: ON/OFF switch, profile row, estimator info and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 40320/.test(txt("#view")) && /prune_without_finality false/.test(txt("#view")) && /statements_cache_mb unbounded/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
+    step("settings/storage: ON/OFF switch, profile row, phase + time-to-reserve summary and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 40320/.test(txt("#view")) && /prune_without_finality false/.test(txt("#view")) && /statements_cache_mb unbounded/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && /Time to the stop reserve/.test(txt("#view")) && /Not estimable yet/.test(txt("#view")) && /Eligible for pruning/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
     // WP4 F079: the Storage Saver profile row is rendered from the actual configured profile
     // (no hardcoded 20,160 string) and states the v3 OFF semantics (stock profile written, keys
     // not removed). The fresh-install one-day profile and the seven-day switch profile render
@@ -2153,7 +2271,7 @@
     sub("Updates");
     await sleep(500);
     let upv = txt("#view");
-    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.1\.0 \(34\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.2\.0 \(36\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
     step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
     await reset();
     setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");
@@ -3036,7 +3154,7 @@
     z.openTab("settings", "advanced");
     await sleep(260);
     const wp3Adv = txt("#view");
-    step("WP3 F054: Settings -> Advanced names the official release APK with the current app version (no stale 'v2.2.0 APK')", /the official release APK \(app 3\.1\.0 \(34\)\) is non-debuggable/.test(wp3Adv) && !/v2\.2\.0 APK/.test(wp3Adv), "");
+    step("WP3 F054: Settings -> Advanced names the official release APK with the current app version (no stale 'v2.2.0 APK')", /the official release APK \(app 3\.2\.0 \(36\)\) is non-debuggable/.test(wp3Adv) && !/v2\.2\.0 APK/.test(wp3Adv), "");
     const wp3H = (el) => (el ? Math.round(el.getBoundingClientRect().height) : 0);
     const wp3SubBtn = q("#view .subtab");
     const wp3LinkBtn = q("#view .link-btn");
@@ -3366,6 +3484,1087 @@
     click(nav("Overview"));
     await sleep(400);
 
+    // ---------------------------------------------------------------- v3.2.0 vote-journal recovery UI
+    z.stopPolling();
+    await sleep(120);
+    const vjDigestWallet = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const vjDigestVoter = "b2c3d4e5f60718293a4b5c6d7e8f90b2c3d4e5f60718293a4b5c6d7e8f90b2c3";
+    const vjDigestAside = "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2";
+    const vjTitle = "Automatic attestations stopped";
+    const vjBody = "This wallet's voting history belongs to another device. Confirm the previous signer has stopped before reviewing recovery.";
+    const vjPrevNative = window.Z0Native;
+    window.__vjPrep = [];
+    window.__vjRec = [];
+    window.__vjBackup = [];
+    window.Z0Native = Object.assign({}, vjPrevNative || {}, {
+      deviceSecure: () => true,
+      preflightVoteJournal: (kind) => {
+        window.__vjPrep.push(kind);
+        return fetch("/api/wallet/vote-journal/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind }) }).then((r) => r.text());
+      },
+      recoverVoteJournal: (kind, digest) => {
+        window.__vjRec.push([kind, digest]);
+        return fetch("/api/wallet/vote-journal/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, expect_digest: digest, confirm: true }) }).then((r) => r.text());
+      },
+      exportAppBackup: (pass) => {
+        window.__vjBackup.push(pass);
+      },
+    });
+    const vjState = async (qs) => {
+      await fetch("/__state?" + qs);
+      await z.refreshStatus(true);
+      await sleep(220);
+    };
+    const vjOpenWallet = async () => {
+      z.openTab("wallet");
+      await until(() => S.extra.balance && S.extra.transfers && S.extra.addr, 6000);
+      await sleep(220);
+    };
+    const vjModalIs = () => {
+      const m = modal();
+      return !!m && m.getAttribute("role") === "dialog" && m.getAttribute("aria-modal") === "true";
+    };
+    const vjWaitReview = () =>
+      until(() => {
+        const pf = q("#vjPreflight");
+        return !!pf && txt(pf).length > 0 && !/Checking the recovery preflight/.test(txt(pf));
+      }, 5000);
+    const vjTick = async () => {
+      const c = q("#vjConfirm");
+      if (c && !c.checked) c.click();
+      await sleep(60);
+    };
+    const vjPre = (k) => {
+      const m = modal();
+      const r = m && m.querySelector('[data-vj-pre="' + k + '"]');
+      return r ? txt(r.querySelector(".kv")) : "";
+    };
+    const vjReviewReopen = async (kind) => {
+      if (modal()) await closeTop();
+      const b = q(kind === "voter" ? "#vjBannerVoter" : "#vjBannerWallet");
+      const rb = b && btn(b, "Review recovery", true);
+      if (!rb) return false;
+      rb.click();
+      await until(() => modal() && /Review recovery/.test(mtext()), 3000);
+      await vjWaitReview();
+      return !!modal() && /Review recovery/.test(mtext());
+    };
+
+    // (1) wallet recoverable + typed status only + banner copy/placement + cached hero + status lines
+    await reset();
+    await vjState("vj=wallet&vjleak=1&vjlast=1&fresh=92");
+    await vjOpenWallet();
+    const vb = q("#vjBannerWallet");
+    const vbBtns = vb ? Array.from(vb.querySelectorAll("button")) : [];
+    const vbBtnTxt = vbBtns.map((b) => b.textContent.replace(/\s+/g, " ").trim());
+    step("recovery: wallet screen shows the blocker banner from typed status with the exact copy and three real buttons",
+      !!vb && visible(vb) && !!vb.querySelector("b") && txt(vb.querySelector("b")) === vjTitle && txt(vb.querySelector(".vj-banner-body")) === vjBody && vbBtns.length === 3 && vbBtns.every((b) => b.tagName === "BUTTON" && b.type === "button") && vbBtnTxt.join("|") === "Review recovery|View redacted details|Cancel" && vb.getAttribute("role") === "alert" && !!vb.getAttribute("aria-labelledby") && !!q("#" + vb.getAttribute("aria-labelledby")),
+      vb ? vbBtnTxt.join("|") + " :: " + txt(vb).slice(0, 200) : "no banner");
+    const vjViewTxt = txt("#view");
+    const vjPosBanner = vjViewTxt.indexOf(vjTitle);
+    const vjPosHero = vjViewTxt.indexOf("Total Holdings");
+    step("recovery: banner comes before any diagnostic output and the raw Wallet service error is not shown for the typed blocker",
+      vjPosBanner >= 0 && vjPosHero > vjPosBanner && !/Wallet service:/.test(vjViewTxt) && !/move it aside/.test(vjViewTxt) && !/another machine/.test(vjViewTxt),
+      JSON.stringify({ bannerAt: vjPosBanner, heroAt: vjPosHero }));
+    const vjHero = q("#view .hero");
+    step("recovery: the hero shows the cached balance while the voting history is recoverable (even unlocked)",
+      !!vjHero && /cached/.test(txt(vjHero.querySelector(".hero-label"))) && /Balance shown as cached — automatic attestations are stopped and the voting history needs review/.test(txt(vjHero)) && /513\.4600 Z0/.test(txt(vjHero)),
+      vjHero ? txt(vjHero).slice(0, 220) : "no hero");
+    const vjStat = q("#vjStatusWallet");
+    const vjStatTxt = txt(vjStat);
+    step("recovery: independent status lines render on the wallet screen (bonds, spending, node, voter, daemon, eligibility)",
+      !!vjStat && /Recovery & signing status/.test(vjStatTxt) && /Wallet voting history/.test(vjStatTxt) && /needs review — belongs to another device/.test(vjStatTxt) && /active \/ 5 total/.test(rowIn(vjStat, "Bonds")) && /unlocked — sending allowed/.test(rowIn(vjStat, "Spending")) && /synced · height 47,611/.test(rowIn(vjStat, "Node")) && /running · voting history: ok/.test(rowIn(vjStat, "Finality voter")) && /running — no attestation recorded this epoch yet/.test(rowIn(vjStat, "Staking daemon")) && /blocked: wallet voting history belongs to another device/.test(rowIn(vjStat, "Signing eligibility")) && !/attesting now|is attesting|attested this epoch/.test(vjStatTxt),
+      vjStatTxt.slice(0, 480));
+
+    // (2) daemon progress: running vs registration pending vs attested this epoch
+    await fetch("/__state?vjdaemon=pending"); await z.refreshStatus(true); await sleep(200);
+    const vjD1 = txt(q("#vjStatusWallet"));
+    await fetch("/__state?vjdaemon=attested"); await z.refreshStatus(true); await sleep(200);
+    const vjD2 = txt(q("#vjStatusWallet"));
+    await fetch("/__state?vjdaemon=running"); await z.refreshStatus(true); await sleep(200);
+    const vjD3 = txt(q("#vjStatusWallet"));
+    step("recovery: daemon health distinguishes process running, registration pending and attested this epoch from wallet.daemon_progress (never attesting from the process alone)",
+      /registration pending — the new installation can vote from the next registration window/.test(vjD1) && !/attested this epoch/.test(vjD1) && /attested this epoch \(16\)/.test(vjD2) && /running — last attested epoch 15 \(current epoch 16\) — not yet attested this epoch/.test(vjD3),
+      JSON.stringify([rowIn(q("#vjStatusWallet"), "Staking daemon")]));
+    await fetch("/__state?vjdaemon="); await z.refreshStatus(true); await sleep(180);
+
+    // (3) signing eligibility reason labels
+    const vjLabels = {
+      wallet_locked: "wallet locked", wallet_not_full: "wallet mode is not full", restore_pending: "restore pending", update_pending: "update pending",
+      busy_job: "wallet operation running", daemon_starting: "staking daemon starting", daemon_running: "staking daemon running",
+      journal_host_mismatch_wallet: "wallet voting history belongs to another device", journal_host_mismatch_voter: "voter voting history belongs to another device",
+      journal_not_verified: "voting history not verified", node_not_synced: "node not synced", node_offline: "node offline",
+      wallet_sync_stale: "wallet scan stale", keystore_missing: "staking keystore missing", archive_pre_existing: "a different preserved archive exists",
+      backup_not_current: "backup not current", recovery_running: "recovery in progress",
+    };
+    const vjBadLabels = Object.keys(vjLabels).filter((k) => vjSignReasonLabel(k) !== vjLabels[k]);
+    step("recovery: signing_eligibility.reasons map to short readable labels (unknown codes sanitized)",
+      vjBadLabels.length === 0 && vjSignReasonLabel("weird Reason!") === "weird_reason" && vjSignReasonLabel("x") === "x",
+      JSON.stringify(vjBadLabels));
+
+    // (4) redacted details modal: whitelisted fields only, no digest/path/log/error, accessible, Esc, focus trap, narrow wrap
+    const vbNow = q("#vjBannerWallet");
+    const vjDetailOpen = vbNow && btn(vbNow, "View redacted details", true);
+    if (vjDetailOpen) vjDetailOpen.click();
+    await until(() => modal() && /View redacted details/.test(mtext()), 2500);
+    const vjDetail = modal();
+    const vjDetailTxt = mtext();
+    const vjDRow = (k) => rowIn("#overlay .modal", k);
+    step("recovery: View redacted details opens an accessible modal (role=dialog, aria-modal, labelled title, focusable dialog)",
+      vjModalIs() && !!vjDetail && !!vjDetail.querySelector(".modal-h h2") && vjDetail.getAttribute("aria-labelledby") === vjDetail.querySelector(".modal-h h2").id && txt(vjDetail.querySelector(".modal-h h2")) === "View redacted details" && vjDetail.getAttribute("tabindex") === "-1",
+      vjDetail ? JSON.stringify({ role: vjDetail.getAttribute("role"), modal: vjDetail.getAttribute("aria-modal"), lbl: vjDetail.getAttribute("aria-labelledby") }) : "no modal");
+    step("recovery: redacted details list the whitelisted probe fields only (no digest, path, raw log, last_error or unrelated extra fields)",
+      /Written on a different device\/installation \(host_mismatch\)/.test(vjDRow("Status")) && vjDRow("Confirmed") === "yes" && /written on a different device/.test(vjDRow("Reason")) && /\[redacted\]/.test(vjDRow("Reason")) && /different device\/installation/.test(vjDRow("This device's binding")) && /matches this wallet's chain/.test(vjDRow("Chain")) && /^7 \(bond-tagged: 7, untagged: 0\)/.test(vjDRow("Records")) && vjDRow("Finality floor") === "slot 420" && vjDRow("History consistency") === "consistent" && vjDRow("Writer") === "stopped" && /no preserved archive yet/.test(vjDRow("Preserved archive")) && vjDRow("Archive status") === "absent" && vjDRow("Recovery") === "not started" && /verified current/.test(vjDRow("Last app backup")) && !new RegExp(vjDigestWallet).test(vjDetailTxt) && !new RegExp(vjDigestAside).test(vjDetailTxt) && !/[0-9a-f]{64}/.test(vjDetailTxt) && !/\/data\//.test(vjDetailTxt) && !/raw helper error/.test(vjDetailTxt) && !/synthetic raw helper log/.test(vjDetailTxt) && !/another machine/.test(vjDetailTxt) && !/move it aside/.test(vjDetailTxt) && /The full diary, file names and hashes are not shown here; the redacted daemon log is under Staking & Voting → Advanced\./.test(vjDetailTxt),
+      vjDetailTxt.slice(0, 420));
+    const vjNarrowOk = await (async () => {
+      const m = modal();
+      if (!m) return false;
+      const prev = m.style.width, prevMax = m.style.maxWidth;
+      m.style.width = "320px"; m.style.maxWidth = "320px";
+      void m.offsetWidth;
+      const fits = m.scrollWidth <= m.clientWidth + 1;
+      m.style.width = prev; m.style.maxWidth = prevMax;
+      return fits;
+    })();
+    step("recovery: redacted details wrap the long reason text at phone width (320 px) without horizontal overflow", vjNarrowOk, "");
+    const vjForbidden = /\b(mv|adb|rm|sed|cp|rename)\b|move it aside|shell command|command line/i;
+    const vjScanDet = vjDetailTxt + " " + txt(vjDetail);
+    step("recovery: redacted details contain no generic rename button, shell command or manual-file-move hint",
+      !vjForbidden.test(vjScanDet) && !anyBtn(modal(), "Rename"), (vjScanDet.match(vjForbidden) || [""])[0]);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(140);
+    step("recovery: Esc closes the redacted details modal", !modal() && !q("#overlay .modal"), txt(q("#overlay")).slice(0, 60));
+    const vb2 = q("#vjBannerWallet");
+    if (vb2) { const db = btn(vb2, "View redacted details", true); if (db) db.click(); }
+    await until(() => modal() && /View redacted details/.test(mtext()), 2500);
+    const vjTrapM = modal();
+    const vjTrapF = vjTrapM ? Array.from(vjTrapM.querySelectorAll("button")).filter((b) => !b.disabled) : [];
+    let vjTrapOk = false;
+    if (vjTrapF.length >= 2) {
+      vjTrapF[vjTrapF.length - 1].focus();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      const a1 = document.activeElement === vjTrapF[0];
+      vjTrapF[0].focus();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+      const a2 = document.activeElement === vjTrapF[vjTrapF.length - 1];
+      vjTrapOk = a1 && a2;
+    }
+    step("recovery: the modal traps keyboard focus (Tab wraps last→first, Shift+Tab wraps first→last)", vjTrapOk, "buttons=" + vjTrapF.length);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(120);
+
+    // (5) Review recovery modal: structure, copy, checkbox gate, preflight, precondition rows, health rows, export backup flow
+    const vjRevOpen = await vjReviewReopen("wallet");
+    const vjRev = modal();
+    const vjRevTxt = mtext();
+    const vjIdx = (s) => vjRevTxt.indexOf(s);
+    step("recovery: Review recovery opens on the blocker first, then confirmation, changes, preconditions, preflight and health",
+      vjRevOpen && vjModalIs() && txt(vjRev.querySelector(".modal-h h2")) === "Review recovery" && vjIdx(vjTitle) >= 0 && vjIdx(vjTitle) < vjIdx("Owner confirmation") && vjIdx("Owner confirmation") < vjIdx("What will change") && vjIdx("What will change") < vjIdx("What does not change") && vjIdx("What does not change") < vjIdx("Preconditions") && vjIdx("Preconditions") < vjIdx("Preflight check") && vjIdx("Preflight check") < vjIdx("Current health"),
+      JSON.stringify({ open: vjRevOpen, iTitle: vjIdx(vjTitle), iOwner: vjIdx("Owner confirmation"), iPre: vjIdx("Preconditions"), iPf: vjIdx("Preflight check"), iHealth: vjIdx("Current health") }));
+    step("recovery: Review explains what changes and what does not (new installation id, records + floor, .old kept, nothing started automatically, current-period key, no reward promise)",
+      /new installation id/i.test(vjRevTxt) && /Every vote record and the finality floor are carried over unchanged/.test(vjRevTxt) && /kept byte-for-byte under its z0-wallet\.votes\.old name/.test(vjRevTxt) && /Automatic attestations stay stopped/.test(vjRevTxt) && /current-period key remains the old registration until the next registration window/.test(vjRevTxt) && /No reward is promised/.test(vjRevTxt) && /Epochs without an attestation or vote earn nothing/.test(vjRevTxt) && /The wallet, staking keystore, staking journal \(\.stakesign\), registrations, staking log, voter key and journal/.test(vjRevTxt) && /Recovery never unlocks spending and never moves funds/.test(vjRevTxt),
+      vjRevTxt.slice(1000, 1700));
+    const vjCb = q("#vjConfirm");
+    step("recovery: the previous-signer confirmation checkbox states closing the window is not enough and Recover stays disabled until ticked",
+      !!vjCb && vjCb.type === "checkbox" && !!vjCb.closest("label") && vjCb.closest("label").htmlFor === "vjConfirm" && /The previous signer has stopped and automatic restart mechanisms are retired/.test(txt(vjCb.closest("label"))) && /closing its window only is not enough/i.test(txt(vjCb.closest("label"))) && /autostart, service, scheduled task or auto-launch/.test(txt(vjCb.closest("label"))) && q("#vjRecoverBtn").disabled === true,
+      txt(vjCb && vjCb.closest("label")).slice(0, 240));
+    step("recovery: Review runs the prepare preflight on open (bridge preflightVoteJournal) and shows the would result",
+      window.__vjPrep.length === 1 && window.__vjPrep[0] === "wallet" && /Preflight passed: ready to migrate/.test(txt(q("#vjPreflight"))) && /7 record\(s\), floor slot 420/.test(txt(q("#vjPreflight"))) && /6 period\(s\) checked/.test(txt(q("#vjPreflight"))) && (await hasAction("vj:prepare:wallet")),
+      txt(q("#vjPreflight")).slice(0, 220));
+    step("recovery: Review precondition rows show device credential, wallet + fresh passphrase, verified backup with Export app backup, node synced, writers, storage and the spending-lock note",
+      /ready — device lock confirmed when you tap Recover/.test(vjPre("device")) && /unlocked/.test(vjPre("wallet")) && /fresh — \d+ s left/.test(vjPre("fresh")) && /verified for this journal/.test(vjPre("backup")) && !!btn(vjRev.querySelector('[data-vj-pre="backup"]'), "Export app backup", true) && /synced · height 47,611/.test(vjPre("node")) && /running — it will be stopped before recovery/.test(vjPre("writers")) && /none running/.test(vjPre("busy")) && /none pending/.test(vjPre("pending")) && /enough free space/.test(vjPre("storage")) && /Starting automatic attestations locks spending and blocks sends while restricted attestation continues/.test(vjRevTxt),
+      ["device:" + vjPre("device"), "backup:" + vjPre("backup"), "node:" + vjPre("node"), "storage:" + vjPre("storage")].join(" | "));
+    const vjHR = q("#vjHealthRows");
+    step("recovery: Review shows independent health rows (bonds, spending, node, finality voter, staking daemon, signing eligibility)",
+      !!vjHR && /active \/ 5 total/.test(rowIn(vjHR, "Bonds")) && /unlocked — sending allowed/.test(rowIn(vjHR, "Spending")) && /synced · height 47,611/.test(rowIn(vjHR, "Node")) && /running · voting history: ok/.test(rowIn(vjHR, "Finality voter")) && /running — no attestation recorded this epoch yet/.test(rowIn(vjHR, "Staking daemon")) && /blocked: wallet voting history belongs to another device/.test(rowIn(vjHR, "Signing eligibility")),
+      vjHR ? ["Bonds:" + rowIn(vjHR, "Bonds"), "Daemon:" + rowIn(vjHR, "Staking daemon"), "Elig:" + rowIn(vjHR, "Signing eligibility")].join(" | ") : "no health rows");
+    const vjDis0 = q("#vjRecoverBtn").disabled;
+    vjCb.click(); await sleep(60);
+    const vjEn1 = !q("#vjRecoverBtn").disabled;
+    q("#vjConfirm").click(); await sleep(60);
+    const vjDis2 = q("#vjRecoverBtn").disabled;
+    q("#vjConfirm").click(); await sleep(60);
+    const vjEn3 = !q("#vjRecoverBtn").disabled;
+    step("recovery: Recover stays disabled until the confirmation is ticked and preflight is ok (tick enables, untick disables)",
+      vjDis0 && vjEn1 && vjDis2 && vjEn3, JSON.stringify([vjDis0, vjEn1, vjDis2, vjEn3]));
+    step("recovery: no generic rename button, shell command or manual-file-move hint appears in the Review dialog",
+      !vjForbidden.test(vjRevTxt) && !anyBtn(vjRev, "Rename") && !anyBtn(vjRev, "Move"), (vjRevTxt.match(vjForbidden) || [""])[0]);
+    // Export app backup reuses the existing app backup flow (modal -> Z0Native.exportAppBackup)
+    const vjExpBtn = btn(vjRev.querySelector('[data-vj-pre="backup"]'), "Export app backup", true);
+    if (vjExpBtn) vjExpBtn.click();
+    await until(() => modal() && !!q("#bkPass"), 2500);
+    const vjExpModal = modal();
+    const vjExpOk = !!vjExpModal && !!vjExpModal.querySelector(".modal-h h2") && txt(vjExpModal.querySelector(".modal-h h2")) === "Export app backup" && !!q("#bkPass") && !!btn(vjExpModal, "Choose location & export", true);
+    setVal("bkPass", "correct-horse-battery");
+    const vjExpGo = btn(modal(), "Choose location & export", true);
+    if (vjExpGo) vjExpGo.click();
+    await until(() => !modal() && window.__vjBackup.length === 1, 2500);
+    step("recovery: Export app backup reuses the existing app backup flow (Export app backup modal → Z0Native.exportAppBackup with the passphrase)",
+      vjExpOk && window.__vjBackup.length === 1 && window.__vjBackup[0] === "correct-horse-battery" && !modal(),
+      JSON.stringify(window.__vjBackup));
+
+    // (6) backup manifest missing / not current vs matching gates Recover
+    await vjState("vjbackup=missing");
+    await vjReviewReopen("wallet");
+    const vjBkMissRow = vjPre("backup");
+    await vjTick();
+    const vjBkTap = (function () { var s = modal().querySelector('[data-vj-pre="backup"] .vj-export-tap'); return s ? (s.getAttribute("role") + "|" + s.innerText) : ""; })();
+    const vjMissDisabled = q("#vjRecoverBtn").disabled && /missing — export an app backup/.test(vjBkMissRow) && !!btn(modal().querySelector('[data-vj-pre="backup"]'), "Export app backup", true) && /^button\|missing — export an app backup/.test(vjBkTap);
+    await vjState("vjbackup=mismatch");
+    await vjReviewReopen("wallet");
+    const vjMisRow = vjPre("backup");
+    await vjTick();
+    const vjMisTap = (function () { var s = modal().querySelector('[data-vj-pre="backup"] .vj-export-tap'); return s ? (s.getAttribute("role") + "|" + s.innerText) : ""; })();
+    const vjMisDisabled = q("#vjRecoverBtn").disabled && /not current — export an app backup/.test(vjMisRow) && /^button\|not current — export an app backup/.test(vjMisTap);
+    await vjState("vjbackup=");
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjMatchEnabled = !q("#vjRecoverBtn").disabled && /verified for this journal/.test(vjPre("backup"));
+    step("recovery: Recover is disabled while the backup manifest is missing or not current and enabled once the backup is verified current",
+      vjMissDisabled && vjMisDisabled && vjMatchEnabled, JSON.stringify({ miss: vjBkMissRow, mis: vjMisRow, enabled: vjMatchEnabled }));
+    await closeTop();
+
+    // (7) blocked preflight: code + short safe message + next safe action, never the raw helper message/path
+    await vjState("vjprep=blocked_identity");
+    await vjReviewReopen("wallet");
+    const vjPf1 = txt(q("#vjPreflight"));
+    await vjTick();
+    const vjPf1Dis = q("#vjRecoverBtn").disabled;
+    await vjState("vjprep=blocked_stale");
+    await vjReviewReopen("wallet");
+    const vjPf2 = txt(q("#vjPreflight"));
+    await vjTick();
+    const vjPf2Dis = q("#vjRecoverBtn").disabled;
+    await vjState("vjprep=error");
+    await vjReviewReopen("wallet");
+    const vjPf3 = txt(q("#vjPreflight"));
+    await vjTick();
+    const vjPf3Dis = q("#vjRecoverBtn").disabled;
+    step("recovery: blocked preflight shows the code, short safe message and next safe action (never the raw helper message/path) and keeps Recover disabled",
+      /Preflight blocked \(identity_unavailable\)/.test(vjPf1) && /staking keys needed to verify/.test(vjPf1) && /Run Recover bonds \(Staking → My Bonds\) first, then retry/.test(vjPf1) && !/\/data\//.test(vjPf1) && !/synthetic raw helper message/.test(vjPf1) && vjPf1Dis &&
+      /Preflight blocked \(stale_history\)/.test(vjPf2) && /older than what the network has already counted/.test(vjPf2) && /Keep the device as it is and seek help/.test(vjPf2) && !/\/data\//.test(vjPf2) && vjPf2Dis &&
+      /Preflight blocked \(preflight_failed\)/.test(vjPf3) && /Preflight could not run: prepare did not answer \(synthetic\)/.test(vjPf3) && vjPf3Dis,
+      JSON.stringify([vjPf1.slice(0, 150), vjPf2.slice(0, 150), vjPf3.slice(0, 150)]));
+    await vjState("vjprep=");
+    await closeTop();
+
+    // (8) wallet path: fresh passphrase re-auth first when fresh_secs_left is 0, then the native recover call, success state
+    window.__vjRec.length = 0; window.__vjPrep.length = 0;
+    S.freshUntil = 0;
+    await reset();
+    await vjState("vj=wallet&fresh=0&vjleak=1");
+    await vjOpenWallet();
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjFreshRow = vjPre("fresh");
+    q("#vjRecoverBtn").click();
+    await until(() => q("#reauthPass") && /Confirm it's you/.test(mtext()), 3000);
+    const vjReauthShown = !!q("#reauthPass") && /Confirm your wallet passphrase to recover the voting history/.test(mtext());
+    setVal("reauthPass", "wrongpass");
+    click(q("#reauthGo"));
+    await sleep(320);
+    const vjReauthErr = /passphrase is incorrect/.test(txt(q("#reauthErr")));
+    const vjNoCallYet = window.__vjRec.length === 0;
+    setVal("reauthPass", "correct-horse-battery");
+    click(q("#reauthGo"));
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 6000);
+    step("recovery: wallet path asks for the fresh passphrase first when fresh_secs_left is 0 (wrong passphrase refused, native bridge not called early)",
+      /needs confirmation/.test(vjFreshRow) && vjReauthShown && vjReauthErr && vjNoCallYet, JSON.stringify({ fresh: vjFreshRow, shown: vjReauthShown, err: vjReauthErr, early: vjNoCallYet }));
+    const vjSuccTxt = mtext();
+    const vjCall = window.__vjRec[0] || [];
+    step("recovery: Recover calls Z0Native.recoverVoteJournal once with wallet and the reviewed live digest (fixture receives it)",
+      window.__vjRec.length === 1 && vjCall[0] === "wallet" && vjCall[1] === vjDigestWallet && (await hasAction("vj:recover:wallet")) && (await hasAction("vj:digest:wallet:" + vjDigestWallet)) && (await hasAction("auth:fresh")),
+      JSON.stringify(window.__vjRec));
+    step("recovery: success state shows the exact reminder, preserved .old name, records and floor, not started, no reward promise, and no daemon start",
+      /Recovered\. Start automatic attestations from Staking & Voting when ready\./.test(vjSuccTxt) && /kept byte-for-byte as z0-wallet\.votes\.old/.test(vjSuccTxt) && /7/.test(rowIn(modal(), "Records carried")) && /slot 420/.test(rowIn(modal(), "Finality floor carried")) && /not started — start them from Staking & Voting when ready/.test(vjSuccTxt) && /No reward is promised/.test(vjSuccTxt) && !/already recovered/.test(vjSuccTxt) && !(await hasAction("daemon:start")) && !/guaranteed|will earn|earning rewards/i.test(vjSuccTxt),
+      vjSuccTxt.slice(0, 420));
+    await closeTop();
+    await z.refreshStatus(true); await sleep(240);
+    const vjPostW = (S.status.wallet.vote_journal || {});
+    step("recovery: after success the refreshed status is recovered (phase done, recoverable false, no banner) and the status block shows recovered + eligible",
+      vjPostW.recovery_phase === "done" && vjPostW.recoverable === false && !q("#vjBannerWallet") && !/Automatic attestations stopped/.test(txt("#view")) && !!q("#vjStatusWallet") && /recovered at/.test(txt(q("#vjStatusWallet"))) && /^eligible$/.test(rowIn(q("#vjStatusWallet"), "Signing eligibility")),
+      JSON.stringify({ phase: vjPostW.recovery_phase, rec: vjPostW.recoverable, elig: rowIn(q("#vjStatusWallet"), "Signing eligibility"), block: txt(q("#vjStatusWallet")).slice(0, 140) }));
+    const vjHeroPost = q("#view .hero");
+    const vjHeroPostTxt = txt(vjHeroPost);
+    step("recovery: after recovery the balance stays marked cached (cached — refreshes at the next scan) until a successful scan",
+      !!vjHeroPost && /cached/.test(txt(vjHeroPost.querySelector(".hero-label"))) && /Balance cached — refreshes at the next scan/.test(vjHeroPostTxt) && /Balance cached — refreshes at the next scan/.test(txt(q("#view"))) && /513\.4600 Z0/.test(vjHeroPostTxt),
+      vjHeroPostTxt.slice(0, 220));
+    await fetch("/__state?vjbal=fresh"); await z.refreshStatus(true); await sleep(240);
+    const vjHeroFresh = txt(q("#view .hero"));
+    step("recovery: after a successful scan newer than recovery_at the hero shows verified on chain — scanned after recovery (no cached chip)",
+      /Verified on chain \(height 47,611\) — scanned after recovery/.test(vjHeroFresh) && !/cached/.test(txt(q("#view .hero .hero-label"))) && !/refreshes at the next scan/.test(vjHeroFresh),
+      vjHeroFresh.slice(0, 220));
+
+    // (9) blocked helper results: short safe message + next safe action, never a success claim or raw helper text
+    window.__vjRec.length = 0;
+    await reset();
+    await vjState("vj=wallet&vjleak=1&vjrec=blocked_identity&fresh=92");
+    await vjOpenWallet();
+    await vjReviewReopen("wallet");
+    await vjTick();
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Recovery not completed/.test(mtext()), 5000);
+    const vjFail1 = mtext();
+    step("recovery: blocked helper result (identity_unavailable) shows the short safe message and next safe action (Recover bonds → retry), no success claim, no raw helper text/path",
+      /Recovery not completed/.test(vjFail1) && /staking keys needed to verify this voting history are not available on this device/.test(vjFail1) && /Run Recover bonds \(Staking → My Bonds\) first, then retry\./.test(vjFail1) && /Nothing was changed/.test(vjFail1) && /identity_unavailable/.test(vjFail1) && !/Recovered\./.test(vjFail1) && !/\/data\//.test(vjFail1) && !/synthetic raw helper message/.test(vjFail1) && window.__vjRec.length === 1 && window.__vjRec[0][0] === "wallet",
+      vjFail1.slice(0, 360));
+    const vjCodeCases = [
+      ["blocked_stale", "stale_history", "older than what the network has already counted", "Keep the device as it is and seek help"],
+      ["blocked_archive", "pre_existing_archive", "A different preserved copy already exists", "Nothing was changed. Seek help before trying again."],
+      ["blocked_untagged", "untagged_history", "older records that cannot be verified", "Keep the device as it is and seek help"],
+      ["blocked_backup", "backup_not_current", "The current backup is missing or out of date", "Tap Export app backup on the Review recovery screen, then retry."],
+      ["blocked_node", "node_not_synced", "The node is not synced yet", "Wait for the node to finish syncing, then retry."],
+    ];
+    let vjCodeOk = true;
+    const vjCodeBad = [];
+    for (const [vjMode, vjCode, vjMsg, vjNext] of vjCodeCases) {
+      if (modal()) await closeTop();
+      await fetch("/__state?vj=wallet&vjrec=" + vjMode + "&fresh=92"); await z.refreshStatus(true); await sleep(160);
+      await vjReviewReopen("wallet");
+      await vjTick();
+      const vjBefore = window.__vjRec.length;
+      q("#vjRecoverBtn").click();
+      await until(() => modal() && /Recovery not completed/.test(mtext()) && window.__vjRec.length > vjBefore, 5000);
+      const t = mtext();
+      const okCase = t.includes(vjCode) && t.includes(vjMsg) && t.includes(vjNext) && !/Recovered\./.test(t) && !/raw hidden message/.test(t) && !/\/data\//.test(t) && !/\b(rename|reset|delete|mv|rm|cp|adb|move)\b|move it aside|shell command|command line/i.test(t);
+      if (!okCase) { vjCodeOk = false; vjCodeBad.push(vjCode + " :: " + t.slice(0, 160)); }
+    }
+    step("recovery: stale_history, pre_existing_archive, untagged_history, backup_not_current and node_not_synced each show their code, safe message and next action (no manual file moves)",
+      vjCodeOk, vjCodeBad.join(" | ") || ("cases=" + vjCodeCases.length));
+
+    // (10) reauth-required bridge error opens the passphrase confirmation; cancelling returns to Review
+    if (modal()) await closeTop();
+    await fetch("/__state?vj=wallet&vjrec=reauth&fresh=92"); await z.refreshStatus(true); await sleep(180);
+    await vjReviewReopen("wallet");
+    await vjTick();
+    q("#vjRecoverBtn").click();
+    await until(() => q("#reauthPass") && /Confirm it's you/.test(mtext()), 4000);
+    const vjReauth2 = !!q("#reauthPass");
+    await closeTop();
+    await sleep(320);
+    const vjAfterCancel = !!modal() && /Review recovery/.test(mtext());
+    step("recovery: a reauth-required bridge error opens the passphrase confirmation; cancelling returns to Review recovery",
+      vjReauth2 && vjAfterCancel, JSON.stringify({ shown: vjReauth2, back: vjAfterCancel }));
+
+    // (11) voter path: banner on Staking & Voting, voter Review + direct native recover without passphrase prompt
+    if (modal()) await closeTop();
+    window.__vjRec.length = 0; window.__vjPrep.length = 0;
+    await reset();
+    await fetch("/__state?vj=voter&vjleak=1&fresh=92"); await z.refreshStatus(true); await sleep(220);
+    z.openTab("staking", "overview"); await sleep(360);
+    const vjOvVoter = q("#vjBannerVoter");
+    const vjOvTxt = txt("#view");
+    step("recovery: voter recoverable shows the exact-copy banner on Staking & Voting → Overview before the card content (no wallet banner on Overview)",
+      !!vjOvVoter && visible(vjOvVoter) && txt(vjOvVoter.querySelector("b")) === vjTitle && txt(vjOvVoter.querySelector(".vj-banner-body")) === vjBody && ["Review recovery", "View redacted details", "Cancel"].every((t) => !!btn(vjOvVoter, t, true)) && vjOvTxt.indexOf(vjTitle) >= 0 && vjOvTxt.indexOf(vjTitle) < vjOvTxt.indexOf("Epoch & Attestation Window") && !q("#vjBannerWallet"),
+      vjOvVoter ? txt(vjOvVoter).slice(0, 200) : "no voter banner");
+    z.openSub("voting"); await sleep(320);
+    const vjVoteBanner = q("#vjBannerVoter");
+    const vjVoteTxt = txt("#view");
+    const vjVoteJournalRow = rowIn(cardEl("Voter Process"), "Vote journal");
+    step("recovery: Voting tab shows the voter banner above the Voter Process card and marks the vote journal blocked — written on another device",
+      !!vjVoteBanner && visible(vjVoteBanner) && vjVoteTxt.indexOf(vjTitle) >= 0 && vjVoteTxt.indexOf(vjTitle) < vjVoteTxt.indexOf("Voter Process") && /blocked — written on another device/.test(vjVoteJournalRow) && !/journal lock held by the voter/.test(vjVoteJournalRow),
+      vjVoteJournalRow);
+    const vjVoterReview = await vjReviewReopen("voter");
+    const vjVoterModal = mtext();
+    step("recovery: voter Review marks the wallet passphrase as not applicable and runs preflight for the voter kind",
+      vjVoterReview && /not applicable \(no wallet passphrase needed for the voter path\)/.test(vjVoterModal) && window.__vjPrep.includes("voter") && /Preflight passed: ready to migrate — 5 record\(s\), floor slot 410/.test(txt(q("#vjPreflight"))) && (await hasAction("vj:prepare:voter")),
+      txt(q("#vjPreflight")).slice(0, 180));
+    await vjTick();
+    const vjVoterEn = !q("#vjRecoverBtn").disabled;
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    const vjVoterCall = window.__vjRec[0] || [];
+    const vjVoterTxt = mtext();
+    step("recovery: voter path calls Z0Native.recoverVoteJournal(voter, digest) directly without a passphrase prompt and shows the voter completion (votes.old, 5 records, floor 410)",
+      vjVoterEn && window.__vjRec.length === 1 && vjVoterCall[0] === "voter" && vjVoterCall[1] === vjDigestVoter && !/reauthPass/.test(vjVoterTxt) && (await hasAction("vj:recover:voter")) && /Recovered\. Start automatic attestations from Staking & Voting when ready\./.test(vjVoterTxt) && /kept byte-for-byte as votes\.old/.test(vjVoterTxt) && /slot 410/.test(rowIn(modal(), "Finality floor carried")) && /5/.test(rowIn(modal(), "Records carried")),
+      JSON.stringify({ calls: window.__vjRec, txt: vjVoterTxt.slice(0, 200) }));
+    await closeTop();
+    await z.refreshStatus(true); await sleep(240);
+    const vjVPost = S.status.voter.vote_journal || {};
+    step("recovery: after voter recovery the refreshed status is done, the Voting tab banner disappears and the voter status block shows recovered",
+      vjVPost.recovery_phase === "done" && vjVPost.recoverable === false && !q("#vjBannerVoter") && !!q("#vjStatusVoter") && /recovered at/.test(txt(q("#vjStatusVoter"))) && !/blocked — written on another device/.test(rowIn(cardEl("Voter Process"), "Vote journal")),
+      JSON.stringify({ phase: vjVPost.recovery_phase, rec: vjVPost.recoverable, row: rowIn(cardEl("Voter Process"), "Vote journal") }));
+
+    // (12) both journals recoverable: each screen shows its own banner
+    await reset();
+    await fetch("/__state?vj=both&vjleak=1&fresh=92"); await z.refreshStatus(true); await sleep(220);
+    z.openTab("wallet"); await sleep(320);
+    const vjBothW = q("#vjBannerWallet");
+    const vjBothWNoV = !q("#vjBannerVoter");
+    z.openTab("staking", "overview"); await sleep(340);
+    const vjBothOvW = q("#vjBannerWallet");
+    const vjBothOvV = q("#vjBannerVoter");
+    const vjBothAlso = !!vjBothOvV && /Also: the finality voter's history belongs to another device\./.test(txt(vjBothOvV));
+    z.openSub("voting"); await sleep(300);
+    const vjBothVotingV = q("#vjBannerVoter");
+    const vjBothVotingW = q("#vjBannerWallet");
+    step("recovery: with both journals recoverable each screen shows its own banner (wallet screen → wallet only; Overview → both with the Also line; Voting → voter only)",
+      !!vjBothW && vjBothWNoV && !!vjBothOvW && !!vjBothOvV && vjBothAlso && !!vjBothVotingV && !vjBothVotingW,
+      JSON.stringify({ w: !!vjBothW, wNoV: vjBothWNoV, ovW: !!vjBothOvW, ovV: !!vjBothOvV, also: vjBothAlso, votingV: !!vjBothVotingV, votingW: !!vjBothVotingW }));
+
+    // (13) damaged / unconfirmed never-recoverable: no banner, no Review, no status block
+    await fetch("/__state?vj=damaged&fresh=92"); await z.refreshStatus(true); await sleep(200);
+    z.openTab("wallet"); await sleep(280);
+    const vjDamTxt = txt("#view");
+    const vjDamNoBanner = !q(".vj-banner") && !/Automatic attestations stopped/.test(vjDamTxt) && !anyBtn(q("#view"), "Review recovery") && !q("#vjStatusWallet") && !anyBtn(q("#view"), "View redacted details");
+    await fetch("/__state?vj=unconfirmed&fresh=92"); await z.refreshStatus(true); await sleep(200);
+    const vjUncNo = !q(".vj-banner") && !/Automatic attestations stopped/.test(txt("#view")) && !anyBtn(q("#view"), "Review recovery");
+    step("recovery: damaged and unconfirmed (host_mismatch not confirmed) journals are never recoverable: no banner, no Review button, no status block",
+      vjDamNoBanner && vjUncNo, JSON.stringify({ damaged: vjDamNoBanner, unconfirmed: vjUncNo, head: vjDamTxt.slice(0, 120) }));
+
+    // (14) last_error mentioning another machine with typed status ok: no banner, existing wallet error banner kept
+    await fetch("/__state?vj=ok&vjlast=1&fresh=92"); await z.refreshStatus(true); await sleep(240);
+    const vjOkTxt = txt("#view");
+    step("recovery: a wallet last_error containing 'another machine' does NOT trigger the banner when the typed vote_journal status is ok, and the existing Wallet service error banner stays",
+      !q(".vj-banner") && !/Automatic attestations stopped/.test(vjOkTxt) && !anyBtn(q("#view"), "Review recovery") && /Wallet service:/.test(vjOkTxt) && /another machine/.test(vjOkTxt) && !!q("#view .banner.bad"),
+      vjOkTxt.slice(0, 220));
+
+    // (15) Staking Overview with the wallet journal blocked: daemon card + Start automatic attestations routes to Review
+    await reset();
+    await fetch("/__state?vj=wallet&vjlast=1&fresh=92&daemon=0"); await z.refreshStatus(true); await sleep(220);
+    z.openTab("staking", "overview"); await sleep(360);
+    const vjOvTxt2 = txt("#view");
+    const vjDaemonCardTxt = cardText("Staking Daemon");
+    step("recovery: Staking & Voting → Overview shows the wallet banner and the Staking Daemon card reads Stopped — voting history belongs to another device with Review recovery (no raw Wallet service text)",
+      !!q("#vjBannerWallet") && !q("#vjBannerVoter") && /Stopped — voting history belongs to another device/.test(vjDaemonCardTxt) && !!btn(cardEl("Staking Daemon"), "Review recovery", true) && !/Wallet service:/.test(vjOvTxt2) && !/move it aside/.test(vjOvTxt2) && /Stopped — voting history belongs to another device/.test(rowIn(cardEl("Staking Daemon"), "Status")),
+      vjDaemonCardTxt.slice(0, 240));
+    const vjStartBtn = btn(cardEl("Staking Daemon"), "Start automatic attestations", true);
+    if (vjStartBtn) vjStartBtn.click();
+    await until(() => modal() && /Review recovery/.test(mtext()), 3000);
+    await sleep(220);
+    const vjStartOpenedReview = !!modal() && /Review recovery/.test(mtext()) && !/Explicit opt-in/.test(mtext()) && !(await hasAction("daemon:start"));
+    step("recovery: Start automatic attestations with a typed wallet blocker opens Review recovery instead of the consent dialog or POST /api/wallet/daemon",
+      !!vjStartBtn && vjStartOpenedReview, JSON.stringify({ btn: !!vjStartBtn, actions: (await actions()).slice(-5) }));
+    if (modal()) await closeTop();
+
+    // (16) Cancel dismisses the banner for this session only
+    const vjB0 = q("#vjBannerWallet");
+    const vjCancelBtn = vjB0 && btn(vjB0, "Cancel", true);
+    if (vjCancelBtn) vjCancelBtn.click();
+    await sleep(180);
+    await z.refreshStatus(true); await sleep(180);
+    const vjDismissedNow = !q("#vjBannerWallet") && !/Automatic attestations stopped/.test(txt("#view")) && !!S.vjDismissed && S.vjDismissed.wallet === true;
+    const vjNoRecoverAction = !(await hasAction("vj:recover"));
+    step("recovery: Cancel dismisses the banner for this session only (no recovery call, nothing renamed, stays dismissed across a status refresh)",
+      !!vjCancelBtn && vjDismissedNow && vjNoRecoverAction && !/rename/i.test(txt("#view")),
+      JSON.stringify({ dismissed: S.vjDismissed, last: (await actions()).slice(-4) }));
+    S.vjDismissed = {};
+    await z.refreshStatus(true); await sleep(160);
+
+    // (17) resume variant: preserved archive fields + preserved archive digest passed to recoverVoteJournal
+    window.__vjRec.length = 0;
+    await reset();
+    await fetch("/__state?vj=resume&vjleak=1&fresh=92"); await z.refreshStatus(true); await sleep(220);
+    await vjOpenWallet();
+    const vjResB = q("#vjBannerWallet");
+    const vjResDetailsBtn = vjResB && btn(vjResB, "View redacted details", true);
+    if (vjResDetailsBtn) vjResDetailsBtn.click();
+    await until(() => modal() && /View redacted details/.test(mtext()), 2500);
+    const vjResDet = mtext();
+    const vjResDtOk = /Missing \(missing\)/.test(vjDRow("Status")) && /a preserved archive exists \(ok\)/.test(vjDRow("Preserved archive")) && vjDRow("Archive status") === "ok" && /different device\/installation/.test(vjDRow("Archive host binding")) && vjDRow("Archive records") === "7" && vjDRow("Archive floor") === "slot 420" && !new RegExp(vjDigestAside).test(vjResDet) && !/[0-9a-f]{64}/.test(vjResDet) && !/\/data\//.test(vjResDet);
+    await closeTop();
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjResPre = txt(q("#vjPreflight"));
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    const vjResCall = window.__vjRec[0] || [];
+    step("recovery: resume variant (live journal missing, preserved archive present) lists the archive fields and passes the preserved archive digest to recoverVoteJournal",
+      vjResDtOk && /Preflight passed: ready to migrate/.test(vjResPre) && window.__vjRec.length === 1 && vjResCall[0] === "wallet" && vjResCall[1] === vjDigestAside && /kept byte-for-byte as z0-wallet\.votes\.old/.test(mtext()) && !new RegExp(vjDigestAside).test(mtext()),
+      JSON.stringify({ dt: vjResDtOk, pre: vjResPre.slice(0, 120), calls: window.__vjRec }));
+    await closeTop();
+
+    // (18) repeated taps: one native call
+    window.__vjRec.length = 0;
+    await fetch("/__state?vj=wallet&fresh=92"); await z.refreshStatus(true); await sleep(200);
+    await vjReviewReopen("wallet");
+    await vjTick();
+    const vjRB = q("#vjRecoverBtn");
+    vjRB.click(); vjRB.click();
+    const vjRB2 = q("#vjRecoverBtn");
+    if (vjRB2) vjRB2.click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    step("recovery: repeated taps on Recover call the native bridge once (button disabled on first click, single flight)",
+      window.__vjRec.length === 1 && (await hasAction("vj:recover:wallet")), JSON.stringify(window.__vjRec));
+    await closeTop();
+
+    // (19) already_migrated wording (preflight would + helper result)
+    window.__vjRec.length = 0;
+    await fetch("/__state?vj=wallet&fresh=92&vjprep=already"); await z.refreshStatus(true); await sleep(200);
+    await vjReviewReopen("wallet");
+    const vjPrepAlready = txt(q("#vjPreflight"));
+    await closeTop();
+    await fetch("/__state?vjprep=&vjrec=already"); await z.refreshStatus(true); await sleep(200);
+    await vjReviewReopen("wallet");
+    await vjTick();
+    q("#vjRecoverBtn").click();
+    await until(() => modal() && /Voting history recovered/.test(mtext()), 5000);
+    const vjAlreadyTxt = mtext();
+    step("recovery: already_migrated (preflight would + helper result) says it was already recovered and still shows the start reminder (no reward promise)",
+      /already recovered on this device — no changes are needed/.test(vjPrepAlready) && /already recovered on this device — no changes were needed/.test(vjAlreadyTxt) && /Recovered\. Start automatic attestations from Staking & Voting when ready\./.test(vjAlreadyTxt) && /No reward is promised/.test(vjAlreadyTxt),
+      JSON.stringify({ prep: vjPrepAlready.slice(0, 100), txt: vjAlreadyTxt.slice(0, 200) }));
+    await closeTop();
+
+    // restore the fixture and native bridge for the final report steps
+    window.__vjRec.length = 0; window.__vjPrep.length = 0; window.__vjBackup.length = 0;
+    S.vj = null;
+    S.vjDismissed = {};
+    if (vjPrevNative) window.Z0Native = vjPrevNative;
+    else { try { delete window.Z0Native; } catch (e) {} }
+    await setState("full");
+    z.startPolling();
+    click(nav("Overview"));
+    await sleep(400);
+
+    // ---------------------------------------------------------------- v3.2.0 theme pack (picker, persistence, per-theme eyes, charts, contrast, recovery/saver)
+    const thPrevPrefs = JSON.stringify(S.prefs);
+    const thCookie = () => { const m = document.cookie.match(/(?:^|;\s*)z0ui=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) : null; };
+    const thSetCookie = (v) => { document.cookie = "z0ui=" + encodeURIComponent(v) + "; path=/; max-age=31536000; SameSite=Strict"; };
+    const thRoot = document.documentElement;
+    const thPicked = () => qa("#view [data-gz-choice]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.getAttribute("data-gz-choice"));
+    const thChoice = (key) => q('#view [data-gz-choice="' + key + '"]');
+    const thPick = async (key) => { const b = thChoice(key); if (!b) return false; b.focus(); b.click(); await sleep(90); return true; };
+    const thRgb = (s) => {
+      s = String(s == null ? "" : s).trim();
+      if (!s) return null;
+      if (s[0] === "#") {
+        let h = s.slice(1);
+        if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+        if (h.length === 8) return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16), a: parseInt(h.slice(6, 8), 16) / 255 };
+        if (h.length === 6) return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16), a: 1 };
+        return null;
+      }
+      const m = s.match(/rgba?\(([^)]+)\)/);
+      if (!m) return null;
+      const p = m[1].split(",").map((x) => Number(x.trim()));
+      return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+    };
+    const thBlend = (fg, bg) => ({ r: fg.r * fg.a + bg.r * (1 - fg.a), g: fg.g * fg.a + bg.g * (1 - fg.a), b: fg.b * fg.a + bg.b * (1 - fg.a), a: 1 });
+    const thLum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
+    const thCr = (a, b) => { const la = thLum(a), lb = thLum(b); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); };
+    const thTok = (name) => getComputedStyle(thRoot).getPropertyValue(name).trim();
+    const thColorList = (s) => { const out = []; const re = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]+\)/g; let m; while ((m = re.exec(String(s || "")))) { const c = thRgb(m[0]); if (c) out.push(c); } return out; };
+    const thSameColor = (a, b) => !!a && !!b && Math.abs(a.r - b.r) < 1.5 && Math.abs(a.g - b.g) < 1.5 && Math.abs(a.b - b.b) < 1.5;
+    const thVarColor = (name) => { const d = document.createElement("div"); d.style.backgroundColor = "var(" + name + ")"; document.body.appendChild(d); const c = thRgb(getComputedStyle(d).backgroundColor); document.body.removeChild(d); return c; };
+    await setThemeChoice("dark");
+    z.stopPolling();
+    await sleep(120);
+    click(nav("Settings"));
+    await sleep(280);
+    sub("Appearance");
+    await sleep(320);
+    // (1) picker structure, aria state, painted previews and CSS-gradient fallback
+    const thChoices = qa("#view .gz-choice");
+    const thClassics = qa("#view .gz-classic");
+    const thLegend = q("#view .gz-options legend");
+    step("theme: Settings → Appearance renders a Theme fieldset with five choices — illustrated Eclipse/Nineveh/Kyoto cards and classic Dark/Light toggles",
+      !!q("#view fieldset.gz-options") && !!thLegend && txt(thLegend) === "Theme" &&
+      thChoices.length === 3 && thClassics.length === 2 &&
+      thChoices.map((b) => b.getAttribute("data-gz-choice")).join(",") === "eclipse,nineveh,kyoto" &&
+      thClassics.map((b) => b.getAttribute("data-gz-choice")).join(",") === "dark,light" &&
+      thChoices.concat(thClassics).every((b) => b.tagName === "BUTTON" && b.type === "button" && visible(b) && b.getBoundingClientRect().height >= 48) &&
+      /Eclipse/.test(txt(thChoices[0])) && /Turquoise iris/.test(txt(thChoices[0])) && /Nineveh/.test(txt(thChoices[1])) && /Kyoto/.test(txt(thChoices[2])) &&
+      thClassics.every((b) => /^(Dark|Light)/.test(txt(b).trim())),
+      JSON.stringify({ choices: thChoices.map((b) => txt(b)), classics: thClassics.map((b) => txt(b)) }));
+    step("theme: exactly one choice is aria-pressed=true (Dark by default); all five choices are native button toggles with aria-pressed true/false",
+      thPicked().join(",") === "dark" && thChoices.concat(thClassics).length === 5 &&
+      thChoices.concat(thClassics).every((b) => b.getAttribute("aria-pressed") === "true" || b.getAttribute("aria-pressed") === "false"),
+      JSON.stringify(thPicked()));
+    const thThumbs = qa("#view [data-gz-mini]").map((slot) => {
+      const k = slot.getAttribute("data-gz-mini");
+      const c = slot.querySelector("canvas");
+      return { key: k, has: !!c, w: c ? c.width : 0, h: c ? c.height : 0, drawn: c ? canvasDrawn('#view .gz-thumb[data-gz-mini="' + k + '"] canvas') : false, fallback: slot.getAttribute("data-fallback"), gradient: /gradient/.test(getComputedStyle(slot).backgroundImage), ariaHidden: c ? c.getAttribute("aria-hidden") : "" };
+    });
+    const thFbHost = document.createElement("div");
+    const thFbSlot = document.createElement("span");
+    thFbSlot.setAttribute("data-gz-mini", "eclipse");
+    thFbSlot.appendChild = () => { throw new Error("canvas unavailable"); };
+    thFbHost.appendChild(thFbSlot);
+    let thFbFlag = "";
+    try { GabaraLooks.thumbnails(thFbHost); thFbFlag = thFbSlot.getAttribute("data-fallback") || ""; } catch (e) { thFbFlag = "throw"; }
+    step("theme: Eclipse/Nineveh/Kyoto previews are painted local 296x156 canvases (aria-hidden) over CSS-gradient fallbacks; a failed paint marks data-fallback",
+      thThumbs.length === 3 && thThumbs.every((t) => t.has && t.w === 296 && t.h === 156 && t.drawn && t.gradient && t.ariaHidden === "true" && !t.fallback) && thFbFlag === "true",
+      JSON.stringify(thThumbs) + " fb=" + thFbFlag);
+    // (2) selection: mapping, cookie, focus, re-render
+    const thSelOk = await thPick("eclipse");
+    step("theme: selecting Eclipse re-renders the view, sets data-theme=dark + data-gabara=eclipse, saves it in the z0ui cookie and returns focus to the chosen button",
+      thSelOk && S.prefs.theme === "eclipse" && thRoot.getAttribute("data-theme") === "dark" && thRoot.getAttribute("data-gabara") === "eclipse" &&
+      (thCookie() || {}).theme === "eclipse" && thPicked().join(",") === "eclipse" && document.activeElement === thChoice("eclipse"),
+      JSON.stringify({ theme: S.prefs.theme, dt: thRoot.getAttribute("data-theme"), dg: thRoot.getAttribute("data-gabara"), cookie: thCookie() && thCookie().theme, focused: document.activeElement === thChoice("eclipse") }));
+    await thPick("nineveh");
+    const thNine = thRoot.getAttribute("data-theme") === "dark" && thRoot.getAttribute("data-gabara") === "nineveh" && S.prefs.theme === "nineveh" && thPicked().join(",") === "nineveh" && (thCookie() || {}).theme === "nineveh";
+    await thPick("kyoto");
+    const thKyotoMap = thRoot.getAttribute("data-theme") === "light" && thRoot.getAttribute("data-gabara") === "kyoto" && S.prefs.theme === "kyoto" && thPicked().join(",") === "kyoto" && (thCookie() || {}).theme === "kyoto";
+    step("theme: Nineveh maps to the dark base (data-theme=dark + data-gabara=nineveh) and Kyoto to the light base (data-theme=light + data-gabara=kyoto); the picker highlight follows",
+      thNine && thKyotoMap, JSON.stringify({ nine: thNine, kyoto: thKyotoMap }));
+    await thPick("light");
+    const thLightMap = thRoot.getAttribute("data-theme") === "light" && !thRoot.hasAttribute("data-gabara") && S.prefs.theme === "light" && thPicked().join(",") === "light" && (thCookie() || {}).theme === "light";
+    await thPick("dark");
+    const thDarkMap = thRoot.getAttribute("data-theme") === "dark" && !thRoot.hasAttribute("data-gabara") && S.prefs.theme === "dark" && thPicked().join(",") === "dark" && (thCookie() || {}).theme === "dark";
+    step("theme: classic Light and Dark remove data-gabara and set data-theme light/dark (existing selections are unchanged)",
+      thLightMap && thDarkMap, JSON.stringify({ light: thLightMap, dark: thDarkMap }));
+    const thBadSaved = JSON.stringify(S.prefs);
+    await setThemeChoice("neon");
+    await setThemeChoice("");
+    await setThemeChoice(null);
+    step("theme: setThemeChoice rejects unknown keys without changing the theme or the saved cookie",
+      S.prefs.theme === "dark" && thRoot.getAttribute("data-theme") === "dark" && !thRoot.hasAttribute("data-gabara") && JSON.stringify(S.prefs) === thBadSaved && (thCookie() || {}).theme === "dark");
+    // (3) persistence: existing z0ui cookie, legacy light/dark, invalid fallback
+    const thPrefsNow = JSON.parse(JSON.stringify(S.prefs));
+    const thLoadTry = (themeVal) => {
+      S.prefs.theme = "dark";
+      thSetCookie(JSON.stringify(Object.assign({}, thPrefsNow, { theme: themeVal })));
+      loadPrefs();
+      return S.prefs.theme;
+    };
+    const thLoads = { eclipse: thLoadTry("eclipse"), nineveh: thLoadTry("nineveh"), kyoto: thLoadTry("kyoto"), light: thLoadTry("light"), dark: thLoadTry("dark"), bogus: thLoadTry("neon"), num: thLoadTry(42) };
+    S.prefs.theme = "dark";
+    thSetCookie(JSON.stringify({ collapsed: false, alerts: { storage: true, offline: true, daemon: true } }));
+    loadPrefs();
+    thLoads.missing = S.prefs.theme;
+    thSetCookie(JSON.stringify(thPrefsNow));
+    S.prefs.theme = "dark"; loadPrefs(); applyTheme();
+    let thNoWebStorage = false;
+    try { thNoWebStorage = localStorage.length === 0 && sessionStorage.length === 0; } catch (e) {}
+    step("theme: stored preferences reload Eclipse/Nineveh/Kyoto and legacy light/dark from the existing z0ui cookie; an invalid or missing stored theme falls back to Dark; no new browser storage is used",
+      thLoads.eclipse === "eclipse" && thLoads.nineveh === "nineveh" && thLoads.kyoto === "kyoto" && thLoads.light === "light" && thLoads.dark === "dark" && thLoads.bogus === "dark" && thLoads.num === "dark" && thLoads.missing === "dark" && thNoWebStorage,
+      JSON.stringify(thLoads) + " noWebStorage=" + thNoWebStorage);
+    // (4) collapsed sidebar + alert toggles independent of the theme
+    toggleSidebar();
+    toggleAlert("storage");
+    await sleep(140);
+    await setThemeChoice("kyoto");
+    await sleep(140);
+    const thInd1 = S.prefs.collapsed === true && S.prefs.alerts.storage === false && S.prefs.theme === "kyoto" && q("#app").classList.contains("collapsed") && (thCookie() || {}).collapsed === true && thCookie().alerts.storage === false && thCookie().theme === "kyoto";
+    toggleSidebar();
+    toggleAlert("storage");
+    await setThemeChoice("eclipse");
+    await sleep(140);
+    const thInd2 = S.prefs.collapsed === false && S.prefs.alerts.storage === true && S.prefs.theme === "eclipse" && !q("#app").classList.contains("collapsed") && thCookie().theme === "eclipse" && thCookie().collapsed === false && thCookie().alerts.storage === true;
+    step("theme: collapsed sidebar and alert toggles are independent of the theme preference and share the z0ui cookie", thInd1 && thInd2, JSON.stringify({ ind1: thInd1, ind2: thInd2 }));
+    // (5) top-bar toggle alternates the base theme
+    await thPick("eclipse");
+    await sleep(90);
+    const thBtnTitleEclipse = q("#themeBtn").getAttribute("title");
+    q("#themeBtn").click();
+    await sleep(140);
+    const thTog1 = S.prefs.theme === "light" && thRoot.getAttribute("data-theme") === "light" && !thRoot.hasAttribute("data-gabara") && thPicked().join(",") === "light" && thBtnTitleEclipse === "Switch to light theme" && (thCookie() || {}).theme === "light";
+    await thPick("nineveh");
+    q("#themeBtn").click();
+    await sleep(140);
+    const thTog2 = S.prefs.theme === "light" && thRoot.getAttribute("data-theme") === "light" && !thRoot.hasAttribute("data-gabara") && thPicked().join(",") === "light";
+    await thPick("kyoto");
+    q("#themeBtn").click();
+    await sleep(140);
+    const thTog3 = S.prefs.theme === "dark" && thRoot.getAttribute("data-theme") === "dark" && !thRoot.hasAttribute("data-gabara") && thPicked().join(",") === "dark" && q("#themeBtn").getAttribute("title") === "Switch to light theme";
+    step("theme: the top-bar sun/moon button alternates the base theme — Eclipse/Nineveh → Light, Kyoto → Dark — updates its title and the Appearance highlight",
+      thTog1 && thTog2 && thTog3, JSON.stringify({ eclipseTitle: thBtnTitleEclipse, tog1: thTog1, tog2: thTog2, tog3: thTog3 }));
+    // (6) ?theme= boot parameter accepts custom themes in memory only (iframe boot against the same fixture)
+    await thPick("dark");
+    const thCookieBefore = document.cookie;
+    const thFrame = document.createElement("iframe");
+    thFrame.style.cssText = "position:absolute;left:-9999px;top:0;width:1024px;height:700px;visibility:hidden";
+    thFrame.src = "/?theme=eclipse&shot=1";
+    document.body.appendChild(thFrame);
+    let thBootOk = false, thBootInfo = "";
+    try {
+      thBootOk = await until(() => { try { const d = thFrame.contentDocument; return !!(d && d.documentElement && d.documentElement.getAttribute("data-gabara") === "eclipse" && thFrame.contentWindow && thFrame.contentWindow.__z0 && thFrame.contentWindow.__z0.S); } catch (e) { return false; } }, 9000);
+      if (thBootOk) {
+        const w = thFrame.contentWindow;
+        thBootInfo = w.document.documentElement.getAttribute("data-theme") + "/" + w.document.documentElement.getAttribute("data-gabara") + "/" + w.__z0.S.prefs.theme + "/eye=" + !!w.document.querySelector(".gz-real-eye");
+        thBootOk = w.document.documentElement.getAttribute("data-theme") === "dark" && w.document.documentElement.getAttribute("data-gabara") === "eclipse" && w.__z0.S.prefs.theme === "eclipse";
+      }
+    } catch (e) { thBootInfo = "err:" + e.message; }
+    thFrame.remove();
+    const thCookieAfter = document.cookie;
+    const thFrameBad = document.createElement("iframe");
+    thFrameBad.style.cssText = "position:absolute;left:-9999px;top:0;width:800px;height:500px;visibility:hidden";
+    thFrameBad.src = "/?theme=neon&shot=1";
+    document.body.appendChild(thFrameBad);
+    let thBootBadOk = false;
+    try {
+      await until(() => { try { const w = thFrameBad.contentWindow; return !!(w && w.__z0 && w.__z0.S && w.document.documentElement.getAttribute("data-theme") === "dark"); } catch (e) { return false; } }, 9000);
+      const w = thFrameBad.contentWindow;
+      thBootBadOk = !!w && !!w.__z0 && w.__z0.S.prefs.theme === "dark" && w.document.documentElement.getAttribute("data-theme") === "dark" && !w.document.documentElement.hasAttribute("data-gabara");
+    } catch (e) {}
+    thFrameBad.remove();
+    await sleep(160);
+    step("theme: the ?theme= boot parameter accepts a custom theme (eclipse) in memory only — the z0ui cookie is not rewritten — and an invalid ?theme= falls back to the saved Dark theme",
+      thBootOk && thCookieBefore === thCookieAfter && (thCookie() || {}).theme === "dark" && thBootBadOk,
+      JSON.stringify({ boot: thBootInfo, sameCookie: thCookieBefore === thCookieAfter, bad: thBootBadOk }));
+    // (7) Eclipse kit eye: geometry, gating (pixel probe), background, teardown
+    const thKit = () => { const h = q("#view [data-wallet-eye-host]"); return { host: h, canvas: h && h.querySelector("canvas.gz-real-eye"), label: q("#view [data-wallet-eye-label]"), ring: q("#view .hero-ring") }; };
+    const thKitDrawn = () => renderedEye(thKit().canvas);
+    await setState("full");
+    S.prefs.theme = "eclipse"; applyTheme();
+    z.openTab("overview");
+    await sleep(380);
+    await until(() => thKit().canvas, 3000);
+    await until(() => thKitDrawn() === "open", 2500);
+    await sleep(350);
+    let thK = thKit();
+    const thRingR = thK.ring.getBoundingClientRect();
+    const thHeroLR = q("#view .hero-left").getBoundingClientRect();
+    const thCanR = thK.canvas.getBoundingClientRect();
+    step("theme: Eclipse mounts the large local kit eye (canvas.gz-real-eye, 924x528) in the 54%-wide hero ring, contained and non-interactive, with the existing screen-reader status label",
+      !!thK.host && !!thK.canvas && thK.canvas.width === 924 && thK.canvas.height === 528 &&
+      qa("#view [data-wallet-eye-host] canvas").length === 1 && !thK.host.querySelector(".gabara-iris") && !thK.host.querySelector("svg") &&
+      thK.canvas.getAttribute("aria-hidden") === "true" && getComputedStyle(thK.canvas).pointerEvents === "none" && !thK.host.hasAttribute("onclick") && !thK.canvas.hasAttribute("onclick") &&
+      !!thK.label && thK.label.className === "sr-only" && thK.label.getAttribute("role") === "status" && !thK.host.contains(thK.label) &&
+      Math.abs(thRingR.width - thHeroLR.width * 0.54) <= 2 && Math.abs(thRingR.height - thHeroLR.height) <= 2 && Math.abs(thRingR.right - thHeroLR.right) <= 2 &&
+      thCanR.left >= thRingR.left - 1 && thCanR.right <= thRingR.right + 1 && thCanR.top >= thRingR.top - 1 && thCanR.bottom <= thRingR.bottom + 1 &&
+      getComputedStyle(thK.ring).backgroundImage === "none" && getComputedStyle(thK.ring).backgroundColor === "rgba(0, 0, 0, 0)" &&
+      qa("#view .hero-left .gz-scenery").length === 1 && getComputedStyle(q("#view .hero-left .gz-scenery")).zIndex === "-1",
+      JSON.stringify({ ring: [Math.round(thRingR.width), Math.round(thRingR.height)], heroL: [Math.round(thHeroLR.width), Math.round(thHeroLR.height)], can: [Math.round(thCanR.width), Math.round(thCanR.height)], state: thK.host && thK.host.dataset.eyeState }));
+    step("theme: Eclipse eye — unlocked wallet opens the kit eye (rendered pixel probe) with the existing unlocked status text",
+      thK.host.dataset.eyeState === "unlocked" && thKitDrawn() === "open" && /Wallet unlocked — spending session open, eye open/.test(txt(thK.label)),
+      JSON.stringify({ state: thK.host.dataset.eyeState, drawn: thKitDrawn() }));
+    await setState("locked");
+    await sleep(700);
+    await until(() => thKitDrawn() === "closed", 2200);
+    thK = thKit();
+    step("theme: Eclipse eye — locked wallet shows closed lids (rendered pixel probe) and the locked label",
+      thK.host.dataset.eyeState === "locked" && thKitDrawn() === "closed" && /Wallet locked — spending locked, eye closed/.test(txt(thK.label)),
+      JSON.stringify({ state: thK.host.dataset.eyeState, drawn: thKitDrawn() }));
+    await setState("restricted");
+    await sleep(700);
+    await until(() => thKitDrawn() === "closed", 2200);
+    thK = thKit();
+    step("theme: Eclipse eye — attestation-only (restricted signer) keeps the kit eye closed with the attestation label",
+      thK.host.dataset.eyeState === "attest-only" && thKitDrawn() === "closed" && /Automatic attestations running — spending locked, eye closed/.test(txt(thK.label)),
+      JSON.stringify({ state: thK.host.dataset.eyeState, drawn: thKitDrawn() }));
+    const thRealFetch = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/status") === 0 ? Promise.reject(new Error("offline")) : thRealFetch.call(window, u, o));
+    await z.refreshStatus(true);
+    await sleep(160);
+    thK = thKit();
+    const thOfflineClosed = !S.connected && thK.host.dataset.eyeState === "unknown" && thKitDrawn() === "closed" && /Wallet status unknown — eye closed/.test(txt(thK.label));
+    window.fetch = thRealFetch;
+    await setState("full");
+    await sleep(750);
+    await until(() => thKitDrawn() === "open", 2500);
+    step("theme: Eclipse eye — lost connection marks the wallet unknown and closes the kit eye; reconnect refreshes and reopens",
+      thOfflineClosed && thKit().host.dataset.eyeState === "unlocked" && thKitDrawn() === "open",
+      JSON.stringify({ offline: thOfflineClosed, state: thKit().host && thKit().host.dataset.eyeState, drawn: thKitDrawn() }));
+    const thHiddenBox = { v: true };
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => thHiddenBox.v });
+    const thBgHost = thKit().host;
+    const thBgStates = [];
+    const thMo = new MutationObserver(() => thBgStates.push(thBgHost.dataset.eyeState || ""));
+    thMo.observe(thBgHost, { attributes: true, attributeFilter: ["data-eye-state"] });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(150);
+    const thClosedHidden = thKitDrawn() === "closed" && thBgHost.dataset.eyeState === "unknown";
+    await fetch("/__state?set=locked");
+    thHiddenBox.v = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(850);
+    const thRetLocked = thKitDrawn() === "closed" && thBgHost.dataset.eyeState === "locked" && thBgStates.indexOf("unlocked") < 0 && /Wallet locked — spending locked, eye closed/.test(txt(thKit().label));
+    step("theme: Eclipse eye — backgrounding closes the kit eye; returning refreshes the locked state before opening (no stale reopen)",
+      thClosedHidden && thRetLocked, JSON.stringify(thBgStates));
+    thHiddenBox.v = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(150);
+    const thClosedHidden2 = thKitDrawn() === "closed" && thBgHost.dataset.eyeState === "unknown";
+    await fetch("/__state?set=full");
+    await z.refreshStatus(true);
+    await sleep(120);
+    thHiddenBox.v = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await sleep(900);
+    delete document.hidden;
+    step("theme: Eclipse eye — returning while still unlocked refreshes then reopens the kit eye",
+      thClosedHidden2 && thKitDrawn() === "open" && thBgHost.dataset.eyeState === "unlocked",
+      JSON.stringify({ closed: thClosedHidden2, drawn: thKitDrawn(), state: thBgHost.dataset.eyeState }));
+    thMo.disconnect();
+    z.stopPolling();
+    const thOrigRaf = window.requestAnimationFrame, thOrigCaf = window.cancelAnimationFrame;
+    let thRafCalls = 0;
+    const thRafPending = new Set();
+    window.requestAnimationFrame = (cb) => { thRafCalls++; let id = 0; id = thOrigRaf.call(window, (t) => { thRafPending.delete(id); cb(t); }); thRafPending.add(id); return id; };
+    window.cancelAnimationFrame = (id) => { thRafPending.delete(id); return thOrigCaf.call(window, id); };
+    z.openTab("staking");
+    await sleep(360);
+    const thTeardown = !q("#view [data-wallet-eye-host]") && z.walletEyeDebug().mounted === false && qa("canvas.gz-real-eye").length === 0;
+    thRafCalls = 0;
+    z.openTab("overview");
+    await sleep(260);
+    await until(() => thKit().canvas, 3000);
+    step("theme: Eclipse eye — leaving hero pages destroys the kit eye (no orphan canvas or mounted instance) and a fresh mount snaps to the confirmed open state without rAF",
+      thTeardown && thKitDrawn() === "open" && qa("canvas.gz-real-eye").length === 1 && thRafCalls === 0 && thRafPending.size === 0,
+      JSON.stringify({ teardown: thTeardown, raf: thRafCalls, drawn: thKitDrawn() }));
+    // theme-change remounts: one canvas, no orphan instances, no leaked visibilitychange listeners
+    const thOrigAdd = EventTarget.prototype.addEventListener;
+    const thOrigRem = EventTarget.prototype.removeEventListener;
+    let thVisNet = 0;
+    EventTarget.prototype.addEventListener = function (type, fn, opts) { if (this === document && type === "visibilitychange") thVisNet++; return thOrigAdd.call(this, type, fn, opts); };
+    EventTarget.prototype.removeEventListener = function (type, fn, opts) { if (this === document && type === "visibilitychange") thVisNet--; return thOrigRem.call(this, type, fn, opts); };
+    const thSeq = ["nineveh", "eclipse", "kyoto", "eclipse", "dark", "eclipse"];
+    const thSeqOk = [];
+    for (const thKey of thSeq) {
+      await setThemeChoice(thKey);
+      await sleep(280);
+      if (thKey === "eclipse") thSeqOk.push(qa("#view [data-wallet-eye-host] canvas").length === 1 && !!thKit().canvas && !q("#view .gabara-iris") && thKitDrawn() === "open" && qa("canvas.gz-real-eye").length === 1);
+      else thSeqOk.push(qa("#view [data-wallet-eye-host] canvas.gabara-iris").length === 1 && qa("canvas.gz-real-eye").length === 0 && renderedEye(q("#view [data-wallet-eye-host] canvas.gabara-iris")) === "open");
+    }
+    EventTarget.prototype.addEventListener = thOrigAdd;
+    EventTarget.prototype.removeEventListener = thOrigRem;
+    step("theme: changing themes on a hero page remounts the right eye (classic .gabara-iris for Dark/Nineveh/Kyoto, kit .gz-real-eye for Eclipse) with one canvas, no orphan instances and no leaked visibilitychange listeners",
+      thSeqOk.every(Boolean) && thSeqOk.length === 6 && thVisNet === 0 && qa("canvas.gz-real-eye, canvas.gabara-iris").length === 1 && z.walletEyeDebug().mounted === true && z.walletEyeDebug().hostConnected === true,
+      JSON.stringify({ seq: thSeqOk, visNet: thVisNet }));
+    const thIdle0 = thRafCalls;
+    await sleep(700);
+    step("theme: no animation frames run while the Eclipse kit eye is idle", thRafCalls === thIdle0 && thRafPending.size === 0, "raf=" + (thRafCalls - thIdle0));
+    // classic eye in the other four themes (104 px in Dark/Light; round 55 px accent badge in Nineveh/Kyoto)
+    const thClassicGeo = {};
+    for (const thKey of ["dark", "light", "nineveh", "kyoto"]) {
+      await setThemeChoice(thKey);
+      await sleep(280);
+      const thRing = q("#view .hero-ring");
+      const thCs = getComputedStyle(thRing);
+      const thRr = thRing.getBoundingClientRect();
+      const thCvs = q("#view [data-wallet-eye-host] canvas.gabara-iris");
+      thClassicGeo[thKey] = { w: Math.round(thRr.width), h: Math.round(thRr.height), r: thCs.borderRadius, ov: thCs.overflow, bg: thCs.backgroundColor, accent: thVarColor("--gz-accent"), canvas: !!thCvs, drawn: renderedEye(thCvs), kit: qa("canvas.gz-real-eye").length };
+    }
+    step("theme: Dark and Light keep the classic 104 px eye; Nineveh and Kyoto show the classic eye in a round 55 px accent badge (border-radius 50%, clipped)",
+      thClassicGeo.dark.w === 104 && thClassicGeo.dark.h === 104 && thClassicGeo.light.w === 104 && thClassicGeo.light.h === 104 &&
+      ["dark", "light", "nineveh", "kyoto"].every((k) => thClassicGeo[k].canvas && thClassicGeo[k].drawn === "open" && thClassicGeo[k].kit === 0) &&
+      thClassicGeo.nineveh.w === 55 && thClassicGeo.nineveh.h === 55 && thClassicGeo.nineveh.r === "50%" && thClassicGeo.nineveh.ov === "hidden" &&
+      thClassicGeo.kyoto.w === 55 && thClassicGeo.kyoto.h === 55 && thClassicGeo.kyoto.r === "50%" && thClassicGeo.kyoto.ov === "hidden" &&
+      thSameColor(thRgb(thClassicGeo.nineveh.bg), thClassicGeo.nineveh.accent) && thSameColor(thRgb(thClassicGeo.kyoto.bg), thClassicGeo.kyoto.accent),
+      JSON.stringify(thClassicGeo));
+    // fallback: kit mount throws under Eclipse -> classic .gabara-iris, contained and centred; flag false until a kit mount succeeds
+    await setThemeChoice("eclipse");
+    await sleep(280);
+    const thOrigGetCtx = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function () { if (this.className === "gz-real-eye") throw new Error("forced kit canvas failure"); return thOrigGetCtx.apply(this, arguments); };
+    await setThemeChoice("dark");
+    await sleep(240);
+    await setThemeChoice("eclipse");
+    await sleep(320);
+    HTMLCanvasElement.prototype.getContext = thOrigGetCtx;
+    const thFbHostEl = q("#view [data-wallet-eye-host]");
+    const thFbRing = q("#view .hero-ring");
+    const thFbCanvas = thFbHostEl && thFbHostEl.querySelector("canvas.gabara-iris");
+    const thFbKitN = qa("canvas.gz-real-eye").length;
+    let thFbGeo = null;
+    if (thFbCanvas) {
+      const cr = thFbCanvas.getBoundingClientRect(), rr = thFbRing.getBoundingClientRect(), cs = getComputedStyle(thFbCanvas);
+      thFbGeo = { cw: Math.round(cr.width), ch: Math.round(cr.height), rw: Math.round(rr.width), rh: Math.round(rr.height), fit: cs.objectFit, tr: cs.transform, inside: cr.left >= rr.left - 1 && cr.right <= rr.right + 1 && cr.top >= rr.top - 1 && cr.bottom <= rr.bottom + 1, cx: Math.round((cr.left + cr.right) / 2 - (rr.left + rr.right) / 2), cy: Math.round((cr.top + cr.bottom) / 2 - (rr.top + rr.bottom) / 2) };
+    }
+    const thFbDrawn = renderedEye(thFbCanvas);
+    // with the kit working again, a forced sync now replaces the classic fallback with the kit eye (the fallback flag was false)
+    z.syncWalletEye({ force: true });
+    await sleep(260);
+    const thFbRecovered = !!thKit().canvas && qa("canvas.gz-real-eye").length === 1 && !q("#view .gabara-iris") && qa("#view [data-wallet-eye-host] canvas").length === 1 && thKitDrawn() === "open";
+    step("theme: if the kit eye mount throws, Eclipse falls back to the classic .gabara-iris eye contained and centred in the large ring, and the next sync (canvas healthy again) swaps it for the kit eye",
+      !!thFbCanvas && thFbKitN === 0 && !!thFbGeo && thFbGeo.fit === "contain" && thFbGeo.tr === "none" && thFbGeo.inside && Math.abs(thFbGeo.cx) <= 2 && Math.abs(thFbGeo.cy) <= 2 && thFbGeo.cw <= thFbGeo.rw + 1 && thFbGeo.ch <= thFbGeo.rh + 1 && thFbDrawn === "open" && thFbRecovered,
+      JSON.stringify({ geo: thFbGeo, drawn: thFbDrawn, recovered: thFbRecovered, kits: thFbKitN }));
+    const thKitNode = thKit().canvas;
+    z.syncWalletEye({ force: true }); await sleep(140);
+    z.syncWalletEye({ force: true }); await sleep(140);
+    step("theme: repeated syncs with a healthy kit eye keep the same mounted .gz-real-eye canvas (no remount)",
+      !!thKitNode && thKit().canvas === thKitNode && qa("canvas.gz-real-eye").length === 1 && thKitDrawn() === "open");
+    // (8) theme switching: no network request, balances/locks/staking/previews untouched
+    await setState("full");
+    z.openTab("wallet");
+    await until(() => S.extra.balance && S.extra.transfers, 6000);
+    await sleep(260);
+    S.sendPreview = { ok: true, to: "z01fixturepreview", amount: "1.5", fee: "default", max_inputs: 1, out: "synthetic preview" };
+    const thSnap = () => JSON.stringify({ bal: S.extra.balance, tx: (S.extra.transfers.transfers || []).length, bonds: S.bonds && S.bonds.count, wallet: S.status.wallet, alerts: S.prefs.alerts, collapsed: S.prefs.collapsed, sp: S.sendPreview, forms: S.forms });
+    const thSnapBefore = thSnap();
+    const thHeroBefore = txt(q("#view .hero"));
+    let thFetchCount = 0;
+    const thRealFetch2 = window.fetch;
+    window.fetch = function (u, o) { thFetchCount++; return thRealFetch2.apply(window, arguments); };
+    z.stopPolling();
+    for (const thKey of ["eclipse", "nineveh", "kyoto", "light", "dark", "eclipse"]) { await setThemeChoice(thKey); await sleep(220); }
+    window.fetch = thRealFetch2;
+    const thSnapAfter = thSnap();
+    const thHeroAfter = txt(q("#view .hero"));
+    S.sendPreview = null;
+    step("theme: switching themes issues no network request and leaves balances, lock state, staking data, forms and previews untouched",
+      thFetchCount === 0 && thSnapBefore === thSnapAfter && thHeroAfter === thHeroBefore && /513\.4600 Z0/.test(thHeroAfter) && z.walletEyeDebug().mounted === true,
+      JSON.stringify({ fetches: thFetchCount, same: thSnapBefore === thSnapAfter, hero: thHeroAfter === thHeroBefore }));
+    // (9) charts redraw from the theme tokens
+    z.openTab("overview");
+    await sleep(380);
+    await until(() => q("canvas[data-chart='ovRewards']"), 3000);
+    const thChartOrig = CanvasRenderingContext2D.prototype.fillText;
+    for (const thKey of ["dark", "light", "eclipse", "nineveh", "kyoto"]) {
+      await setThemeChoice(thKey);
+      await sleep(240);
+      const thFills = [];
+      CanvasRenderingContext2D.prototype.fillText = function (t, x, y) { if (this.canvas && this.canvas.getAttribute && this.canvas.getAttribute("data-chart")) thFills.push(String(this.fillStyle)); return thChartOrig.apply(this, arguments); };
+      try { z.paintCharts(); } finally { CanvasRenderingContext2D.prototype.fillText = thChartOrig; }
+      const thMut = thTok("--mut");
+      const thMutRgb = thRgb(thMut);
+      const thDrawn = canvasDrawn("canvas[data-chart='ovRewards']") && canvasDrawn("canvas[data-chart='ovStorage']") && canvasDrawn("canvas[data-chart='ovHealth']");
+      const thMatch = thFills.some((f) => thSameColor(thRgb(f), thMutRgb));
+      step("theme: Overview charts redraw from the " + thKey + " theme tokens (axis/label colour --mut " + thMut + ", all three charts non-blank)",
+        thDrawn && thFills.length > 0 && thMatch,
+        JSON.stringify({ drawn: thDrawn, fills: Array.from(new Set(thFills)).slice(0, 4), mut: thMut, match: thMatch }));
+    }
+    // (10) WCAG AA contrast probe for all five themes (computed colours over the surfaces where they occur)
+    const thProbeHost = document.createElement("div");
+    document.body.appendChild(thProbeHost);
+    const thStyleOf = (cls, inner) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      let target = el;
+      if (inner) { const c = inner === "small" ? document.createElement("small") : document.createElement("span"); if (inner !== "small") c.className = inner; el.appendChild(c); target = c; }
+      thProbeHost.appendChild(el);
+      const cs = getComputedStyle(target), ce = getComputedStyle(el);
+      const out = { color: thRgb(cs.color), bg: thRgb(ce.backgroundColor), img: ce.backgroundImage };
+      thProbeHost.removeChild(el);
+      return out;
+    };
+    const thWorst = (color, st, unders) => {
+      const stops = thColorList(st.img);
+      let worst = 99, where = "";
+      for (const u of unders) {
+        const bases = stops.length ? stops.map((c) => (c.a >= 0.999 ? c : thBlend(c, u.c))) : [st.bg && st.bg.a > 0.001 ? thBlend(st.bg, u.c) : u.c];
+        for (const b of bases) { const r = thCr(color, b); if (r < worst) { worst = r; where = u.name; } }
+      }
+      return { worst, where };
+    };
+    const thContrast = (themeKey) => {
+      S.prefs.theme = themeKey; applyTheme();
+      const bg = thRgb(thTok("--bg"));
+      const mk = (n, c) => ({ name: n, c: c || bg });
+      const surf = { bg: mk("bg"), bg2: mk("bg-2", thRgb(thTok("--bg-2"))), sidebar: mk("sidebar", thRgb(thTok("--sidebar"))), surface: mk("surface", thRgb(thTok("--surface"))), surface2: mk("surface-2", thRgb(thTok("--surface-2"))), surface3: mk("surface-3", thRgb(thTok("--surface-3"))) };
+      const thGlass = thRgb(thTok("--surface-glass"));
+      const glassOverBg = mk("glass", thGlass && thGlass.a < 0.999 ? thBlend(thGlass, bg) : (thGlass || bg));
+      const cards = thColorList(thTok("--grad-card")).map((c, i) => mk("card" + (i + 1), c.a >= 0.999 ? c : thBlend(c, bg)));
+      const allText = [surf.bg, surf.bg2, surf.sidebar, surf.surface, surf.surface2, surf.surface3];
+      const chipSurfs = [surf.surface, surf.surface2].concat(cards, [glassOverBg]);
+      const chipCats = [surf.surface, surf.surface2, surf.bg, glassOverBg];
+      const fails = [], worst = {};
+      let pairs = 0;
+      const add = (group, label, color, st, unders) => {
+        pairs++;
+        if (!color) { fails.push(label + ":no-colour"); return; }
+        const w = thWorst(color, st, unders);
+        if (!worst[group] || w.worst < worst[group].r) worst[group] = { r: w.worst, l: label + "@" + w.where };
+        if (w.worst < 4.5) fails.push(label + "=" + w.worst.toFixed(2));
+      };
+      const plain = { bg: null, img: "none" };
+      for (const tok of ["--fg", "--fg-2", "--mut", "--dim"]) for (const s of allText) add("text", tok + "/" + s.name, thRgb(thTok(tok)), plain, [s]);
+      for (const cls of ["chip ok", "chip blue", "chip warn", "chip bad", "chip violet"]) { const st = thStyleOf(cls); for (const s of chipSurfs) add("chip", "." + cls.replace(" ", ".") + "/" + s.name, st.color, st, [s]); }
+      for (const cls of ["status-chip ok", "status-chip warn", "status-chip bad", "status-chip blue"]) { const st = thStyleOf(cls); for (const s of chipCats) add("status-chip", "." + cls.replace(" ", ".") + "/" + s.name, st.color, st, [s]); }
+      for (const cls of ["op-stage done", "op-stage on", "op-stage bad"]) { const st = thStyleOf(cls); for (const s of [surf.surface, surf.surface2]) add("op-stage", "." + cls.replace(" ", ".") + "/" + s.name, st.color, st, [s]); }
+      for (const cls of ["ok", "warn", "bad", "info"]) { const st = thStyleOf("saver-metric " + cls, "sv"); add("saver-metric", ".saver-metric." + cls + " .sv/surface-2", st.color, plain, [surf.surface2]); }
+      for (const cls of ["warn", "bad", "info"]) { const st = thStyleOf("saver-reason " + cls); add("saver-reason", ".saver-reason." + cls + "/surface", st.color, plain, [surf.surface]); }
+      { const st = thStyleOf("banner bad", "vj-also"); for (const s of [surf.bg, surf.surface].concat(cards)) add("vj-also", ".vj-also/.banner.bad/" + s.name, st.color, st, [s]); }
+      { const st = thStyleOf("gz-copy", "small"); for (const s of [surf.surface2].concat(cards)) add("picker", ".gz-copy small/" + s.name, st.color, plain, [s]); }
+      { const st = thStyleOf("gz-classic"); for (const s of [surf.surface2].concat(cards)) add("picker", ".gz-classic/" + s.name, st.color, st, [s]); }
+      { const st = thStyleOf("gz-tick"); add("picker", ".gz-tick/accent", st.color, st, [surf.bg]); }
+      {
+        const st = thStyleOf("btn btn-primary");
+        const stops = thColorList(st.img);
+        for (const c of stops) { pairs++; const r = thCr(st.color, c); if (!worst.button || r < worst.button.r) worst.button = { r, l: ".btn-primary/stop" }; if (r < 4.5) fails.push(".btn-primary/stop=" + r.toFixed(2)); }
+      }
+      // hero text: fg on hero-left surface (custom: --surface-2; dark/light: --bg-2 approximation of --grad-hero)
+      add("hero", ".hero-total/fg on surface-2", thRgb(thTok("--fg")), plain, [surf.surface2]);
+      return { fails, worst, pairs };
+    };
+    const thContrastLabels = { dark: "Dark", light: "Light", eclipse: "Eclipse", nineveh: "Nineveh", kyoto: "Kyoto" };
+    for (const thKey of ["dark", "light", "eclipse", "nineveh", "kyoto"]) {
+      const thRes = thContrast(thKey);
+      const thWorstTxt = Object.keys(thRes.worst).map((g) => g + "=" + thRes.worst[g].r.toFixed(2) + " (" + thRes.worst[g].l + ")").join("; ");
+      step("theme: WCAG AA contrast probe — " + thContrastLabels[thKey] + ": all " + thRes.pairs + " computed pairs >= 4.5:1 (worst per group: " + thWorstTxt + ")",
+        thRes.fails.length === 0, thRes.fails.slice(0, 12).join(" ") || "ok");
+    }
+    document.body.removeChild(thProbeHost);
+    S.prefs.theme = "dark"; applyTheme();
+    // (11) custom themes stay within the viewport on Overview, Wallet and Settings → Appearance
+    const thOvRes = [];
+    for (const thKey of ["eclipse", "nineveh", "kyoto"]) {
+      await setThemeChoice(thKey);
+      await sleep(220);
+      z.openTab("overview"); await sleep(340);
+      const thA = document.documentElement.scrollWidth <= window.innerWidth + 1 && q("#view .hero-left").getBoundingClientRect().right <= window.innerWidth + 1;
+      z.openTab("wallet"); await sleep(340);
+      const thB = document.documentElement.scrollWidth <= window.innerWidth + 1 && q("#view .hero-left").getBoundingClientRect().right <= window.innerWidth + 1;
+      click(nav("Settings")); await sleep(280); sub("Appearance"); await sleep(320);
+      const thC = document.documentElement.scrollWidth <= window.innerWidth + 1 && qa("#view .gz-choice").every((x) => x.getBoundingClientRect().right <= window.innerWidth + 1);
+      thOvRes.push([thKey, thA && thB && thC]);
+    }
+    step("theme: custom themes render Overview, Wallet and Settings → Appearance within the viewport without horizontal overflow", thOvRes.every((x) => x[1]), JSON.stringify(thOvRes));
+    // (12) v3.2.0 recovery banner/modal and Storage Saver panel render in the custom themes without overflow
+    const thPrevNative2 = window.Z0Native;
+    window.Z0Native = Object.assign({}, thPrevNative2 || {}, {
+      deviceSecure: () => true,
+      preflightVoteJournal: (kind) => fetch("/api/wallet/vote-journal/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind }) }).then((r) => r.text()),
+      recoverVoteJournal: (kind, digest) => fetch("/api/wallet/vote-journal/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, expect_digest: digest, confirm: true }) }).then((r) => r.text()),
+    });
+    for (const thKey of ["eclipse", "nineveh", "kyoto"]) {
+      S.prefs.theme = thKey; applyTheme();
+      S.vj = null; S.vjDismissed = {};
+      z.stopPolling();
+      await vjState("set=full");
+      await vjState("vj=wallet&vjlast=1&fresh=92&daemon=0");
+      z.openTab("staking", "overview"); await sleep(380);
+      const thB1 = q("#vjBannerWallet");
+      const thStCard = cardEl("Staking Daemon");
+      const thOv1 = !!thB1 && visible(thB1) && thB1.getBoundingClientRect().right <= window.innerWidth + 1 && thB1.scrollWidth <= thB1.clientWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1 && !!thStCard && thStCard.getBoundingClientRect().right <= window.innerWidth + 1 && /voting history belongs to another device/.test(cardText("Staking Daemon"));
+      z.openTab("wallet");
+      await until(() => S.extra.balance && S.extra.transfers && S.extra.addr, 6000);
+      await sleep(300);
+      const thB2 = q("#vjBannerWallet");
+      const thBannerRed = thRgb(thTok(thRoot.getAttribute("data-theme") === "light" ? "--red-deep" : "--red"));
+      const thOv2 = !!thB2 && visible(thB2) && thB2.getBoundingClientRect().right <= window.innerWidth + 1 && thB2.scrollWidth <= thB2.clientWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1 && !!q("#vjStatusWallet") && thSameColor(thRgb(getComputedStyle(thB2).color), thBannerRed);
+      const thRb = thB2 && btn(thB2, "Review recovery", true);
+      if (thRb) thRb.click();
+      let thModalOk = false, thModInfo = "";
+      try {
+        await until(() => modal() && /Review recovery/.test(mtext()) && q("#vjPreflight") && txt(q("#vjPreflight")).length > 0 && !/Checking the recovery preflight/.test(txt(q("#vjPreflight"))), 6000);
+        const thM = modal();
+        if (thM) {
+          const mr = thM.getBoundingClientRect();
+          const ow = getComputedStyle(thM).overflowWrap;
+          thModalOk = thM.scrollWidth <= thM.clientWidth + 1 && mr.left >= -1 && mr.right <= window.innerWidth + 1 && mr.top >= -1 && /anywhere|break-word/.test(ow) && qa("#overlay .modal button").filter(visible).length >= 2 && /vj-/.test(thM.className + " " + qa("#overlay .modal .vj-h, #overlay .modal .vj-check, #overlay .modal [id^=vj]").length);
+          thModInfo = JSON.stringify({ ow, sw: thM.scrollWidth, cw: thM.clientWidth, lr: [Math.round(mr.left), Math.round(mr.right)], vw: window.innerWidth, cls: thM.className });
+        }
+      } catch (e) { thModInfo = "err:" + (e && e.message); }
+      if (modal()) await closeTop();
+      step("theme: recovery banner (Wallet + Staking & Voting) and the Review recovery modal render without overflow in " + thContrastLabels[thKey] + " and inherit the theme text tokens",
+        thOv1 && thOv2 && thModalOk, JSON.stringify({ staking: thOv1, wallet: thOv2, modal: thModalOk, info: thModInfo }));
+    }
+    if (thPrevNative2) window.Z0Native = thPrevNative2; else { try { delete window.Z0Native; } catch (e) {} }
+    S.vj = null; S.vjDismissed = {};
+    for (const thKey of ["eclipse", "nineveh", "kyoto"]) {
+      S.prefs.theme = thKey; applyTheme();
+      await vjState("set=full");
+      await fetch("/__state?saver=active");
+      await z.refreshStatus(true);
+      await sleep(240);
+      z.openTab("node", "storage"); await sleep(380);
+      const thSc = q("#view .saver-card");
+      let thSaverOk = false, thSaverInfo = "";
+      if (thSc) {
+        const thCs2 = getComputedStyle(thSc);
+        const thSr = thSc.getBoundingClientRect();
+        const thMetrics = qa("#view .saver-metric");
+        const thScRight = thSr.right;
+        thSaverOk = visible(thSc) && thSc.scrollWidth <= thSc.clientWidth + 1 && thScRight <= window.innerWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1 &&
+          thMetrics.length >= 6 && thMetrics.every((m) => { const r = m.getBoundingClientRect(); return r.left >= thSr.left - 1 && r.right <= thScRight + 1; }) &&
+          thSameColor(thRgb(thCs2.backgroundColor), thRgb(thTok("--surface"))) && !!q("#view .saver-details") && /Active/.test(txt(thSc));
+        thSaverInfo = JSON.stringify({ sw: thSc.scrollWidth, cw: thSc.clientWidth, bg: thCs2.backgroundColor, surface: thTok("--surface"), metrics: thMetrics.length });
+      }
+      step("theme: Storage Saver panel renders on the " + thContrastLabels[thKey] + " surface tokens without overflow", thSaverOk, thSaverInfo);
+    }
+    await fetch("/__state?set=full&saver=base");
+    window.requestAnimationFrame = thOrigRaf;
+    window.cancelAnimationFrame = thOrigCaf;
+    Object.assign(S.prefs, JSON.parse(thPrevPrefs));
+    savePrefs();
+    applyTheme();
+    renderTopbar();
+    await setState("full");
+    z.startPolling();
+    z.openTab("overview");
+    await sleep(400);
     // final: report
     R.ok = R.errors.length === 0;
     R.total = R.steps.length;

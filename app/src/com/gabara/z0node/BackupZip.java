@@ -320,12 +320,33 @@ final class BackupZip {
         return out;
     }
 
+    /** What {@link #createWithManifest} wrote: file count, plaintext byte total, per-entry SHA-256. */
+    static final class Created {
+        int files;
+        long bytes;
+        /** relative path under the z0 base ('/' separators) → lowercase SHA-256 hex of the bytes written. */
+        final java.util.LinkedHashMap<String, String> sha256 = new java.util.LinkedHashMap<>();
+    }
+
     /**
      * Write the allowed files under {@code z0Base} as a zip to {@code out} (the stream is
      * finished/closed). Returns the number of files written.
      */
     static int create(File z0Base, OutputStream out) throws IOException {
+        return createWithManifest(z0Base, out).files;
+    }
+
+    /**
+     * As {@link #create}, also returning the manifest of the files actually written: relative
+     * path → SHA-256 of the exact bytes put into the zip, plus the plaintext byte total. The
+     * caller (BackupManager.exportTo) records it as run/backup.last.json after the encrypted
+     * backup has been written; the dashboard compares the journal entries with the live vote
+     * journals ("verified current backup", v3.2.0). The manifest carries only allowlisted
+     * relative names and content hashes — no secrets and no filesystem paths.
+     */
+    static Created createWithManifest(File z0Base, OutputStream out) throws IOException {
         List<String> files = collect(z0Base);
+        Created created = new Created();
         long total = 0;
         int n = 0;
         try (ZipOutputStream zos = new ZipOutputStream(out)) {
@@ -337,17 +358,64 @@ final class BackupZip {
                 long len = f.length();
                 if (len < 0 || total + len > MAX_TOTAL_BYTES) continue;
                 zos.putNextEntry(new ZipEntry(rel));
+                java.security.MessageDigest md;
+                try {
+                    md = java.security.MessageDigest.getInstance("SHA-256");
+                } catch (java.security.NoSuchAlgorithmException e) {
+                    throw new IOException("SHA-256 is not available");
+                }
+                long wrote = 0;
                 try (InputStream in = new FileInputStream(f)) {
                     int r;
-                    while ((r = in.read(buf)) > 0) zos.write(buf, 0, r);
+                    while ((r = in.read(buf)) > 0) {
+                        zos.write(buf, 0, r);
+                        md.update(buf, 0, r);
+                        wrote += r;
+                    }
                 }
                 zos.closeEntry();
-                total += len;
+                total += wrote;
+                created.sha256.put(rel, hex(md.digest()));
                 n++;
             }
         }
         if (n == 0) throw new IOException("nothing to back up — no wallet, voter or settings files were found");
-        return n;
+        created.files = n;
+        created.bytes = total;
+        return created;
+    }
+
+    /**
+     * The run/backup.last.json content of a finished export (v3.2.0):
+     * {"v":1,"at":unix,"files":N,"bytes":total,"manifest":{"<relative path>":"<sha256 hex>",…}}
+     * where the manifest lists every regular file written to the zip. No secrets, no paths.
+     */
+    static String backupLastJson(Created c, long atSecs) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"v\":1,\"at\":").append(atSecs);
+        sb.append(",\"files\":").append(c == null ? 0 : c.files);
+        sb.append(",\"bytes\":").append(c == null ? 0L : c.bytes);
+        sb.append(",\"manifest\":{");
+        boolean first = true;
+        if (c != null) {
+            for (java.util.Map.Entry<String, String> e : c.sha256.entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(jsonStr(e.getKey())).append(':').append(jsonStr(e.getValue()));
+            }
+        }
+        sb.append("}}\n");
+        return sb.toString();
+    }
+
+    /** Lowercase hex of a digest. */
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (int i = 0; i < b.length; i++) {
+            int v = b[i] & 0xff;
+            sb.append(Character.forDigit((v >> 4) & 0xf, 16)).append(Character.forDigit(v & 0xf, 16));
+        }
+        return sb.toString();
     }
 
     // ---------------------------------------------------------------- two-phase restore
