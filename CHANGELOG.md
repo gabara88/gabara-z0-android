@@ -10,7 +10,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
 ## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
 
 - **v3.2.0 pre-signing remediation phase (2027-01-02) — final local candidate.** Local commits
-  `087cba72` and `a32e9959` on `feat/v3.2.0`; nothing pushed, merged, tagged, published,
+  `087cba72`, `a32e9959`, `0715b36` and `e459b25` on `feat/v3.2.0`; nothing pushed, merged, tagged, published,
   production-signed or installed, and the owner's tablet, live wallet and funds were not touched.
   **(1) Stale staking queue after a confirmed pre-submission failure.** Patch 11
   (`patches/upstream-wallet-stake-json.patch`, 5,414 lines, sha256 `122905c7…c2c6`) adds
@@ -77,19 +77,34 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   unverified. **(6) Direct upgrades.** On the isolated emulator, direct in-place upgrades from
   v3.0.3 (33), v3.1.0 (34) and v3.1.1 (35) to the final v3.2.0 APK each succeeded
   (`DIRECT_UPGRADE_OK`), preserving the data marker and settings and launching app 3.2.0 (36) /
-  core 3.0.2 (g634501b). **(7) Regressions, review and final build.** Dashboard Rust 359/0
+  core 3.0.2 (g634501b). **(7) Regressions, review and final build.** Independent security
+  re-review of the remediation fixes found and resolved: main/test wallets never take the
+  dev-native raw transport (chain-scoped gate; all stake call sites use
+  `chain_allows_dev_native(&chain_id)`; positive configured-prover test); dashboard preview
+  holds also refuse staking-daemon starts and direct RPC starts (unlock/`start_rpc`), and a
+  hold closing beside a timed-out dry preview records a deferred restart honoured by the
+  dry-job finalizer; the watch ledger uses a valid claim cache's own reward maturity on legacy
+  nodes, restores the staking-only legacy fallback, and fails closed on a malformed /
+  unreadable / oversized claim cache even while `bondsKnown=false`. Dashboard Rust 359/0
   Windows and 377/0 Linux (Docker, incl. unix-only tests); Java 3142/0 (WatchHelpers 565,
   WatchScanner 315); hardening 2026/0; API smoke 392/0; UI self-test 666/666/0; update
   simulation 97/0, update_android 220/0, update-health 20/0, v2.2.0 compatibility 44/0;
-  deterministic APK 20/0; acceptance 62/62 with the owner comparator exit 0 at `a32e9959`;
-  screenshots re-captured from the final UI (72 numbered shots + 5 banner clips, 9 new published
-  PNGs, identity-gated, synthetic only). Final candidate APK from `a32e9959` + clean-build
-  binaries: **49,414,667 B, SHA-256 `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add`**
-  (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT
-  production; byte-identical from two independent builds). Evidence:
-  `v321/evidence/phase4-final-remediation/`. Remaining limitations: physical tablet not
-  accessed; host-test-only devnet profile patches; the tip-move race above; on-device F2FS
-  reclamation unverified; upstream SA2/PA2 prover binaries are not bit-for-bit reproducible.
+  deterministic APK 20/0; docs links 306/0; native patch 11: lib 224, stake_preview 20,
+  stake_dry_run 25, stake_run 2, stake_timing 2, CI lock list 61/0, clippy (pre-existing lints
+  allowed) clean; acceptance 62/62 with the owner comparator exit 0 at `e459b25`; direct
+  in-place upgrades v3.0.3/v3.1.0/v3.1.1 → final APK; screenshots re-captured from the final UI
+  (72 numbered shots + 5 banner clips, 9 new published PNGs, identity-gated, synthetic only).
+  Final candidate APK from `e459b25` + clean-build binaries: **49,414,667 B, SHA-256
+  `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6`** (test-signed throwaway
+  `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT production; independent
+  `build_apk.sh` rebuild byte-identical). Evidence: `v321/evidence/phase4-final-remediation/`.
+  Remaining limitations: physical tablet not accessed; host-test-only devnet profile patches;
+  the tip-move race above; emulator reward-notification and prover-precedence runs used the
+  interim pre-review remediation build (`46d42d48…19d7`; the final candidate differs in the
+  dashboard preview-hold hardening, the watch-layer fail-closed fixes covered by host tests
+  and the chain-scoped native prover gate covered by native unit tests; acceptance and direct
+  upgrades ran on the final APK); on-device F2FS reclamation unverified; upstream SA2/PA2
+  prover binaries are not bit-for-bit reproducible.
 - **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build.**
   Local isolated x86_64 Android 16 (API 36) emulator + local synthetic devnet, actual ARM64 APK
   through NDK translation: watch enrolment/Keystore-sealed view material and Live snapshots while

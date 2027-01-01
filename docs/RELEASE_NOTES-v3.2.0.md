@@ -7,14 +7,17 @@
 > downloads, the release tag and the published v3.1.0 records remain untouched until the owner
 > approves publication; production signing is performed only after the acceptance review.
 >
-> **Final local candidate after the 2027-01-02 pre-signing remediation phase:** commit
-> `a32e9959e96025a705a9ab4ea5d1a48618f8ed22` (on top of remediation commit `087cba72`),
-> test-signed with the throwaway upgrade key only (not production), APK **49,414,667 B**, SHA-256
-> `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add`. This phase resolved the
-> stale staking queue after a clean pre-submission failure, added the dev-native prover precedence
-> fix without changing mainnet consensus or proof verification, restored the hot wallet RPC after
-> the automatic-staking preview fingerprint window (so preparation/commit works without the
-> optional live-balances monitor), verified automatic bond preparation and input merging on an
+> **Final local candidate after the 2027-01-02 pre-signing remediation phase:** source commit
+> `e459b254cba0bad7b0a36a3ab239171920699a83` (on top of remediation commits `087cba72`,
+> `a32e9959` and second-review hardening `0715b36`), test-signed with the throwaway upgrade key
+> only (not production), APK **49,414,667 B**, SHA-256
+> `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6`. This phase resolved the
+> stale staking queue after a clean pre-submission failure, added the chain-scoped dev-native
+> prover gate without changing mainnet consensus or proof verification, hardened the
+> automatic-staking preview fingerprint hold (RPC restore, no daemon or RPC start inside the
+> hold, deferred restart after a timed-out preview, keep-down for the approved stake job), made
+> the watch layer fail closed on reward-maturity and claim-cache errors (legacy nodes use a
+> valid claim cache's own maturity), verified automatic bond preparation and input merging on an
 > isolated real-payment-proof devnet, triggered the remaining Android reward notifications on an
 > isolated emulator, verified Storage Saver pruning and physical storage reclamation on an
 > isolated copy of a real mainnet store, and passed direct in-place upgrades from v3.0.3, v3.1.0
@@ -543,8 +546,9 @@ authentication and confirmation, never by a locked background signer.
   hardening contract **2026/0**; update simulation **97/0**; `update_android.sh` **220/0**;
   update-health **20/0**; v2.2.0 updater compatibility **44/0**; deterministic APK check **20/0**
   (two builds in different timezones byte-identical); the final APK was independently rebuilt
-  from `git archive a32e9959` + the same clean-build binaries and was byte-identical
-  (`e7156e68…6add`). The five-theme screenshots and the additional-scope cards (settings
+  from `git archive e459b25` (upgrade-test builder) and from the clean `e459b25` build tree
+  (`scripts/build_apk.sh`) with the same binaries and was byte-identical
+  (`b241812f…d5b6`). The five-theme screenshots and the additional-scope cards (settings
   staking automation, live balances, alerts enabled/blocked, automatic-staking overview,
   approval dialog, unresolved state, locked live snapshot, storage forecast) were re-captured
   from the final candidate UI with fixture-only states (72 numbered shots + 5 banner clips;
@@ -554,8 +558,8 @@ authentication and confirmation, never by a locked background signer.
 - Acceptance harness (final candidate): 62 approval-mode scenarios from the owner's package ran
   through the production UI (`tests/acceptance/run_acceptance.sh` / `acceptance.js`, test-only
   `ACC_MODE=1` fixture server) against the final candidate APK
-  `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add` at commit
-  `a32e9959e96025a705a9ab4ea5d1a48618f8ed22`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
+  `b241812fdd71effc8ca71b31aaaaa9593ffb120f5ab914462f7cce41c576d5b6` at commit
+  `e459b254cba0bad7b0a36a3ab239171920699a83`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
   and the owner's comparator `check.py --mode approval check` exited 0 ("62 supplied scenarios
   agree with the contract"). Evidence: `v321/evidence/phase4-final-remediation/acceptance/`.
 - Phase 4 emulator verification (local isolated x86_64 Android 16 API 36 emulator, actual ARM64
