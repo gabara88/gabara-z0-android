@@ -1183,6 +1183,13 @@ struct AccWalletFacts {
 /// Read-only wallet state from the same summary `/api/status` embeds (cached balance atoms are
 /// exact integers; `None` when no balance is cached or the value is unrepresentable).
 fn acc_wallet_facts(b: &Arc<Base>, node: &AccNodeInfo, node_synced: bool) -> AccWalletFacts {
+    acc_wallet_facts_rpc(b, node, node_synced, false)
+}
+
+/// [`acc_wallet_facts`]; `rpc_held_for_preview` treats the hot RPC that a preview fingerprint
+/// hold flushed and stopped as running for the freshness check (its cached last balance/height
+/// are the verified pre-window facts; used only by the approval routes inside their own hold).
+fn acc_wallet_facts_rpc(b: &Arc<Base>, node: &AccNodeInfo, node_synced: bool, rpc_held_for_preview: bool) -> AccWalletFacts {
     let node_sync_state = if !node.online {
         "offline"
     } else if node_synced {
@@ -1196,7 +1203,7 @@ fn acc_wallet_facts(b: &Arc<Base>, node: &AccNodeInfo, node_synced: bool) -> Acc
     let bal = summary.get("balance");
     AccWalletFacts {
         unlocked: summary.get("unlocked").and_then(|v| v.b()).unwrap_or(false),
-        rpc_running: summary.get("rpc_running").and_then(|v| v.b()).unwrap_or(false),
+        rpc_running: summary.get("rpc_running").and_then(|v| v.b()).unwrap_or(false) || rpc_held_for_preview,
         busy: summary.get("busy_job").map_or(false, |v| !matches!(v, J::Null)),
         recovering: summary.get("recovering").and_then(|v| v.b()).unwrap_or(false),
         restore_pending: summary.get("restore_pending").and_then(|v| v.b()).unwrap_or(false),
@@ -3755,7 +3762,7 @@ fn acc_plan_expectations<'a>(chain: &'a str, max_fee_atoms: u64, dry_run: bool) 
 /// plan covering the FULL approved plan, not only the fee).
 fn acc_approval_inputs(b: &Arc<Base>, engine: &autobond::Engine, terms: &autobond::ApprovalTerms, node: &AccNodeInfo, now: u64) -> autobond::BondInputs {
     let synced = acc_node_synced(&b.root, node);
-    let facts = acc_wallet_facts(b, node, synced);
+    let facts = acc_wallet_facts_rpc(b, node, synced, b.wallet.preview_hold_rpc_flushed());
     let watch = acc_watch_view(b, now, Some(facts.unlocked));
     let mut ins = acc_bond_inputs(&b.root, engine, node, &watch, &facts, synced, now);
     ins.approval = Some(terms.clone());
@@ -4291,10 +4298,11 @@ fn acc_commit_prepare(
     if replan.plan.node_height != sidecar.plan_node_height || replan.plan.tip_height != sidecar.terms.tip_height || replan.plan.reference_height != sidecar.terms.reference_height {
         return Err(acc_commit_fail_changed("the chain tip moved since the prepared preview"));
     }
-    // The re-plan fingerprint comparison is over: closing the hold restarts the hot wallet RPC
-    // stopped for it, so Phase C evaluates the approval inputs against live wallet facts (and
-    // the unlocked session is left in its normal state if the commit is refused).
-    drop(_preview_hold);
+    // The fingerprint comparison is over, but the hold stays open through Phase C: the approval
+    // inputs are evaluated from the flushed pre-window facts (`preview_hold_rpc_flushed`) and the
+    // hot RPC stays down, so no wallet writer runs between the fingerprint check, the approval
+    // decision and the real stake job. If the commit is refused, dropping the hold restarts the
+    // RPC as usual; a successful commit keeps it down for the job (`keep_rpc_down_after_preview`).
     let commit_plan_sha256 = sha256::sha256_hex(replan_raw.as_bytes());
     // Fee disclosure: the owner must explicitly confirm a plan that pays any fee (or a
     // remainder below 10 Z0 disclosed by the engine).
@@ -4372,6 +4380,10 @@ fn acc_commit_prepare(
             // Real run: exactly the approved fee/send-fee values and the approved TOTAL fee as
             // the enforced cap; server-fixed plan/result files.
             let job_req = acc_stake_request(ACC_AUTOSTAKE_COMMIT_PLAN_NAME, Some(ACC_AUTOSTAKE_RESULT_NAME), replan.terms.total_fee_atoms, false)?;
+            // The hot RPC was kept down for the whole commit decision; do not restart it when the
+            // preview hold closes at return: the real stake job starts next (its own stop/restart
+            // path applies as for every wallet job).
+            b.wallet.keep_rpc_down_after_preview();
             Ok(AccCommitReady { intent_id: c.intent_id, run_id: sidecar.run_id.clone(), plan: c.plan, terms: replan.terms, job_req })
         }
         Err(e) => {
@@ -16759,7 +16771,7 @@ mod acc_routes_tests {
             let (bb, dd) = acc_p3_live_base("acc-p3-cm-old", 15_000_000_000, 1_000_000, now);
             let pr = acc_p3_prepare_with_plan(&bb, &dd, &plan, Some(0), now).unwrap();
             let rid = acc_p3_run_id(&pr);
-            // Old-format sidecar (b77570f style: no version/plan_digest) -> requires new prepare.
+            // Old-format sidecar (pre-remediation style: no version/plan_digest) -> requires new prepare.
             fs::write(dd.join("run/autostake.prepared.json"), r#"{"intent_id":1,"prepared_note":false,"preparation_permitted":false,"fee_atoms":0,"max_fee_atoms":1000000,"notes_atoms":[],"at":1}"#).unwrap();
             assert!(acc_load_prepared(&dd, 1).is_none());
             let e = acc_p3_commit_prepare(&bb, &dd, &plan, true, Some(&rid), now).unwrap_err();
@@ -17015,7 +17027,7 @@ mod acc_routes_tests {
         e.mark_broadcast(1, "tx-x", approved_at + 3).unwrap_or(());
         // reset to Submitting for the crash-recovery scenarios
         let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
-        // Within the 120 s grace window a Submitting intent is never resolved (b77570f).
+        // Within the 120 s grace window a Submitting intent is never resolved (pre-remediation behaviour).
         fs::write(dir.join("run/autostake.result.json"), autostake_plan::tests::done_bond_json()).unwrap();
         assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 60, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
         assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Submitting);

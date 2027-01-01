@@ -268,7 +268,7 @@ last `upstream-wallet-stake-json`):
 | 8 | `android-journal-safety.patch` | 3723 | `c70318c2b30a6aa35315c0df6a06fab2927b086cbbe2da6214ffcd813f1d515c` |
 | 9 | `android-log-privacy.patch` | 190 | `e1fe69c247ba7236b08c7c1330b9b7173e664c409d2f526f07ad21019de7eb93` |
 | 10 | `upstream-wallet-claim-binding-pairing.patch` | 233 | `417e7d090c765bd8db2918ada3e08617e687e04bc75de5fc98f24101cbf2be67` |
-| 11 | `upstream-wallet-stake-json.patch` | 5187 | `2f46e257bf6183f247e5956c14c84e1c4c8f4386df95f6a8c95f8cfdd6d7a00c` |
+| 11 | `upstream-wallet-stake-json.patch` | 5414 | `122905c7b3f89fc432bda63c2cbc9fe32d664d5a04b06e909da45346b8f6c2c6` |
 
 **Miner patch** (applied to `native/z0-Miner`, not to `native/z0`; the eleven-patch stack above is
 unchanged):
@@ -281,8 +281,8 @@ Check them with `wc -l patches/*.patch` and `sha256sum patches/*.patch`. The com
 (`patches/android-statements-cache.md`, `android-journal-safety.md`, `android-log-privacy.md`,
 `upstream-wallet-dry-run-safety.md`, `upstream-wallet-rpc-flush-save.md`,
 `upstream-wallet-rpc-owner-binder.md`, `upstream-wallet-stake-json.md`, `miner-parent-watch.md`)
-carry the same figures where present. Patch 11 (`upstream-wallet-stake-json`, 5187 lines, sha256
-`2f46e257bf6183f247e5956c14c84e1c4c8f4386df95f6a8c95f8cfdd6d7a00c`; companion
+carry the same figures where present. Patch 11 (`upstream-wallet-stake-json`, 5414 lines, sha256
+`122905c7b3f89fc432bda63c2cbc9fe32d664d5a04b06e909da45346b8f6c2c6`; companion
 `patches/upstream-wallet-stake-json.md`) adds `stake --plan-json PATH --result-json PATH
 --max-fee-atoms ATOMS`, the shared planner/executor (`next_queue_step`), exact-note/prep/merge
 fee preview, runtime fee cap before every proof and lost-`submitbond` expected stake id; no
@@ -416,12 +416,12 @@ local deliverables, not in the repository.
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 299 tests on Windows for the v3.2.0 additional scope (the v3.1.0 line was 131 on Windows / 135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
+(cd dashboard && cargo test --release --locked)           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 candidate
 (cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
 # pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive, VoteJournalRecovery, WalletAlertsPolicy)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 3080 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, WalletAlertsPolicy 320→453 with the Phase 2 ten-kind loops, +433 WalletAlertsDelivery, +517 WatchHelpers, +301 WatchScanner)
-bash tests/host/test_android_hardening.sh                          # 2015 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 3142 checks = 367 JavaHelpers + 88 StoragePolicy + 126 AssetSync + 102 SyncPolicy + 97 NodeRpcJson + 204 C2Helpers + 30 WP3 + 41 WP4 + 276 VoteJournalRecovery + 453 WalletAlertsPolicy + 433 WalletAlertsDelivery + 565 WatchHelpers (incl. staking claim cache/reward maturity) + 315 WatchScanner + 45 WP4InstallGuard
+bash tests/host/test_android_hardening.sh                          # 2026 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # eleven-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
@@ -540,10 +540,10 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.1.0)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 299 tests on Windows for the v3.2.0 additional scope (the v3.1.0 line was 131 on Windows / 135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
+(cd dashboard && cargo test --locked)                           # 359 tests on Windows / 377 on Linux (Docker rust:1.96, incl. unix-only tests) for the final v3.2.0 candidate
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 3080 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, WalletAlertsPolicy 320→453 with the Phase 2 ten-kind loops, +433 WalletAlertsDelivery, +517 WatchHelpers, +301 WatchScanner)
-bash tests/host/test_android_hardening.sh                       # 2015 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 3142 checks = 367 JavaHelpers + 88 StoragePolicy + 126 AssetSync + 102 SyncPolicy + 97 NodeRpcJson + 204 C2Helpers + 30 WP3 + 41 WP4 + 276 VoteJournalRecovery + 453 WalletAlertsPolicy + 433 WalletAlertsDelivery + 565 WatchHelpers + 315 WatchScanner + 45 WP4InstallGuard
+bash tests/host/test_android_hardening.sh                       # 2026 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # eleven-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
 bash tests/host/test_update_health.sh                           # 20 checks

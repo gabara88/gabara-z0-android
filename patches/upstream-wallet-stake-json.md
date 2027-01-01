@@ -1,7 +1,7 @@
 # Upstream-compatible patch: machine-readable stake plans and results (`stake --plan-json`, `--result-json`, `--max-fee-atoms`)
 
-Patch: [`upstream-wallet-stake-json.patch`](upstream-wallet-stake-json.patch) (5187 lines, 276030
-bytes, sha256 `2f46e257bf6183f247e5956c14c84e1c4c8f4386df95f6a8c95f8cfdd6d7a00c`; applies with
+Patch: [`upstream-wallet-stake-json.patch`](upstream-wallet-stake-json.patch) (5414 lines, 292195
+bytes, sha256 `122905c7b3f89fc432bda63c2cbc9fe32d664d5a04b06e909da45346b8f6c2c6`; applies with
 `git apply -p1` at the root of the z0 source tree). It is the **11th** patch of the stack, applied
 after `upstream-wallet-claim-binding-pairing` (CI order); `git apply --check` was verified on a
 fresh ten-patch tree and on a pristine archive with all eleven patches applied in CI order
@@ -13,9 +13,10 @@ changes. Integrated in the v3.2.0 completion candidate (11th patch, applied last
 
 | File | + / - |
 |---|---|
-| `crates/z0-wallet/src/stake.rs` | +1617 / -66 |
+| `crates/z0-wallet/src/stake.rs` | +1626 / -72 |
 | `crates/z0-wallet/src/bin/z0-wallet.rs` | +359 / -52 |
-| `crates/z0-wallet/src/stake_prover.rs` | +42 / -17 |
+| `crates/z0-wallet/src/stake_prover.rs` | +123 / -28 |
+| `crates/z0-wallet/src/stake_daemon.rs` | +9 / -6 |
 | `crates/z0-wallet/src/consolidate.rs` | +63 / -3 |
 | `crates/z0-wallet/src/send.rs` | +11 / -2 |
 | `crates/z0-wallet/tests/stake_preview.rs` | +963 / -13 |
@@ -23,7 +24,7 @@ changes. Integrated in the v3.2.0 completion candidate (11th patch, applied last
 | `crates/z0-wallet/tests/stake_run.rs` (new) | +746 / -0 |
 | `docs/wallet.md` | +99 / -0 |
 
-(`git diff --stat` in `logs/patch-stat.txt`: 9 files changed, 4568 insertions(+), 153
+(`git diff --stat` in `logs/patch-stat.txt`: 10 files changed, 4667 insertions(+), 176
 deletions(-).)
 
 ## Purpose
@@ -88,14 +89,25 @@ false clean/cleared claim). `submitbond` uses `rpc.request` so `CallFailure::Los
 unconfirmed under the expected stake id as before; `Answer`/`Unreachable` remain confirmed
 non-submissions for the rollback decision.
 
-**Dev-native proof precedence (v3.2.0 remediation):** `stake_prover.rs` now returns the
-dev-native raw transport and suite 1 before consulting any configured SA2/OpenVM prover when
-the node reports the dev-native verifier (`!needs_prover(info)`), and `require_prover` accepts
-dev-native nodes even when a `--sa2-prover` is configured. A devnet node therefore works with
-the dashboard's bundled `--sa2-prover` flags without renaming or removing the prover. OpenVM
-nodes still require and use the configured SA2/OpenVM prover; mainnet consensus, statement
-checks and proof verification are unchanged. The unit test passes an invalid SA2 config on a
-dev-native node and asserts it is ignored, while an OpenVM node refuses missing prover config.
+**Dev-native proof precedence (v3.2.0 remediation; security-review hardened):** `stake_prover.rs`
+has a chain-scoped gate. `chain_allows_dev_native(chain)` reads the network name from the padded
+chain id and is true only for a non-empty UTF-8, non-mainnet dev network name (never for main,
+test or an unknown chain), and `dev_native_transport(info, dev_network)` requires both that
+dev-chain check and the node's `dev-native` verifier capability. Only when both hold does the
+wallet use the dev-native raw transport and suite 1 before consulting a configured SA2/OpenVM
+prover; `require_prover` likewise accepts a dev-native node only on an allowed dev chain.
+Main/test wallets (and any chain the wallet cannot positively identify as a dev network) never
+take the raw transport even if a node claims `dev-native`, omits the verifier or reports it
+disabled, and a configured SA2/OpenVM prover is still consulted for them. `stake_daemon.rs`
+applies the same `chain_allows_dev_native` check. A devnet node therefore works with the
+dashboard's bundled `--sa2-prover` flags without renaming or removing the prover; OpenVM nodes
+still require and use the configured prover. Mainnet consensus, statement checks and proof
+verification are unchanged. Unit tests cover dev-native on a dev chain, main/test chains
+refusing dev-native even when the node claims it or reports staking disabled, a positive
+configured-prover check on a main/test wallet whose node claims dev-native, an OpenVM node
+refusing missing prover config, and `chain_allows_dev_native` for main/test/dev/unknown
+chains; the stake call sites derive `dev_network` from `chain_allows_dev_native(&wallet.chain_id())`
+so empty/NUL names cannot bypass the gate.
 
 **Public staking-claim metadata cache (v3.2.0 remediation):** `bonds --staking-json PATH`
 writes `{"version":1,"height":<getstakinginfo height>,"reward_maturity":<blocks>,
@@ -281,7 +293,7 @@ answer's `epoch` (else the creation epoch). Nothing else from the run's wallet i
 
 ## Tests (Docker `rust:1.96-bookworm`, isolated copies; see `logs/`)
 
-Workspace: `~/v321-stake-json/work` = pristine `native/z0` archive (HEAD `b77570f`) + the ten CI
+Workspace: `~/v321-stake-json/work` = pristine `native/z0` archive (pre-remediation branch head) + the ten CI
 patches + this patch; `~/v321-stake-json/baseline` = ten-patch tree; `~/v321-stake-json/fresh`
 and `~/v321-stake-json/stack11` = apply checks. Scripts: `scripts/*.sh|*.py`.
 
@@ -307,7 +319,9 @@ Results (final source state, `logs/final-tests.log`, `logs/integration-tests.log
   `--send-fee` with cap; resume/denomination/refusals; real-run `--max-fee-atoms` and
   unexecutable-plan refusals before queueing/signing; malformed paths; `bonds --staking-json`
   public claim cache with only unspent claims, 0600 mode, no secrets). New lib tests cover the
-  claims cache, the queue restore helper, and dev-native prover precedence; `stake_run` also
+  claims cache, the queue restore helper, and the chain-scoped dev-native prover gate (dev
+  chain only, main/test refuse raw transport, disabled capability falls back to the configured
+  prover, `chain_allows_dev_native` main/test/dev/unknown); `stake_run` also
   asserts `submission_attempted` is false for a clean pre-submit refusal and true for a lost
   `submitbond` answer.
 * `tests/stake_run.rs` (new, embedded dev z0d with context-bound payment proofs and dev-native

@@ -227,9 +227,12 @@ Monitoring; every category starts on):
 > emulator, notifications were delivered and acknowledged for deposit, mining_reward,
 > autostake_proposal, bond_confirmed, bond_failed, monitor_failed and monitor_recovered
 > (`vis=SECRET` + generic public version, no duplicates after restart, no content shown on a
-> secure keyguard); the ten category toggles rendered and persisted. `staking_reward`,
-> `mining_mature` and `staking_mature` were not triggered on the devnet (host policy/synthetic
-> coverage only); the physical tablet was not accessed.
+> secure keyguard); the ten category toggles rendered and persisted. The 2027-01-02 remediation
+> run triggered the remaining reward kinds on a local one-day synthetic devnet: `staking_reward`
+> (height 2940, 11,553.47012742 Z0), `mining_mature` (heights 2881 and 2962, 8.02602997 Z0 each;
+> no spurious mature alert when the staking claim cache arrived) and `staking_mature` (height
+> 5820, 11,553.47012742 Z0), all with the generic public version. The physical tablet was not
+> accessed.
 
 ### Storage Saver forecast verification (Node & Storage → Storage / Pruning)
 
@@ -940,6 +943,7 @@ non-debuggable release-signed APK refuses `run-as`; use Settings → Backup & re
 | `run/watch.sealed` | **v3.2.0** Android `ViewVault` sealed watch-wallet passphrase envelope (`w1:<nonce>:<ciphertext>`, 0600; AES-256-GCM with the AndroidKeystore key `gabara_z0_watch_v1`; `{"v":1,"kind":"watch-wallet-passphrase","pass","identity","fingerprint"}` — decrypts only the read-only watch-only wallet). Never exported, logged or notified; wiped on opt-out or identity change. Its contents cannot be exercised on a host JDK (device verification item). |
 | `run/wallet.birthday` | **v3.2.0** scan start height recorded when the wallet was created/restored; the watch-only wallet starts from the same height. Not a secret; not exported. |
 | `run/wallet.bonds.json` | **v3.2.0** cached last successful `bonds` output, the separately verified source of the bonded / bond-count / staking-reward figures shown with the live snapshot. Not exported. |
+| `run/wallet.staking.json` | **v3.2.0** public staking-claim metadata cache written by the signing wallet's bond refresh (`bonds --staking-json`: claim heights and amounts only — no keys, addresses or commitments), used to compute the immature staking-reward bucket. A present but unreadable, oversized or mismatched cache keeps the previous snapshot rather than guessing zeros. Not exported; do not copy between devices. |
 | `run/alerts.json` | **v3.2.0** wallet alert settings, system-notification permission state and the deduplicated in-app alert history (generic kind/title/body/at; no amounts, addresses or txids; 0600). Never exported or restored. |
 | `run/wallet.identity` | **v3.2.0** stable public wallet identity used to bind Automatic Staking and live-balances authorisations: a domain-separated SHA-256 prefix of the wallet file's public v2 header salt, written on the first successful unlock. Not a secret and not backed up; a different wallet, a missing/corrupt identity or a pending restore fails the authorisations closed. |
 | `run/miner.json` / `run/miner.want` | optional miner config (address, pool_site, rig, cpu_workers, temp_limit_c, charging_only) and enable flag. `miner.want` absent = miner off. |

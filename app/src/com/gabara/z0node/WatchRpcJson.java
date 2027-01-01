@@ -108,15 +108,19 @@ final class WatchRpcJson {
 
     /**
      * {@code getstakinginfo.reward_maturity}: the chain's emission reward maturity in blocks,
-     * the same maturity the wallet applies to reward notes. 0 when missing/invalid (never
-     * guessed). Deliberately NOT getinfo.reward_accounts.maturity_blocks: that is the
-     * reward-account credit maturity, which a dev network may set differently.
+     * the same maturity the wallet applies to reward notes. 0 ONLY when the reply is a
+     * well-formed result that does not report the field (legacy node -> legacy single-kind
+     * heuristic); -1 when the reply is missing/unparseable, is an error, or reports an invalid
+     * value (negative, fractional, zero or out of range), so callers fail closed instead of
+     * guessing a zero maturity. Deliberately NOT getinfo.reward_accounts.maturity_blocks: that
+     * is the reward-account credit maturity, which a dev network may set differently.
      */
     static long parseStakingRewardMaturity(String body) {
         Map<String, Object> r = result(body);
-        if (r == null) return 0;
+        if (r == null) return -1;
+        if (!r.containsKey("reward_maturity")) return 0;
         long m = u64(r.get("reward_maturity"));
-        return (m > 0 && m <= WatchPolicy.MAX_U32) ? m : 0;
+        return (m > 0 && m <= WatchPolicy.MAX_U32) ? m : -1;
     }
 
     /** z0d getheaders {from:h,count:1}: canonical best-chain block id at height h. */

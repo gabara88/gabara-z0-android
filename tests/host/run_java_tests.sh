@@ -27,12 +27,14 @@
 # the generic public version, permission denied in-app only (never retro-posted), poster
 # failure, cursor/more semantics, the bounded-retention trimmed_below jump, the server
 # sequence-regression rewind and the ack body with numbers and enum strings only),
-# WatchHelpersTest (517 checks, v3.2.0 Phase 1 live-balance scanner helpers: wallet identity
+# WatchHelpersTest (565 checks, v3.2.0 Phase 1 live-balance scanner helpers: wallet identity
 # vectors, run/watch.json parsing, opt-out/identity decisions, watch-only argv, canonical/reorg
-# ports, strict z0d/wallet-rpc JSON parsers incl. the >1 MiB history bound, bond cache + claims
-# parsing, exact-atom ledger cross-checks, the golden watch.snapshot.json fixture shared with the
+# ports, strict z0d/wallet-rpc JSON parsers incl. the >1 MiB history bound and the
+# getstakinginfo reward maturity, bond cache + public staking claim cache parsing/validation,
+# exact-atom ledger cross-checks incl. staking/mining immature reward buckets and the fail-closed
+# cache height/maturity/claimed-sum checks, the golden watch.snapshot.json fixture shared with the
 # Rust test in main.rs, and the loopback HTTP client against a java.net.HttpServer stub),
-# WatchScannerTest (301 checks, the pure refresh/canonical/reorg/catch-up/backoff state machine
+# WatchScannerTest (315 checks, the pure refresh/canonical/reorg/catch-up/backoff state machine
 # with fake z0d, wallet, clock and files — new-block live snapshot, fallback renewal and 150 s
 # cap, bracket retries, reorg rollback, deep-reorg full rescan, behind/disconnected snapshots,
 # bond provenance, opt-out/identity skips, checkpoint ring pruning, backoff and coalescing) and

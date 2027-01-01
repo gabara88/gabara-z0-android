@@ -291,8 +291,12 @@ the source and test with an empty wallet before relying on it for significant fu
   (`WalletAlertsPolicyTest` 453 checks, `WalletAlertsDeliveryTest` 433 checks) and were
   exercised on the local isolated Android 16 emulator with the actual APK: channel delivery and
   ack for seven kinds, `vis=SECRET` + generic public version, no content on a secure keyguard,
-  no duplicates after restart and category persistence. The physical tablet was not accessed;
-  `staking_reward`, `mining_mature` and `staking_mature` were not triggered on the devnet.
+  no duplicates after restart and category persistence. **2027-01-02 remediation:** the remaining
+  reward kinds were triggered and verified on the local one-day synthetic devnet —
+  `staking_reward` (height 2940, 11,553.47012742 Z0), `mining_mature` (heights 2881 and 2962,
+  8.02602997 Z0 each; no spurious mature alert when the staking claim cache arrived) and
+  `staking_mature` (height 5820, 11,553.47012742 Z0) — on channel `z0-wallet-alerts` with the
+  generic public version. The physical tablet was not accessed.
 - **Storage Saver forecast contract.** `GET /api/storage/forecast` is read-only and reuses the
   existing forecast inputs; `contract_eval` only formats them (exact decimal strings, the model
   labelled and never substituted for a measurement, `unconditional_days_left` and
@@ -335,6 +339,7 @@ the source and test with an empty wallet before relying on it for significant fu
 | `run/watch.sealed` | v3.2.0 Android `ViewVault` sealed watch-wallet passphrase envelope (`w1:<nonce>:<ciphertext>` under the AndroidKeystore key alias `gabara_z0_watch_v1`; `{"v":1,"kind":"watch-wallet-passphrase","pass","identity","fingerprint"}` — the watch-only wallet's passphrase, which decrypts only the full-view-key wallet) | 0600; never exported, logged, shown in the WebView or put in a notification; wiped on opt-out/identity change; device round-trip unverified |
 | `run/wallet.birthday` | v3.2.0 scan start height recorded (0600) by the dashboard when a `create`/`restore` CLI job exits 0; used by live-balance enrolment so the watch-only wallet starts from the same height (never a secret) | 0600; not backed up |
 | `run/wallet.bonds.json` | v3.2.0 cache of the last successful signing-wallet `bonds` output (`at` + text), the separately verified source of bonded/bond_count/staking-reward figures for the scanner | app-private; not backed up |
+| `run/wallet.staking.json` | v3.2.0 public staking-claim metadata cache written by the signing wallet (`bonds --staking-json`: `version`, `height`, `reward_maturity`, `claims[{bond,epoch,height,amount_atoms}]` — no keys, openings, addresses or commitments); read by the scanner only to compute the immature staking-reward bucket. Existing-but-unreadable/oversized files fail closed (previous snapshot kept), never treated as absent | app-private; not backed up; do not copy between devices |
 | SharedPreferences `z0_alerts` (Android app-private, managed by `NodeService.java`) | v3.2.0 Phase 2 wallet-alert delivery state of the `z0-alerts` poller: cursor (`last_seq`, `acked_seq`), delivered event ids (at most 256 opaque dedupe ids), queued ack seqs, category toggles, notifications flag, last reported permission/blocked mirror and timestamps. No amounts, event text, tokens or keys | app-private (Android SharedPreferences); never backed up; cleared only with the app data |
 | `run/alerts.json` | v3.2.0 wallet alert state (version 2): master switch, 10 per-category toggles, Android permission/blocked report, ack cursor/counters, the bounded outbox (delivery records with `seq,id,kind,at,amount_z0` — the display amount is needed only for the unlocked notification detail), deduplicated in-app history (same shape), opaque dedupe ids (ledger-derived ids are hashed) and the detection baseline (last Live ledger counters, monitor state, autostake watermarks); no addresses, txids, keys, paths or log text. `/api/alerts/status` returns history as generic kind/title/body/at only (never an amount); `amount_z0` is returned only by the token-authenticated loopback `/api/alerts/outbox` route | 0600; not backed up; corrupt JSON is moved aside once to `run/alerts.json.corrupt` and detection restarts with a silent baseline |
 | `data/z0d.json` | optional node/storage profile | app-private |

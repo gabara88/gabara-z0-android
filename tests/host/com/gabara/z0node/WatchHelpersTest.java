@@ -358,11 +358,17 @@ public class WatchHelpersTest {
         check("getinfo error envelope -> null", WatchRpcJson.parseNodeInfo("{\"error\":\"node is syncing\"}") == null);
         check("getinfo malformed -> null", WatchRpcJson.parseNodeInfo("{") == null);
         eq("getstakinginfo reward_maturity parses", 20160L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":20160,\"height\":5}}"));
-        eq("getstakinginfo negative reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":-1}}"));
-        eq("getstakinginfo fractional reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":1.5}}"));
-        eq("getstakinginfo missing reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{}}"));
-        eq("getstakinginfo error / malformed -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"error\":\"x\"}"));
-        eq("getstakinginfo huge reward_maturity -> unknown 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":9007199254740992}}"));
+        // 0 ONLY for a well-formed reply that does not report the field (legacy node); every
+        // error/invalid value is -1 so the scanner fails closed (security-review fix).
+        eq("getstakinginfo missing reward_maturity -> legacy 0", 0L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"height\":5}}"));
+        eq("getstakinginfo negative reward_maturity -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":-1}}"));
+        eq("getstakinginfo zero reward_maturity -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":0}}"));
+        eq("getstakinginfo fractional reward_maturity -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":1.5}}"));
+        eq("getstakinginfo null reward_maturity -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":null}}"));
+        eq("getstakinginfo error envelope -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{\"error\":\"x\"}"));
+        eq("getstakinginfo malformed -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{"));
+        eq("getstakinginfo null body -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity(null));
+        eq("getstakinginfo huge reward_maturity -> unavailable -1", -1L, WatchRpcJson.parseStakingRewardMaturity("{\"result\":{\"reward_maturity\":9007199254740992}}"));
         eq("errorOf returns the server error", "node is syncing", WatchRpcJson.errorOf("{\"error\":\"node is syncing\"}"));
         check("errorOf caps and cleans", WatchRpcJson.errorOf("{\"error\":\"" + repeat('x', 500) + "\"}").length() == 200);
         check("errorOf replaces control chars", "a b".equals(WatchRpcJson.errorOf("{\"error\":\"a\\u0007b\"}")));
@@ -687,6 +693,24 @@ public class WatchHelpersTest {
         eq("maturity ledger: staking immature drops to 0 at 61150 + 20160 = 81310 <= 81310", 0L, mature.stakingRewardsImmatureAtoms);
         eq("maturity ledger: cumulative counters unchanged", 50000000L, mature.stakingRewardsAtoms);
 
+        // Reader bounds cover a real long-running claim history (security-review fix): 9000 rows
+        // (> the old 8192 cap) parse valid, while an existing oversized file stays present but
+        // invalid so the scanner fails closed instead of treating it as absent.
+        StringBuilder nineK = new StringBuilder("{\"version\":1,\"height\":61200,\"reward_maturity\":20160,\"claims\":[");
+        for (int i = 0; i < 9000; i++) {
+            if (i > 0) nineK.append(',');
+            nineK.append("{\"bond\":0,\"epoch\":").append(i).append(",\"height\":60000,\"amount_atoms\":1}");
+        }
+        nineK.append("]}");
+        WatchBonds.Staking bigStaking = WatchBonds.parseStaking(nineK.toString());
+        check("staking cache with 9000 claims is valid (reader bound covers the writer)",
+                bigStaking.present && bigStaking.valid && bigStaking.claims.size() == 9000);
+        String oversizedCache = "{\"version\":1,\"height\":61200,\"reward_maturity\":20160,\"pad\":\""
+                + repeat('x', 16 * 1024 * 1024) + "\"}";
+        WatchBonds.Staking oversizedStaking = WatchBonds.parseStaking(oversizedCache);
+        check("staking cache over the 16 MiB reader bound is present but invalid (fails closed)",
+                oversizedStaking.present && !oversizedStaking.valid);
+
         // Without a claim cache (old/absent sidecar) the staking immature bucket is 0, never guessed.
         WatchLedgerBuilder.Ledger noCache = WatchLedgerBuilder.build(b, t, bonds, true, WatchBonds.parseStaking(null), 20160);
         check("maturity ledger: absent claim cache keeps mining exact and staking 0", noCache.ok() && noCache.miningRewardsImmatureAtoms == 500000000L && noCache.stakingRewardsImmatureAtoms == 0);
@@ -710,6 +734,29 @@ public class WatchHelpersTest {
         WatchBonds.Bonds noClaimsBonds = WatchBonds.parse("{\"at\":1800000000,\"out\":" + WatchSnapshotBuilder.jstr(noClaimsBondsText) + "}");
         WatchLedgerBuilder.Ledger legacy = WatchLedgerBuilder.build(b, legacyT, noClaimsBonds, true, null, 0);
         check("maturity ledger: unknown node maturity uses the single-kind heuristic", legacy.ok() && legacy.miningRewardsImmatureAtoms == 500000000L && legacy.stakingRewardsImmatureAtoms == 0);
+
+        // Legacy node + valid claim cache: the cache's own validated reward_maturity computes
+        // the staking bucket exactly (security-review fix).
+        WatchLedgerBuilder.Ledger legacyCache = WatchLedgerBuilder.build(b, t, bonds, true, st, 0);
+        check("maturity ledger: legacy node uses the claim cache reward_maturity for staking",
+                legacyCache.ok() && legacyCache.stakingRewardsImmatureAtoms == 50000000L && legacyCache.stakingRewardsAtoms == 50000000L);
+
+        // Legacy node without a cache: staking-only wallet falls back to the single-kind
+        // heuristic; a malformed cache still fails closed even while the bond cache is unknown.
+        String stakingBondsText = "height 61200 epoch 1912; window 1912..1925 (open); eligible weight 0 Z0\n"
+                + "#0 100.00000000 Z0 open from epoch 1900 active claims 1 (5.00000000 Z0) missed 0\n";
+        WatchBonds.Bonds stakingBonds = WatchBonds.parse("{\"at\":1800000000,\"out\":" + WatchSnapshotBuilder.jstr(stakingBondsText) + "}");
+        WatchRpcJson.Balance stakeOnlyB = WatchRpcJson.parseBalance(balanceJson(5500000000L, 5000000000L, 500000000L, 0, 0, 61234, 0, 0, 500000000L, 0, 0, 5000000000L));
+        WatchRpcJson.TransfersPage stakingT = WatchRpcJson.parseTransfers(transfersJson(61234,
+                trIn(5000000000L, 61200, false, "payment"),
+                trIn(500000000L, 61100, false, "staking")));
+        WatchLedgerBuilder.Ledger legacyStaking = WatchLedgerBuilder.build(stakeOnlyB, stakingT, stakingBonds, true, null, 0);
+        check("maturity ledger: legacy staking-only wallet attributes reward-only immature balance to staking",
+                legacyStaking.ok() && legacyStaking.miningRewardsImmatureAtoms == 0L && legacyStaking.stakingRewardsImmatureAtoms == 500000000L);
+        check("maturity ledger: malformed claim cache fails closed even when bondsKnown is false", "staking claim cache malformed".equals(
+                WatchLedgerBuilder.build(b, t, bonds, false, WatchBonds.parseStaking("{x"), 20160).error));
+        check("maturity ledger: unreadable/oversized claim cache sentinel fails closed when bondsKnown is false", "staking claim cache malformed".equals(
+                WatchLedgerBuilder.build(b, t, bonds, false, WatchBonds.parseStaking("{"), 20160).error));
     }
 
     // ------------------------------------------------------------------ WatchSnapshotBuilder + golden fixture

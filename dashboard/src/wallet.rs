@@ -344,6 +344,10 @@ struct St {
     /// True when [`stop_rpc_for_preview`] stopped a running hot wallet RPC inside the current
     /// preview window, so [`preview_fingerprint_end`] restores the unlocked session's RPC.
     preview_rpc_was_running: bool,
+    /// The preview hold closed while a dry-run job was still finishing, so the restart could
+    /// not run then; the dry-job finalizer restarts the RPC once the hold is gone
+    /// (`preview_deferred_restart`).
+    preview_restart_pending: bool,
 }
 
 struct Job {
@@ -2118,6 +2122,7 @@ impl WalletMon {
                 sync_saved,
                 preview_hold: 0,
                 preview_rpc_was_running: false,
+                preview_restart_pending: false,
             }),
             fresh_gate: Mutex::new(()),
             jobs: Mutex::new(Vec::new()),
@@ -2406,6 +2411,12 @@ impl WalletMon {
 
     /// Start the official z0-wallet-rpc process with the given passphrase (child env only).
     fn start_rpc(&self, st: &mut St, pass: &[u8]) -> Result<(), String> {
+        // Never start the hot wallet RPC inside a read-only preview fingerprint window: its
+        // start-up sync can rewrite the wallet file (defence in depth for direct callers such
+        // as the full unlock path; security-review fix).
+        if st.preview_hold > 0 {
+            return Err("a stake preview is in progress; try again shortly".into());
+        }
         let wallet = self.wallet_path();
         if !wallet.exists() {
             return Err("no wallet file yet: create or import a wallet first".into());
@@ -2524,6 +2535,7 @@ impl WalletMon {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.preview_hold == 0 {
             st.preview_rpc_was_running = false;
+            st.preview_restart_pending = false;
         }
         st.preview_hold = st.preview_hold.saturating_add(1);
     }
@@ -2537,14 +2549,54 @@ impl WalletMon {
     pub fn preview_fingerprint_end(&self) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         st.preview_hold = st.preview_hold.saturating_sub(1);
-        if st.preview_hold == 0 && st.preview_rpc_was_running {
-            st.preview_rpc_was_running = false;
-            if st.rpc.is_none() && st.pass.is_some() && !st.daemon_starting && !st.recovering {
-                if let Some(p) = st.pass.as_ref() {
-                    let pass = SecretBytes::new(p.as_slice().to_vec());
-                    let _ = self.start_rpc(&mut st, pass.as_slice());
+        if st.preview_hold == 0 {
+            if st.preview_rpc_was_running {
+                st.preview_rpc_was_running = false;
+                // Never start the hot RPC beside a running wallet CLI job (single-writer rule):
+                // a dry run that outlived the caller's wait, or a job that started inside the
+                // hold, keeps the busy slot. If the session is unlocked, remember the deferred
+                // restart so the dry-job finalizer brings the RPC back as soon as the job ends
+                // (security-review fix: a timed-out preview otherwise left approval stale until
+                // an unrelated wallet RPC call).
+                if st.rpc.is_none() && st.pass.is_some() && !st.daemon_starting && !st.recovering {
+                    if st.busy.is_none() {
+                        if let Some(p) = st.pass.as_ref() {
+                            let pass = SecretBytes::new(p.as_slice().to_vec());
+                            let _ = self.start_rpc(&mut st, pass.as_slice());
+                        }
+                    } else {
+                        st.preview_restart_pending = true;
+                    }
                 }
+            } else {
+                st.preview_restart_pending = false;
             }
+        }
+    }
+
+    /// Whether a finished dry-run job must restart the hot RPC that a preview hold stopped
+    /// while the job was still running (see [`preview_fingerprint_end`]).
+    fn preview_deferred_restart(st: &St, dry_job: bool) -> bool {
+        dry_job && st.preview_restart_pending && st.preview_hold == 0 && st.rpc.is_none()
+            && st.pass.is_some() && !st.daemon_starting && !st.recovering
+    }
+
+    /// Whether a preview fingerprint hold is open and the hot RPC that this session had running
+    /// was flushed and stopped for it: its cached wallet facts are the ones verified before the
+    /// window and may be evaluated as live inside the window (the commit route keeps the RPC
+    /// down through its approval decision so no writer runs between the fingerprint check and
+    /// the real stake job).
+    pub fn preview_hold_rpc_flushed(&self) -> bool {
+        let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.preview_hold > 0 && st.preview_rpc_was_running
+    }
+
+    /// After a successful commit decision, keep the hot RPC down when the preview hold closes
+    /// (the real stake job starts next; the job's own stop flushes/restarts as usual).
+    pub fn keep_rpc_down_after_preview(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.preview_hold > 0 {
+            st.preview_rpc_was_running = false;
         }
     }
 
@@ -2798,6 +2850,7 @@ impl WalletMon {
                     // `pass` is wiped when dropped here.
                 }
             }
+            st.preview_restart_pending = false;
             return Ok(());
         }
         let pass = match st.pass.as_ref() {
@@ -2807,7 +2860,10 @@ impl WalletMon {
         let r = self.start_rpc(st, pass.as_slice());
         drop(pass);
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                st.preview_restart_pending = false;
+                Ok(())
+            }
             Err(e) => {
                 st.last_error = e.clone();
                 Err(e)
@@ -3193,10 +3249,13 @@ impl WalletMon {
                 let daemon_alive = mon.daemon_alive(&mut st);
                 plan = finalize_plan(st.generation == gen, st.pass.is_some(), restart_daemon, st.daemon_paused, daemon_alive);
                 if dry_job {
-                    // A read-only preview must not restart the hot wallet RPC: its start-up sync
-                    // could rewrite the wallet file while the caller checks the preview changed
-                    // nothing (and the RPC restarts on demand at the next RPC request).
-                    plan = RestartPlan::None;
+                    // A read-only preview must not restart the hot wallet RPC inside the
+                    // fingerprint window: its start-up sync could rewrite the wallet file while
+                    // the caller checks the preview changed nothing. If the hold closed while
+                    // this dry job was still finishing, honour the deferred restart it recorded
+                    // (security-review fix).
+                    plan = if WalletMon::preview_deferred_restart(&st, dry_job) { RestartPlan::RpcOnly } else { RestartPlan::None };
+                    st.preview_restart_pending = false;
                 }
                 match plan {
                     RestartPlan::DaemonThenRpc => {
@@ -3827,6 +3886,12 @@ impl WalletMon {
                 args.extend(["voter-import".into(), f.to_string_lossy().into()]);
             }
             "staking-daemon" => {
+                // Never start a wallet writer (the daemon's start-up save) inside a read-only
+                // preview fingerprint window: this arm returns before the general non-dry
+                // preview-hold guard below (security-review fix).
+                if st.preview_hold > 0 {
+                    return Err("a stake preview is in progress; try again shortly".into());
+                }
                 // Refuse a restored, not-yet-activated installation BEFORE consent/fresh auth or
                 // any state change: marking daemon_starting and then failing in start_daemon
                 // would wedge every wallet operation until the dashboard restarts.
@@ -3913,6 +3978,15 @@ impl WalletMon {
                 return Err(e);
             }
         };
+        // Inside a read-only preview fingerprint window only the preview's own dry run may start:
+        // a real wallet job in that window would hold the wallet file busy when the window
+        // closes (and its finalizer would try to restart the RPC inside the hold).
+        if !dry && st.preview_hold > 0 {
+            for p in &clean {
+                let _ = fs::remove_file(p);
+            }
+            return Err("a stake preview is in progress; try again shortly".into());
+        }
         if cmd_needs_fresh(&cmd, dry) {
             if let Err(e) = Self::require_fresh(&st) {
                 for p in &clean {
@@ -4271,6 +4345,12 @@ impl WalletMon {
                 st.daemon_starting = false;
                 return Err("staking daemon start cancelled".into());
             }
+            if st.preview_hold > 0 {
+                // Defence in depth (auto-resume and direct callers): never spawn the daemon
+                // while a stake preview fingerprint window is open (security-review fix).
+                st.daemon_starting = false;
+                return Err("a stake preview is in progress; try again shortly".into());
+            }
             let bin = exe(&self.root, "z0-wallet");
             let _ = fs::create_dir_all(self.root.join("logs"));
             let log = self.root.join("logs/wallet-daemon.log");
@@ -4411,6 +4491,11 @@ impl WalletMon {
                     let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
                     if st.recovering {
                         return Err(RECOVERING_MSG.into());
+                    }
+                    // Defence in depth with cmd()'s guard: no daemon start inside a read-only
+                    // stake preview fingerprint window (security-review fix).
+                    if st.preview_hold > 0 {
+                        return Err("a stake preview is in progress; try again shortly".into());
                     }
                     // Already running (started here or adopted after a dashboard restart):
                     // nothing to start, and the fresh-auth window is not consumed.
@@ -6471,7 +6556,9 @@ mod tests {
     /// wallet RPC and closing the last hold restarts it, so the approval route right after the
     /// window evaluates live wallet facts again. Without the restart, a wallet without a
     /// live-balances watch snapshot read `rpc_running=false` after the window and refused every
-    /// preparation as stale (prepare returned approval_required=false / can_commit=false).
+    /// preparation as stale (prepare returned approval_required=false / can_commit=false). The
+    /// restart never runs beside a busy wallet job, and a successful commit can keep the RPC down
+    /// for the real stake job that starts next.
     #[cfg(unix)]
     #[test]
     fn preview_hold_restores_the_hot_rpc_that_it_stopped() {
@@ -6484,7 +6571,8 @@ mod tests {
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::write(dir.join("data/wallet/z0-wallet.json"), b"{}").unwrap();
         // A stand-in z0-wallet-rpc that only has to exist and stay alive: this test process
-        // answers the refresh POST and accepts the readiness probe on RPC_ADDR.
+        // answers the refresh POST and accepts the readiness probe on RPC_ADDR (closing each
+        // connection after its answer so the refresh does not wait for the read timeout).
         let bin = dir.join("bin/z0-wallet-rpc");
         fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -6495,12 +6583,11 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            let mut held: Vec<std::net::TcpStream> = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !stop2.load(Ordering::Relaxed) && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut s, _)) => {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
                         let mut buf = [0u8; 512];
                         if let Ok(n) = s.read(&mut buf) {
                             if n > 0 {
@@ -6508,14 +6595,18 @@ mod tests {
                                 let _ = s.flush();
                             }
                         }
-                        held.push(s);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
                     Err(_) => break,
                 }
             }
         });
-        // 1) A hold that never stopped an RPC starts nothing when it ends.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+        }
+        // 1) A hold that never stopped an RPC starts nothing when it ends, even with the
+        //    passphrase present (so the `preview_rpc_was_running` gate is what prevents it).
         w.preview_fingerprint_begin();
         w.stop_rpc_for_preview();
         w.preview_fingerprint_end();
@@ -6523,7 +6614,6 @@ mod tests {
         // 2) Nested holds: the RPC comes back only when the LAST hold closes.
         {
             let mut st = w.st.lock().unwrap();
-            st.pass = Some(SecretBytes::new(b"password123".to_vec()));
             st.rpc = Some(dummy_child());
         }
         w.preview_fingerprint_begin();
@@ -6533,23 +6623,114 @@ mod tests {
             let st = w.st.lock().unwrap();
             assert!(st.rpc.is_none(), "the hot RPC is stopped inside the fingerprint window");
             assert!(st.preview_rpc_was_running, "the hold remembers that it stopped a running RPC");
+            assert!(st.busy.is_none());
         }
         w.preview_fingerprint_end();
         assert!(w.st.lock().unwrap().rpc.is_none(), "still held: the RPC is not restarted yet");
         w.preview_fingerprint_end();
-        let restarted = {
+        {
             let mut st = w.st.lock().unwrap();
             assert!(!st.preview_rpc_was_running, "the restore flag is cleared once the hold ends");
             assert!(w.rpc_alive(&mut st), "the hot RPC is restarted when the last preview hold ends");
-            st.rpc.is_some()
-        };
-        assert!(restarted, "the hot RPC is restarted when the last preview hold ends");
-        {
-            let mut st = w.st.lock().unwrap();
             if let Some(c) = st.rpc.take() {
                 kill_child(c);
             }
+        }
+        // 3) A busy wallet CLI job keeps the RPC down when the hold closes (single writer); the
+        //    RPC restarts on demand once the busy slot is free.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+            st.busy = Some(4242);
+            st.busy_name = "stake".into();
+        }
+        w.preview_fingerprint_begin();
+        w.stop_rpc_for_preview();
+        w.preview_fingerprint_end();
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(st.rpc.is_none(), "the RPC is not restarted beside a running wallet job");
+            assert!(!st.preview_rpc_was_running);
+            st.busy = None;
+            w.ensure_rpc(&mut st).expect("the RPC restarts on demand once the job is done");
+            assert!(w.rpc_alive(&mut st), "the RPC is running again after the busy slot clears");
+            if let Some(c) = st.rpc.take() {
+                kill_child(c);
+            }
+        }
+        // 4) Keep-down for a committed plan: a successful commit clears the restore flag so the
+        //    real stake job starts with the hot RPC still down; facts inside the hold count the
+        //    flushed RPC as running for the freshness check.
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+        }
+        w.preview_fingerprint_begin();
+        w.stop_rpc_for_preview();
+        assert!(w.preview_hold_rpc_flushed(), "the hold reports the flushed RPC inside the window");
+        w.keep_rpc_down_after_preview();
+        assert!(!w.preview_hold_rpc_flushed(), "the keep-down clears the flushed-RPC flag");
+        w.preview_fingerprint_end();
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(st.rpc.is_none(), "the RPC stays down when the hold closes after a committed plan");
+            st.busy = None;
             let _ = st.pass.take();
+        }
+        // 5) Inside a hold, a real wallet command (with a temporary secret file) and a staking
+        //    daemon start through cmd()/daemon_action() are refused before any job, daemon start
+        //    window or temp file is left behind (security-review fix).
+        fs::write(dir.join("run/wallet.mode"), "full").unwrap();
+        rearm_unlocked(&w, true);
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = None;
+            st.busy = None;
+            st.preview_rpc_was_running = false;
+        }
+        w.preview_fingerprint_begin();
+        {
+            let mut st = w.st.lock().unwrap();
+            let e = w.start_rpc(&mut st, b"password123").unwrap_err();
+            assert!(e.contains("a stake preview is in progress"), "{e}");
+        }
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"voter-import","args":{"answer":"x"}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("a stake preview is in progress"), "{e}");
+        assert_eq!(jobs_len(&w), 0, "no job was created during the preview hold");
+        let leftover = fs::read_dir(dir.join("run/secrets")).map(|it| it.count()).unwrap_or(0);
+        assert_eq!(leftover, 0, "the refused command removed its temporary secret file");
+        let e = w.cmd(&crate::parse_json(r#"{"cmd":"staking-daemon","args":{"consent":true}}"#).unwrap()).unwrap_err();
+        assert!(e.contains("a stake preview is in progress"), "{e}");
+        let e = w.daemon_action(&crate::parse_json(r#"{"action":"start","consent":true}"#).unwrap()).unwrap_err();
+        assert!(e.contains("a stake preview is in progress"), "{e}");
+        assert!(!w.st.lock().unwrap().daemon_starting, "daemon start was refused before marking the start window");
+        w.preview_fingerprint_end();
+        // 6) A hold closing beside a busy dry-run job remembers a deferred restart; the dry-job
+        //    finalizer restarts the RPC once the hold is gone (security-review fix).
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+            st.busy = Some(777);
+            st.busy_name = "stake".into();
+            st.preview_restart_pending = false;
+        }
+        w.preview_fingerprint_begin();
+        w.stop_rpc_for_preview();
+        w.preview_fingerprint_end();
+        {
+            let mut st = w.st.lock().unwrap();
+            assert!(st.rpc.is_none(), "no RPC start beside the busy dry-run job");
+            assert!(st.preview_restart_pending, "the deferred restart is remembered");
+            assert!(WalletMon::preview_deferred_restart(&st, true), "the dry-job finalizer sees the pending restart");
+            assert!(!WalletMon::preview_deferred_restart(&st, false), "a real job uses its own restart path");
+            st.busy = None;
+            assert!(WalletMon::preview_deferred_restart(&st, true));
+            w.ensure_rpc(&mut st).expect("deferred restart starts the RPC");
+            assert!(!st.preview_restart_pending, "the pending flag is cleared after the restart");
+            assert!(w.rpc_alive(&mut st));
+            if let Some(c) = st.rpc.take() {
+                kill_child(c);
+            }
         }
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(RPC_ADDR);
@@ -6888,7 +7069,7 @@ mod tests {
             r#""../autostake.plan.json""#,
             r#""..\\autostake.plan.json""#,
             r#""/etc/autostake.plan.json""#,
-            r#""C:\\Users\\x\\autostake.plan.json""#,
+            r#""C:\\Temp\\autostake.plan.json""#,
             r#""autostake.plan.json/..""#,
             r#""autostake.result.json""#,
             r#""other.json""#,

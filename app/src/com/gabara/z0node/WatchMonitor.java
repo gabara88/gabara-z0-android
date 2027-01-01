@@ -59,7 +59,9 @@ final class WatchMonitor {
     private static final int MAX_SETTINGS_BYTES = 64 * 1024;
     private static final int MAX_SCAN_BYTES = 256 * 1024;
     private static final int MAX_BONDS_BYTES = 1024 * 1024;
-    private static final int MAX_STAKING_BYTES = 1024 * 1024;
+    // Matches the reader bound in WatchBonds (16 MiB / up to 65536 claim rows): the writer emits
+    // full claim history, so a small cap here would turn a valid large cache into "absent".
+    private static final int MAX_STAKING_BYTES = 16 * 1024 * 1024;
     private static final int HEADER_PREFIX_BYTES = 4096;
 
     private static final String[] ENV_SCRUB = {"Z0_WALLET_PASSPHRASE", "Z0_RESTORE_PHRASE", "Z0_WALLET_FILE", "Z0_PROVER", "Z0_PA2_PROVER", "Z0_SA2_PROVER", "Z0_WATCH_WALLET_PASSPHRASE"};
@@ -962,12 +964,14 @@ final class WatchMonitor {
         public long rewardMaturityBlocks() {
             try {
                 String token = WatchRpcClient.readToken(new File(data, "rpc-token"));
-                if (token.isEmpty()) return 0;
+                if (!WatchRpcClient.isUsableToken(token)) return -1;
                 String body = WatchRpcClient.post(WatchRpcClient.Z0D_PORT, token, "getstakinginfo", "{}",
                         WatchRpcClient.CONNECT_TIMEOUT_MS, WatchRpcClient.RPC_TIMEOUT_MS);
-                return body == null ? 0 : WatchRpcJson.parseStakingRewardMaturity(body);
+                // -1 on any failure/invalid reply so the cycle keeps the previous snapshot instead
+                // of degrading the immature buckets to zero (security-review fix).
+                return body == null ? -1 : WatchRpcJson.parseStakingRewardMaturity(body);
             } catch (Throwable t) {
-                return 0;
+                return -1;
             }
         }
     }
@@ -1037,7 +1041,13 @@ final class WatchMonitor {
         }
 
         public String readStakingCache() {
-            return readTextCapped(new File(run, "wallet.staking.json"), MAX_STAKING_BYTES);
+            File f = new File(run, "wallet.staking.json");
+            if (!f.isFile()) return null; // genuinely absent ("" -> not present)
+            String s = readTextCapped(f, MAX_STAKING_BYTES);
+            // Existing but unreadable or larger than the reader bound is NOT "absent": hand the
+            // parser a malformed sentinel so the ledger cross-check fails closed (KEEP_PREVIOUS)
+            // instead of publishing a zero staking-immature bucket (security-review fix).
+            return s == null ? "{" : s;
         }
 
         public void writeScanState(String json) {

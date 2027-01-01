@@ -687,7 +687,7 @@ index 3638800..21698fc 100644
      loop {
          let need = base.saturating_add(fee_floor(wallet, info, notes.len())?);
 diff --git a/crates/z0-wallet/src/stake.rs b/crates/z0-wallet/src/stake.rs
-index b123a90..449eb3a 100644
+index b123a90..0ae6659 100644
 --- a/crates/z0-wallet/src/stake.rs
 +++ b/crates/z0-wallet/src/stake.rs
 @@ -68,7 +68,7 @@ use z0_stake::{
@@ -769,7 +769,17 @@ index b123a90..449eb3a 100644
  ) -> Result<CreatedBond, WalletError> {
      let chain = wallet.chain_id();
      let info = node_info(rpc)?;
-@@ -1134,7 +1186,7 @@ pub fn create_bond_timed(
+@@ -1094,7 +1146,8 @@ pub fn create_bond_timed(
+     let open = sinfo.open_bonds;
+     let term = if open { OPEN_TERM_EPOCHS } else { term };
+     check_menu(open, denomination, term)?;
+-    crate::stake_prover::require_prover(&sinfo, prover)?;
++    let dev_network = crate::stake_prover::chain_allows_dev_native(&chain);
++    crate::stake_prover::require_prover(&sinfo, prover, dev_network)?;
+     let eb = if sinfo.epoch_blocks == 0 { EPOCH_BLOCKS } else { sinfo.epoch_blocks };
+     let need = denomination.checked_add(fee).ok_or_else(|| err("amount overflows"))?;
+     let note = match find_exact_note(wallet.scan(), need) {
+@@ -1134,7 +1187,7 @@ pub fn create_bond_timed(
  
      let mut attempt = 0u32;
      let params = relation_params(wallet, eb, info.note_version);
@@ -778,7 +788,16 @@ index b123a90..449eb3a 100644
          let (spent, pending) = spent_or_pending(rpc, &[nullifier])?[0];
          if spent || pending {
              return Err(WalletError::Node("the selected note is already spent or pending; sync and try again".into()));
-@@ -1237,10 +1289,30 @@ pub fn create_bond_timed(
+@@ -1223,7 +1276,7 @@ pub fn create_bond_timed(
+             .map_err(|e| err(format!("the bond creation does not pass the relation locally: {e:?}")))?;
+         drop(input);
+         let (proof, suite) =
+-            crate::stake_prover::stake_proof_suite(&sinfo, prover, crate::stake_prover::StakeProgram::Bond, &transport, None, progress, &std::sync::atomic::AtomicBool::new(false))?;
++            crate::stake_prover::stake_proof_suite(&sinfo, prover, crate::stake_prover::StakeProgram::Bond, &transport, None, progress, &std::sync::atomic::AtomicBool::new(false), dev_network)?;
+         drop(guard);
+         // 4. Still minable? Submit at once; otherwise a new witness and proof. A creation that
+         // reaches the node after its epoch ended (WrongEpoch) is proven again for the new one.
+@@ -1237,10 +1290,30 @@ pub fn create_bond_timed(
                  }
                  let statement_bytes = statement.canonical_bytes().map_err(|e| err(format!("{e}")))?;
                  let request = json!({"statement_hex": hex::encode(&statement_bytes), "proof_hex": hex::encode(&proof), "reference_height": context.parent_height});
@@ -813,7 +832,7 @@ index b123a90..449eb3a 100644
                  }
              }
              Err(why) => why,
-@@ -1251,7 +1323,16 @@ pub fn create_bond_timed(
+@@ -1251,7 +1324,16 @@ pub fn create_bond_timed(
          }
          notice(&format!("{why}: building a new witness and proving again"));
      };
@@ -831,7 +850,7 @@ index b123a90..449eb3a 100644
  
      // Record: the bond, the locked input, the keystore entry and the claim watch list.
      let commitment_hex = hex::encode(statement.bond_commitment);
-@@ -1298,7 +1379,23 @@ pub fn create_bond_timed(
+@@ -1298,7 +1380,23 @@ pub fn create_bond_timed(
      // Fresh keys, made here: the staking daemon's first journal need not skip this bond's first
      // epochs (see `crate::stake_daemon`, restore barrier).
      write_keystore_bond(wallet, path, &root, keys, &entry, true)?;
@@ -856,7 +875,45 @@ index b123a90..449eb3a 100644
  }
  
  /// Whether a node refusal means the transaction reached it after its epoch (rebuild for the
-@@ -1911,6 +2008,152 @@ pub fn reconcile_queue_with_existing(wallet: &mut Wallet, existing: &[(u32, u64)
+@@ -1420,7 +1518,8 @@ pub fn exit_bond_timed(
+             )))
+         }
+     }
+-    crate::stake_prover::require_prover(&info, prover)?;
++    let dev_network = crate::stake_prover::chain_allows_dev_native(&chain);
++    crate::stake_prover::require_prover(&info, prover, dev_network)?;
+     let root = StakeRoot::from_keys(keys);
+     let secrets = root.bond(&chain, index)?;
+     let commitment = hex64(&b.commitment, "bond commitment")?;
+@@ -1488,7 +1587,7 @@ pub fn exit_bond_timed(
+     check_transport_bond_exit_with(&input, &transport_context, &params).map_err(|e| err(format!("the bond exit does not pass the relation locally: {e:?}")))?;
+     drop(input);
+     let (proof, suite) =
+-        crate::stake_prover::stake_proof_suite(&info, prover, crate::stake_prover::StakeProgram::Bond, &proof, None, progress, &std::sync::atomic::AtomicBool::new(false))?;
++        crate::stake_prover::stake_proof_suite(&info, prover, crate::stake_prover::StakeProgram::Bond, &proof, None, progress, &std::sync::atomic::AtomicBool::new(false), dev_network)?;
+     drop(guard);
+     let tip = block_count(rpc)?;
+     match check_fresh(context.parent_height, tip, window, timing.window_margin, None) {
+@@ -1631,7 +1730,8 @@ pub fn request_unstake(
+     if !sinfo.enabled {
+         return Err(WalletError::Node("this node does not accept stake transactions (no stake verifier)".into()));
+     }
+-    crate::stake_prover::require_prover(&sinfo, prover)?;
++    let dev_network = crate::stake_prover::chain_allows_dev_native(&chain);
++    crate::stake_prover::require_prover(&sinfo, prover, dev_network)?;
+     refresh_bonds(wallet, rpc, path)?;
+     let selected = unstake_selection(wallet, target)?;
+     let eb = if sinfo.epoch_blocks == 0 { EPOCH_BLOCKS } else { sinfo.epoch_blocks };
+@@ -1691,7 +1791,7 @@ pub fn request_unstake(
+             check_transport_unbond(&input, &transport_context, &params).map_err(|e| err(format!("the unstake request does not pass the relation locally: {e:?}")))?;
+             drop(input);
+             let (proof, suite) =
+-                crate::stake_prover::stake_proof_suite(&sinfo, prover, crate::stake_prover::StakeProgram::Bond, &transport, None, progress, &std::sync::atomic::AtomicBool::new(false))?;
++                crate::stake_prover::stake_proof_suite(&sinfo, prover, crate::stake_prover::StakeProgram::Bond, &transport, None, progress, &std::sync::atomic::AtomicBool::new(false), dev_network)?;
+             drop(guard);
+             let tip = block_count(rpc)?;
+             let why = match check_fresh(context.parent_height, tip, info.payment_window, timing.window_margin, Some((request_epoch, eb))) {
+@@ -1911,6 +2011,152 @@ pub fn reconcile_queue_with_existing(wallet: &mut Wallet, existing: &[(u32, u64)
  /// payment-air key package). Smaller notes are merged first.
  pub const BOND_NOTE_INPUTS: usize = 4;
  
@@ -1009,7 +1066,7 @@ index b123a90..449eb3a 100644
  /// Run the stake queue to the end: for each queued bond, a self-payment of exactly
  /// `denomination + fee` when no such note exists (proven by `prove_send`, as a merge; all of
  /// them at once when other notes cover them, so their waits overlap; from up to `max_inputs`
-@@ -1938,100 +2181,220 @@ pub fn run_stake_queue(
+@@ -1938,100 +2184,220 @@ pub fn run_stake_queue(
      notice: &mut dyn FnMut(&str),
      save: &mut dyn FnMut(&Wallet) -> Result<(), WalletError>,
  ) -> Result<Vec<CreatedBond>, WalletError> {
@@ -1284,7 +1341,7 @@ index b123a90..449eb3a 100644
  /// The self-payment that makes one note of exactly `need` for a bond, from the smallest
  /// spendable note that covers it and whose amount is not in `reserved` (with `max_inputs`
  /// above 0, from up to that many notes when no single one does). It can pay only this wallet: the recipient is the
-@@ -2045,12 +2408,1138 @@ pub fn prepare_bond_note(
+@@ -2045,12 +2411,1138 @@ pub fn prepare_bond_note(
      reserved: &[u64],
      max_inputs: usize,
  ) -> Result<Option<crate::send::PreparedSend>, WalletError> {
@@ -2427,7 +2484,7 @@ index b123a90..449eb3a 100644
  }
  
  /// Blocks until every bond of `bonds` (each `amount + fee`) has a spendable note of its exact
-@@ -3624,4 +5113,66 @@ mod tests {
+@@ -3624,4 +5116,66 @@ mod tests {
          assert_eq!(reconcile_queue_with_existing(&mut w, &[]), 0);
          assert_eq!(w.staking().stake_queue, vec![d100, d1000]);
      }
@@ -2494,21 +2551,110 @@ index b123a90..449eb3a 100644
 +        let _ = std::fs::remove_dir_all(&d);
 +    }
  }
+diff --git a/crates/z0-wallet/src/stake_daemon.rs b/crates/z0-wallet/src/stake_daemon.rs
+index bba72a1..3dc95aa 100644
+--- a/crates/z0-wallet/src/stake_daemon.rs
++++ b/crates/z0-wallet/src/stake_daemon.rs
+@@ -939,13 +939,14 @@ impl StakingDaemon {
+ 
+     /// Start the worker thread for the registration of bond `bond` for `term` (first key period `q`).
+     fn start_registration(&mut self, info: &StakingInfo, bond: u32, term: KeyTerm, q: u64, window: (u64, u64)) -> Result<(), WalletError> {
++        let dev_network = crate::stake_prover::chain_allows_dev_native(&self.chain);
+         let prove: RegistrationProve = match &self.registration_prove {
+             Some(p) => p.clone(),
+             None => {
+-                crate::stake_prover::require_prover(info, self.prover.as_ref())?;
++                crate::stake_prover::require_prover(info, self.prover.as_ref(), dev_network)?;
+                 let (info, prover) = (info.clone(), self.prover.clone());
+                 Arc::new(move |transport: &[u8], duty: &[u8; 32], cancel: &AtomicBool| {
+-                    crate::stake_prover::stake_proof_suite(&info, prover.as_ref(), crate::stake_prover::StakeProgram::Stake, transport, Some(duty), &mut |_| {}, cancel)
++                    crate::stake_prover::stake_proof_suite(&info, prover.as_ref(), crate::stake_prover::StakeProgram::Stake, transport, Some(duty), &mut |_| {}, cancel, dev_network)
+                 })
+             }
+         };
+@@ -1117,7 +1118,8 @@ impl StakingDaemon {
+         cancel: &AtomicBool,
+     ) -> Result<(), WalletError> {
+         let duty = term.duty_id();
+-        crate::stake_prover::require_prover(info, self.prover.as_ref())?;
++        let dev_network = crate::stake_prover::chain_allows_dev_native(&self.chain);
++        crate::stake_prover::require_prover(info, self.prover.as_ref(), dev_network)?;
+         let slot = self.take_slot(rpc, ctx)?;
+         if slot.is_held() && block_count(rpc)? + 1 > window.1 {
+             return Err(WalletError::Format(format!("{term}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
+@@ -1125,7 +1127,7 @@ impl StakingDaemon {
+         let (statement, transport) = self.registration_witness(rpc, ctx, hb, vb, term)?;
+         // the registration's duty is not in the transport: an sa2 prover needs it explicitly
+         let (proof, suite) =
+-            crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(&duty), &mut |_| {}, cancel)?;
++            crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(&duty), &mut |_| {}, cancel, dev_network)?;
+         drop(slot);
+         drop(transport);
+         let bytes = statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?;
+@@ -1277,12 +1279,13 @@ impl StakingDaemon {
+         };
+ 
+         // Build, reserve (fsync), sign, check, submit.
+-        crate::stake_prover::require_prover(info, self.prover.as_ref())?;
++        let dev_network = crate::stake_prover::chain_allows_dev_native(&self.chain);
++        crate::stake_prover::require_prover(info, self.prover.as_ref(), dev_network)?;
+         let slot = self.take_slot(rpc, &ctx)?;
+         let (statement, transport) = self.build(rpc, &ctx, hb, &secret, duty, restore_check, binding.as_ref())?;
+         // OpenVM node: prove the stake guest over the transport (minutes); dev-native: the transport.
+         let (proof, suite) =
+-            crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(duty), &mut |_| {}, cancel)?;
++            crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(duty), &mut |_| {}, cancel, dev_network)?;
+         drop(slot);
+         drop(transport);
+         let request = json!({"statement_hex": hex::encode(statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?), "proof_hex": hex::encode(&proof)});
 diff --git a/crates/z0-wallet/src/stake_prover.rs b/crates/z0-wallet/src/stake_prover.rs
-index 1edabf5..028c8e7 100644
+index 1edabf5..42899d6 100644
 --- a/crates/z0-wallet/src/stake_prover.rs
 +++ b/crates/z0-wallet/src/stake_prover.rs
-@@ -107,20 +107,23 @@ pub fn needs_prover(info: &StakingInfo) -> bool {
+@@ -101,26 +101,56 @@ impl StakeProver {
+     }
  }
  
- /// Refuse early (before any signing) when the node needs OpenVM proofs and none is configured.
++/// Whether the node may use the raw dev-native transport: only on a **dev** wallet network
++/// (`dev_network`) whose node reports the dev-native verifier. Main/test wallets never take this
++/// path: `getstakinginfo.verifier` is node-supplied and unauthenticated, so a public or legacy
++/// node claiming `dev-native` must not make a main/test wallet reveal its witness (the raw
++/// transport is the witness itself).
++pub fn dev_native_transport(info: &StakingInfo, dev_network: bool) -> bool {
++    dev_network && info.dev_native
++}
++
++/// Whether `chain` (a wallet's chain id: its network name padded with zero bytes) belongs to a
++/// dev network: anything that is not a main/test network name (`crate::node::mainnet_rules`).
++/// An empty, non-UTF-8 or unknown-to-main/test id is treated conservatively as main/test-like
++/// only when it names main/test; other simple names are dev networks (devnet names are free).
++pub fn chain_allows_dev_native(chain: &[u8]) -> bool {
++    let end = chain.iter().position(|&b| b == 0).unwrap_or(chain.len());
++    match std::str::from_utf8(&chain[..end]) {
++        Ok(name) => !name.is_empty() && !crate::node::mainnet_rules(name),
++        Err(_) => false,
++    }
++}
++
+ /// Whether the node wants OpenVM stake proofs (and so needs a [`StakeProver`]).
+-pub fn needs_prover(info: &StakingInfo) -> bool {
+-    info.enabled && !info.dev_native
++pub fn needs_prover(info: &StakingInfo, dev_network: bool) -> bool {
++    info.enabled && !dev_native_transport(info, dev_network)
+ }
+ 
+-/// Refuse early (before any signing) when the node needs OpenVM proofs and none is configured.
 -/// An sa2 prover is always checked (its suite is the wallet's choice, checked against the node
-+/// A node that reports the dev-native verifier needs no proof: a configured prover (OpenVM or
-+/// sa2) is ignored for it and the checked transport itself is submitted. On a proof-requiring
-+/// node an sa2 prover is checked (its suite is the wallet's choice, checked against the node
- /// with [`crate::sa2_prover::check_stake_suite`]).
- pub fn require_prover(info: &StakingInfo, prover: Option<&StakeProver>) -> Result<(), WalletError> {
-+    if !needs_prover(info) {
+-/// with [`crate::sa2_prover::check_stake_suite`]).
+-pub fn require_prover(info: &StakingInfo, prover: Option<&StakeProver>) -> Result<(), WalletError> {
++/// Refuse early (before any signing) when the node needs a stake proof and none is configured.
++/// Only a dev-network node that reports the dev-native verifier needs no proof: a configured
++/// prover (OpenVM or sa2) is ignored for it and the checked transport itself is submitted. On
++/// every other node — including a main/test network whose node claims `dev-native` or omits the
++/// verifier, or reports staking disabled — the configured sa2/OpenVM prover is required and
++/// checked; with none configured the wallet refuses instead of revealing its witness.
++pub fn require_prover(info: &StakingInfo, prover: Option<&StakeProver>, dev_network: bool) -> Result<(), WalletError> {
++    if dev_native_transport(info, dev_network) {
 +        return Ok(());
 +    }
      if let Some(p) = prover.filter(|p| p.sa2.is_some()) {
@@ -2518,20 +2664,30 @@ index 1edabf5..028c8e7 100644
 -        match prover {
 -            Some(p) => p.check()?,
 -            None => {
--                return Err(WalletError::Format(
--                    "the node verifies OpenVM stake proofs: configure the stake prover (--prover, --openvm-toml, --bond-vmexe, --stake-vmexe or Z0_PROVER, Z0_OPENVM_TOML, Z0_BOND_VMEXE, Z0_STAKE_VMEXE)".into(),
--                ))
--            }
 +    match prover {
 +        Some(p) => p.check()?,
 +        None => {
++            if info.dev_native {
+                 return Err(WalletError::Format(
+-                    "the node verifies OpenVM stake proofs: configure the stake prover (--prover, --openvm-toml, --bond-vmexe, --stake-vmexe or Z0_PROVER, Z0_OPENVM_TOML, Z0_BOND_VMEXE, Z0_STAKE_VMEXE)".into(),
+-                ))
++                    "the node reports the dev-native stake verifier, which is only accepted on a dev network: this main/test wallet will not submit its revealed witness; configure the stake prover (--prover, --openvm-toml, --bond-vmexe, --stake-vmexe or Z0_PROVER, Z0_OPENVM_TOML, Z0_BOND_VMEXE, Z0_STAKE_VMEXE)".into(),
++                ));
+             }
 +            return Err(WalletError::Format(
 +                "the node verifies OpenVM stake proofs: configure the stake prover (--prover, --openvm-toml, --bond-vmexe, --stake-vmexe or Z0_PROVER, Z0_OPENVM_TOML, Z0_BOND_VMEXE, Z0_STAKE_VMEXE)".into(),
-+            ))
++            ));
          }
      }
      Ok(())
-@@ -149,10 +152,13 @@ pub fn stake_proof(
+@@ -144,15 +174,22 @@ pub fn stake_proof(
+     transport: &[u8],
+     progress: &mut dyn FnMut(&ProveProgress),
+     cancel: &AtomicBool,
++    dev_network: bool,
+ ) -> Result<Vec<u8>, WalletError> {
+-    stake_proof_suite(info, prover, program, transport, None, progress, cancel).map(|(proof, _)| proof)
++    stake_proof_suite(info, prover, program, transport, None, progress, cancel, dev_network).map(|(proof, _)| proof)
  }
  
  /// As [`stake_proof`], returning the proof and the stake proof suite it is for (the transaction's
@@ -2539,42 +2695,62 @@ index 1edabf5..028c8e7 100644
 -/// attestation duty the ledger expects (a session-key registration: `session_key_duty_id(q)`;
 -/// `None`: the checkpoint duty, or a bond transaction). The OpenVM guests and the dev-native
 -/// transport are suite 1 (their duty is carried by the statement).
-+/// `proof_suite`). A node that reports the dev-native verifier gets the checked transport itself
-+/// with suite 1, even when a prover (OpenVM or sa2) is configured: such a node verifies the
-+/// revealed dev-native witness, not a proof, so running a prover would be both unnecessary and
-+/// wrong for its verifier. On a proof-requiring node an sa2 prover makes a stake-air proof of
++/// `proof_suite`). On a **dev** wallet network (`dev_network`, from `chain_allows_dev_native`)
++/// whose node reports the dev-native verifier, the checked transport itself is returned with
++/// suite 1, even when a prover (OpenVM or sa2) is configured: such a node verifies the revealed
++/// dev-native witness, not a proof, so running a prover would be both unnecessary and wrong for
++/// its verifier. On main/test networks (`dev_network == false`) the raw transport is never
++/// returned, even when the node claims `dev-native`: the configured sa2/OpenVM prover is used or
++/// the wallet refuses. On a proof-requiring node an sa2 prover makes a stake-air proof of
 +/// `sa2.suite`; `duty` is the attestation duty the ledger expects (a session-key registration:
 +/// `session_key_duty_id(q)`; `None`: the checkpoint duty, or a bond transaction). The OpenVM
 +/// guests and the dev-native transport are suite 1 (their duty is carried by the statement).
  pub fn stake_proof_suite(
      info: &StakingInfo,
      prover: Option<&StakeProver>,
-@@ -162,14 +168,14 @@ pub fn stake_proof_suite(
+@@ -161,16 +198,17 @@ pub fn stake_proof_suite(
+     duty: Option<&[u8; 32]>,
      progress: &mut dyn FnMut(&ProveProgress),
      cancel: &AtomicBool,
++    dev_network: bool,
  ) -> Result<(Vec<u8>, u16), WalletError> {
--    if let Some(s) = prover.and_then(|p| p.sa2.as_ref()) {
--        let proof = crate::sa2_prover::prove_sa2(s, transport, duty, progress, cancel)?;
--        return Ok((proof, s.suite));
--    }
-     let suite = z0_ledger::DEFAULT_STAKE_PROOF_SUITE;
-     if !needs_prover(info) {
-         return Ok((transport.to_vec(), suite));
-     }
-+    if let Some(s) = prover.and_then(|p| p.sa2.as_ref()) {
-+        let proof = crate::sa2_prover::prove_sa2(s, transport, duty, progress, cancel)?;
-+        return Ok((proof, s.suite));
++    let suite = z0_ledger::DEFAULT_STAKE_PROOF_SUITE;
++    if dev_native_transport(info, dev_network) {
++        return Ok((transport.to_vec(), suite));
 +    }
-     require_prover(info, prover)?;
+     if let Some(s) = prover.and_then(|p| p.sa2.as_ref()) {
+         let proof = crate::sa2_prover::prove_sa2(s, transport, duty, progress, cancel)?;
+         return Ok((proof, s.suite));
+     }
+-    let suite = z0_ledger::DEFAULT_STAKE_PROOF_SUITE;
+-    if !needs_prover(info) {
+-        return Ok((transport.to_vec(), suite));
+-    }
+-    require_prover(info, prover)?;
++    require_prover(info, prover, dev_network)?;
      let cfg = prover.expect("checked").config(program);
      Ok((prove(cfg, &prover_input(transport), progress, cancel)?.proof, suite))
-@@ -190,6 +196,25 @@ mod tests {
+ }
+@@ -182,15 +220,63 @@ mod tests {
+     #[test]
+     fn dev_native_nodes_get_the_transport_and_openvm_nodes_need_a_prover() {
+         let dev_net = StakingInfo { enabled: true, dev_native: true, ..Default::default() };
++        let disabled_dev_native = StakingInfo { enabled: false, dev_native: true, ..Default::default() };
+         let no = AtomicBool::new(false);
+-        assert_eq!(stake_proof(&dev_net, None, StakeProgram::Stake, b"t", &mut |_| {}, &no).unwrap(), b"t");
++        assert_eq!(stake_proof(&dev_net, None, StakeProgram::Stake, b"t", &mut |_| {}, &no, true).unwrap(), b"t");
+         let openvm = StakingInfo { enabled: true, dev_native: false, ..Default::default() };
+-        let e = stake_proof(&openvm, None, StakeProgram::Bond, b"t", &mut |_| {}, &no).unwrap_err().to_string();
++        let e = stake_proof(&openvm, None, StakeProgram::Bond, b"t", &mut |_| {}, &no, true).unwrap_err().to_string();
+         assert!(e.contains("OpenVM stake proofs"), "{e}");
          let missing = StakeProver::new("/nonexistent/p".into(), "/nonexistent/t".into(), "/nonexistent/b".into(), "/nonexistent/s".into());
-         assert!(require_prover(&openvm, Some(&missing)).is_err());
-         assert!(require_prover(&dev_net, None).is_ok());
-+        // A configured sa2 prover is never used for a dev-native node: its witness is verified
-+        // directly and a stake-air proof would be wrong for that verifier. The same (broken)
-+        // sa2 configuration is still checked/refused on an OpenVM node.
+-        assert!(require_prover(&openvm, Some(&missing)).is_err());
+-        assert!(require_prover(&dev_net, None).is_ok());
++        assert!(require_prover(&openvm, Some(&missing), true).is_err());
++        assert!(require_prover(&dev_net, None, true).is_ok());
++        // A configured sa2 prover is never used for a dev-native node on a dev network: its
++        // witness is verified directly and a stake-air proof would be wrong for that verifier.
++        // The same (broken) sa2 configuration is still checked/refused on an OpenVM node.
 +        let unused_sa2 = StakeProver::sa2(crate::sa2_prover::Sa2Config {
 +            exe: "/nonexistent/sa2-prover".into(),
 +            suite: 2,
@@ -2584,16 +2760,67 @@ index 1edabf5..028c8e7 100644
 +            nice: None,
 +            work_dir: None,
 +        });
-+        assert!(require_prover(&dev_net, Some(&unused_sa2)).is_ok());
++        assert!(require_prover(&dev_net, Some(&unused_sa2), true).is_ok());
 +        assert_eq!(
-+            stake_proof_suite(&dev_net, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no).unwrap(),
++            stake_proof_suite(&dev_net, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no, true).unwrap(),
 +            (b"t".to_vec(), z0_ledger::DEFAULT_STAKE_PROOF_SUITE)
 +        );
-+        assert!(require_prover(&openvm, Some(&unused_sa2)).is_err());
-+        assert!(stake_proof_suite(&openvm, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no).is_err());
++        assert!(require_prover(&openvm, Some(&unused_sa2), true).is_err());
++        assert!(stake_proof_suite(&openvm, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no, true).is_err());
          assert_eq!(&*prover_input(&[0xAB, 0x01]), b"{\"input\":[\"0x01ab01\"]}");
++        // Security: a main/test wallet (`dev_network == false`) NEVER takes the raw dev-native
++        // branch, even when the node claims `verifier:"dev-native"` / omits it, or reports
++        // staking disabled: the configured (broken) prover is checked/proven and with none
++        // configured the wallet refuses instead of revealing its witness.
++        for info in [&dev_net, &disabled_dev_native] {
++            let e = require_prover(info, None, false).unwrap_err().to_string();
++            assert!(e.contains("dev-native") && e.contains("configure the stake prover"), "{e}");
++            assert!(require_prover(info, Some(&unused_sa2), false).is_err(), "configured sa2 is checked");
++            assert!(stake_proof_suite(info, Some(&unused_sa2), StakeProgram::Bond, b"t", None, &mut |_| {}, &no, false).is_err());
++            assert!(stake_proof(info, None, StakeProgram::Bond, b"t", &mut |_| {}, &no, false).is_err());
++        }
++        assert!(!needs_prover(&dev_net, true));
++        assert!(needs_prover(&dev_net, false));
++        assert!(needs_prover(&openvm, true));
++        assert!(needs_prover(&openvm, false));
++        assert!(!needs_prover(&disabled_dev_native, true));
++        // Chain-id gate: main/test ids never allow the raw transport; dev/other names do.
++        assert!(chain_allows_dev_native(b"z0-dev"));
++        assert!(chain_allows_dev_native(&crate::chain_id_for_network("z0-dev")));
++        assert!(chain_allows_dev_native(b"my-devnet"));
++        assert!(!chain_allows_dev_native(b"z0"));
++        assert!(!chain_allows_dev_native(b"z0-main"));
++        assert!(!chain_allows_dev_native(b"z0-mainnet"));
++        assert!(!chain_allows_dev_native(b"z0-test"));
++        assert!(!chain_allows_dev_native(&crate::chain_id_for_network("z0-main")));
++        assert!(!chain_allows_dev_native(&crate::chain_id_for_network("z0-test")));
++        assert!(!chain_allows_dev_native(&[]));
++        assert!(!chain_allows_dev_native(&[0xff, 0x00]));
      }
  
+     /// A fake prover script stands in for z0-openvm-prover: the right guest is used per program
+@@ -214,10 +300,19 @@ mod tests {
+         let p = StakeProver::new(script, toml, bond, stake).with_nice(None);
+         let info = StakingInfo { enabled: true, dev_native: false, ..Default::default() };
+         let no = AtomicBool::new(false);
+-        let out = stake_proof(&info, Some(&p), StakeProgram::Stake, &[1, 2], &mut |_| {}, &no).unwrap();
++        let out = stake_proof(&info, Some(&p), StakeProgram::Stake, &[1, 2], &mut |_| {}, &no, true).unwrap();
+         assert_eq!(out, b"stake:{\"input\":[\"0x010102\"]}");
+-        let out = stake_proof(&info, Some(&p), StakeProgram::Bond, &[3], &mut |_| {}, &no).unwrap();
++        let out = stake_proof(&info, Some(&p), StakeProgram::Bond, &[3], &mut |_| {}, &no, true).unwrap();
+         assert_eq!(out, b"bond:{\"input\":[\"0x0103\"]}");
++        // Positive wiring check: on a main/test network (`dev_network == false`) a configured
++        // prover is still consulted and its proof returned even when the node claims the
++        // dev-native verifier; the raw transport is never submitted.
++        let claims_dev = StakingInfo { enabled: true, dev_native: true, ..Default::default() };
++        let out = stake_proof(&claims_dev, Some(&p), StakeProgram::Stake, &[1, 2], &mut |_| {}, &no, false).unwrap();
++        assert_eq!(out, b"stake:{\"input\":[\"0x010102\"]}", "main/test uses the configured prover, not the witness");
++        let (proof, suite) = stake_proof_suite(&claims_dev, Some(&p), StakeProgram::Stake, &[1, 2], None, &mut |_| {}, &no, false).unwrap();
++        assert_eq!(proof, b"stake:{\"input\":[\"0x010102\"]}");
++        assert_eq!(suite, z0_ledger::DEFAULT_STAKE_PROOF_SUITE);
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ }
 diff --git a/crates/z0-wallet/tests/stake_dry_run.rs b/crates/z0-wallet/tests/stake_dry_run.rs
 index faf7754..fea0a7b 100644
 --- a/crates/z0-wallet/tests/stake_dry_run.rs

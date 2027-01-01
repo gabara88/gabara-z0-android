@@ -36,10 +36,10 @@ consensus rules, block format and network protocol live upstream in
 
 ```bash
 # 1. host-side tests (no device needed)
-(cd dashboard && cargo test --release --locked)            # 131 unit tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
+(cd dashboard && cargo test --release --locked)            # 359 tests on Windows / 377 on Linux in Docker (incl. unix-only tests) for the final v3.2.0 candidate (the v3.1.0 line was 131 on Windows / 135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)    # 13 tests
-Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 3080 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, WalletAlertsPolicy 320→453, +433 WalletAlertsDelivery, +517 WatchHelpers, +301 WatchScanner)
-bash tests/host/test_android_hardening.sh                   # 2015 Android source-contract checks
+Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 3142 checks = 367 JavaHelpers + 88 StoragePolicy + 126 AssetSync + 102 SyncPolicy + 97 NodeRpcJson + 204 C2Helpers + 30 WP3 + 41 WP4 + 276 VoteJournalRecovery + 453 WalletAlertsPolicy + 433 WalletAlertsDelivery + 565 WatchHelpers + 315 WatchScanner + 45 WP4InstallGuard (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075)
+bash tests/host/test_android_hardening.sh                   # 2026 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # eleven-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests               # also the z0-node statements, statements_cache, prune, pruning_staking and epoch_roots produce_final suites (the ~66k-block bond-exit test is #[ignore]d)
 bash tests/host/test_update_health.sh                       # 20 checks

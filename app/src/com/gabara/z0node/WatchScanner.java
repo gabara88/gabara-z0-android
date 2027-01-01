@@ -53,7 +53,11 @@ final class WatchScanner {
         /** getheaders {from:height,count:1} canonical block id at height; "" when unavailable/pruned. */
         String headerIdAt(long height);
 
-        /** getstakinginfo.reward_maturity in blocks; 0 when unavailable/not reported. */
+        /**
+         * getstakinginfo.reward_maturity in blocks; 0 when a well-formed reply does not report
+         * it (legacy node), -1 when the RPC failed or the reply was invalid (the cycle fails
+         * closed and keeps the previous snapshot).
+         */
         long rewardMaturityBlocks();
     }
 
@@ -627,6 +631,7 @@ final class WatchScanner {
             boolean bondsKnown = bonds.known() && !bondStale;
             logBondStaleness(bonds, now, n2.height);
             long nodeMaturity = node.rewardMaturityBlocks();
+            if (nodeMaturity < 0) return keep(st, "reward maturity unavailable (getstakinginfo failed)");
             WatchLedgerBuilder.Ledger ledger = WatchLedgerBuilder.build(b, t, bonds, bondsKnown, staking, nodeMaturity);
             if (!ledger.ok()) {
                 lastReason = "ledger cross-check failed: " + ledger.error;

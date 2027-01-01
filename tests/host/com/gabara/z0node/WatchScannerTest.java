@@ -1156,6 +1156,19 @@ public class WatchScannerTest {
         eq("maturity: malformed claim cache KEEPS_PREVIOUS", WatchScanner.CycleResult.KEEP_PREVIOUS, bad.kind);
         check("maturity: malformed claim cache does not commit a snapshot", previous.equals(h.store.snapshot));
         check("maturity: malformed cache reason reported", bad.reason.contains("staking claim cache malformed"));
+
+        // getstakinginfo unavailable (-1): fail closed and keep the previous snapshot instead of
+        // degrading the immature buckets to zero with an assumed legacy maturity.
+        h.store.stakingCache = "{\"version\":1,\"height\":100,\"reward_maturity\":10,"
+                + "\"claims\":[{\"bond\":0,\"epoch\":1,\"height\":95,\"amount_atoms\":250000000}]}";
+        h.node.rewardMaturity = -1;
+        h.setNode(107);
+        h.wallet.setScanHeight(107);
+        h.clock.advanceMs(1000);
+        WatchScanner.CycleResult noMat = h.run();
+        eq("maturity: getstakinginfo failure KEEPS_PREVIOUS", WatchScanner.CycleResult.KEEP_PREVIOUS, noMat.kind);
+        check("maturity: getstakinginfo failure does not commit a snapshot", previous.equals(h.store.snapshot));
+        check("maturity: getstakinginfo failure reason reported", noMat.reason.contains("reward maturity unavailable"));
     }
 
     // ------------------------------------------------------------------ main

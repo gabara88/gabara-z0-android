@@ -2,10 +2,23 @@
 
 > **Status: local candidate on branch `feat/v3.2.0`; nothing pushed, tagged, published or
 > installed.** Target: app **3.2.0 (versionCode 36)**, package `com.gabara.z0node`, embedded core
-> **Z0 v3.0.2** (upstream commit `634501b2083c47bebe2b03067f4345696a4d50fe`) with the ten
+> **Z0 v3.0.2** (upstream commit `634501b2083c47bebe2b03067f4345696a4d50fe`) with the eleven
 > client-side patches plus `miner-parent-watch` on z0-Miner v1.0.0 — no consensus change. Public
 > downloads, the release tag and the published v3.1.0 records remain untouched until the owner
 > approves publication; production signing is performed only after the acceptance review.
+>
+> **Final local candidate after the 2027-01-02 pre-signing remediation phase:** commit
+> `09cdc2a59e239a2c7c42491790fe0a63eb341c94` (on top of remediation commit `84aea34`),
+> test-signed with the throwaway upgrade key only (not production), APK **49,414,667 B**, SHA-256
+> `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add`. This phase resolved the
+> stale staking queue after a clean pre-submission failure, added the dev-native prover precedence
+> fix without changing mainnet consensus or proof verification, restored the hot wallet RPC after
+> the automatic-staking preview fingerprint window (so preparation/commit works without the
+> optional live-balances monitor), verified automatic bond preparation and input merging on an
+> isolated real-payment-proof devnet, triggered the remaining Android reward notifications on an
+> isolated emulator, verified Storage Saver pruning and physical storage reclamation on an
+> isolated copy of a real mainnet store, and passed direct in-place upgrades from v3.0.3, v3.1.0
+> and v3.1.1 to v3.2.0. Local evidence: `audit-303/v321/evidence/phase4-final-remediation/`.
 
 ## Highlights
 
@@ -91,7 +104,7 @@ recovery:
   replay; peers, sync and wallet behaviour follow upstream v3.0.2. No consensus change; the app
   keeps its own local proof verification and does not adopt desktop-only behaviours (public-node
   fallback, snapshot auto-download, desktop file replacement).
-- All ten Android patches and `miner-parent-watch` re-checked on the v3.0.2 source and apply
+- All eleven Android patches and `miner-parent-watch` re-checked on the v3.0.2 source and apply
   unchanged (the extended journal-safety patch applies byte-identically).
 - Pins updated: `Z0D_GIT_DESCRIBE=g634501b`, core version `3.0.2 (g634501b)`, `AssetSync`,
   `config/installed-releases.json` (`z0` → `v3.0.2`), dashboard compiled checkpoint 56,400. The
@@ -214,6 +227,33 @@ authentication and confirmation, never by a locked background signer.
   no fresh authentication: it cancels a proposed proposal, stops approved-but-not-broadcast
   intents and keeps broadcast intents only for reconciliation. No further signature is permitted.
 
+> **Verification status — real isolated devnet (2027-01-02 remediation).** With the final
+> candidate dashboard code on an isolated one-day devnet that verifies **real upstream PA2-V1
+> payment proofs** (the upstream `z0d` with two test-only devnet profile patches — payment suite
+> beside dev-native staking and upstream-suite proof limits — and no product code patched), the
+> approval flow ran end to end. Wallet A (60 + 50 Z0 notes): plan fee 0.005 Z0, change 9.995 Z0;
+> a 0.001 Z0 fee limit refused the plan, commit without `owner_confirmed_fee` was refused with
+> the disclosure; after raising the limit to 0.01 Z0 and confirming, the preparing payment
+> (`2aaf550a…e11`, reference 65, mined at 90) created the exact 100 Z0 note from 60 + 50 Z0 and
+> the bond (`536c01be…bc1d6b`, index 0, reference 112) was accepted; the bonds cache showed exactly
+> `#0 100 Z0` and reconcile confirmed it at height 151; final balance 18.02102997 Z0 = 9.995
+> unlocked change + 8.02602997 immature miner note; no second proposal or bond. Wallet B
+> (14 × 8 Z0 notes): plan total 2,800,000 atoms (0.028 Z0) — refused at a 0.001 Z0 limit, run
+> under a 0.03 Z0 limit with owner fee confirmation: three consolidation merges (4 × 8 Z0 →
+> 31.993 Z0 each, 0.007 Z0 fee each) and a 4-input preparing payment (100 Z0 to self, 3.972 Z0
+> change, 0.007 Z0 fee), bond (`cc664ba7…7586`, index 0, reference 385) accepted and confirmed at
+> height 437; final balance 19.99802997 Z0 = 11.972 unlocked + 8.02602997 immature; state
+> `waiting`/`below_threshold`, no duplicate. Exact evidence files and the observed limitation are
+> in `audit-303/v321/evidence/phase4-final-remediation/autostake-prep-merge/README.md`.
+>
+> **Disclosed limitation — chain tip movement between commit re-plan and the real run.** If a
+> block arrives after the commit route's read-only re-plan and before the real `z0-wallet stake`
+> job plans, the real-run plan digest differs (heights) and the dashboard records the outcome as
+> **Unknown** ("Outcome unknown — reconcile") although the result JSON recorded a submitted bond.
+> No replacement or duplicate is created; once the bonds cache shows the single new 100 Z0 bond
+> index, reconcile (and the next status poll) confirms the recorded index. Reproduced once on
+> wallet B and recovered to confirmed at height 437.
+>
 > **Disclosed limitation — no unattended signing while locked.** Unattended bond-only signing
 > while spending is locked is **not supported** by the native wallet today: creating a bond needs
 > the owner keys, the restricted attestation keys cannot spend, and `z0-wallet-rpc` has no bond
@@ -311,8 +351,8 @@ authentication and confirmation, never by a locked background signer.
   accounting, canonical/reorg rollback, catch-up planning, field provenance and JSON contract
   (`dashboard/src/viewwatch.rs`), the `/api/watch/*` routes including `POST /api/watch/enroll` and
   the `status.watch` object, the Android scanner (`WatchMonitor.java` + pure `WatchScanner.java`
-  and helpers, `WatchPolicyTest`-style host suites `WatchHelpersTest` 517 checks and
-  `WatchScannerTest` 301 checks, golden snapshot fixture accepted by the Rust parser and evaluated
+  and helpers, host suites `WatchHelpersTest` 565 checks and
+  `WatchScannerTest` 315 checks, golden snapshot fixture accepted by the Rust parser and evaluated
   Live/Green), the bridge methods `watchEnrol`/`watchRevoke`, the `NodeService` hooks, the UI
   card/scanner status/history/bond provenance and the Keystore sealing class.
 
@@ -383,9 +423,13 @@ authentication and confirmation, never by a locked background signer.
 > autostake_proposal, bond_confirmed, bond_failed, monitor_failed and monitor_recovered, with
 > `vis=SECRET` + generic public version, no duplicates after restart and no notification
 > content on a secure keyguard; the ten category switches rendered and persisted. The physical
-> tablet was not accessed; `staking_reward`, `mining_mature` and `staking_mature` were not
-> triggered on the devnet (host policy and synthetic acceptance tests cover their delivery
-> text/policy).
+> tablet was not accessed. The 2027-01-02 remediation run triggered and verified the remaining
+> reward kinds on a local one-day synthetic devnet: `staking_reward` at height 2940 (11,553.47012742
+> Z0, outbox `staking_reward:2940:5a4bbe0b52b66042`), `mining_mature` at heights 2881 and 2962
+> (8.02602997 Z0 each; no spurious mature alert when the staking claim cache arrived) and
+> `staking_mature` at height 5820 (11,553.47012742 Z0, `staking_mature:5820:832b2fb66ec32dbd`), all
+> on channel `z0-wallet-alerts` with the generic public version (evidence
+> `audit-303/v321/evidence/phase4-final-remediation/notifications/`).
 
 ### 9. Storage Saver forecast verification — contract view (additional scope)
 
@@ -410,8 +454,14 @@ authentication and confirmation, never by a locked background signer.
 - **Three different estimates, kept apart:** the earlier **209 MiB/day** model is **219.15 MB/day**
   in decimal units; the recalculation before the cap is **196–211 MB/day**; the capped model is
   about **104 MB/day**. The 6.63 GB/day fill trend is a short filling-phase rate and must not be
-  multiplied by 30 as a monthly forecast. Physical reclamation is verified only by the existing
-  Linux hole-punch tests; on-device physical measurement on Android remains **unverified**.
+  multiplied by 30 as a monthly forecast. Physical reclamation was exercised in the 2027-01-02
+  remediation on an isolated host ext4 copy of a real mainnet store (height 49,157) with the
+  seven-day Storage Saver profile and host `z0d 3.0.2` (`--features pqzk`): `dropped the proofs of
+  134 stored blocks (465 MiB reclaimed)`; `blocks.z0` allocated size fell 45,320,069,120 B →
+  44,832,440,320 B (**487,628,800 B = 465.0 MiB physically released**) while its logical size
+  stayed 45,320,017,638 B; `blocks.z0.statements` was compacted from 1,330,196,457 B to
+  243,067,848 B (under the 256 MiB cap). On-device physical measurement on the tablet's F2FS
+  remains **unverified**; evidence `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
 
 ## Upgrade and compatibility
 
@@ -442,10 +492,20 @@ authentication and confirmation, never by a locked background signer.
   confirmation. The acceptance evidence is approval-mode (owner-confirmed), never a locked
   signer.
 - **The Android live-balance scanner is wired and emulator-validated (Phase 4; physical device not accessed).** Phase 1 adds bridge enrolment/revocation (`Z0Native.watchEnrol`/`watchRevoke`), `WatchMonitor.java` with the isolated watch-only `z0-wallet-rpc`, the pure `WatchScanner.java` state machine, the atomic snapshot/checkpoint writer, opt-out/identity wipes, restore/migration hooks and the UI scanner status / history / bond provenance. Host tests cover the logic and contracts; the local isolated Android 16 emulator (actual ARM64 APK, synthetic devnet) exercised the Keystore seal/open round-trip, Live snapshots with spending locked, block-driven, screen-off and forced-Doze refresh, and recovery after restart, bridge loss and reboot (after the first unlock). First-scan latency, large-wallet history and pruned-node behaviour on a real device remain unexercised. Until the first snapshot exists the dashboard reports Unavailable (red) and the eye stays closed. With no verified bond cache (or a stale one, >30 min/256 blocks) the bonded figures are withheld (Unavailable) rather than shown as zero.
-- **Wallet-alert delivery is wired and emulator-validated (Phase 4; physical device not accessed).** The alert engine/outbox/ack routes, the Android `z0-alerts` poller, `WalletAlertsPolicy` delivery policy, `WalletAlerts.post` (channel, `VISIBILITY_SECRET`, generic public version, PendingIntent to Settings → Alerts), the ten category switches, the blocked banner actions and the notification-tap route are implemented and host-tested. On the local isolated Android 16 emulator with the actual APK, notifications were delivered and acknowledged for deposit, mining_reward, autostake_proposal, bond_confirmed, bond_failed, monitor_failed and monitor_recovered; the tray showed `vis=SECRET` with a generic public version, a secure keyguard showed no notification content, restart produced no duplicates, and category toggles persisted. `staking_reward`, `mining_mature` and `staking_mature` were not triggered on the devnet (synthetic/host coverage only).
-- **Physical storage reclamation on Android is unverified** (only the existing Linux hole-punch
-  tests exist); the forecast contract arithmetic is verified on the host and against the
-  synthetic fixture. The 6.63 GB/day fill trend is a fixture input, not a monthly forecast.
+- **Wallet-alert delivery is wired and emulator-validated (Phase 4 and 2027-01-02 remediation; physical device not accessed).** The alert engine/outbox/ack routes, the Android `z0-alerts` poller, `WalletAlertsPolicy` delivery policy, `WalletAlerts.post` (channel, `VISIBILITY_SECRET`, generic public version, PendingIntent to Settings → Alerts), the ten category switches, the blocked banner actions and the notification-tap route are implemented and host-tested. On the local isolated Android 16 emulator with the actual APK, notifications were delivered and acknowledged for deposit, mining_reward, autostake_proposal, bond_confirmed, bond_failed, monitor_failed and monitor_recovered; the tray showed `vis=SECRET` with a generic public version, a secure keyguard showed no notification content, restart produced no duplicates, and category toggles persisted. The remediation run then triggered and verified `staking_reward` (height 2940, 11,553.47012742 Z0), `mining_mature` (heights 2881 and 2962, 8.02602997 Z0 each; no spurious mature alert when the staking claim cache arrived) and `staking_mature` (height 5820, 11,553.47012742 Z0) on the local one-day synthetic devnet with the generic public version.
+- **Physical storage reclamation was exercised on host ext4, not on the tablet's F2FS.** On
+  2027-01-02 an isolated host ext4 copy of a real mainnet store (height 49,157) with the
+  seven-day Storage Saver profile and host `z0d 3.0.2` (`--features pqzk`) logged `dropped the
+  proofs of 134 stored blocks (465 MiB reclaimed)`; `blocks.z0` allocated size (`st_blocks × 512`)
+  fell from 45,320,069,120 B to 44,832,440,320 B (487,628,800 B = 465.0 MiB released), its logical
+  size stayed 45,320,017,638 B, and `blocks.z0.statements` was compacted from 1,330,196,457 B to
+  243,067,848 B (under the 256 MiB cap). On-device physical reclamation on the tablet's F2FS, the
+  app-driven Storage Saver restart flow on a physical device and the `reclaim` path for hole-less
+  store copies remain unverified; an on-demand `getblockinfo` for an old height took 479–488 s
+  with the bounded statements cache and timed out during capture. The forecast contract
+  arithmetic is verified on the host and against the synthetic fixture; the 6.63 GB/day fill
+  trend is a fixture input, not a monthly forecast. Evidence:
+  `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
 - **Real-UI acceptance evidence is recorded in the final report.** The test-only adapter core and
   the headless self-test driver cover the owner's 62 approval-mode scenarios at API/runtime level
   (0 mismatches against the comparator contract at that level). The browser-driven real-UI run
@@ -460,43 +520,44 @@ authentication and confirmation, never by a locked background signer.
 
 ## Verification summary (local candidate)
 
-- Native: eleven-patch stack on v3.0.2 applies cleanly; Docker rust:1.96 test list including
-  `vote_recovery` (14) and `vote_journal_recovery` (3) — see the engineering report for the
-  final counts and the storage pruning target on Linux.
-- Additional scope modules (working tree, Windows host): `autobond.rs` 51 unit tests,
-  `viewwatch.rs` 50 unit tests, `alerts.rs` 38 unit tests, `autostake_plan.rs` 7 unit tests and
-  `forecast.rs` 18 tests (4 new
-  contract tests) — included in the dashboard Rust suite **359 passed, 0 failed** on Windows at the completion phase (Phase 1 was 331: 299 at the Rust stage: 12 new route
-  tests plus a watch-snapshot fail-closed parser test; Phase 1 added the golden-fixture test (331); Phase 3 adds 22 staking tests (359
-  total on Windows)) and a successful `cargo build --release`. Java host tests **3080 passed, 0 failed**
-  including `WalletAlertsPolicyTest` (453 checks, ten alert kinds),
-  `WalletAlertsDeliveryTest` (433 checks: outbox parsing, delivered-id set, category toggles,
-  duplicate prevention across restarts, locked/unlocked content + public version, permission
-  denied, poster failure, cursor/more rules, the bounded-retention trimmed_below jump, the server
-  sequence-regression rewind and the ack body), `WatchHelpersTest` (517 checks: identity
-  vectors, settings/decisions, strict RPC parsers incl. the >1 MiB history bound, bond cache +
-  claims, ledger cross-checks, the golden snapshot fixture, loopback HTTP client) and
-  `WatchScannerTest` (301 checks: the pure refresh/canonical/reorg/catch-up/backoff state
-  machine); the app Java compile check is clean with the new `ViewVault`, `WalletAlerts`,
-  `WalletAlertsPolicy`, `WatchMonitor`, `WatchScanner`, `WatchPolicy`, `WatchRpcJson`,
-  `WatchBonds`, `WatchLedgerBuilder`, `WatchSnapshotBuilder` and `WatchRpcClient` classes
-  (plus the Phase 2 `NodeService` `z0-alerts` poller and `DashboardActivity` notification route).
-  `tests/ui/api_smoke.sh` 392 passed / 0 failed; the existing 666-step UI self-test stays
-  666/666/0 (it has no new steps for the additional-scope cards; re-run against the rebuilt
-  fixture server with the Phase 2 card); the Android hardening contract (2015 checks with the
-  Phase 2 pins; route rows/arms and the bridge pin stay as pinned by the Rust stage) gains 210
-  Phase 2 pins for the delivery/category wiring (all passing). The
-  new UI cards are styled through the existing theme tokens so all five themes apply; Phase 4
-  captured all five themes (Eclipse, Nineveh, Kyoto, Light, Dark) showing the live balance
-  snapshot and Automatic Staking card on the local isolated Android 16 emulator
-  (`v321/evidence/phase4-final/themes/`).
+- Native (final candidate): the eleven-patch stack on v3.0.2 applies cleanly; patch 11
+  `patches/upstream-wallet-stake-json.patch` is 5,414 lines (292,195 B, sha256 `122905c7…c2c6`),
+  9 files (+4568/−153). Docker rust:1.96: `z0-wallet` lib **224 passed**, `stake_preview` **20**,
+  `stake_dry_run` **25**, `stake_run` **2**, `stake_timing` **2**; CI lock list **61 passed**
+  (os_lock 13, rpc_refresh_save 2, stake_history 14, stake_journal 9, stake_signer 12,
+  vote_duty 8, vote_journal_recovery 3); `cargo clippy -p z0-wallet --all-targets --no-deps -D
+  warnings` clean with the two pre-existing lints allowed (`clippy::map_entry`,
+  `clippy::needless_borrows_for_generic_args`).
+- Additional scope modules and dashboard Rust: `autobond.rs` 51 unit tests, `viewwatch.rs` 50,
+  `alerts.rs` 38, `autostake_plan.rs` 7, `forecast.rs` 18 — included in the dashboard Rust suite
+  **359 passed, 0 failed** on Windows and **377 passed, 0 failed** on Linux in Docker
+  (rust:1.96-bookworm, `--release --locked --test-threads=1`, including the unix-only tests
+  `preview_hold_restores_the_hot_rpc_that_it_stopped` and
+  `bonds_job_passes_private_staking_cache_path`) and a successful `cargo build --release`.
+  Java host tests **3142 passed, 0 failed** (14 suites, including `WalletAlertsPolicyTest` 453,
+  `WalletAlertsDeliveryTest` 433, `WatchHelpersTest` 565 with the public staking claim cache and
+  reward maturity, `WatchScannerTest` 315); the app Java compile check is clean. `tests/ui/api_smoke.sh`
+  392 passed / 0 failed; the 666-step UI self-test **666/666/0** against the rebuilt fixture
+  server (one earlier run had two headless-Chrome `requestAnimationFrame` timing flakes in the
+  eye no-animation steps; the clean rerun is recorded in the remediation evidence); Android
+  hardening contract **2026/0**; update simulation **97/0**; `update_android.sh` **220/0**;
+  update-health **20/0**; v2.2.0 updater compatibility **44/0**; deterministic APK check **20/0**
+  (two builds in different timezones byte-identical); the final APK was independently rebuilt
+  from `git archive 09cdc2a` + the same clean-build binaries and was byte-identical
+  (`e7156e68…6add`). The five-theme screenshots and the additional-scope cards (settings
+  staking automation, live balances, alerts enabled/blocked, automatic-staking overview,
+  approval dialog, unresolved state, locked live snapshot, storage forecast) were re-captured
+  from the final candidate UI with fixture-only states (72 numbered shots + 5 banner clips;
+  9 new published PNGs; identity gate checked `app 3.2.0 (36)` / core `3.0.2 (g634501b)` and the
+  new DOM/routes; synthetic data only, no metadata chunks; evidence under
+  `audit-303/v321/evidence/phase4-final-remediation/` and `screenshots/v3.2.0/`).
 - Acceptance harness (final candidate): 62 approval-mode scenarios from the owner's package ran
   through the production UI (`tests/acceptance/run_acceptance.sh` / `acceptance.js`, test-only
   `ACC_MODE=1` fixture server) against the final candidate APK
-  `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5` at commit
-  `e105a6024225378f7c4b16668731a1a9c0e7f33a`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
+  `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add` at commit
+  `09cdc2a59e239a2c7c42491790fe0a63eb341c94`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
   and the owner's comparator `check.py --mode approval check` exited 0 ("62 supplied scenarios
-  agree with the contract"). Evidence: `v321/evidence/phase4-final/acceptance/`.
+  agree with the contract"). Evidence: `v321/evidence/phase4-final-remediation/acceptance/`.
 - Phase 4 emulator verification (local isolated x86_64 Android 16 API 36 emulator, actual ARM64
   APK through NDK translation, local synthetic devnet): live scanner enrolment/Live-while-locked,
   block/screen-off/forced-Doze refresh, restart/bridge/reboot recovery, notifications on channel

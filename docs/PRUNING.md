@@ -226,6 +226,26 @@ interrupted pruning with SIGKILLs recovered its journal and finished the next pa
 or skip; an unmodified official node replayed the pruned store from genesis identically; a
 256 MiB cap compacted a 1.3 GB statements index to ≈ 201 MB with identical answers.
 
+### Isolated validation (v3.0.2 host z0d + final candidate source, 2027-01-02 remediation)
+
+A fresh `cp -a --sparse=never` copy of the same mainnet store (height 49,157, 49,220 records) was
+opened by a host x86_64 `z0d 3.0.2 (g634501b)` built with `--features pqzk` (sha256
+`7e8018e9…51c3`; `main_proof_checking:true`) and `z0d.json` =
+`{"prune_depth":20160,"prune_without_finality":true,"statements_cache_mb":256}` (the seven-day
+Storage Saver profile), loopback only. The old-build checkpoint was rejected (`checkpoint not
+used …; replaying the block store`), the store replayed to height 49,157 in 12 min 10 s, and the
+node printed `proofs of blocks 20160 below the tip are dropped` and `statements cache bounded to
+256 MiB`. About 2.5 min after open the prune pass logged **`dropped the proofs of 134 stored
+blocks (465 MiB reclaimed)`**. `blocks.z0` kept its logical size 45,320,017,638 B while
+`st_blocks × 512` fell **45,320,069,120 → 44,832,440,320 B = 487,628,800 B (465.0 MiB) actually
+released** on ext4. `blocks.z0.statements` was compacted from 1,330,196,457 B to 243,067,848 B
+(under the 256 MiB cap); a fresh v3.0.2 checkpoint was written (417,138,862 B). An on-demand
+`getblockinfo` for old heights took 479–488 s with the bounded statements cache (a cache miss is
+rebuilt from the block store) and timed out in the capture probes; height/status RPCs stayed
+fast. Not verified here: the tablet's F2FS, the app-driven restart flow on a physical device and
+the `reclaim` path for stores copied without holes (covered by unit tests). Evidence:
+`audit-303/v321/evidence/phase4-final-remediation/storage-saver/`.
+
 ### Model projections (not measured)
 
 Projections built on measured record sizes, labelled as projections in the dashboard: steady
@@ -289,10 +309,15 @@ strings and never introduces a new estimate or fallback rate.
   as a monthly forecast** (that would be a different, unsupported statement). The window is
   the filling window; the 30-day projection is the conditional model output only.
 - **Verification status:** the arithmetic is covered by the `forecast.rs` unit tests (18,
-  including 4 contract tests) and the owner fixture above. **Physical reclamation on Android is
-  not measured here:** the only physical reclamation evidence is the existing Linux hole-punch
-  tests; measuring actual post-pruning growth and physical allocation on a supported Android
-  test filesystem remains unverified.
+  including 4 contract tests) and the owner fixture above. Physical proof pruning and
+  reclamation were exercised on 2027-01-02 on an isolated host ext4 copy of a real mainnet store
+  with the seven-day Storage Saver profile (`dropped the proofs of 134 stored blocks (465 MiB
+  reclaimed)`; `st_blocks × 512` fell 487,628,800 B; logical size unchanged; statements cache
+  compacted to 243 MB; see the isolated validation section above and
+  `audit-303/v321/evidence/phase4-final-remediation/storage-saver/`). **Physical reclamation on
+  Android is not measured here:** the tablet's F2FS, the app-driven Storage Saver restart flow on
+  a physical device and actual post-pruning growth on a supported Android test filesystem remain
+  unverified.
 
 ## How to enable
 

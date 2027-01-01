@@ -12,6 +12,14 @@ environment is a Samsung Galaxy Tab A11+ (Android 16). The released line is `2.2
 is pending). `2.2.1` / `2.2.2` / `2.3.0` are not planned; the v2.2.x line was superseded by
 v3.0.0.
 
+**v3.2.0 (local candidate on branch `feat/v3.2.0`, not published):** app 3.2.0 (versionCode 36),
+embedded core Z0 v3.0.2, eleven client-side patches; final local candidate commit `09cdc2a` after
+the 2027-01-02 remediation phase (test-signed throwaway APK only). It adds the five themes, guided
+vote-journal recovery, truthful Storage Saver retention phase and forecast, and the additional
+scope (Automatic Staking owner-approval mode, live balances while locked, private wallet alerts,
+forecast verification). Production signing and publication await the owner's approval; see the
+README draft section and `docs/RELEASE_NOTES-v3.2.0.md`.
+
 ## Done in v3.1.0 (published 2027-01-01)
 
 - Ten client-side patches on the embedded Z0 v3.0.1 core (no consensus change), `Z0D_GIT_DESCRIBE=gdb20455`.

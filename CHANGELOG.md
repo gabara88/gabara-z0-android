@@ -9,6 +9,87 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
 
 ## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
 
+- **v3.2.0 pre-signing remediation phase (2027-01-02) — final local candidate.** Local commits
+  `84aea34` and `09cdc2a` on `feat/v3.2.0`; nothing pushed, merged, tagged, published,
+  production-signed or installed, and the owner's tablet, live wallet and funds were not touched.
+  **(1) Stale staking queue after a confirmed pre-submission failure.** Patch 11
+  (`patches/upstream-wallet-stake-json.patch`, 5,414 lines, sha256 `122905c7…c2c6`) adds
+  `StakeRunReport.submission_attempted`, `restore_stake_queue_after_clean_failure` and the
+  `error_before_submit` / `partial` result phases: a clean pre-submission failure restores and
+  persists the pre-run queue (only `queue_left` after a successful save); any accepted or lost
+  submission keeps the queue and is never retried or discarded automatically. Verified on a real
+  devnet (payment-refused failure: `phase:"error_before_submit"`, `queue_left:[]`, next dry run
+  `queue_before:[]`, balance unchanged) and by native tests (lib 224, stake_preview 20,
+  stake_dry_run 25, stake_run 2, stake_timing 2, CI lock list 61/0, clippy allowed clean).
+  **(2) Automatic bond preparation and input merging on an isolated real devnet.** With real
+  upstream PA2-V1 payment proofs (host upstream `z0d` with two test-only devnet profile patches:
+  payment suite beside dev-native staking; upstream-suite proof limits — no product code
+  patched) and the candidate host dashboard: wallet A (60 + 50 Z0) — a 0.001 Z0 fee limit
+  refused the 0.005 Z0 plan and a commit without owner fee confirmation was refused with the
+  disclosure; preparing payment `2aaf550a…e11` (fee 0.005 Z0, change 9.995 Z0) created the exact
+  100 Z0 note and bond `536c01be…bc1d6b` was confirmed at height 151; wallet B (14 × 8 Z0) — a
+  0.001 Z0 limit refused the 0.028 Z0 plan, then 3 consolidation merges (4 × 8 Z0 → 31.993 Z0
+  each, 0.007 Z0 each; merge fees 0.021 Z0) plus a 4-input preparing payment (100 Z0 to self,
+  3.972 Z0 change, 0.007 Z0) created bond `cc664ba7…7586`, confirmed at height 437. Both left
+  balances below 110 Z0 with no second proposal or bond. Observed limitation: a block mined
+  between the commit route's re-plan and the real run's planning snapshot made the outcome
+  Unknown until reconcile confirmed the recorded bond index (no duplicate or replacement).
+  The preview-hold fix restores the hot wallet RPC that the automatic-staking preview
+  fingerprint hold stopped (`preview_rpc_was_running`, restart in `preview_fingerprint_end`),
+  so prepare/commit also work without the optional live-balances monitor. Security-review
+  hardening: the restart is skipped beside a running wallet job, daemon start, recovery or a
+  locked session; other non-dry wallet commands are refused while a preview hold is open; the
+  prepare route closes the hold and restarts the RPC before re-evaluating its approval inputs;
+  the commit route keeps the hold open through its approval decision, evaluates its inputs from
+  the flushed pre-window facts (`preview_hold_rpc_flushed`) while the cached balance/height
+  must still match the node height, and on success keeps the RPC down for the real stake job
+  (`keep_rpc_down_after_preview`; the job's own stop/restart path applies); a refusal restores
+  the RPC as usual. New unix tests cover the restart conditions, busy-job case and keep-down.
+  **(3) Devnet SA2 prover precedence.** `stake_prover.rs` now gates the dev-native raw transport
+  on both the chain and the node capability: `chain_allows_dev_native` reads the network name
+  from the padded chain id (dev networks only; never main, test or unknown chains),
+  `dev_native_transport(info, dev_network)` requires that check and the node's `dev-native`
+  verifier, and `stake_daemon.rs` applies the same chain check. On a devnet node reporting
+  `verifier:"dev-native"` the wallet uses the dev-native suite and transport before any
+  configured SA2 prover (so the dashboard's bundled `--sa2-prover` works without renaming);
+  main/test wallets never take the raw transport even if an untrusted node claims `dev-native`,
+  omits the verifier or reports it disabled, and still consult a configured SA2/OpenVM prover.
+  OpenVM nodes still require and use the configured prover (no mainnet consensus or
+  proof-verification change; native tests cover dev-native on a dev chain, main/test refusal,
+  the main/test refusal including a node reporting staking disabled, and `chain_allows_dev_native` for main/test/dev/unknown). Verified
+  on an unmodified candidate emulator install with the bundled `sa2-prover` present
+  (`prover_sa2_ready:true`, interim remediation build `46d42d48…19d7` from `84aea34`): automatic
+  bond `44cb8699…5745` created at reference height 80 and confirmed at height 81 against
+  `verifier:"dev-native"`; the chain-scoped hardening added after the security review is covered
+  by the native unit tests.
+  **(4) Android reward notifications.** On an isolated emulator with a one-day synthetic devnet
+  the previously untriggered kinds fired and were acknowledged on channel `z0-wallet-alerts`
+  (`VISIBILITY_SECRET`, generic public version): `staking_reward` (id 23007, height 2940,
+  11,553.47012742 Z0), `mining_mature` (id 23001, heights 2881 and 2962, 8.02602997 Z0 each; no
+  spurious mature alert when the staking claim cache arrived) and `staking_mature` (id 23002,
+  height 5820, 11,553.47012742 Z0). **(5) Storage Saver pruning and physical reclamation.** Host
+  x86_64 `z0d 3.0.2` (`--features pqzk`) on an isolated ext4 copy of a real mainnet store
+  (height 49,157) with the seven-day profile (`prune_depth:20160`, `prune_without_finality:true`,
+  `statements_cache_mb:256`) replayed the store, logged `dropped the proofs of 134 stored blocks
+  (465 MiB reclaimed)`, released 487,628,800 B physically (`st_blocks × 512` 45,320,069,120 →
+  44,832,440,320 B) with logical size unchanged (45,320,017,638 B), and compacted
+  `blocks.z0.statements` from 1,330,196,457 B to 243,067,848 B; on-device F2FS remains
+  unverified. **(6) Direct upgrades.** On the isolated emulator, direct in-place upgrades from
+  v3.0.3 (33), v3.1.0 (34) and v3.1.1 (35) to the final v3.2.0 APK each succeeded
+  (`DIRECT_UPGRADE_OK`), preserving the data marker and settings and launching app 3.2.0 (36) /
+  core 3.0.2 (g634501b). **(7) Regressions, review and final build.** Dashboard Rust 359/0
+  Windows and 377/0 Linux (Docker, incl. unix-only tests); Java 3142/0 (WatchHelpers 565,
+  WatchScanner 315); hardening 2026/0; API smoke 392/0; UI self-test 666/666/0; update
+  simulation 97/0, update_android 220/0, update-health 20/0, v2.2.0 compatibility 44/0;
+  deterministic APK 20/0; acceptance 62/62 with the owner comparator exit 0 at `09cdc2a`;
+  screenshots re-captured from the final UI (72 numbered shots + 5 banner clips, 9 new published
+  PNGs, identity-gated, synthetic only). Final candidate APK from `09cdc2a` + clean-build
+  binaries: **49,414,667 B, SHA-256 `e7156e681f5f7c43d4fcb786ddbfe579b37716c883f0906b5a9c2ab8f1536add`**
+  (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable — NOT
+  production; byte-identical from two independent builds). Evidence:
+  `v321/evidence/phase4-final-remediation/`. Remaining limitations: physical tablet not
+  accessed; host-test-only devnet profile patches; the tip-move race above; on-device F2FS
+  reclamation unverified; upstream SA2/PA2 prover binaries are not bit-for-bit reproducible.
 - **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build.**
   Local isolated x86_64 Android 16 (API 36) emulator + local synthetic devnet, actual ARM64 APK
   through NDK translation: watch enrolment/Keystore-sealed view material and Live snapshots while
@@ -27,7 +108,8 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   alert tick baseline ordering, ledger fail-closed when `bonds_known:false`, matured-fallback
   removal and per-kind immature attribution, NodeService SharedPreferences commit checks,
   notification-tap extra consumption, stale stake-queue/retry limitation documented, docs/counts
-  reconciled. Final candidate: commit `e105a6024225378f7c4b16668731a1a9c0e7f33a`; APK
+  reconciled. Candidate at that phase (superseded by the 2027-01-02 remediation final candidate
+  above): commit `e105a6024225378f7c4b16668731a1a9c0e7f33a`; APK
   49,410,571 B SHA-256 `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5`
   (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable; NOT production);
   Rust 359/0, Java 3080/0, hardening 2015/0, API smoke 392/0, UI selftest 666/666/0, update
@@ -44,7 +126,7 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   matrix `v321/phase4/TEST_MATRIX.md`, report `v321/V321_COMPLETION_REPORT.md`.
 - **v3.2.0 final completion — Phase 3 automatic staking: same-wallet preparation, accurate fee
   preview and enforced fee cap, result-JSON reconciliation and recovery.** Native patch 11
-  `patches/upstream-wallet-stake-json.patch` (5187 lines, sha256 `2f46e257…a00c`, eleventh/last in
+  `patches/upstream-wallet-stake-json.patch` (5414 lines, sha256 `122905c7…c2c6`, eleventh/last in
   the stack; wallet-only, no consensus change) adds `stake --plan-json PATH --result-json PATH
   --max-fee-atoms ATOMS`, a shared planner/executor (`next_queue_step`), exact-note/prep/merge fee
   preview, runtime fee-cap refusal before every proof, lost-`submitbond` recording under the

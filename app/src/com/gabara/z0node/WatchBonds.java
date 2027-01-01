@@ -28,7 +28,10 @@ final class WatchBonds {
     /** Version of the signing-wallet staking-claim metadata cache (z0-wallet bonds --staking-json). */
     static final int STAKING_CACHE_VERSION = 1;
     /** Bound on claim rows in the metadata cache (a bound, not a silent truncation). */
-    static final int MAX_CLAIMS = 8192;
+    static final int MAX_CLAIMS = 65536;
+    /** Byte/value bounds for parsing the claim cache; WatchMonitor's file cap matches the bytes. */
+    static final int MAX_STAKING_BYTES = 16 * 1024 * 1024;
+    static final int MAX_STAKING_VALUES = 1000000;
 
     /** Parsed bond cache. Defaults are the "cache absent/unusable" state. */
     static final class Bonds {
@@ -95,7 +98,7 @@ final class WatchBonds {
         s.present = true;
         Object parsed;
         try {
-            parsed = NodeRpcJson.parseWith(json, 1024 * 1024, 32, 200000);
+            parsed = NodeRpcJson.parseWith(json, MAX_STAKING_BYTES, 32, MAX_STAKING_VALUES);
         } catch (Throwable t) {
             return s;
         }

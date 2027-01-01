@@ -21,8 +21,15 @@ package com.gabara.z0node;
  *                       height + reward maturity > scan height (exact when the node reports the
  *                       reward maturity; legacy single-kind heuristic only when it does not)
  *   staking_rewards_immature_atoms = sum of unspent staking claim notes in the verified
- *                       claim cache whose height + reward maturity > scan height (0 when that
- *                       cache is absent, stale or does not match the bond cache / node maturity)
+ *                       claim cache whose height + reward maturity > scan height (on a legacy
+ *                       node that does not report reward_maturity the validated cache's own
+ *                       maturity is used; with no cache the legacy single-kind fallback
+ *                       attributes reward-only immature balance to staking when the wallet has
+ *                       staking rewards and no mining rewards; 0 when a legacy wallet has no
+ *                       staking rewards). A present cache that is malformed (even while
+ *                       bondsKnown=false) or does not match the bond cache height / node
+ *                       reward maturity fails the whole ledger cross-check, so no snapshot is
+ *                       written and the previous one is kept
  *   note_count        = incoming transfers with spent == false
  *
  * Cross-checks (any failure -> Ledger.error, no snapshot is written): watch_only == true,
@@ -141,12 +148,15 @@ final class WatchLedgerBuilder {
         long bondCount = 0;
         long stakingRewards = 0;
         long stakingImmature = 0;
+        boolean stakingExact = false;
         // Reward-maturity buckets. The watch-only balance has no per-kind split, so mining
         // immature is computed from the unspent miner transfer heights and the node's reward
         // maturity; staking claims are invisible to the full view key and come from the
         // signing-wallet claim cache. Only when the node reports no maturity does the legacy
-        // single-kind heuristic apply (never both kinds).
+        // single-kind heuristic apply (never both kinds). A present claim cache that is
+        // malformed always fails closed, even while the bond cache itself is unknown.
         long rewardImmature = b.immature;
+        if (staking != null && staking.present && !staking.valid) return err("staking claim cache malformed");
         if (bondsKnown) {
             if (bonds == null || !bonds.usable()) return err("bond cache marked known but not usable");
             if (bonds.sumAtoms < 0 || bonds.sumAtoms >= WatchPolicy.MAX_ATOMS) return err("bonded total out of range");
@@ -156,16 +166,20 @@ final class WatchLedgerBuilder {
             bondCount = bonds.count;
             stakingRewards = bonds.claimedAtoms;
             if (staking != null && staking.present) {
-                if (!staking.valid) return err("staking claim cache malformed");
                 if (!bonds.hasHeader || staking.height != bonds.headerHeight) {
                     return err("staking claim cache does not match the bond cache height");
                 }
                 if (maturity > 0 && staking.rewardMaturity != maturity) {
                     return err("staking claim cache reward maturity does not match the node");
                 }
-                if (maturity > 0) {
+                // On a legacy node that does not report reward_maturity, a valid claim cache
+                // carries the chain maturity itself (validated by parseStaking); use it to
+                // compute the staking bucket exactly instead of guessing.
+                long effectiveMaturity = maturity > 0 ? maturity : staking.rewardMaturity;
+                if (effectiveMaturity > 0) {
+                    stakingExact = true;
                     for (WatchBonds.Staking.Claim c : staking.claims) {
-                        boolean mature = c.height <= b.height && maturity <= b.height - c.height;
+                        boolean mature = c.height <= b.height && effectiveMaturity <= b.height - c.height;
                         if (!mature) {
                             if (!addFits(stakingImmature, c.amountAtoms)) return err("staking immature rewards overflow");
                             stakingImmature += c.amountAtoms;
@@ -178,6 +192,11 @@ final class WatchLedgerBuilder {
         long miningImmature = maturity > 0
                 ? miningImmatureExact
                 : ((rewardImmature > 0 && mining > 0 && stakingRewards == 0) ? rewardImmature : 0);
+        if (maturity == 0 && !stakingExact && rewardImmature > 0 && stakingRewards > 0 && mining == 0) {
+            // Legacy fallback (claim cache absent): attribute the reward-only immature balance to
+            // the staking bucket when the wallet has staking rewards and no mining rewards.
+            stakingImmature = rewardImmature;
+        }
 
         Ledger l = new Ledger();
         l.spendableAtoms = b.unlocked;

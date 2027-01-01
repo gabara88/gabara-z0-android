@@ -401,8 +401,9 @@ exists).
 > sidecars from a PC wallet, keep them together with
 > `z0-wallet.json`: `.staking`, `.stakesign`, `.staking-log`, `.votes` (and `.registrations`) are
 > part of the official wallet state and the anti-double-sign journal protects against
-> double-attestation. Do **not** copy `run/wallet.bonds.json`, `run/addressbook.json` or
-> `run/history.jsonl` between devices — they are convenience caches only. Installing an update
+> double-attestation. Do **not** copy `run/wallet.bonds.json`, `run/wallet.staking.json`,
+> `run/addressbook.json` or `run/history.jsonl` between devices — they are convenience caches
+> only (the staking cache holds public claim heights/amounts, no keys). Installing an update
 > stops the running staking daemon and locks the wallet; after the update re-unlock and start the
 > daemon again (consent + fresh-auth).
 

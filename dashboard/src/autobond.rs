@@ -6903,7 +6903,7 @@ mod tests {
 
     #[test]
     fn test_legacy_state_load_and_outcome_records_persist() {
-        // Legacy Submitting state (b77570f style, no approval terms / outcome) loads and still
+        // Legacy Submitting state (pre-remediation style, no approval terms / outcome) loads and still
         // fails closed: it cannot be approved again and can move to Unknown.
         let legacy_sub = r#"{"settings":{"enabled":true,"authorised":true,"identity":"fp-x","term_approved":true,"term":"open","max_fee_atoms":0},"pending":{"id":1,"state":"submitting","created_at":1,"approved_at":100,"input_digest":"abc","tip_hash":"height:5","plan":{"bond_atoms":10000000000,"fee_atoms":0,"prep":null,"remaining_after_atoms":1000000000,"notes_after":[]}},"next_id":2}"#;
         let mut e = Engine::load(legacy_sub).unwrap();
