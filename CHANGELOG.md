@@ -56,6 +56,43 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
   - Tests: dashboard Rust 159 passed (Windows) / 171 passed (Linux, including unix stub tests);
     Java 1351 checks (VoteJournalRecoveryTest 276) 0 failed; app `javac` compile-check clean;
     hardening contract 1472 passed 0 failed; `api_smoke` 392 passed 0 failed.
+- **Truthful Storage Saver retention phase and forecast.** New `dashboard/src/forecast.rs` model
+  derives the phase (Saver enabled / Filling retention window / Eligible for pruning / Reclaiming
+  space / Steady growth measured / Paused or blocked / Insufficient data; network finality shown
+  separately; a 0 B prune report while filling is normal) from the running z0d policy, an
+  incremental in-memory store index (one full walk at start, incremental every 60 s — `status`
+  no longer walks the store), tip/finalized/reorg base, the compiled checkpoint (claimed only for
+  the bundled core version), measured growth and free space against the configured stop reserve.
+  New status fields (`storage.forecast`, phase/headline/summary, scan/prune/reorg/checkpoint/
+  post-fill, `chain_allocated_growth_*`, `blocks_per_day_measured`) are additive; legacy fields
+  kept. Estimated time to the stop reserve replaces the linear lifespan headline; post-fill
+  rates come only from a measured post-fill window, otherwise the projection is labelled and the
+  old constant-rate figure appears only as a labelled scenario. App-wide vs chain-only figures
+  and allocation difference / prune-reported bytes / one-time cache compaction stay separate and
+  are never added together. Android `StoragePolicy.estimateSince` + `NodeService` pass exact
+  available/reserve bytes, physical rate quartiles and the post-fill marker `run/storage.fill-since`.
+  UI: one readable summary + expandable details per Storage Saver surface, duplicated retention
+  explanations removed, reserve/prune warnings kept visible, overview/Node/Settings cards
+  updated. Regression fixture with the owner's device numbers (tip 57,793, depth 20,160, first
+  full-proof 53,001, free 75.0 GB, reserve 5.37 GB, 6.63 GB/day over 355 min, checkpoint 56,400 →
+  cutoff 37,633, eligible at tip 73,161 = 15,368 blocks ≈ 5.34 d, fill ≈ +35.4 GB, ≈ 39.6 GB
+  free) is a test input only; boundary tips 73,160 / 73,161 tested. Further savings work stays
+  separate; retention/validation rules unchanged. Tests: dashboard Rust 175 passed; Java 1376
+  checks (StoragePolicyTest 88) 0 failed; UI selftest 624/624 (+31 storage steps); hardening
+  1472/0; `api_smoke` 392/0.
+- **CI failures of the published v3.1.0 run 53064541189 fixed (test-only defects, no assertion
+  weakened).** (1) Hardening contract, 65 failures on the Ubuntu runner: `grep -q` closed its
+  pipe at the first match, the producer died with SIGPIPE and `set -o pipefail` reported the
+  pipeline failed for large method bodies; the harness now uses pipe-draining matchers
+  (`match_f`/`match_e`/`match_g`: `grep -c` reading to EOF), a pure-bash `line_of` and awk loops
+  that read to EOF while printing the same lines. Verified on Windows Git Bash and Linux Docker
+  (mawk): 1472 passed, 0 failed on both (was 1381/91 on Linux before the fix). (2) Native pruning
+  test `a_store_that_cannot_punch_holes_is_not_rewritten` (`android-v3-storage-tests.patch`,
+  unix-only): expected 12 records but the test's own depth 4 at tip 12 gives cutoff
+  `tip − depth = 8`; the two expectations are corrected to 8 with a comment (patch 621 → 624
+  lines, sha256 `58a34cd2…ccd2`, BUILD_GUIDE refreshed); production pruning code unchanged. All
+  ten patches re-apply cleanly to v3.0.2 and the prune target passes on Linux (see the v3.2.0
+  engineering report).
 - **Embedded core updated to official Z0 v3.0.2 (upstream commit
   `634501b2083c47bebe2b03067f4345696a4d50fe`).** `native/z0` replaced with the verified v3.0.2
   source (51 files changed over v3.0.1, including the compiled checkpoint `main.bin` to 56,400

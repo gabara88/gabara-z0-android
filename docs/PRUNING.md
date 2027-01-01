@@ -1,5 +1,7 @@
 # Gabara Storage Saver — pruning, statements cache and storage reclamation (technical reference)
 
+> **v3.2.0 note (local candidate, not yet published):** the dashboard now reports a retention **phase** and a truthful forecast instead of a linear lifespan: *Saver enabled*, *Filling retention window*, *Eligible for pruning*, *Reclaiming space*, *Steady growth measured*, *Paused or blocked*, *Insufficient data* (network finality is separate; a 0 B prune report while filling is normal). It shows measured allocated growth with its window, logical growth, free space, estimated additional fill and free space at fill end, estimated eligibility height/time, the post-fill projection (measured only once a real post-fill window exists; otherwise clearly labelled as a projection) and the time to the configured stop reserve. The old linear figure appears only as a labelled constant-rate scenario. No retention rule, prune depth, validation rule or z0d behaviour changed; the brief's device numbers are used only as a synthetic regression fixture.
+
 > **Gabara Storage Saver** is Gabara's product name for this Android app's storage profiles:
 > official z0 proof pruning plus the 256 MiB bounded statements cache, driven by
 > `data/z0d.json` and the Android patches in `patches/`. It is **Gabara's own feature layered on
