@@ -1,5 +1,7 @@
 # Architecture
 
+> **v3.2.0 note (local candidate, not published):** `native/z0` is now official Z0 v3.0.2 (commit `634501b`; Z0 v3.0.1 `db20455` in app 3.0.3–3.1.0, Z0 v3.0.0 `0647314` in 3.0.0–3.0.2; `Z0D_GIT_DESCRIBE=g634501b`); the compiled assume-valid checkpoint is 56,400 blocks. `android-journal-safety.patch` (eighth of ten) now also carries the read-only `vote-journal-status` probe and the guided, history-preserving `vote-journal-migrate` helper (`crates/z0-wallet/src/vote_recovery.rs`); the dashboard adds `vote_journal.rs`, `wallet.vote_journal` / `voter.vote_journal`, `signing_eligibility`, `finality.params`, `backup.last` (`run/backup.last.json`) and `POST /api/wallet/vote-journal/{status,prepare,recover}`; the bridge adds `recoverVoteJournal(kind, expectDigest)` and `preflightVoteJournal(kind)` (30 methods).
+>
 > **v3.0.3 note:** `native/z0` is Z0 v3.0.1 (commit `db20455`; Z0 v3.0.0 `0647314` in app 3.0.0–3.0.2); Android storage changes live in `patches/android-v3-storage.patch`, `android-statements-cache.patch` and (tests only) `android-v3-storage-tests.patch`; the ten-patch stack applied to `native/z0` (plus `patches/miner-parent-watch.patch` applied to `native/z0-Miner`) is listed under [Build and patches](#build-and-patches) and `Z0D_GIT_DESCRIBE=gdb20455` embeds the core version. `NodeService` runs the resumable, hash-verified asset/config migration (`AssetSync`, `run/migration-v3.json`) before starting the node, reads `z0d: loading blocks N%` for replay progress (`ReplayLog`) and suppresses RPC/stall restarts during a healthy replay; the network bundle ships `network-manifest.txt` (114 files) and `network-legacy.txt` (90 files of the 2.2.0 bundle).
 >
 > **v3.1.0 remediation note:** the native bridge surface (28 `@JavascriptInterface` methods of `window.Z0Native`) and the complete dashboard HTTP route inventory are documented in `docs/API.md` ([API.md](API.md)); the manifest keeps `minSdkVersion 28` / `targetSdkVersion 28` (decision D3 — see [Android SDK levels](#android-sdk-levels--targetsdk-28-decision-d3-f117) and [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)).
@@ -38,7 +40,7 @@ updater. Everything runs as the app's own Linux user (uid of
 
 | Component | Source | Role |
 |---|---|---|
-| `z0d` | `native/z0` (Z0 v3.0.1, commit `db20455`) + `patches/android-lock-fallbacks.patch` + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` + `patches/android-v3-storage-tests.patch` + `patches/android-log-privacy.patch` | official node (z0 v3.0.1, patched): Android hole-punch pruning with probe gate and released-byte counting, legacy config keys, epoch-roots archive-only refusal, bounded statements cache with background compaction (non-fatal startup); P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
+| `z0d` | `native/z0` (Z0 v3.0.2, commit `634501b`; v3.0.1 `db20455` up to app 3.1.0) + `patches/android-lock-fallbacks.patch` + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` + `patches/android-v3-storage-tests.patch` + `patches/android-log-privacy.patch` | official node (z0 v3.0.1, patched): Android hole-punch pruning with probe gate and released-byte counting, legacy config keys, epoch-roots archive-only refusal, bounded statements cache with background compaction (non-fatal startup); P2P `0.0.0.0:9931`, JSON-RPC `127.0.0.1:9930` with bearer token `data/rpc-token`, chain store in `data/`; starts and re-spawns `z0-voter` (loopback endpoint by default) |
 | `z0-voter` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch` | finality voter daemon: `data/voter/voter.key` (0600), vote journal `data/voter/votes` with lock file `votes.lock` (`flock(2)`, kernel-released; no owner file) bound to this installation's `run/machine-id` via `Z0_MACHINE_ID`, `voter.json` with the never-aged `ever_issued` marker, watcher over `z0d.log` |
 | `z0-dashboard` | `dashboard/src/` (`main.rs`, `wallet.rs`, `insights.rs`, `ui.html`, `ui.js`, `ui.css`, `ui_icons.svg`, `gabara-wallet-eye.js`, `ui_logo.jpg`; Rust std + `qrcodegen = 1.8.0`) | loopback HTTP server: login (token cookie), `GET /api/status`, `POST /api/control`, v7 UI at `/` (legacy v5 at `/classic`), wallet/staking/voting/rewards/mining endpoints; wallet bridge (`wallet.rs`) orchestrates official `z0-wallet` / `z0-wallet-rpc` / staking daemon; appends one full status JSON line per minute to `logs/soak.jsonl`; storage monitor |
 | `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate) + `patches/android-lock-fallbacks.patch` + `patches/upstream-wallet-rpc-owner-binder.patch` + `patches/upstream-wallet-dry-run-safety.patch` + `patches/upstream-wallet-rpc-flush-save.patch` + `patches/android-journal-safety.patch` + `patches/upstream-wallet-claim-binding-pairing.patch` | official wallet CLI and hot-wallet JSON-RPC (loopback `127.0.0.1:9940`, token in `run/wallet-rpc-token`), spawned by the dashboard only while the wallet is unlocked; `z0-wallet-rpc` gets PA2 keys/prover when the node offers a payment-air suite; the staking journal (`z0-wallet.json.stakesign`) is created with its restore barrier in one fsynced write and a barrier-less journal gets a barrier on reopen |
@@ -79,7 +81,7 @@ run/     dashboard-token dashboard-sessions.json (remembered browser sessions, h
           jobs / daemon start / signing RPC are refused until the result or the new service start)
          app-lock.json perf.json storage.history storage.stat storage.alloc.history storage.warn volumes.txt
          [v3.0.0 migration (NodeService/AssetSync): migration-v3.json ({"complete":bool,"code":…,
-          "fresh":bool,"origin":…}), core-version (installed embedded core, e.g. 3.0.1 (gdb20455)),
+          "fresh":bool,"origin":…}), core-version (installed embedded core, e.g. 3.0.2 (g634501b)),
           replay-pending.json (first-replay-after-update marker, consumed when the replay opens the
           store), z0d.json.before-v3 (pre-migration copy of the operator config), previous-device/]
          [ctl, stopped, user-stopped, low_storage.flag, voter.addr, wallet.mode, wallet.lock_minutes,
@@ -532,8 +534,9 @@ node or wallet RPC, so it responds in milliseconds even while `/api/status` wait
 
 ## Build and patches
 
-- `native/` holds pristine upstream snapshots: z0 `v3.0.1` (`db20455`; v3.0.0 `0647314` in app
-  3.0.0–3.0.2; `Z0D_GIT_DESCRIBE=gdb20455` embeds the core version in `z0d`), z0-Miner `v1.0.0`
+- `native/` holds pristine upstream snapshots: z0 `v3.0.2` (`634501b`; v3.0.1 `db20455` in app
+  3.0.3–3.1.0, v3.0.0 `0647314` in 3.0.0–3.0.2; `Z0D_GIT_DESCRIBE=g634501b` embeds the core
+  version in `z0d`), z0-Miner `v1.0.0`
   (`f8e739e`), z0-Wallet `v3.0.1` (`db20455`), z0-Voter (docs-only upstream materials; the
   `z0-voter` binary is built from `native/z0`'s z0-wallet crate). The ten patches below are
   listed in the CI / test order of `tests/host/run_native_tests.sh` and `.github/workflows/ci.yml`:

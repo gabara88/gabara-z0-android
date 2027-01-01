@@ -7,6 +7,72 @@ with the same production key as v3.0.3, listed under `[3.1.0]`. Earlier `v2.x.0-
 pre-release history; dates are the year-month of the local build. The `2.2.1` / `2.2.2` / `2.3.0`
 progression mentioned in older entries below was superseded by the v3.0.0 release.
 
+## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
+
+- **Guided recovery for a vote journal made on another device (native helper + dashboard +
+  Android bridge + UI).**
+  - Native (`patches/android-journal-safety.patch`, 1049 → 3723 lines, sha256 `c70318c2…515c`;
+    still the eighth of ten patches): new `z0-wallet vote-journal-status` read-only probe (typed
+    status precedence; a confirmed device-binding mismatch only for a clean, structurally valid
+    journal of the confirmed chain whose header names another host; SHA3-256 `digest`; no host
+    hash, installation id, chain id or path emitted; `writer_locked` probe) and
+    `z0-wallet vote-journal-migrate` history-preserving helper (reviewed-bytes digest binding;
+    archive original bytes as `<journal>.old`, exclusive create, never overwritten; fresh
+    installation id and this device's host; same floor and records through the shared journal
+    serializer; wallet/voter identity derived from the staking keystore or voter key and the old
+    installation; counted-link continuity against the node; recovery + journal locks; resumable
+    state machine; idempotent `already_migrated`; refusals `not_host_mismatch`, `missing`,
+    `damaged`, `wrong_format`, `wrong_chain`, `inconsistent_history`, `untagged_history`,
+    `target_below_floor`, `identity_unavailable`, `identity_mismatch`, `stale_history`,
+    `pre_existing_archive`, `writer_locked`, `writer_running`, `state_changed`,
+    `confirmation_required`, `wallet_upgrade_required`, `node_unavailable`, `chain_mismatch`,
+    `node_not_synced`, `io`). Unit tests 14 and process tests 3 with synthetic keys only; the
+    native ten-patch list passes (281 tests).
+  - Dashboard: `vote_journal` module (probe runner with 2 s timeout and whitelisted output,
+    expected-chain resolution, 10 s probe cache, helper argv/stdout handling, backup-manifest
+    SHA-256 matching, daemon_progress parser); `/api/status` adds `wallet.vote_journal`,
+    `voter.vote_journal` (`recoverable`, `recovery_phase`, `recovery_at`), `wallet.update_pending`,
+    `wallet.daemon_progress`, `wallet.recovery_at`, `wallet.balance_fresh_after_recovery`,
+    `signing_eligibility`, `finality.params`, `backup.last`; new session+CSRF routes
+    `POST /api/wallet/vote-journal/{status,prepare,recover}` (fresh-auth re-check under the state
+    lock, single-flight `recovering`, staking daemon stopped for the wallet path, passphrase only
+    in the child environment).
+  - Android: pure-Java `VoteJournalRecovery` policy (typed-status-only detection, digest choice
+    including the resume variant, pre/post-prompt blockers, redacted details, exact copy);
+    `DashboardActivity.recoverVoteJournal` / `preflightVoteJournal` with Keyguard
+    `REQ_RECOVERY_CRED`; `NodeService.quiesceForVoterRecovery` (stops only `z0d` and `z0-voter`);
+    `BackupZip`/`BackupManager` write `run/backup.last.json` (`v:1`, `at`, `files`, `bytes`,
+    per-file SHA-256 manifest) after a successful export — the verified-current-backup gate.
+  - UI: typed-status banners on Wallet and Staking & Voting with the exact copy ("Automatic
+    attestations stopped" / "This wallet's voting history belongs to another device. Confirm the
+    previous signer has stopped before reviewing recovery." / Review recovery / View redacted
+    details / Cancel), redacted-details modal, Review recovery modal (checkbox requiring the
+    previous signer stopped and automatic restart mechanisms retired, preflight, verified-backup
+    row + Export app backup, what changes / does not change, no reward promise), cached balance
+    until the first scan after recovery, post-recovery card with independent bond / spending
+    lock / node / voter / daemon health / signing-eligibility lines, safe blocked-code messages
+    (no paths, no raw helper text, no manual rename advice). Selftest 547 → 593 steps (+46
+    recovery steps), 593/593.
+  - Tests: dashboard Rust 159 passed (Windows) / 171 passed (Linux, including unix stub tests);
+    Java 1351 checks (VoteJournalRecoveryTest 276) 0 failed; app `javac` compile-check clean;
+    hardening contract 1472 passed 0 failed; `api_smoke` 392 passed 0 failed.
+- **Embedded core updated to official Z0 v3.0.2 (upstream commit
+  `634501b2083c47bebe2b03067f4345696a4d50fe`).** `native/z0` replaced with the verified v3.0.2
+  source (51 files changed over v3.0.1, including the compiled checkpoint `main.bin` to 56,400
+  ids; checkpoints are a superset of v3.0.1's, so v3.0.1 restart data is reused without a
+  replay). All ten Android patches and `miner-parent-watch` re-checked on v3.0.2 and apply
+  unchanged; the extended journal-safety patch applies byte-identically. Pins: `Z0D_GIT_DESCRIBE`
+  `g634501b`, default core `3.0.2 (g634501b)`, `AssetSync.CORE_VERSION "3.0.2"` / `CORE_BUILD
+  "634501b"`, `config/installed-releases.json` z0 → `v3.0.2`, dashboard
+  `MAIN_COMPILED_CHECKPOINT` 56,400. App network bundle unchanged (114 files byte-identical to
+  the v3.0.2 release `network/`; three archive metadata files are not read by `z0d`). `z0-Miner`
+  stays pinned `v1.0.0`; `z0-Wallet` v3.0.2 is desktop GUI-only and is reported for review
+  without changing the v3.0.1 inventory pin. Interim ARM64 build from v3.0.2 + ten-patch stack
+  passed (nine binaries, privacy guard clean).
+- **Docs:** `patches/android-journal-safety.md` (section 5 guided recovery + deviations),
+  `docs/BUILD_GUIDE.md` patch table/notes, `docs/RECOVERY.md` section 5c, `docs/API.md` routes
+  and bridge rows, `docs/FEATURE_INVENTORY.md` / `tests/ui/README.md` selftest counts.
+
 ## [3.1.0] — 2027-01-01 (published)
 
 - **v3.1.0 published (2027-01-01):** production-signed `GabaraZ0Node-v3.1.0-release.apk`
