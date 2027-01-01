@@ -42,10 +42,10 @@ PASS=0; FAIL=0
 ok() { PASS=$((PASS + 1)); echo "ok   - $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL - $1${2:+ :: $2}"; }
 has() { # <file> <fixed string> <description>
-  if [ -f "$1" ] && grep -Fq -- "$2" "$1"; then ok "$3"; else bad "$3" "missing [$2] in ${1#$ROOT/}"; fi
+  if [ -f "$1" ] && match_f -- "$2" "$1"; then ok "$3"; else bad "$3" "missing [$2] in ${1#$ROOT/}"; fi
 }
 lacks() { # <file> <fixed string> <description>
-  if [ -f "$1" ] && ! grep -Fq -- "$2" "$1"; then ok "$3"; else bad "$3" "unexpected [$2] in ${1#$ROOT/}"; fi
+  if [ -f "$1" ] && ! match_f -- "$2" "$1"; then ok "$3"; else bad "$3" "unexpected [$2] in ${1#$ROOT/}"; fi
 }
 count_eq() { # <file> <fixed string> <expected count> <description>
   local n
@@ -56,10 +56,19 @@ code_lines() { # only the non-comment lines of a script (a guard must be real co
   grep -v '^[[:space:]]*#' "$1" 2>/dev/null
 }
 has_code() { # <file> <fixed string> <description>: match in the non-comment lines only
-  if [ -f "$1" ] && code_lines "$1" | grep -Fq -- "$2"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
+  if [ -f "$1" ] && code_lines "$1" | match_f -- "$2"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
 }
+# SIGPIPE-safe matching (v3.2.0 CI fix, run 53064541189): `grep -q` exits on the first match and
+# closes its input; when the producer is still writing (awk in method_body, a printf of a large
+# stripped file, an earlier grep) it fails with SIGPIPE and `set -o pipefail` reports the whole
+# pipeline as failed even though the text matched. On the GitHub Ubuntu runner (mawk) that
+# produced dozens of false "missing code" failures for large method bodies while Windows Git
+# Bash passed. `-c` reads to EOF before reporting; the exit status is still 0 only on a match.
+match_f() { grep -F -c "$@" >/dev/null; }
+match_e() { grep -E -c "$@" >/dev/null; }
+match_g() { grep -c "$@" >/dev/null; }
 code_line_has() { # <file> <fixed string A> <fixed string B> <description>: one non-comment line has both
-  if [ -f "$1" ] && code_lines "$1" | grep -F -- "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "no code line in ${1#$ROOT/} has both [$2] and [$3]"; fi
+  if [ -f "$1" ] && code_lines "$1" | grep -F -- "$2" | match_f -- "$3"; then ok "$4"; else bad "$4" "no code line in ${1#$ROOT/} has both [$2] and [$3]"; fi
 }
 # WP2 C1 review (G11): Java comment stripper. Removes // line comments and /* */ block comments
 # (string and char literals are kept verbatim, CRLF-safe) so commented-out code can never
@@ -114,18 +123,24 @@ method_body() { # <file> <signature substring>: the method from its signature li
   ' "$1" 2>/dev/null
 }
 body_has() { # <file> <signature substring> <fixed string> <description>: non-comment code only
-  if method_body "$1" "$2" | grep -Fq -- "$3"; then ok "$4"; else bad "$4" "missing code [$3] in the [$2] body of ${1#$ROOT/} (comments ignored)"; fi
+  if method_body "$1" "$2" | match_f -- "$3"; then ok "$4"; else bad "$4" "missing code [$3] in the [$2] body of ${1#$ROOT/} (comments ignored)"; fi
 }
 body_lacks() { # <file> <signature substring> <fixed string> <description>: non-comment code only
-  if method_body "$1" "$2" | grep -Fq -- "$3"; then bad "$4" "unexpected code [$3] in the [$2] body of ${1#$ROOT/}"; else ok "$4"; fi
+  if method_body "$1" "$2" | match_f -- "$3"; then bad "$4" "unexpected code [$3] in the [$2] body of ${1#$ROOT/}"; else ok "$4"; fi
 }
 stripped_has() { # <file> <fixed string> <description>: fixed string in the comment-stripped file (never a comment)
   local code
   code="$(strip_comments "$1" 2>/dev/null)"
-  if [ -f "$1" ] && grep -Fq -- "$2" <<< "$code"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
+  if [ -f "$1" ] && match_f -- "$2" <<< "$code"; then ok "$3"; else bad "$3" "missing code [$2] in ${1#$ROOT/} (comments ignored)"; fi
 }
-line_of() { # stdin -> 1-based line number of the first fixed-string match (empty when absent)
-  grep -n -F -- "$1" | head -1 | cut -d: -f1
+line_of() { # stdin -> 1-based line number of the first fixed-string match (empty when absent); reads all input, so no SIGPIPE under pipefail
+  local pat="$1" n=0 found="" line
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    if [ -z "$found" ] && [[ "$line" == *"$pat"* ]]; then found="$n"; fi
+  done
+  if [ -n "$found" ]; then printf '%s\n' "$found"; fi
+  return 0
 }
 body_first_line() { # <file> <signature substring> <fixed string>: 1-based line of the first match in the comment-stripped method body
   method_body "$1" "$2" | line_of "$3"
@@ -159,16 +174,16 @@ has "$DA" 'private boolean secureFlagOn' "DashboardActivity tracks whether FLAG_
 has "$DA" 'private void applySecureFlag()' "DashboardActivity has applySecureFlag()"
 has "$DA" 'boolean want = locked || sensitiveScreen || backgroundSecure;' "FLAG_SECURE is scoped to locked OR a sensitive overlay OR the background (R5)"
 has "$DA" 'setRecentsScreenshotEnabled(false)' "DashboardActivity disables the Recents snapshot on API 33+"
-if method_body "$DA" 'protected void onCreate(' | grep -Fq 'setRecentsScreenshotEnabled(false);' && method_body "$DA" 'protected void onCreate(' | grep -Fq 'Build.VERSION.SDK_INT >= 33'; then
+if method_body "$DA" 'protected void onCreate(' | match_f 'setRecentsScreenshotEnabled(false);' && method_body "$DA" 'protected void onCreate(' | match_f 'Build.VERSION.SDK_INT >= 33'; then
   ok "setRecentsScreenshotEnabled is guarded for API 33+ in onCreate"
 else
   bad "setRecentsScreenshotEnabled is guarded for API 33+ in onCreate" "missing the API 33+ guard around setRecentsScreenshotEnabled(false)"
 fi
 has "$DA" 'public void setSensitiveScreen(final boolean on)' "native bridge exposes setSensitiveScreen(boolean)"
-method_body "$DA" 'public void setSensitiveScreen(' | grep -Fq 'applySecureFlag();' && ok "setSensitiveScreen updates FLAG_SECURE on the UI thread" || bad "setSensitiveScreen updates FLAG_SECURE on the UI thread"
-method_body "$DA" 'private void lockNow()' | grep -Fq 'applySecureFlag();' && ok "lockNow() engages FLAG_SECURE" || bad "lockNow() engages FLAG_SECURE"
-method_body "$DA" 'private void hideLock()' | grep -Fq 'applySecureFlag();' && ok "hideLock() re-evaluates FLAG_SECURE" || bad "hideLock() re-evaluates FLAG_SECURE"
-method_body "$DA" 'public void onPageFinished(' | grep -Fq 'sensitiveScreen = false;' && method_body "$DA" 'public void onPageFinished(' | grep -Fq 'applySecureFlag();' && ok "a reloaded page resets sensitiveScreen and FLAG_SECURE" || bad "a reloaded page resets sensitiveScreen and FLAG_SECURE"
+method_body "$DA" 'public void setSensitiveScreen(' | match_f 'applySecureFlag();' && ok "setSensitiveScreen updates FLAG_SECURE on the UI thread" || bad "setSensitiveScreen updates FLAG_SECURE on the UI thread"
+method_body "$DA" 'private void lockNow()' | match_f 'applySecureFlag();' && ok "lockNow() engages FLAG_SECURE" || bad "lockNow() engages FLAG_SECURE"
+method_body "$DA" 'private void hideLock()' | match_f 'applySecureFlag();' && ok "hideLock() re-evaluates FLAG_SECURE" || bad "hideLock() re-evaluates FLAG_SECURE"
+method_body "$DA" 'public void onPageFinished(' | match_f 'sensitiveScreen = false;' && method_body "$DA" 'public void onPageFinished(' | match_f 'applySecureFlag();' && ok "a reloaded page resets sensitiveScreen and FLAG_SECURE" || bad "a reloaded page resets sensitiveScreen and FLAG_SECURE"
 
 echo "== DashboardActivity: background re-lock with selfNav (F038)"
 has "$DA" 'private boolean selfNav' "DashboardActivity tracks self-launched child activities (selfNav)"
@@ -187,7 +202,7 @@ body_has "$DA" 'protected void onResume()' 'selfNav = false;' "onResume always r
 body_has "$DA" 'protected void onResume()' 'pendingBgLock' "onResume consumes pendingBgLock"
 count_eq "$DA" 'startActivityForResult(' 1 "every self-launched result activity goes through startChildForResult"
 count_eq "$DA" 'startActivity(' 1 "every self-launched activity goes through startChild"
-method_body "$DA" 'public void requestNotifications()' | grep -Fq 'selfNav = true;' && ok "requestNotifications marks selfNav around the permission prompt" || bad "requestNotifications marks selfNav around the permission prompt"
+method_body "$DA" 'public void requestNotifications()' | match_f 'selfNav = true;' && ok "requestNotifications marks selfNav around the permission prompt" || bad "requestNotifications marks selfNav around the permission prompt"
 body_has "$DA" 'public void onRequestPermissionsResult(' 'selfNav = false;' "onRequestPermissionsResult resets selfNav"
 body_has "$DA" 'protected void onDestroy()' 'WalletVault.disarmUnseal();' "onDestroy disarms the unseal authorization"
 
@@ -201,8 +216,8 @@ resume_body="$(method_body "$DA" 'protected void onResume()')"
 r_pend="$(printf '%s\n' "$resume_body" | line_of 'pendingBgLock = false;')"
 r_webnull="$(printf '%s\n' "$resume_body" | line_of 'if (web == null) return;')"
 if [ -n "$r_pend" ] && [ -n "$r_webnull" ] && [ "$r_pend" -lt "$r_webnull" ]; then ok "onResume consumes pendingBgLock before the web == null early return"; else bad "onResume consumes pendingBgLock before the web == null early return" "pendingBgLock line [$r_pend] must precede the web == null return [$r_webnull]"; fi
-if method_body "$DA" 'protected void onPause()' | grep -F 'lockNow();' | grep -Fq 'web != null'; then bad "onPause does not gate the lock on web != null" "web != null still guards lockNow() in onPause"; else ok "onPause does not gate the lock on web != null"; fi
-if method_body "$DA" 'protected void onStop()' | grep -F 'lockNow();' | grep -Fq 'web != null'; then bad "onStop does not gate the lock on web != null" "web != null still guards lockNow() in onStop"; else ok "onStop does not gate the lock on web != null"; fi
+if method_body "$DA" 'protected void onPause()' | grep -F 'lockNow();' | match_f 'web != null'; then bad "onPause does not gate the lock on web != null" "web != null still guards lockNow() in onPause"; else ok "onPause does not gate the lock on web != null"; fi
+if method_body "$DA" 'protected void onStop()' | grep -F 'lockNow();' | match_f 'web != null'; then bad "onStop does not gate the lock on web != null" "web != null still guards lockNow() in onStop"; else ok "onStop does not gate the lock on web != null"; fi
 has "$DA" 'if (lockEnabled() && WalletVault.deviceSecure(DashboardActivity.this)) lockNow();' "the ACTION_SCREEN_OFF receiver locks without a WebView gate"
 lacks "$DA" 'web != null && lockEnabled()' "no background-lock call is gated on the WebView existing"
 
@@ -243,8 +258,8 @@ qr_pause="$(method_body "$QR" 'protected void onPause()')"
 qr_p1="$(printf '%s\n' "$qr_pause" | line_of 'if (selfNav)')"
 qr_p2="$(printf '%s\n' "$qr_pause" | line_of 'promptPaused = true;')"
 qr_p3="$(printf '%s\n' "$qr_pause" | line_of 'DashboardActivity.noteAppBackgrounded();')"
-if [ -n "$qr_p1" ] && [ -n "$qr_p2" ] && [ -n "$qr_p3" ] && [ "$qr_p1" -lt "$qr_p2" ] && [ "$qr_p2" -lt "$qr_p3" ] && printf '%s\n' "$qr_pause" | grep -Fq 'else if (!isFinishing() && !isChangingConfigurations())'; then ok "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses"; else bad "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses" "if(selfNav)=[$qr_p1] promptPaused=[$qr_p2] note=[$qr_p3]"; fi
-if method_body "$MA" 'protected void onPause()' | grep -F 'DashboardActivity.noteAppBackgrounded();' | grep -Fq '!selfNav'; then ok "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open"; else bad "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open" "the noteAppBackgrounded() call is not guarded by !selfNav"; fi
+if [ -n "$qr_p1" ] && [ -n "$qr_p2" ] && [ -n "$qr_p3" ] && [ "$qr_p1" -lt "$qr_p2" ] && [ "$qr_p2" -lt "$qr_p3" ] && printf '%s\n' "$qr_pause" | match_f 'else if (!isFinishing() && !isChangingConfigurations())'; then ok "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses"; else bad "QrScanActivity.onPause marks a prompt-caused pause and reports only real background pauses" "if(selfNav)=[$qr_p1] promptPaused=[$qr_p2] note=[$qr_p3]"; fi
+if method_body "$MA" 'protected void onPause()' | grep -F 'DashboardActivity.noteAppBackgrounded();' | match_f '!selfNav'; then ok "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open"; else bad "MainActivity.onPause skips noteAppBackgrounded while its own child/Settings prompt is open" "the noteAppBackgrounded() call is not guarded by !selfNav"; fi
 body_has "$MA" 'protected void onResume()' 'selfNav = false;' "MainActivity.onResume resets selfNav"
 count_eq "$MA" 'selfNav = true;' 3 "MainActivity marks selfNav before its three self-launched launches (control panel, reload, battery settings)"
 ma_actions="$(method_body "$MA" 'private View buildActions()')"
@@ -266,12 +281,12 @@ lacks "$WV" 'not itself tied to user authentication' "WalletVault no longer clai
 body_has "$DA" 'protected void onActivityResult(' 'WalletVault.armUnseal();' "DashboardActivity arms unseal only in the REQ_CRED result branch"
 body_has "$DA" 'protected void onActivityResult(' 'WalletVault.disarmUnseal();' "DashboardActivity disarms unseal on every exit path"
 ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
-cred_body="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_CRED\)/ { f = 1 } f { print } f && /else if \(requestCode == REQ_UNLOCK\)/ { exit }')"
+cred_body="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_CRED\)/ { f = 1 } f && !stop { print } f && /else if \(requestCode == REQ_UNLOCK\)/ { stop = 1 }')"
 c_gate="$(printf '%s\n' "$cred_body" | line_of 'if (!pendingUnseal) return;')"
 c_res="$(printf '%s\n' "$cred_body" | line_of 'if (resultCode != RESULT_OK) {')"
 c_cb="$(printf '%s\n' "$cred_body" | line_of 'cb("unseal", false, "device lock was not confirmed");')"
 c_ret=""
-if [ -n "$c_res" ]; then c_ret="$(printf '%s\n' "$cred_body" | awk -v s="$c_res" 'NR > s && $0 ~ /^[[:space:]]*return;/ { print NR; exit }')"; fi
+if [ -n "$c_res" ]; then c_ret="$(printf '%s\n' "$cred_body" | awk -v s="$c_res" 'NR > s && !p && $0 ~ /^[[:space:]]*return;/ { print NR; p = 1 }')"; fi
 c_arm="$(printf '%s\n' "$cred_body" | line_of 'WalletVault.armUnseal();')"
 c_unseal="$(printf '%s\n' "$cred_body" | line_of 'WalletVault.unseal(')"
 if [ -n "$c_gate" ] && [ -n "$c_res" ] && [ -n "$c_cb" ] && [ -n "$c_ret" ] && [ -n "$c_arm" ] && [ -n "$c_unseal" ] \
@@ -315,7 +330,7 @@ has "$UI" 'saved (old format — not yet bound to the device lock)' "ui.js label
 has "$UI" 'Your saved passphrase uses the older format without device-lock binding. Save it again to bind it to the device lock?' "ui.js asks to save a v1 passphrase again after unlocking"
 has "$UI" 'function nativeSealedFormat()' "ui.js has nativeSealedFormat()"
 has "$UI" 'Z0Native.sealedFormat()' "ui.js reads the sealed format through Z0Native.sealedFormat()"
-if grep -B1 -F 'public String sealedFormat()' "$DA" | grep -Fq '@JavascriptInterface'; then ok "sealedFormat() is exposed as a @JavascriptInterface"; else bad "sealedFormat() is exposed as a @JavascriptInterface" "@JavascriptInterface not found above sealedFormat()"; fi
+if grep -B1 -F 'public String sealedFormat()' "$DA" | match_f '@JavascriptInterface'; then ok "sealedFormat() is exposed as a @JavascriptInterface"; else bad "sealedFormat() is exposed as a @JavascriptInterface" "@JavascriptInterface not found above sealedFormat()"; fi
 
 echo "== documentation claims (F038 / F067 / F091 / F092 / F2 / F3 / F15 / F19)"
 lacks "$SEC" 'shown once during pairing' "SECURITY.md no longer claims the pairing output is shown once during pairing"
@@ -386,7 +401,7 @@ echo "== R1: re-lock after system prompts (RelockPolicy)"
 if [ -f "$RP" ]; then ok "app/src/com/gabara/z0node/RelockPolicy.java exists"; else bad "app/src/com/gabara/z0node/RelockPolicy.java exists" "file missing"; fi
 has "$RP" 'static boolean shouldLockAfterPrompt(boolean externalPrompt, boolean credentialJustConfirmed, boolean locked, boolean lockEnabled, boolean deviceSecure)' "RelockPolicy exposes shouldLockAfterPrompt(5 booleans)"
 has "$RP" 'return externalPrompt && !credentialJustConfirmed && !locked && lockEnabled && deviceSecure;' "RelockPolicy locks unless a Keyguard confirmation just succeeded (and only when unlocked/enabled/secure)"
-if [ -f "$RP" ] && grep -Eq '^import android\.' "$RP"; then bad "RelockPolicy has no Android imports (host-testable)" "android import found"; else ok "RelockPolicy has no Android imports (host-testable)"; fi
+if [ -f "$RP" ] && match_e '^import android\.' "$RP"; then bad "RelockPolicy has no Android imports (host-testable)" "android import found"; else ok "RelockPolicy has no Android imports (host-testable)"; fi
 has "$DA" 'private boolean externalPrompt = false;' "DashboardActivity tracks externalPrompt"
 has "$DA" 'private boolean promptAuthOk = false;' "DashboardActivity tracks promptAuthOk"
 has "$DA" 'private static volatile boolean pendingPromptReauth = false;' "DashboardActivity has the pendingPromptReauth hook"
@@ -422,11 +437,11 @@ ar_body="$(method_body "$DA" 'protected void onActivityResult(')"
 # R1/RESULT code list: the promptAuthOk condition must equal EXACTLY the eight Keyguard codes —
 # extract every REQ_ token from the condition and compare the sorted list (a regression adding
 # "|| requestCode == REQ_BACKUP_EXPORT" or any other code fails).
-cond_src="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f { print } f && /\)\)[[:space:]]*\{/ { exit }')"
+cond_src="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && !stop { print } f && /\)\)[[:space:]]*\{/ { stop = 1 }')"
 cond_got="$(printf '%s\n' "$cond_src" | grep -oE 'REQ_[A-Z_]+' | sort -u | tr '\n' ' ' | sed 's/ $//')"
 cond_want="REQ_BACKUP_EXPORT_CRED REQ_CRED REQ_RECOVER REQ_RECOVERY_CRED REQ_RESTORE_ACTIVATE REQ_SEAL REQ_TOKEN REQ_UNLOCK"
-cond_next="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && /\)\)[[:space:]]*\{/ { getline; print; exit }')"
-if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | grep -Fq 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | grep -Fq 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | grep -Fq 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
+cond_next="$(printf '%s\n' "$ar_body" | awk '/if \(resultCode == RESULT_OK/ { f = 1 } f && !stop && /\)\)[[:space:]]*\{/ { getline; print; stop = 1 }')"
+if [ -n "$cond_src" ] && printf '%s\n' "$cond_src" | match_f 'resultCode == RESULT_OK' && printf '%s\n' "$cond_src" | match_f 'requestCode == REQ_' && [ "$cond_got" = "$cond_want" ] && printf '%s\n' "$cond_next" | match_f 'promptAuthOk = true;'; then ok "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)"; else bad "onActivityResult marks promptAuthOk on RESULT_OK for exactly the eight Keyguard codes (condition token set equals the expected eight; not scan/SAF pickers, no extra REQ_ code)" "got=[$cond_got] want=[$cond_want] next=[$cond_next]"; fi
 resume_body="$(method_body "$DA" 'protected void onResume()')"
 r_pers="$(printf '%s\n' "$resume_body" | line_of 'boolean persistedPending = consumePersistedPromptPending();')"
 r_ext="$(printf '%s\n' "$resume_body" | line_of 'boolean wasExternal = externalPrompt || persistedPending;')"
@@ -470,7 +485,7 @@ else
   bad "requestBatteryExemption persists the prompt marker before both the primary and the fallback Settings launch and clears it on failure" "persist=[$(printf '%s\n' "$ma_batt" | grep -n -F 'persistBatteryPrompt' | tr '\n' ' ')] start=[$mb_start1]"
 fi
 ma_actions="$(method_body "$MA" 'private View buildActions()')"
-if printf '%s\n' "$ma_actions" | grep -Fq 'persistBatteryPrompt'; then bad "control panel / reload launches do not mark the battery prompt pending" "persistBatteryPrompt found in buildActions"; else ok "control panel / reload launches do not mark the battery prompt pending"; fi
+if printf '%s\n' "$ma_actions" | match_f 'persistBatteryPrompt'; then bad "control panel / reload launches do not mark the battery prompt pending" "persistBatteryPrompt found in buildActions"; else ok "control panel / reload launches do not mark the battery prompt pending"; fi
 count_eq "$MA" 'persistBatteryPrompt(true);' 2 "only the two battery Settings launches persist battery_prompt_pending=true"
 lacks "$MA" 'promptReauthPending' "MainActivity has no in-memory promptReauthPending left (replaced by the persisted marker)"
 ma_res="$(method_body "$MA" 'protected void onResume()')"
@@ -483,11 +498,11 @@ qr_note="$(printf '%s\n' "$qr_res" | line_of 'if (promptPaused) DashboardActivit
 qr_sn="$(printf '%s\n' "$qr_res" | line_of 'selfNav = false;')"
 qr_pp="$(printf '%s\n' "$qr_res" | line_of 'promptPaused = false;')"
 if [ -n "$qr_note" ] && [ -n "$qr_sn" ] && [ -n "$qr_pp" ] && [ "$qr_note" -lt "$qr_sn" ] && [ "$qr_note" -lt "$qr_pp" ]; then ok "QrScanActivity reports the CAMERA permission prompt return (only when promptPaused) before clearing the flags"; else bad "QrScanActivity reports the CAMERA permission prompt return (only when promptPaused) before clearing the flags" "note=[$qr_note] selfNav=[$qr_sn] promptPaused=[$qr_pp]"; fi
-if [ -f "$DA" ] && grep -Eq 'startActivity\(' "$DA" && [ "$(grep -c 'startActivity(' "$DA")" = 1 ]; then ok "startActivity( still appears only inside startChild"; else bad "startActivity( still appears only inside startChild" "count=$(grep -c 'startActivity(' "$DA" 2>/dev/null)"; fi
+if [ -f "$DA" ] && match_e 'startActivity\(' "$DA" && [ "$(grep -c 'startActivity(' "$DA")" = 1 ]; then ok "startActivity( still appears only inside startChild"; else bad "startActivity( still appears only inside startChild" "count=$(grep -c 'startActivity(' "$DA" 2>/dev/null)"; fi
 
 echo "== R2: auth-bound Keystore vault (VaultPolicy, WalletVault v2, REQ_SEAL)"
 if [ -f "$VP" ]; then ok "app/src/com/gabara/z0node/VaultPolicy.java exists"; else bad "app/src/com/gabara/z0node/VaultPolicy.java exists" "file missing"; fi
-if [ -f "$VP" ] && grep -Eq '^import android\.' "$VP"; then bad "VaultPolicy has no Android imports (host-testable)" "android import found"; else ok "VaultPolicy has no Android imports (host-testable)"; fi
+if [ -f "$VP" ] && match_e '^import android\.' "$VP"; then bad "VaultPolicy has no Android imports (host-testable)" "android import found"; else ok "VaultPolicy has no Android imports (host-testable)"; fi
 has "$VP" 'static final String PREFIX_V1 = "v1:";' "VaultPolicy defines PREFIX_V1 v1:"
 has "$VP" 'static final String PREFIX_V2 = "v2:";' "VaultPolicy defines PREFIX_V2 v2:"
 has "$VP" 'static final String ALIAS_V1 = "z0-wallet-unlock-v1";' "VaultPolicy defines the legacy alias z0-wallet-unlock-v1"
@@ -517,11 +532,11 @@ body_has "$WV" 'static SecretKey keyV1(boolean create)' 'new KeyGenParameterSpec
 body_has "$WV" 'static SecretKey keyV1(boolean create)' '.setUserAuthenticationRequired(false)' "keyV1 keeps the legacy non-auth-bound generation parameters"
 k2="$(method_body "$WV" 'static SecretKey keyV2(boolean create)')"
 # R2 key-parameter contract for BOTH key builders.
-key_params_ok() { printf '%s\n' "$1" | grep -Fq '.setBlockModes(KeyProperties.BLOCK_MODE_GCM)' && printf '%s\n' "$1" | grep -Fq '.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)' && printf '%s\n' "$1" | grep -Fq '.setKeySize(256)' && printf '%s\n' "$1" | grep -Fq '.setRandomizedEncryptionRequired(true)'; }
+key_params_ok() { printf '%s\n' "$1" | match_f '.setBlockModes(KeyProperties.BLOCK_MODE_GCM)' && printf '%s\n' "$1" | match_f '.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)' && printf '%s\n' "$1" | match_f '.setKeySize(256)' && printf '%s\n' "$1" | match_f '.setRandomizedEncryptionRequired(true)'; }
 k1_body="$(method_body "$WV" 'static SecretKey keyV1(boolean create)')"
 if key_params_ok "$k1_body"; then ok "keyV1 builder sets GCM, no padding, 256-bit key and randomized encryption required"; else bad "keyV1 builder sets GCM, no padding, 256-bit key and randomized encryption required" "keyV1 missing a KeyGen parameter"; fi
 if key_params_ok "$k2"; then ok "keyV2 builder sets GCM, no padding, 256-bit key and randomized encryption required"; else bad "keyV2 builder sets GCM, no padding, 256-bit key and randomized encryption required" "keyV2 missing a KeyGen parameter"; fi
-if printf '%s\n' "$k2" | grep -Fq 'new KeyGenParameterSpec.Builder(ALIAS_V2' && printf '%s\n' "$k2" | grep -Fq '.setUserAuthenticationRequired(true)' && printf '%s\n' "$k2" | grep -Fq 'if (Build.VERSION.SDK_INT >= 30) {' && printf '%s\n' "$k2" | grep -Fq 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL | KeyProperties.AUTH_BIOMETRIC_STRONG);' && printf '%s\n' "$k2" | grep -Fq '} else {' && printf '%s\n' "$k2" | grep -Fq 'b.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS);'; then ok "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s"; else bad "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s" "keyV2 body missing a piece"; fi
+if printf '%s\n' "$k2" | match_f 'new KeyGenParameterSpec.Builder(ALIAS_V2' && printf '%s\n' "$k2" | match_f '.setUserAuthenticationRequired(true)' && printf '%s\n' "$k2" | match_f 'if (Build.VERSION.SDK_INT >= 30) {' && printf '%s\n' "$k2" | match_f 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL | KeyProperties.AUTH_BIOMETRIC_STRONG);' && printf '%s\n' "$k2" | match_f '} else {' && printf '%s\n' "$k2" | match_f 'b.setUserAuthenticationValidityDurationSeconds(AUTH_VALIDITY_SECONDS);'; then ok "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s"; else bad "keyV2 is auth-bound: setUserAuthenticationRequired(true), API 30+ setUserAuthenticationParameters(30, DEVICE_CREDENTIAL|BIOMETRIC_STRONG), API 28-29 validity 30 s" "keyV2 body missing a piece"; fi
 k2_api30="$(printf '%s\n' "$k2" | line_of 'if (Build.VERSION.SDK_INT >= 30) {')"
 k2_params="$(printf '%s\n' "$k2" | line_of 'b.setUserAuthenticationParameters(AUTH_VALIDITY_SECONDS, KeyProperties.AUTH_DEVICE_CREDENTIAL')"
 k2_else="$(printf '%s\n' "$k2" | line_of '} else {')"
@@ -531,9 +546,9 @@ k2_get="$(printf '%s\n' "$k2" | line_of 'ks.getKey(ALIAS_V2, null)')"
 k2_catch="$(printf '%s\n' "$k2" | line_of 'catch (Exception e)')"
 k2_del="$(printf '%s\n' "$k2" | line_of 'deleteAlias(ALIAS_V2);')"
 k2_gen="$(printf '%s\n' "$k2" | line_of 'new KeyGenParameterSpec.Builder(ALIAS_V2')"
-if [ -n "$k2_get" ] && [ -n "$k2_catch" ] && [ -n "$k2_del" ] && [ -n "$k2_gen" ] && [ "$k2_get" -lt "$k2_catch" ] && [ "$k2_catch" -lt "$k2_del" ] && [ "$k2_del" -lt "$k2_gen" ] && printf '%s\n' "$k2" | grep -Fq 'if (!create) throw e;' && printf '%s\n' "$k2" | grep -Fq 'if (!create) return null;'; then ok "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error"; else bad "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error" "get=[$k2_get] catch=[$k2_catch] del=[$k2_del] gen=[$k2_gen]"; fi
+if [ -n "$k2_get" ] && [ -n "$k2_catch" ] && [ -n "$k2_del" ] && [ -n "$k2_gen" ] && [ "$k2_get" -lt "$k2_catch" ] && [ "$k2_catch" -lt "$k2_del" ] && [ "$k2_del" -lt "$k2_gen" ] && printf '%s\n' "$k2" | match_f 'if (!create) throw e;' && printf '%s\n' "$k2" | match_f 'if (!create) return null;'; then ok "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error"; else bad "keyV2 recovers from an unusable existing alias: getKey is wrapped, create=true deletes the alias and generates a new key, create=false propagates the Keystore error" "get=[$k2_get] catch=[$k2_catch] del=[$k2_del] gen=[$k2_gen]"; fi
 seal_b="$(method_body "$WV" 'static void seal(File f, String passphrase)')"
-if printf '%s\n' "$seal_b" | grep -Fq 'SecretKey k = keyV2(true);' && printf '%s\n' "$seal_b" | grep -Fq 'catch (UserNotAuthenticatedException e)' && printf '%s\n' "$seal_b" | grep -Fq 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$seal_b" | grep -Fq 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$seal_b" | grep -Fq 'c = reinitEncryptAfterKeyReset();' && printf '%s\n' "$seal_b" | grep -Fq 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);' && printf '%s\n' "$seal_b" | grep -Fq 'writeAtomic(f, PREFIX_V2 +' && printf '%s\n' "$seal_b" | grep -Fq 'deleteAlias(ALIAS_V1);'; then ok "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias"; else bad "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias" "seal body missing a piece"; fi
+if printf '%s\n' "$seal_b" | match_f 'SecretKey k = keyV2(true);' && printf '%s\n' "$seal_b" | match_f 'catch (UserNotAuthenticatedException e)' && printf '%s\n' "$seal_b" | match_f 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$seal_b" | match_f 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$seal_b" | match_f 'c = reinitEncryptAfterKeyReset();' && printf '%s\n' "$seal_b" | match_f 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);' && printf '%s\n' "$seal_b" | match_f 'writeAtomic(f, PREFIX_V2 +' && printf '%s\n' "$seal_b" | match_f 'deleteAlias(ALIAS_V1);'; then ok "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias"; else bad "seal encrypts with the v2 key, maps UserNotAuthenticatedException to AuthRequiredException, retries once after a key reset, maps other failures to KeyUnusable, writes v2:<iv>:<ct> and deletes the legacy v1 alias" "seal body missing a piece"; fi
 seal_auth_line="$(printf '%s\n' "$seal_b" | line_of 'throw new AuthRequiredException(')"
 seal_write_line="$(printf '%s\n' "$seal_b" | line_of 'writeAtomic(f, PREFIX_V2 +')"
 seal_v1del_line="$(printf '%s\n' "$seal_b" | line_of 'deleteAlias(ALIAS_V1);')"
@@ -543,7 +558,7 @@ if [ "$(printf '%s\n' "$seal_b" | grep -Fc 'reinitEncryptAfterKeyReset();' || tr
 re_body="$(method_body "$WV" 'private static Cipher reinitEncryptAfterKeyReset()')"
 re_del="$(printf '%s\n' "$re_body" | line_of 'deleteAlias(ALIAS_V2);')"
 re_key="$(printf '%s\n' "$re_body" | line_of 'SecretKey k = keyV2(true);')"
-if [ -n "$re_del" ] && [ -n "$re_key" ] && [ "$re_del" -lt "$re_key" ] && printf '%s\n' "$re_body" | grep -Fq 'retry.init(Cipher.ENCRYPT_MODE, k);' && printf '%s\n' "$re_body" | grep -Fq 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$re_body" | grep -Fq 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);'; then ok "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG"; else bad "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG" "del=[$re_del] key=[$re_key]"; fi
+if [ -n "$re_del" ] && [ -n "$re_key" ] && [ "$re_del" -lt "$re_key" ] && printf '%s\n' "$re_body" | match_f 'retry.init(Cipher.ENCRYPT_MODE, k);' && printf '%s\n' "$re_body" | match_f 'throw new AuthRequiredException("device lock confirmation required before saving the passphrase", e);' && printf '%s\n' "$re_body" | match_f 'throw new IllegalStateException(KEY_UNUSABLE_MSG, e);'; then ok "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG"; else bad "reinitEncryptAfterKeyReset deletes the v2 alias, regenerates the key and retries init once; UserNotAuthenticated -> AuthRequired, anything else -> KEY_UNUSABLE_MSG" "del=[$re_del] key=[$re_key]"; fi
 un_body="$(method_body "$WV" 'static String unseal(File f)')"
 u_arm="$(printf '%s\n' "$un_body" | line_of 'unsealArmed = false;')"
 u_read="$(printf '%s\n' "$un_body" | line_of 'String s = read(f);')"
@@ -552,26 +567,26 @@ if [ -n "$u_arm" ] && [ -n "$u_read" ] && [ -n "$u_dec" ] && [ "$u_arm" -lt "$u_
 u_try="$(printf '%s\n' "$un_body" | line_of 'try {')"
 u_mig="$(printf '%s\n' "$un_body" | line_of 'seal(f, pass);')"
 u_catch="$(printf '%s\n' "$un_body" | line_of 'catch (Throwable ignored)')"
-if printf '%s\n' "$un_body" | grep -Fq 'String format = VaultPolicy.formatOf(s);' && printf '%s\n' "$un_body" | grep -Fq 'if (format.isEmpty()) throw new IllegalStateException("unrecognised sealed passphrase file");' && printf '%s\n' "$un_body" | grep -Fq 'if (!VaultPolicy.looksComplete(s)) throw new IllegalStateException("damaged sealed passphrase file");' && printf '%s\n' "$un_body" | grep -Fq 'if (VaultPolicy.isAuthBound(format)) return decryptV2(f, iv, ct);' && printf '%s\n' "$un_body" | grep -Fq 'c.init(Cipher.DECRYPT_MODE, keyV1(false), new GCMParameterSpec(128, iv));' && printf '%s\n' "$un_body" | grep -Fq 'seal(f, pass);' && [ -n "$u_try" ] && [ -n "$u_mig" ] && [ -n "$u_catch" ] && [ "$u_try" -lt "$u_mig" ] && [ "$u_mig" -lt "$u_catch" ] && [ "$((u_catch - u_mig))" -le 3 ]; then ok "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it"; else bad "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it" "try=[$u_try] seal=[$u_mig] catch=[$u_catch]"; fi
+if printf '%s\n' "$un_body" | match_f 'String format = VaultPolicy.formatOf(s);' && printf '%s\n' "$un_body" | match_f 'if (format.isEmpty()) throw new IllegalStateException("unrecognised sealed passphrase file");' && printf '%s\n' "$un_body" | match_f 'if (!VaultPolicy.looksComplete(s)) throw new IllegalStateException("damaged sealed passphrase file");' && printf '%s\n' "$un_body" | match_f 'if (VaultPolicy.isAuthBound(format)) return decryptV2(f, iv, ct);' && printf '%s\n' "$un_body" | match_f 'c.init(Cipher.DECRYPT_MODE, keyV1(false), new GCMParameterSpec(128, iv));' && printf '%s\n' "$un_body" | match_f 'seal(f, pass);' && [ -n "$u_try" ] && [ -n "$u_mig" ] && [ -n "$u_catch" ] && [ "$u_try" -lt "$u_mig" ] && [ "$u_mig" -lt "$u_catch" ] && [ "$((u_catch - u_mig))" -le 3 ]; then ok "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it"; else bad "unseal keeps the legacy v1 path and migrates to v2 inside a try whose catch (Throwable ignored) follows it" "try=[$u_try] seal=[$u_mig] catch=[$u_catch]"; fi
 v2_body="$(method_body "$WV" 'private static String decryptV2(File f, byte[] iv, byte[] ct)')"
-una_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(UserNotAuthenticatedException/ { f = 1 } f { print } f && /NOT_ACCEPTED_MSG/ { exit }')"
-if printf '%s\n' "$una_blk" | grep -Fq 'throw new IllegalStateException(NOT_ACCEPTED_MSG, e);' && ! printf '%s\n' "$una_blk" | grep -Fq 'dropUnusableV2'; then ok "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance"; else bad "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance" "block=[$una_blk]"; fi
-kp_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(KeyPermanentlyInvalidatedException e\)/ { f = 1 } f { print } f && /INVALIDATED_MSG/ { exit }')"
-if printf '%s\n' "$kp_blk" | grep -Fq 'dropUnusableV2(f);' && printf '%s\n' "$kp_blk" | grep -Fq 'throw new IllegalStateException(INVALIDATED_MSG, e);'; then ok "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance"; else bad "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance" "block=[$kp_blk]"; fi
-key_blk="$(printf '%s\n' "$v2_body" | awk '/k = keyV2\(false\);/ { f = 1 } f { print } f && /if \(k == null\)/ { exit }')"
+una_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(UserNotAuthenticatedException/ { f = 1 } f && !stop { print } f && /NOT_ACCEPTED_MSG/ { stop = 1 }')"
+if printf '%s\n' "$una_blk" | match_f 'throw new IllegalStateException(NOT_ACCEPTED_MSG, e);' && ! printf '%s\n' "$una_blk" | match_f 'dropUnusableV2'; then ok "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance"; else bad "v2 UserNotAuthenticatedException keeps the sealed file and throws the not-accepted guidance" "block=[$una_blk]"; fi
+kp_blk="$(printf '%s\n' "$v2_body" | awk '/catch \(KeyPermanentlyInvalidatedException e\)/ { f = 1 } f && !stop { print } f && /INVALIDATED_MSG/ { stop = 1 }')"
+if printf '%s\n' "$kp_blk" | match_f 'dropUnusableV2(f);' && printf '%s\n' "$kp_blk" | match_f 'throw new IllegalStateException(INVALIDATED_MSG, e);'; then ok "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance"; else bad "v2 init/doFinal KeyPermanentlyInvalidatedException drops the unusable vault with the invalidated guidance" "block=[$kp_blk]"; fi
+key_blk="$(printf '%s\n' "$v2_body" | awk '/k = keyV2\(false\);/ { f = 1 } f && !stop { print } f && /if \(k == null\)/ { stop = 1 }')"
 kb_if="$(printf '%s\n' "$key_blk" | line_of 'if (isPermanentInvalidation(e)) {')"
 kb_inv="$(printf '%s\n' "$key_blk" | line_of 'throw new IllegalStateException(INVALIDATED_MSG, e);')"
 kb_retry="$(printf '%s\n' "$key_blk" | line_of 'throw new IllegalStateException(RETRY_MSG, e);')"
-if [ -n "$kb_if" ] && [ -n "$kb_inv" ] && [ -n "$kb_retry" ] && [ "$kb_if" -lt "$kb_inv" ] && [ "$kb_inv" -lt "$kb_retry" ] && printf '%s\n' "$key_blk" | grep -Fq 'catch (Exception e)' && printf '%s\n' "$key_blk" | grep -Fq 'dropUnusableV2(f);'; then ok "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)"; else bad "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)" "if=[$kb_if] inv=[$kb_inv] retry=[$kb_retry]"; fi
-kn_blk="$(printf '%s\n' "$v2_body" | awk '/if \(k == null\)/ { f = 1 } f { print } f && /INVALIDATED_MSG/ { exit }')"
-if printf '%s\n' "$kn_blk" | grep -Fq 'dropUnusableV2(f);' && printf '%s\n' "$kn_blk" | grep -Fq 'throw new IllegalStateException(INVALIDATED_MSG);'; then ok "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance"; else bad "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance" "block=[$kn_blk]"; fi
-if printf '%s\n' "$v2_body" | grep -Fq 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$v2_body" | grep -Fq 'k = keyV2(false);' && [ "$(printf '%s\n' "$v2_body" | grep -Fc 'dropUnusableV2(f);' || true)" -ge 3 ]; then ok "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault"; else bad "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault" "v2 body missing a piece"; fi
+if [ -n "$kb_if" ] && [ -n "$kb_inv" ] && [ -n "$kb_retry" ] && [ "$kb_if" -lt "$kb_inv" ] && [ "$kb_inv" -lt "$kb_retry" ] && printf '%s\n' "$key_blk" | match_f 'catch (Exception e)' && printf '%s\n' "$key_blk" | match_f 'dropUnusableV2(f);'; then ok "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)"; else bad "decryptV2 keeps the saved passphrase on a generic Keystore failure (RETRY_MSG) and drops it only on a permanent invalidation (INVALIDATED_MSG)" "if=[$kb_if] inv=[$kb_inv] retry=[$kb_retry]"; fi
+kn_blk="$(printf '%s\n' "$v2_body" | awk '/if \(k == null\)/ { f = 1 } f && !stop { print } f && /INVALIDATED_MSG/ { stop = 1 }')"
+if printf '%s\n' "$kn_blk" | match_f 'dropUnusableV2(f);' && printf '%s\n' "$kn_blk" | match_f 'throw new IllegalStateException(INVALIDATED_MSG);'; then ok "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance"; else bad "v2 missing alias (k == null) drops the unusable vault with the invalidated guidance" "block=[$kn_blk]"; fi
+if printf '%s\n' "$v2_body" | match_f 'catch (KeyPermanentlyInvalidatedException e)' && printf '%s\n' "$v2_body" | match_f 'k = keyV2(false);' && [ "$(printf '%s\n' "$v2_body" | grep -Fc 'dropUnusableV2(f);' || true)" -ge 3 ]; then ok "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault"; else bad "v2 permanent invalidation/removed key (KeyPermanentlyInvalidatedException, permanent invalidation from keyV2, missing key) drops the unusable vault" "v2 body missing a piece"; fi
 perm_b="$(method_body "$WV" 'private static boolean isPermanentInvalidation(Throwable t)')"
-if printf '%s\n' "$perm_b" | grep -Fq 'c instanceof KeyPermanentlyInvalidatedException' && printf '%s\n' "$perm_b" | grep -Fq '.contains("invalidated")'; then ok "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message"; else bad "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message" "helper body missing a piece"; fi
+if printf '%s\n' "$perm_b" | match_f 'c instanceof KeyPermanentlyInvalidatedException' && printf '%s\n' "$perm_b" | match_f '.contains("invalidated")'; then ok "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message"; else bad "isPermanentInvalidation checks KeyPermanentlyInvalidatedException in the cause chain and an 'invalidated' message" "helper body missing a piece"; fi
 drop_b="$(method_body "$WV" 'private static void dropUnusableV2(File f)')"
-if printf '%s\n' "$drop_b" | grep -Fq 'f.delete();' && printf '%s\n' "$drop_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v2"));' && ! printf '%s\n' "$drop_b" | grep -Fq 'aliasFor("v1")' && ! printf '%s\n' "$drop_b" | grep -Fq 'z0-wallet'; then ok "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias"; else bad "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias" "drop body=[$drop_b]"; fi
+if printf '%s\n' "$drop_b" | match_f 'f.delete();' && printf '%s\n' "$drop_b" | match_f 'deleteAlias(VaultPolicy.aliasFor("v2"));' && ! printf '%s\n' "$drop_b" | match_f 'aliasFor("v1")' && ! printf '%s\n' "$drop_b" | match_f 'z0-wallet'; then ok "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias"; else bad "dropUnusableV2 deletes only the sealed file and the v2 alias (VaultPolicy.aliasFor) — never the wallet file or the legacy alias" "drop body=[$drop_b]"; fi
 forget_b="$(method_body "$WV" 'static void forget(File f)')"
-if printf '%s\n' "$forget_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v1"));' && printf '%s\n' "$forget_b" | grep -Fq 'deleteAlias(VaultPolicy.aliasFor("v2"));'; then ok "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)"; else bad "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)" "forget body missing an alias"; fi
+if printf '%s\n' "$forget_b" | match_f 'deleteAlias(VaultPolicy.aliasFor("v1"));' && printf '%s\n' "$forget_b" | match_f 'deleteAlias(VaultPolicy.aliasFor("v2"));'; then ok "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)"; else bad "forget deletes the file and both Keystore aliases through VaultPolicy.aliasFor (v1 and v2)" "forget body missing an alias"; fi
 has "$DA" 'private static final int REQ_SEAL = 111;' "DashboardActivity defines REQ_SEAL = 111"
 has "$DA" 'private String pendingSealPass = null;' "DashboardActivity keeps pendingSealPass"
 sp_body="$(method_body "$DA" 'public void sealPassphrase(String pass)')"
@@ -579,10 +594,10 @@ sp_try="$(printf '%s\n' "$sp_body" | line_of 'try {')"
 sp_kg="$(printf '%s\n' "$sp_body" | line_of 'km.createConfirmDeviceCredentialIntent("Save passphrase", "Confirm your screen lock to bind the saved passphrase to it")')"
 sp_start="$(printf '%s\n' "$sp_body" | line_of 'startChildForResult(i, REQ_SEAL);')"
 sp_catch="$(printf '%s\n' "$sp_body" | line_of '} catch (Throwable t) {')"
-if [ -n "$sp_try" ] && [ -n "$sp_kg" ] && [ -n "$sp_start" ] && [ -n "$sp_catch" ] && [ "$sp_try" -lt "$sp_kg" ] && [ "$sp_kg" -lt "$sp_start" ] && [ "$sp_start" -lt "$sp_catch" ] && printf '%s\n' "$sp_body" | grep -Fq 'WalletVault.deviceSecure(DashboardActivity.this)' && printf '%s\n' "$sp_body" | grep -Fq 'pendingSealPass = p;'; then ok "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker"; else bad "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker" "try=[$sp_try] kg=[$sp_kg] start=[$sp_start] catch=[$sp_catch]"; fi
-if [ -n "$sp_try" ] && [ -n "$sp_catch" ] && [ -n "$sp_kg" ] && printf '%s\n' "$sp_body" | awk -v a="$sp_try" -v b="$sp_catch" 'NR > a && NR < b && /if \(i == null\) \{/ { f = 1 } f && /"Device lock confirmation is not available on this device\."/ { print "ok"; exit }' | grep -Fq ok; then ok "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)"; else bad "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)" "null branch not inside the try"; fi
+if [ -n "$sp_try" ] && [ -n "$sp_kg" ] && [ -n "$sp_start" ] && [ -n "$sp_catch" ] && [ "$sp_try" -lt "$sp_kg" ] && [ "$sp_kg" -lt "$sp_start" ] && [ "$sp_start" -lt "$sp_catch" ] && printf '%s\n' "$sp_body" | match_f 'WalletVault.deviceSecure(DashboardActivity.this)' && printf '%s\n' "$sp_body" | match_f 'pendingSealPass = p;'; then ok "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker"; else bad "sealPassphrase creates the Keyguard intent inside the try/catch and prompts Keyguard (Save passphrase) before the REQ_SEAL seal worker" "try=[$sp_try] kg=[$sp_kg] start=[$sp_start] catch=[$sp_catch]"; fi
+if [ -n "$sp_try" ] && [ -n "$sp_catch" ] && [ -n "$sp_kg" ] && printf '%s\n' "$sp_body" | awk -v a="$sp_try" -v b="$sp_catch" 'NR > a && NR < b && /if \(i == null\) \{/ { f = 1 } f && !p && /"Device lock confirmation is not available on this device\."/ { print "ok"; p = 1 }' | match_f ok; then ok "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)"; else bad "the null-Keyguard-intent branch is inside the sealPassphrase try/catch (clean error callback, no crash)" "null branch not inside the try"; fi
 body_lacks "$DA" 'public void sealPassphrase(String pass)' 'WalletVault.seal(' "sealPassphrase never seals without the Keyguard confirmation"
-seal_br="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_SEAL\)/ { f = 1 } f { print } f && /else if \(requestCode == REQ_BACKUP_EXPORT\)/ { exit }')"
+seal_br="$(printf '%s\n' "$ar_body" | awk '/else if \(requestCode == REQ_SEAL\)/ { f = 1 } f && !stop { print } f && /else if \(requestCode == REQ_BACKUP_EXPORT\)/ { stop = 1 }')"
 sb_pend="$(printf '%s\n' "$seal_br" | line_of 'final String p = pendingSealPass;')"
 sb_ok="$(printf '%s\n' "$seal_br" | line_of 'if (resultCode != RESULT_OK) {')"
 sb_cb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", false, "Device lock was not confirmed — the passphrase was not saved.");')"
@@ -591,10 +606,10 @@ sb_pcb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", false, "the save was in
 sb_seal="$(printf '%s\n' "$seal_br" | line_of 'WalletVault.seal(WalletVault.file(DashboardActivity.this), p);')"
 sb_okcb="$(printf '%s\n' "$seal_br" | line_of 'cb("seal", true, "");')"
 sb_ret_cancel=""
-if [ -n "$sb_cb" ]; then sb_ret_cancel="$(printf '%s\n' "$seal_br" | awk -v a="$sb_cb" 'NR > a && /^[[:space:]]*return;/ { print NR; exit }')"; fi
+if [ -n "$sb_cb" ]; then sb_ret_cancel="$(printf '%s\n' "$seal_br" | awk -v a="$sb_cb" 'NR > a && !p && /^[[:space:]]*return;/ { print NR; p = 1 }')"; fi
 sb_ret_null=""
-if [ -n "$sb_pcb" ] && [ -n "$sb_seal" ]; then sb_ret_null="$(printf '%s\n' "$seal_br" | awk -v a="$sb_pcb" -v b="$sb_seal" 'NR > a && NR < b && /^[[:space:]]*return;/ { print NR; exit }')"; fi
-if [ -n "$sb_pend" ] && [ -n "$sb_ok" ] && [ -n "$sb_cb" ] && [ -n "$sb_ret_cancel" ] && [ -n "$sb_p" ] && [ -n "$sb_pcb" ] && [ -n "$sb_ret_null" ] && [ -n "$sb_seal" ] && [ -n "$sb_okcb" ] && [ "$sb_pend" -lt "$sb_ok" ] && [ "$sb_ok" -lt "$sb_cb" ] && [ "$sb_cb" -lt "$sb_ret_cancel" ] && [ "$sb_ret_cancel" -lt "$sb_p" ] && [ "$sb_p" -lt "$sb_pcb" ] && [ "$sb_pcb" -lt "$sb_ret_null" ] && [ "$sb_ret_null" -lt "$sb_seal" ] && [ "$sb_seal" -lt "$sb_okcb" ] && printf '%s\n' "$seal_br" | grep -Fq '"z0-vault-seal"'; then ok "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback"; else bad "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback" "pend=[$sb_pend] ok=[$sb_ok] cb=[$sb_cb/$sb_ret_cancel] p=[$sb_p/$sb_pcb/$sb_ret_null] seal=[$sb_seal] okcb=[$sb_okcb]"; fi
+if [ -n "$sb_pcb" ] && [ -n "$sb_seal" ]; then sb_ret_null="$(printf '%s\n' "$seal_br" | awk -v a="$sb_pcb" -v b="$sb_seal" 'NR > a && NR < b && !p && /^[[:space:]]*return;/ { print NR; p = 1 }')"; fi
+if [ -n "$sb_pend" ] && [ -n "$sb_ok" ] && [ -n "$sb_cb" ] && [ -n "$sb_ret_cancel" ] && [ -n "$sb_p" ] && [ -n "$sb_pcb" ] && [ -n "$sb_ret_null" ] && [ -n "$sb_seal" ] && [ -n "$sb_okcb" ] && [ "$sb_pend" -lt "$sb_ok" ] && [ "$sb_ok" -lt "$sb_cb" ] && [ "$sb_cb" -lt "$sb_ret_cancel" ] && [ "$sb_ret_cancel" -lt "$sb_p" ] && [ "$sb_p" -lt "$sb_pcb" ] && [ "$sb_pcb" -lt "$sb_ret_null" ] && [ "$sb_ret_null" -lt "$sb_seal" ] && [ "$sb_seal" -lt "$sb_okcb" ] && printf '%s\n' "$seal_br" | match_f '"z0-vault-seal"'; then ok "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback"; else bad "REQ_SEAL branch order: take pendingSealPass -> RESULT_OK check -> cancel message + return -> p == null interrupted message + return -> v2 seal worker -> ok callback" "pend=[$sb_pend] ok=[$sb_ok] cb=[$sb_cb/$sb_ret_cancel] p=[$sb_p/$sb_pcb/$sb_ret_null] seal=[$sb_seal] okcb=[$sb_okcb]"; fi
 body_has "$DA" 'private static String shortErr(Throwable t)' 's.length() > 300' "shortErr caps error text at 300 characters so the vault guidance fits"
 body_has "$DA" 'private static String shortErr(Throwable t)' 'substring(0, 300)' "shortErr truncates at 300 characters"
 lacks "$DA" 's.length() > 180' "shortErr no longer caps at 180 characters"
@@ -614,7 +629,7 @@ body_has "$NS" 'private Process spawn(' 'pb.environment().put("Z0_NO_PAIRING_COD
 body_has "$NS" 'private Process spawn(' 'pb.environment().put("Z0_MACHINE_ID", machineId);' "Z0_MACHINE_ID is still passed to the child processes"
 # R4 follow-up (finding 18): pure-Java LogScrub + scrubbing an existing z0d.log before spawn.
 if [ -f "$LS" ]; then ok "app/src/com/gabara/z0node/LogScrub.java exists"; else bad "app/src/com/gabara/z0node/LogScrub.java exists" "file missing"; fi
-if [ -f "$LS" ] && grep -Eq '^import android\.' "$LS"; then bad "LogScrub has no Android imports (host-testable)" "android import found"; else ok "LogScrub has no Android imports (host-testable)"; fi
+if [ -f "$LS" ] && match_e '^import android\.' "$LS"; then bad "LogScrub has no Android imports (host-testable)" "android import found"; else ok "LogScrub has no Android imports (host-testable)"; fi
 has "$LS" 'static final String PREFIX = "z0v1:";' "LogScrub masks the z0v1: pairing prefix"
 has "$LS" 'static final String REDACTED = PREFIX + "[redacted]";' "LogScrub replaces a pairing token with z0v1:[redacted]"
 has "$LS" 'static String maskPairingCodes(String text)' "LogScrub has maskPairingCodes(String)"
@@ -627,7 +642,7 @@ rl_scrub="$(line_of 'scrubZ0dLog(new File(logs, "z0d.log"))' < "$NS")"
 rl_spawn="$(line_of 'spawn("z0d", a.toArray(new String[0]), new File(logs, "z0d.log"));' < "$NS")"
 if [ -n "$rl_rot" ] && [ -n "$rl_scrub" ] && [ -n "$rl_spawn" ] && [ "$rl_rot" -lt "$rl_scrub" ] && [ "$rl_scrub" -lt "$rl_spawn" ]; then ok "the z0d spawn branch scrubs logs/z0d.log after rotateIfBig(4 MB) and before spawn(z0d)"; else bad "the z0d spawn branch scrubs logs/z0d.log after rotateIfBig(4 MB) and before spawn(z0d)" "rotate=[$rl_rot] scrub=[$rl_scrub] spawn=[$rl_spawn]"; fi
 has "$NS" 'z0d.log: masked " + masked + " pairing code(s) written by an earlier version' "NodeService logs the masked pairing-code count"
-if [ -n "$rl_scrub" ] && sed -n "$((rl_scrub - 1)),$((rl_scrub + 6))p" "$NS" | grep -Fq 'catch (Throwable t)'; then ok "the z0d.log scrub is wrapped in a try/catch (logged once on failure)"; else bad "the z0d.log scrub is wrapped in a try/catch (logged once on failure)" "no catch near the scrub call"; fi
+if [ -n "$rl_scrub" ] && sed -n "$((rl_scrub - 1)),$((rl_scrub + 6))p" "$NS" | match_f 'catch (Throwable t)'; then ok "the z0d.log scrub is wrapped in a try/catch (logged once on failure)"; else bad "the z0d.log scrub is wrapped in a try/catch (logged once on failure)" "no catch near the scrub call"; fi
 has "$LP" 'std::env::var("Z0_NO_PAIRING_CODE_LOG")' "patches/android-log-privacy.patch reads Z0_NO_PAIRING_CODE_LOG in z0d"
 has "$LP" 'in full wallet mode: Staking & Voting -> Voting -> Show pairing code' "patches/android-log-privacy.patch's hidden note points to the fresh-auth Show pairing code flow"
 has "$RN" '-p z0-node --bin z0d' "tests/host/run_native_tests.sh runs the z0-node z0d bin tests"
@@ -645,7 +660,7 @@ s_bg="$(printf '%s\n' "$stop_body" | line_of 'backgroundSecure = true;')"
 s_flag="$(printf '%s\n' "$stop_body" | line_of 'applySecureFlag();')"
 s_sup="$(printf '%s\n' "$stop_body" | line_of 'super.onStop();')"
 if [ -n "$s_bg" ] && [ -n "$s_flag" ] && [ -n "$s_sup" ] && [ "$s_bg" -lt "$s_flag" ] && [ "$s_flag" -lt "$s_sup" ]; then ok "onStop sets backgroundSecure and FLAG_SECURE before super.onStop()"; else bad "onStop sets backgroundSecure and FLAG_SECURE before super.onStop()" "bg=[$s_bg] flag=[$s_flag] super=[$s_sup]"; fi
-if [ -n "$r_bg" ] && printf '%s\n' "$resume_body" | grep -Fq 'backgroundSecure = false;' && printf '%s\n' "$resume_body" | grep -Fq 'applySecureFlag();'; then ok "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)"; else bad "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)" "bg=[$r_bg] flag=[$r_flag]"; fi
+if [ -n "$r_bg" ] && printf '%s\n' "$resume_body" | match_f 'backgroundSecure = false;' && printf '%s\n' "$resume_body" | match_f 'applySecureFlag();'; then ok "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)"; else bad "onResume clears backgroundSecure and re-evaluates FLAG_SECURE (cleared for the unlocked foreground dashboard)" "bg=[$r_bg] flag=[$r_flag]"; fi
 
 echo "== R3: vote-journal history carry-over on restore activation"
 has "$BZ" 'static final long MAX_CARRIED_VOTE_JOURNAL = 8L * 1024L * 1024L;' "BackupZip caps the carried vote journal at 8 MiB"
@@ -653,7 +668,7 @@ act_body="$(method_body "$BZ" 'static String activateRestore(File z0Base, long n
 a_cv="$(printf '%s\n' "$act_body" | line_of 'carryVoteHistory(')"
 a_pend="$(printf '%s\n' "$act_body" | line_of 'if (!pending.delete())')"
 if [ -n "$a_cv" ] && [ -n "$a_pend" ] && [ "$a_cv" -lt "$a_pend" ]; then ok "activateRestore carries the vote history before deleting the pending marker (failure keeps it locked)"; else bad "activateRestore carries the vote history before deleting the pending marker (failure keeps it locked)" "carry=[$a_cv] delete=[$a_pend]"; fi
-if printf '%s\n' "$act_body" | grep -Fq 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.VOTE_JOURNAL), new File(z0Base, BackupPolicy.VOTE_JOURNAL))' && printf '%s\n' "$act_body" | grep -Fq 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.WALLET_VOTE_JOURNAL), new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL))'; then ok "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings"; else bad "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings" "journal pairs missing"; fi
+if printf '%s\n' "$act_body" | match_f 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.VOTE_JOURNAL), new File(z0Base, BackupPolicy.VOTE_JOURNAL))' && printf '%s\n' "$act_body" | match_f 'carryVoteHistory(backupJournalSource(prevDir, BackupPolicy.WALLET_VOTE_JOURNAL), new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL))'; then ok "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings"; else bad "activateRestore carries data/voter/votes and data/wallet/z0-wallet.votes from previous-device/backup to the live .old siblings" "journal pairs missing"; fi
 has "$BZ" 'carried.add(BackupPolicy.VOTE_JOURNAL + ".old");' "the carried voter journal is data/voter/votes.old"
 has "$BZ" 'carried.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");' "the carried wallet journal is data/wallet/z0-wallet.votes.old"
 # R3 follow-up: .old backup entries are collected/allowed/quarantined journals; activation falls
@@ -661,11 +676,11 @@ has "$BZ" 'carried.add(BackupPolicy.WALLET_VOTE_JOURNAL + ".old");' "the carried
 has "$BP" 'if (name.equals(VOTE_JOURNAL) || name.equals(VOTE_JOURNAL + ".old")) return true;' "BackupPolicy.isJournal treats data/voter/votes.old as a journal"
 count_eq "$BZ" '"data/voter/votes.old"' 2 "BackupZip allows and collects data/voter/votes.old (VOTER_FILES + collect list)"
 src_body="$(method_body "$BZ" 'private static File backupJournalSource(File prevDir, String live)')"
-if printf '%s\n' "$src_body" | grep -Fq 'new File(prevDir, "backup/" + live)' && printf '%s\n' "$src_body" | grep -Fq 'if (liveCopy.isFile()) return liveCopy;' && printf '%s\n' "$src_body" | grep -Fq 'return new File(prevDir, "backup/" + live + ".old");'; then ok "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old"; else bad "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old" "source helper missing a piece"; fi
-if printf '%s\n' "$act_body" | grep -Fq 'new File(z0Base, BackupPolicy.VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | grep -Fq 'new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | grep -Fq 'rj.append(",\"vote_history_imported\":").append(!present.isEmpty());' && printf '%s\n' "$act_body" | grep -Fq 'rj.append(",\"vote_history_files\":").append(jsonList(present));'; then ok "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)"; else bad "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)" "recovery.json fields missing"; fi
-if printf '%s\n' "$act_body" | grep -Fq 'if (present.isEmpty()) {' && printf '%s\n' "$act_body" | grep -Fq 'fresh journals are created on the next start and import the vote history from the carried .old journal' && printf '%s\n' "$act_body" | grep -Fq 'rj.append("fresh journals are created on the next start");'; then ok "the recovery.json note mentions importing the carried .old history only when an .old file is present"; else bad "the recovery.json note mentions importing the carried .old history only when an .old file is present" "note conditional missing"; fi
+if printf '%s\n' "$src_body" | match_f 'new File(prevDir, "backup/" + live)' && printf '%s\n' "$src_body" | match_f 'if (liveCopy.isFile()) return liveCopy;' && printf '%s\n' "$src_body" | match_f 'return new File(prevDir, "backup/" + live + ".old");'; then ok "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old"; else bad "backupJournalSource prefers backup/<live> and falls back to backup/<live>.old" "source helper missing a piece"; fi
+if printf '%s\n' "$act_body" | match_f 'new File(z0Base, BackupPolicy.VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | match_f 'new File(z0Base, BackupPolicy.WALLET_VOTE_JOURNAL + ".old").isFile()' && printf '%s\n' "$act_body" | match_f 'rj.append(",\"vote_history_imported\":").append(!present.isEmpty());' && printf '%s\n' "$act_body" | match_f 'rj.append(",\"vote_history_files\":").append(jsonList(present));'; then ok "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)"; else bad "recovery.json records vote_history_imported and vote_history_files from the .old files actually present at the destination (retry-safe)" "recovery.json fields missing"; fi
+if printf '%s\n' "$act_body" | match_f 'if (present.isEmpty()) {' && printf '%s\n' "$act_body" | match_f 'fresh journals are created on the next start and import the vote history from the carried .old journal' && printf '%s\n' "$act_body" | match_f 'rj.append("fresh journals are created on the next start");'; then ok "the recovery.json note mentions importing the carried .old history only when an .old file is present"; else bad "the recovery.json note mentions importing the carried .old history only when an .old file is present" "note conditional missing"; fi
 cv_body="$(method_body "$BZ" 'private static boolean carryVoteHistory(File src, File liveJournal)')"
-if printf '%s\n' "$cv_body" | grep -Fq 'if (!src.isFile()) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'if (len <= 0 || len > MAX_CARRIED_VOTE_JOURNAL) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'if (liveJournal.exists() || old.exists()) return false;' && printf '%s\n' "$cv_body" | grep -Fq 'writePrivate(old, buf);' && printf '%s\n' "$cv_body" | grep -Fq 'return true;'; then ok "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old"; else bad "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old" "carryVoteHistory body missing a piece"; fi
+if printf '%s\n' "$cv_body" | match_f 'if (!src.isFile()) return false;' && printf '%s\n' "$cv_body" | match_f 'if (len <= 0 || len > MAX_CARRIED_VOTE_JOURNAL) return false;' && printf '%s\n' "$cv_body" | match_f 'if (liveJournal.exists() || old.exists()) return false;' && printf '%s\n' "$cv_body" | match_f 'writePrivate(old, buf);' && printf '%s\n' "$cv_body" | match_f 'return true;'; then ok "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old"; else bad "carryVoteHistory copies only a regular 1 B-8 MiB backup journal and never overwrites a live journal or an existing .old" "carryVoteHistory body missing a piece"; fi
 # R3 follow-up: BackupManager.exportTo fails closed while a restore is pending.
 body_has "$BM" 'static String exportTo(Context ctx, Uri uri, String passphrase)' 'if (BackupZip.restorePending(base(ctx))) {' "BackupManager.exportTo refuses while a restore is pending"
 has "$BM" 'Signing is not activated yet — activate the restored signing (Settings → Backup & recovery) or reset before exporting a backup.' "BackupManager.exportTo uses the restore-pending refusal message"
@@ -685,9 +700,9 @@ MG="$ROOT/docs/MIGRATION_V3.md"
 INS="$ROOT/docs/INSTALLATION.md"
 PR="$ROOT/docs/PRUNING.md"
 if [ -f "$SP" ]; then ok "app/src/com/gabara/z0node/SyncPolicy.java exists"; else bad "app/src/com/gabara/z0node/SyncPolicy.java exists" "file missing"; fi
-if [ -f "$SP" ] && grep -Eq '^import android\.' "$SP"; then bad "SyncPolicy has no Android imports (host-testable)" "android import found"; else ok "SyncPolicy has no Android imports (host-testable)"; fi
+if [ -f "$SP" ] && match_e '^import android\.' "$SP"; then bad "SyncPolicy has no Android imports (host-testable)" "android import found"; else ok "SyncPolicy has no Android imports (host-testable)"; fi
 if [ -f "$NRJ" ]; then ok "app/src/com/gabara/z0node/NodeRpcJson.java exists"; else bad "app/src/com/gabara/z0node/NodeRpcJson.java exists" "file missing"; fi
-if [ -f "$NRJ" ] && grep -Eq '^import (android\.|org\.json)' "$NRJ"; then bad "NodeRpcJson has no Android/org.json imports (host-testable)" "android or org.json import found"; else ok "NodeRpcJson has no Android/org.json imports (host-testable)"; fi
+if [ -f "$NRJ" ] && match_e '^import (android\.|org\.json)' "$NRJ"; then bad "NodeRpcJson has no Android/org.json imports (host-testable)" "android or org.json import found"; else ok "NodeRpcJson has no Android/org.json imports (host-testable)"; fi
 has "$SP" 'static String evaluate(boolean running, boolean rpcOk, long height, boolean replayActive, boolean lowStorageStop,' "SyncPolicy.evaluate has the D1 inputs"
 has "$SP" 'static final long TIP_MAX_AGE_SECS = 600L;' "SyncPolicy uses the 600 s tip-age rule"
 has "$SP" 'static final long PROGRESS_STALL_SECS = 900L;' "SyncPolicy uses the 900 s progress-stall rule"
@@ -735,9 +750,9 @@ if [ -n "$as_thread" ] && [ -n "$as_kill" ] && [ -n "$as_stop" ] && [ -n "$as_ke
 # ctl stop-all line order, on comment-stripped code only (G11: a commented-out call cannot pass).
 ns_code="$(strip_comments "$NS")"
 sa_line="$(printf '%s\n' "$ns_code" | line_of 'if (cmd.equals("stop-all"))')"
-sa_stop="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /writeFinalStoppedState\(\);/ { print NR; exit }')"
-sa_keep="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /deleteKeeperFiles\(\);/ { print NR; exit }')"
-sa_ret="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && /^[[:space:]]*return;/ { print NR; exit }')"
+sa_stop="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && !p && /writeFinalStoppedState\(\);/ { print NR; p = 1 }')"
+sa_keep="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && !p && /deleteKeeperFiles\(\);/ { print NR; p = 1 }')"
+sa_ret="$(printf '%s\n' "$ns_code" | awk -v s="$sa_line" 'NR > s && !p && /^[[:space:]]*return;/ { print NR; p = 1 }')"
 if [ -n "$sa_line" ] && [ -n "$sa_stop" ] && [ -n "$sa_keep" ] && [ -n "$sa_ret" ] && [ "$sa_stop" -lt "$sa_ret" ] && [ "$sa_keep" -lt "$sa_ret" ]; then ok "ctl stop-all writes the terminal stopped state and deletes the keeper files before returning"; else bad "ctl stop-all writes the terminal stopped state and deletes the keeper files before returning" "line=[$sa_line] stop=[$sa_stop] keep=[$sa_keep] return=[$sa_ret]"; fi
 body_has "$NS" 'public void onDestroy()' 'deleteKeeperFiles();' "onDestroy deletes the keeper files"
 body_has "$NS" 'private void writeState(boolean rpcOk, int height, int thermal, float batTemp, long freeMb, boolean terminal)' 'o.put("sync_state", syncState)' "writeState writes sync_state"
@@ -880,9 +895,9 @@ if [ -f "$KH" ]; then ok "app/src/com/gabara/z0node/KeeperHeartbeat.java exists"
 if [ -f "$WP" ]; then ok "app/src/com/gabara/z0node/WatchdogPolicy.java exists"; else bad "app/src/com/gabara/z0node/WatchdogPolicy.java exists" "file missing"; fi
 if [ -f "$MW" ]; then ok "app/src/com/gabara/z0node/MinerGuard.java exists"; else bad "app/src/com/gabara/z0node/MinerGuard.java exists" "file missing"; fi
 if [ -f "$C2T" ]; then ok "tests/host/com/gabara/z0node/C2HelpersTest.java exists"; else bad "tests/host/com/gabara/z0node/C2HelpersTest.java exists" "file missing"; fi
-if [ -f "$KH" ] && grep -Eq '^import android\.' "$KH"; then bad "KeeperHeartbeat has no Android imports (host-testable)" "android import found"; else ok "KeeperHeartbeat has no Android imports (host-testable)"; fi
-if [ -f "$WP" ] && grep -Eq '^import android\.' "$WP"; then bad "WatchdogPolicy has no Android imports (host-testable)" "android import found"; else ok "WatchdogPolicy has no Android imports (host-testable)"; fi
-if [ -f "$MW" ] && grep -Eq '^import android\.' "$MW"; then bad "MinerGuard has no Android imports (host-testable)" "android import found"; else ok "MinerGuard has no Android imports (host-testable)"; fi
+if [ -f "$KH" ] && match_e '^import android\.' "$KH"; then bad "KeeperHeartbeat has no Android imports (host-testable)" "android import found"; else ok "KeeperHeartbeat has no Android imports (host-testable)"; fi
+if [ -f "$WP" ] && match_e '^import android\.' "$WP"; then bad "WatchdogPolicy has no Android imports (host-testable)" "android import found"; else ok "WatchdogPolicy has no Android imports (host-testable)"; fi
+if [ -f "$MW" ] && match_e '^import android\.' "$MW"; then bad "MinerGuard has no Android imports (host-testable)" "android import found"; else ok "MinerGuard has no Android imports (host-testable)"; fi
 has "$KH" 'static final long MAX_AGE_SECS = 10L;' "KeeperHeartbeat.MAX_AGE_SECS is 10 s (equals the dashboard KEEPER_HEARTBEAT_MAX_AGE_SECS)"
 has "$KH" 'static boolean shouldStartOnOpen(boolean userStoppedMarker, boolean heartbeatFresh)' "KeeperHeartbeat has the documented open-app start rule"
 has "$WP" 'static final int Z0D_MAX_AUTO = 5;' "WatchdogPolicy allows 5 automatic z0d restarts per window"
@@ -1335,7 +1350,7 @@ body_has "$NS" 'private boolean stopForMigration()' 'blockMigration(new File(run
 body_has "$NS" 'private boolean stopForMigration()' 'Recovery: tap Stop all services in the Gabara Z0 Node app (web dashboard: System -> Services -> Stop all services)' "the block reason carries a recovery action valid in the native app and the web dashboard"
 body_has "$NS" 'private boolean stopForMigration()' 'walletStopPids.clear();' "stopForMigration resets the per-attempt wallet stop state"
 body_has "$NS" 'private boolean stopForMigration()' 'for (int p : d) kill(p);' "stopForMigration stops the old z0-dashboard (supervisors first)"
-if awk '/private boolean stopForMigration\(\)/{f=1} f&&/for \(int p : d\) kill\(p\);/{d=NR} f&&/walletStopPids\.add\(p\)/{if(!w)w=NR} f&&/services still stopping/{print (d>0&&w>d)?"ok":"bad"; exit}' "$NS" | grep -q ok; then ok "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; else bad "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; fi
+if awk '/private boolean stopForMigration\(\)/{f=1} f&&/for \(int p : d\) kill\(p\);/{d=NR} f&&/walletStopPids\.add\(p\)/{if(!w)w=NR} f&&/services still stopping/&&!p{print (d>0&&w>d)?"ok":"bad"; p=1}' "$NS" | match_g ok; then ok "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; else bad "stopForMigration stops z0-dashboard before the wallet/prover pass (no finalizer respawn)"; fi
 count_eq "$NS" 'for (String w : new String[]{"z0-wallet-rpc", "z0-wallet", "pa2-prover", "sa2-prover"})' 3 "stopForMigration re-scans wallet/prover leftovers (wait loop + service shutdown)"
 body_has "$NS" 'private boolean runMigrationV3(File marker, int code)' 'if (migrationBlocked) return false;' "a blocked stopForMigration is never overwritten by a silent deferral"
 body_has "$NS" 'private boolean runMigrationV3(File marker, int code)' 'if (!coreApplied && !freshInstall && ((inBin && "z0d".equals(n)) || "core-version".equals(n))) {' "the replay-pending marker is gated on the pre-existing installation flag, not the persisted origin"
@@ -1822,14 +1837,14 @@ n_mn_routes="$(grep -E '\("(GET|POST)", "/' "$MN" | grep -v assert_eq | wc -l | 
 if [ "$n_mn_routes" -eq 45 ]; then ok "main.rs has 45 (method, path) route arms (F118)"; else bad "main.rs route arm count" "expected 45, found $n_mn_routes"; fi
 missing_routes=""
 for p in $(grep -oE '\("(GET|POST)", "/[^"]*"' "$MN" | sed -E 's/.*"(\/[^"]*)"/\1/' | sort -u); do
-  grep -Fq "\`$p\`" "$APIMD" || missing_routes="$missing_routes $p"
+  match_f "\`$p\`" "$APIMD" || missing_routes="$missing_routes $p"
 done
 if [ -z "$missing_routes" ]; then ok "every main.rs route path appears in docs/API.md (F118)"; else bad "docs/API.md is missing routes" "$missing_routes"; fi
 n_bridge="$(awk '/@JavascriptInterface/{getline; if (match($0, /(public|void|boolean|String)[^(]*\(/)) { s=substr($0,RSTART,RLENGTH); sub(/.* /,"",s); sub(/\(.*/,"",s); print s } }' "$DA" | sort -u | wc -l | tr -d ' ')"
 if [ "$n_bridge" -eq 30 ]; then ok "DashboardActivity exposes 30 @JavascriptInterface bridge methods (F118)"; else bad "bridge method count" "expected 30, found $n_bridge"; fi
 missing_bridge=""
 for m in $(awk '/@JavascriptInterface/{getline; if (match($0, /(public|void|boolean|String)[^(]*\(/)) { s=substr($0,RSTART,RLENGTH); sub(/.* /,"",s); sub(/\(.*/,"",s); print s } }' "$DA" | sort -u); do
-  grep -Fq "\`$m(" "$APIMD" || missing_bridge="$missing_bridge $m"
+  match_f "\`$m(" "$APIMD" || missing_bridge="$missing_bridge $m"
 done
 if [ -z "$missing_bridge" ]; then ok "every Z0Native bridge method appears in docs/API.md (F118)"; else bad "docs/API.md is missing bridge methods" "$missing_bridge"; fi
 
@@ -1882,10 +1897,10 @@ has "$SELF" 'WP4 F100 review' "selftest covers the F100 regression (a failed che
 has "$SELF" 'WP4 F029 review' "selftest covers the F029 banner wording"
 # --- CI / docs / privacy scan
 ui_job="$(sed -n '/^  ui-selftest:/,/^  wallet-lock-tests:/p' "$CIT")"
-if printf '%s\n' "$ui_job" | grep -Fq -- 'runs-on: windows-latest'; then ok "review #12/#15: ci.yml ui-selftest runs on windows-latest"; else bad "review #12/#15: ci.yml ui-selftest runs on windows-latest" "not found in the ui-selftest job"; fi
-if printf '%s\n' "$ui_job" | grep -Fq -- 'shell: bash'; then ok "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; else bad "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; fi
-if printf '%s\n' "$ui_job" | grep -Fq -- 'ubuntu-latest'; then bad "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest" "ubuntu-latest still in the job"; else ok "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest"; fi
-if printf '%s\n' "$ui_job" | grep -Fq -- '/tmp/fixture_server.log'; then bad "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; else ok "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; fi
+if printf '%s\n' "$ui_job" | match_f -- 'runs-on: windows-latest'; then ok "review #12/#15: ci.yml ui-selftest runs on windows-latest"; else bad "review #12/#15: ci.yml ui-selftest runs on windows-latest" "not found in the ui-selftest job"; fi
+if printf '%s\n' "$ui_job" | match_f -- 'shell: bash'; then ok "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; else bad "review #12/#15: ci.yml ui-selftest uses Git Bash steps"; fi
+if printf '%s\n' "$ui_job" | match_f -- 'ubuntu-latest'; then bad "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest" "ubuntu-latest still in the job"; else ok "review #12/#15: ci.yml ui-selftest no longer targets ubuntu-latest"; fi
+if printf '%s\n' "$ui_job" | match_f -- '/tmp/fixture_server.log'; then bad "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; else ok "review #12/#15: no Linux-only /tmp log path in the ui-selftest steps"; fi
 has "$ROOT/scripts/secret_scan.sh" 'long_addr_reviewed_vector()' "review #14: secret_scan.sh has the reviewed synthetic-vector allowlist"
 has "$ROOT/scripts/secret_scan.sh" 'LONG_ADDR_SHA_VALID="e5e34a006615cd0bd4326b73a28439fb012c347190b1bba0dd62e5cc8c93d80b"' "review #14: address-valid.txt is pinned by sha256"
 has "$ROOT/scripts/secret_scan.sh" 'long_addr_file_flagged()' "review #14: the hit message lists only non-excluded files"
@@ -2018,7 +2033,7 @@ has "$MG" 'No owner files; leftover `*.owner` files from 3.0.3 or older are igno
 has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 624-step v3.2.0 report**' "G9: tests/ui/README.md names the checked-in report as the 624-step v3.2.0 report"
 lacks "$ROOT/tests/ui/README.md" 'the 527-step WP3 report**' "G9: the stale '527-step WP3 report' checked-in claim is gone"
 lacks "$ROOT/tests/ui/README.md" 'is the 478-step C4 report' "G9: the stale 'is the 478-step C4 report' checked-in claim is gone"
-if grep -aq '"total":624,"passed":624,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 624-step v3.2.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 624/624/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 624/624/0 report the README row names" "tracked JSON or README mismatch"; fi
+if grep -aq '"total":624,"passed":624,"failed":0' "$ROOT/tests/ui/selftest-report.json" && match_f 'Checked-in self-test result: **the 624-step v3.2.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 624/624/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 624/624/0 report the README row names" "tracked JSON or README mismatch"; fi
 # G10: sensitive clipboard (F095): EXTRA_IS_SENSITIVE on API 33+ and the 45 s clear timer.
 has "$DA" 'ClipDescription.EXTRA_IS_SENSITIVE' "G10: copySensitive marks the clip EXTRA_IS_SENSITIVE (API 33+)"
 has "$DA" 'private static final long CLIP_CLEAR_MS = 45_000L;' "G10: the sensitive clipboard clear timer is 45 s"
