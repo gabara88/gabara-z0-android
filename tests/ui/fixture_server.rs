@@ -45,6 +45,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// v3.2.0: the fixture serves the REAL Storage Saver forecast model (dashboard/src/forecast.rs,
+// pure std) for every status payload, so the UI self-test exercises the production model.
+#[path = "../../dashboard/src/forecast.rs"]
+#[allow(dead_code)]
+mod forecast;
+
 const CSRF: &str = "fixture-csrf-0123456789abcdef0123456789";
 
 const UI_HTML: &str = include_str!("../../dashboard/src/ui.html");
@@ -310,6 +316,11 @@ struct St {
     // tri-state hole-punch probe (&punch=unknown|false).
     phys: &'static str,
     punch: u8,
+    // v3.2.0 Storage Saver forecast fixtures (&phase=filling|eligible|reclaiming|steady|
+    // postfillcollect|paused|pruneerror|unsupported|pending|replaying|syncing|nodeoffline|
+    // saver_enabled|insufficient|truncated|stale|norate|reservefirst|reservefirstunknown|
+    // cachesat|projection|archive|checkpointbound). "" = derived from the saver/sync fixtures.
+    phase: &'static str,
     // WP1: an unfinished stake queue in the wallet (`&stakequeue=1`): `bonds` lists it, a new
     // stake without `resume` is refused, and a real resume job clears it.
     stake_queue: bool,
@@ -469,6 +480,7 @@ impl St {
             migration: None,
             phys: "",
             punch: 0,
+            phase: "",
             stake_queue: false,
             stake_ambig: false,
             restore_pending: false,
@@ -514,6 +526,7 @@ impl St {
         self.migration = None;
         self.phys = "";
         self.punch = 0;
+        self.phase = "";
         self.stake_queue = false;
         self.stake_ambig = false;
         self.restore_pending = false;
@@ -626,6 +639,10 @@ fn saver_fixture_json(name: &str) -> String {
         // node confirms the fallback to the unbounded index; statements_cache_running_mb is null).
         "cachefail" => ("active", "Active", "active", true, true, "auto", true, true, 0, "One-day profile (upstream z0 3.0.0 default): full proofs are kept for the latest 2,880 blocks (about one day). Older proofs are removed; a reorganisation deeper than that is not followed. Statements cache is unbounded: compaction failed at startup and the node continues with the stock index (it retries at the next node start)."),
         "error" => ("error", "Error", "error", true, true, "auto", true, true, 2, "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log"),
+        // v3.2.0 forecast fixtures: a confirmed profile with a stop/block (forecast paused_blocked)
+        "pruneerror" => ("error", "Error", "failing", true, true, "auto", true, true, 1, "z0d: proof pruning: disk error (synthetic fixture)"),
+        "unsupported" => ("error", "Error", "unsupported", true, true, "auto", true, true, 0, "The data filesystem does not support hole punching, so pruning cannot release space on this volume."),
+        "paused-low" => ("pending", "Activation pending", "pending-restart", true, true, "auto", true, true, 0, "Low-storage stop is active — the node is paused to protect your data; Storage Saver applies when it resumes."),
         "disabled-user" => ("disabled", "Disabled", "disabled", false, true, "off", false, true, 0, "Gabara Storage Saver is disabled."),
         "disabled-on" => ("disabled", "Disabled", "disabled", false, false, "on", false, true, 0, "Gabara Storage Saver is off."),
         // Owner-managed custom policy (F003/F075): Storage Saver stood down, no rewrite, no restart.
@@ -634,7 +651,7 @@ fn saver_fixture_json(name: &str) -> String {
     };
     let err = if state == "error" { jstr(detail) } else { "null".into() };
     let profile = match name {
-        "active" | "waiting" | "pending" | "error" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
+        "active" | "waiting" | "pending" | "error" | "pruneerror" | "unsupported" | "paused-low" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "pending-unconfirmed" => "{\"prune_depth\":20160,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "cachefail" => "{\"prune_depth\":2880,\"prune_without_finality\":true,\"statements_cache_mb\":256}",
         "custom" | "custom-diff" => "{\"prune_depth\":10080,\"prune_without_finality\":true,\"statements_cache_mb\":0}",
@@ -914,6 +931,507 @@ fn vj_recover_response(g: &mut St, kind: &str) -> String {
             )
         }
         _ => blocked("io", "raw hidden message"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 Storage Saver forecast fixture: real model (dashboard/src/forecast.rs) over test inputs
+// ---------------------------------------------------------------------------------------------
+
+/// Store scan for the owner-device regression fixture (whole records from `first_whole` up to
+/// the tip, digest records below; recent whole mean 2,303,487 B ≈ 2.3035 MB per block).
+fn fc_scan(tip: u64, first_whole: Option<u64>, age_secs: u64) -> forecast::ScanInfo {
+    let (whole, digest, max_digest) = match first_whole {
+        Some(fw) => (tip.saturating_sub(fw) + 1, fw.saturating_sub(1), Some(fw.saturating_sub(1))),
+        None => (0, tip, Some(tip)),
+    };
+    forecast::ScanInfo::Complete(forecast::ScanComplete {
+        age_secs,
+        first_whole,
+        whole_blocks: whole,
+        digest_blocks: digest,
+        max_digest_height: max_digest,
+        recent_whole_count: whole.min(2_880),
+        recent_whole_mean_bytes: Some(2_303_487.0),
+        recent_digest_count: 0,
+        recent_digest_mean_bytes: None,
+        recent_digest_seal_mean_bytes: None,
+        all_digest_mean_bytes: Some(39_549.5),
+        all_digest_seal_mean_bytes: Some(2_925.6),
+    })
+}
+
+/// Owner-device inputs (REPRO_NOTES A2 / STORAGE_FORECAST_DESIGN §2.6): tip 57,793, depth 20,160,
+/// first full proof 53,001, free 75.0 GB, reserve 5 GiB, 6.63 GB/day over 355 min, 0 B prune log.
+fn fc_owner(nowu: u64) -> forecast::Inputs {
+    forecast::Inputs {
+        now: nowu,
+        node_running: true,
+        rpc_ok: true,
+        replaying: false,
+        caught_up: true,
+        low_storage_stop: false,
+        pending_restart: false,
+        policy_known: true,
+        running_archive: false,
+        checkpoint_only: false,
+        depth: Some(20_160),
+        cache_mb: Some(256),
+        cache_failed: false,
+        configured_archive: false,
+        configured_checkpoint_only: false,
+        configured_depth: Some(20_160),
+        saver_active: true,
+        tip: 57_793,
+        finalized: 0,
+        block_target_secs: 30.0,
+        blocks_per_day_measured: None,
+        checkpoint_h: Some(56_400),
+        reorg_rpc_horizon: Some(20_160),
+        reorg_beyond_horizon: Some(0),
+        reorg_deepest: Some(0),
+        scan: fc_scan(57_793, Some(53_001), 25),
+        free_bytes: 75_000_000_000,
+        reserve_bytes: forecast::STOP_RESERVE_BYTES,
+        phys_state: "estimate".into(),
+        phys_mib_per_day: Some(6_630_000_000.0 / 1_048_576.0),
+        phys_window_min: 355,
+        phys_samples: 36,
+        phys_low_mib_per_day: None,
+        phys_high_mib_per_day: None,
+        post_fill_state: "insufficient".into(),
+        post_fill_mib_per_day: None,
+        post_fill_window_min: 0,
+        post_fill_samples: 0,
+        post_fill_low_mib_per_day: None,
+        post_fill_high_mib_per_day: None,
+        last_prune_error: String::new(),
+        last_prune_event: String::new(),
+        punch_supported: Some(true),
+        reclaimed_logged_bytes: 0,
+        reclaimed_bytes: 0,
+        prune_events_in_log: 0,
+        last_success_at: None,
+        last_reclaim_at: None,
+        reclaim_ever: false,
+        fill_complete_at: None,
+        post_fill_since: None,
+        statements_bytes: 235_700_000,
+    }
+}
+
+/// Base fixture inputs: stock checkpoint-only 40,320 at tip 47,611 (old whole records from 1).
+fn fc_base(nowu: u64) -> forecast::Inputs {
+    forecast::Inputs {
+        now: nowu,
+        node_running: true,
+        rpc_ok: true,
+        replaying: false,
+        caught_up: true,
+        low_storage_stop: false,
+        pending_restart: false,
+        policy_known: true,
+        running_archive: false,
+        checkpoint_only: true,
+        depth: Some(40_320),
+        cache_mb: None,
+        cache_failed: false,
+        configured_archive: false,
+        configured_checkpoint_only: true,
+        configured_depth: Some(40_320),
+        saver_active: false,
+        tip: 47_611,
+        finalized: 0,
+        block_target_secs: 30.0,
+        blocks_per_day_measured: None,
+        checkpoint_h: Some(56_400),
+        reorg_rpc_horizon: Some(20_160),
+        reorg_beyond_horizon: Some(0),
+        reorg_deepest: Some(0),
+        scan: forecast::ScanInfo::Complete(forecast::ScanComplete {
+            age_secs: 20,
+            first_whole: Some(1),
+            whole_blocks: 43_451,
+            digest_blocks: 4_188,
+            max_digest_height: Some(28_698),
+            recent_whole_count: 2_880,
+            recent_whole_mean_bytes: Some(2_371_661.0),
+            recent_digest_count: 0,
+            recent_digest_mean_bytes: None,
+            recent_digest_seal_mean_bytes: None,
+            all_digest_mean_bytes: Some(27_198.0),
+            all_digest_seal_mean_bytes: Some(2_925.6),
+        }),
+        free_bytes: 49_567_464u64 * 1024,
+        reserve_bytes: forecast::STOP_RESERVE_BYTES,
+        phys_state: "estimate".into(),
+        phys_mib_per_day: Some(7680.0),
+        phys_window_min: 60,
+        phys_samples: 7,
+        phys_low_mib_per_day: None,
+        phys_high_mib_per_day: None,
+        post_fill_state: "insufficient".into(),
+        post_fill_mib_per_day: None,
+        post_fill_window_min: 0,
+        post_fill_samples: 0,
+        post_fill_low_mib_per_day: None,
+        post_fill_high_mib_per_day: None,
+        last_prune_error: String::new(),
+        last_prune_event: String::new(),
+        punch_supported: Some(true),
+        reclaimed_logged_bytes: 0,
+        reclaimed_bytes: 0,
+        prune_events_in_log: 0,
+        last_success_at: None,
+        last_reclaim_at: None,
+        reclaim_ever: false,
+        fill_complete_at: Some(nowu - 86_400),
+        post_fill_since: None,
+        statements_bytes: 1_273_570_330,
+    }
+}
+
+/// The "active" Storage Saver seven-day fixture at tip 47,611: eligible window (cutoff 27,451),
+/// measured app-wide rate 7680 MiB/day, 192 MiB of 256 MiB cache, 488 MB punched, 600 MB logged.
+fn fc_active(nowu: u64) -> forecast::Inputs {
+    let mut i = fc_owner(nowu);
+    i.tip = 47_611;
+    i.free_bytes = 49_567_464u64 * 1024;
+    i.phys_mib_per_day = Some(7680.0);
+    i.phys_window_min = 60;
+    i.phys_samples = 7;
+    i.statements_bytes = 201_378_221;
+    i.scan = forecast::ScanInfo::Complete(forecast::ScanComplete {
+        age_secs: 20,
+        first_whole: Some(1),
+        whole_blocks: 43_451,
+        digest_blocks: 4_188,
+        max_digest_height: Some(28_698),
+        recent_whole_count: 2_880,
+        recent_whole_mean_bytes: Some(2_371_661.0),
+        recent_digest_count: 2_880,
+        recent_digest_mean_bytes: Some(39_549.5),
+        recent_digest_seal_mean_bytes: Some(2_925.6),
+        all_digest_mean_bytes: Some(27_198.0),
+        all_digest_seal_mean_bytes: Some(2_925.6),
+    });
+    i.fill_complete_at = Some(nowu - 86_400);
+    i.last_prune_event = "z0d: dropped the proofs of 12 stored blocks (572 MiB reclaimed)".into();
+    i.reclaimed_logged_bytes = 600_000_000;
+    i.reclaimed_bytes = 487_628_800;
+    i.prune_events_in_log = 1;
+    i.last_reclaim_at = Some(nowu - 3_600);
+    i.last_success_at = Some(nowu - 3_600);
+    i.reclaim_ever = true;
+    i
+}
+
+fn forecast_fixture(st: &St, nowu: u64) -> forecast::Forecast {
+    let mut phys = |i: &mut forecast::Inputs| match st.phys {
+        "tiny" => {
+            i.phys_mib_per_day = Some(0.05);
+            i.phys_window_min = 60;
+            i.phys_samples = 7;
+        }
+        "flat" => {
+            i.phys_state = "flat or shrinking".into();
+            i.phys_mib_per_day = None;
+        }
+        "small" => {
+            i.phys_mib_per_day = Some(2.0);
+        }
+        _ => {}
+    };
+    let mut i = match st.phase {
+        "filling" => {
+            let mut x = fc_owner(nowu);
+            phys(&mut x);
+            x
+        }
+        "eligible" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 73_161;
+            x.fill_complete_at = Some(nowu - 60);
+            phys(&mut x);
+            x
+        }
+        "reclaiming" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 73_200;
+            x.scan = fc_scan(73_200, Some(53_002), 20);
+            x.fill_complete_at = Some(nowu - 600);
+            x.last_reclaim_at = Some(nowu - 120);
+            x.last_success_at = Some(nowu - 120);
+            x.reclaim_ever = true;
+            x.last_prune_event = "z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)".into();
+            x.reclaimed_logged_bytes = 2_097_152;
+            x.prune_events_in_log = 1;
+            x
+        }
+        "steady" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 80_000;
+            x.scan = fc_scan(80_000, Some(59_841), 20);
+            x.fill_complete_at = Some(nowu - 3_600);
+            x.last_reclaim_at = Some(nowu - 2_400);
+            x.last_success_at = Some(nowu - 2_400);
+            x.reclaim_ever = true;
+            x.free_bytes = 60_000_000_000;
+            x.post_fill_state = "estimate".into();
+            x.post_fill_mib_per_day = Some(0.25e9 / 1_048_576.0);
+            x.post_fill_window_min = 45;
+            x.post_fill_samples = 5;
+            x.post_fill_low_mib_per_day = Some(0.2e9 / 1_048_576.0);
+            x.post_fill_high_mib_per_day = Some(0.3e9 / 1_048_576.0);
+            x.post_fill_since = Some(nowu - 3_400);
+            x
+        }
+        "postfillcollect" => {
+            let mut x = fc_owner(nowu);
+            x.tip = 73_300;
+            x.scan = fc_scan(73_300, Some(53_002), 20);
+            x.fill_complete_at = Some(nowu - 3_600);
+            x.last_reclaim_at = Some(nowu - 2_000);
+            x.last_success_at = Some(nowu - 2_000);
+            x.reclaim_ever = true;
+            x.last_prune_event = "z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)".into();
+            x.reclaimed_logged_bytes = 2_097_152;
+            x.prune_events_in_log = 1;
+            x.post_fill_state = "insufficient".into();
+            x.post_fill_since = Some(nowu - 1_900);
+            x
+        }
+        "paused" => {
+            let mut x = fc_owner(nowu);
+            x.low_storage_stop = true;
+            x.free_bytes = 4_000_000_000;
+            x
+        }
+        "pruneerror" => {
+            let mut x = fc_owner(nowu);
+            x.last_prune_error = "z0d: proof pruning: disk error (synthetic fixture)".into();
+            x
+        }
+        "unsupported" => {
+            let mut x = fc_owner(nowu);
+            x.punch_supported = Some(false);
+            x
+        }
+        "pending" => {
+            let mut x = fc_owner(nowu);
+            x.pending_restart = true;
+            x
+        }
+        "replaying" => {
+            let mut x = fc_owner(nowu);
+            x.replaying = true;
+            x
+        }
+        "syncing" => {
+            let mut x = fc_owner(nowu);
+            x.caught_up = false;
+            x
+        }
+        "nodeoffline" => {
+            let mut x = fc_owner(nowu);
+            x.node_running = false;
+            x
+        }
+        "saver_enabled" => {
+            let mut x = fc_owner(nowu);
+            x.scan = forecast::ScanInfo::Pending;
+            x
+        }
+        "insufficient" => {
+            let mut x = fc_owner(nowu);
+            x.scan = fc_scan(57_793, None, 10);
+            x
+        }
+        "truncated" => {
+            let mut x = fc_owner(nowu);
+            x.scan = forecast::ScanInfo::Truncated;
+            x
+        }
+        "stale" => {
+            let mut x = fc_owner(nowu);
+            x.scan = fc_scan(57_793, Some(53_001), 1_200);
+            x
+        }
+        "norate" => {
+            let mut x = fc_owner(nowu);
+            x.phys_state = "insufficient".into();
+            x.phys_mib_per_day = None;
+            x.phys_window_min = 0;
+            x.phys_samples = 2;
+            x
+        }
+        "reservefirst" => {
+            let mut x = fc_owner(nowu);
+            x.free_bytes = 30_000_000_000;
+            x
+        }
+        "reservefirstunknown" => {
+            let mut x = fc_owner(nowu);
+            x.free_bytes = 30_000_000_000;
+            x.phys_state = "variable".into();
+            x.phys_mib_per_day = None;
+            x
+        }
+        "cachesat" => {
+            let mut x = fc_owner(nowu);
+            x.statements_bytes = 250_000_000;
+            x
+        }
+        "projection" => {
+            let mut x = fc_owner(nowu);
+            x.scan = forecast::ScanInfo::Complete(forecast::ScanComplete {
+                age_secs: 25,
+                first_whole: Some(53_001),
+                whole_blocks: 4_793,
+                digest_blocks: 2_880,
+                max_digest_height: Some(53_000),
+                recent_whole_count: 2_880,
+                recent_whole_mean_bytes: Some(2_303_487.0),
+                recent_digest_count: 2_880,
+                recent_digest_mean_bytes: Some(39_549.5),
+                recent_digest_seal_mean_bytes: Some(2_925.6),
+                all_digest_mean_bytes: Some(39_549.5),
+                all_digest_seal_mean_bytes: Some(2_925.6),
+            });
+            x
+        }
+        "archive" => {
+            let mut x = fc_owner(nowu);
+            x.running_archive = true;
+            x.configured_archive = true;
+            x.checkpoint_only = false;
+            x.depth = None;
+            x.saver_active = false;
+            x
+        }
+        "checkpointbound" => {
+            let mut x = fc_base(nowu);
+            x.scan = forecast::ScanInfo::Complete(forecast::ScanComplete {
+                age_secs: 20,
+                first_whole: Some(57_000),
+                whole_blocks: 793,
+                digest_blocks: 56_999,
+                max_digest_height: Some(56_999),
+                recent_whole_count: 793,
+                recent_whole_mean_bytes: Some(2_303_487.0),
+                recent_digest_count: 0,
+                recent_digest_mean_bytes: None,
+                recent_digest_seal_mean_bytes: None,
+                all_digest_mean_bytes: Some(27_198.0),
+                all_digest_seal_mean_bytes: Some(2_925.6),
+            });
+            x
+        }
+        _ => {
+            let saver = st.saver.as_deref().unwrap_or("");
+            let sync = st.sync.as_deref().unwrap_or("");
+            if st.replay.is_some() || sync == "replaying" {
+                let mut x = fc_active(nowu);
+                x.replaying = true;
+                x
+            } else if sync == "paused" {
+                let mut x = fc_owner(nowu);
+                x.low_storage_stop = true;
+                x.free_bytes = 4_000_000_000;
+                x
+            } else if sync == "offline" {
+                let mut x = fc_owner(nowu);
+                x.node_running = false;
+                x
+            } else if !sync.is_empty() && sync != "base" {
+                let mut x = fc_owner(nowu);
+                x.caught_up = false;
+                x
+            } else {
+                match saver {
+                    "active" => {
+                        let mut x = fc_active(nowu);
+                        phys(&mut x);
+                        x
+                    }
+                    "cachefail" => {
+                        let mut x = fc_active(nowu);
+                        x.depth = Some(2_880);
+                        x.configured_depth = Some(2_880);
+                        x.cache_mb = None;
+                        x.cache_failed = true;
+                        x.statements_bytes = 1_273_570_330;
+                        x.recent_digest_clear();
+                        x
+                    }
+                    "disabled-user" => fc_base(nowu),
+                    "waiting" => {
+                        // fresh install after update: saved one-day profile (2,880 + 256 MiB cache),
+                        // node not caught up yet
+                        let mut x = fc_owner(nowu);
+                        x.depth = Some(2_880);
+                        x.configured_depth = Some(2_880);
+                        x.caught_up = false;
+                        x
+                    }
+                    "pending" => {
+                        let mut x = fc_base(nowu);
+                        x.pending_restart = true;
+                        x
+                    }
+                    "pending-unconfirmed" => {
+                        let mut x = fc_base(nowu);
+                        x.policy_known = false;
+                        x
+                    }
+                    "error" => {
+                        let mut x = fc_base(nowu);
+                        x.last_prune_error = "Storage Saver could not be applied after two graceful restarts — check data/z0d.json and the z0d log".into();
+                        x
+                    }
+                    "custom" => {
+                        let mut x = fc_base(nowu);
+                        x.checkpoint_only = false;
+                        x.depth = Some(10_080);
+                        x.configured_checkpoint_only = false;
+                        x.configured_depth = Some(10_080);
+                        x.saver_active = false;
+                        x
+                    }
+                    "custom-diff" => fc_base(nowu),
+                    _ => fc_base(nowu),
+                }
+            }
+        }
+    };
+    // Tri-state hole-punch and app-rate fixtures apply to every scenario that did not set its own.
+    if st.punch == 1 && i.punch_supported == Some(true) {
+        i.punch_supported = None;
+    }
+    if st.punch == 2 && i.punch_supported == Some(true) && st.phase.is_empty() {
+        // punch=false with &saver=error keeps the prune error (error precedence in the model)
+        i.punch_supported = Some(false);
+    }
+    if st.phys == "flat" && st.phase == "filling" {
+        i.phys_state = "flat or shrinking".into();
+        i.phys_mib_per_day = None;
+    }
+    if st.phys == "tiny" && st.phase.is_empty() && i.phys_mib_per_day == Some(7680.0) {
+        i.phys_mib_per_day = Some(0.05);
+    }
+    forecast::evaluate(&i)
+}
+
+trait FcExt {
+    fn recent_digest_clear(&mut self);
+}
+impl FcExt for forecast::Inputs {
+    fn recent_digest_clear(&mut self) {
+        if let forecast::ScanInfo::Complete(c) = &mut self.scan {
+            c.recent_digest_count = 0;
+            c.recent_digest_mean_bytes = None;
+            c.recent_digest_seal_mean_bytes = None;
+        }
     }
 }
 
@@ -1220,7 +1738,22 @@ fn status_json(st: &St) -> String {
         }
     }
     // rc11: Storage Saver state override (same state machine shapes as z0-dashboard).
-    let ss_state = st.saver.clone().unwrap_or_else(|| "disabled".into());
+    // v3.2.0: a &phase= forecast fixture implies a confirmed Storage Saver profile unless the
+    // scenario is an archive / stock checkpoint-only / paused fixture, so the setup chip and the
+    // forecast phase chip stay consistent.
+    let ss_state: String = match &st.saver {
+        Some(s) => s.clone(),
+        None => match st.phase {
+            "paused" => "paused-low".into(),
+            "pruneerror" => "pruneerror".into(),
+            "unsupported" => "unsupported".into(),
+            "pending" => "pending".into(),
+            "syncing" => "waiting".into(),
+            "filling" | "eligible" | "reclaiming" | "steady" | "postfillcollect" | "norate" | "reservefirst" | "reservefirstunknown"
+            | "cachesat" | "projection" | "saver_enabled" | "insufficient" | "stale" | "truncated" | "replaying" | "nodeoffline" => "active".into(),
+            _ => "disabled".into(),
+        },
+    };
     // Replace the `storage_saver` object first: the field replacements below then hit the real
     // `storage` object (whose `prune_depth`/`prune_without_finality` are the first remaining
     // occurrences) instead of the old saver object's `profile`.
@@ -1246,7 +1779,7 @@ fn status_json(st: &St) -> String {
             s.replace_range(obj_start..e, &saver_fixture_json(&ss_state));
         }
     }
-    if ss_state == "active" || ss_state == "error" {
+    if ss_state == "active" || ss_state == "error" || ss_state == "pruneerror" || ss_state == "unsupported" {
         for (a, b) in [
             ("\"past_checkpoint\":false", "\"past_checkpoint\":true"),
             ("\"prune_checkpoint_only\":true", "\"prune_checkpoint_only\":false"),
@@ -1345,6 +1878,50 @@ fn status_json(st: &St) -> String {
         }
         for (a, b) in pairs {
             s = s.replacen(a, b, 1);
+        }
+    }
+    // v3.2.0 &phase= fixtures: align the legacy storage fields (statements cache, prune counters,
+    // tip/cutoff/whole-record summary, punch) with the forecast fixture inputs so the card,
+    // details and Database card agree with the model output.
+    if st.saver.is_none() {
+        match st.phase {
+            "filling" | "eligible" | "reclaiming" | "steady" | "postfillcollect" | "norate" | "reservefirst" | "reservefirstunknown"
+            | "cachesat" | "projection" | "saver_enabled" | "insufficient" | "stale" | "truncated" => {
+                let stmts: u64 = match st.phase {
+                    "cachesat" => 250_000_000,
+                    _ => 235_700_000,
+                };
+                let (recl, logged, ev, events): (u64, u64, &str, u64) = match st.phase {
+                    "reclaiming" | "steady" | "postfillcollect" => (0, 2_097_152, "\"z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)\"", 1),
+                    _ => (0, 0, "null", 0),
+                };
+                s = s.replacen("\"statements_bytes\":201378221", &format!("\"statements_bytes\":{stmts}"), 1);
+                s = s.replacen("\"reclaimed_bytes\":487628800", &format!("\"reclaimed_bytes\":{recl}"), 1);
+                s = s.replacen("\"reclaimed_logged_bytes\":600000000", &format!("\"reclaimed_logged_bytes\":{logged}"), 1);
+                s = s.replacen("\"last_prune_event\":null", &format!("\"last_prune_event\":{ev}"), 1);
+                s = s.replacen("\"prune_events_in_log\":0", &format!("\"prune_events_in_log\":{events}"), 1);
+                let (tip, fw, cutoff): (u64, u64, u64) = match st.phase {
+                    "filling" | "norate" | "reservefirst" | "reservefirstunknown" | "cachesat" | "projection" => (57_793, 53_001, 37_633),
+                    "eligible" => (73_161, 53_001, 53_001),
+                    "reclaiming" | "postfillcollect" => (73_200, 53_002, 53_040),
+                    "steady" => (80_000, 59_841, 59_840),
+                    "insufficient" | "truncated" => (57_793, 0, 37_633),
+                    _ => (47_611, 1, 27_451),
+                };
+                s = s.replacen("\"tip_height\":47611", &format!("\"tip_height\":{tip}"), 1);
+                s = s.replacen("\"eligible_height\":7291", &format!("\"eligible_height\":{cutoff}"), 1);
+                if fw > 0 {
+                    s = s.replacen("\"min_whole_height\":1,", &format!("\"min_whole_height\":{fw},"), 1);
+                    s = s.replacen("\"whole_blocks\":43451,\"digest_blocks\":4188,\"max_digest_height\":28698", &format!("\"whole_blocks\":{},\"digest_blocks\":{},\"max_digest_height\":{}", tip.saturating_sub(fw) + 1, fw.saturating_sub(1), fw.saturating_sub(1)), 1);
+                } else {
+                    s = s.replacen("\"min_whole_height\":1,", "\"min_whole_height\":null,", 1);
+                    s = s.replacen("\"whole_blocks\":43451,\"digest_blocks\":4188,\"max_digest_height\":28698", &format!("\"whole_blocks\":0,\"digest_blocks\":{tip},\"max_digest_height\":{tip}"), 1);
+                }
+            }
+            "unsupported" => {
+                s = s.replacen("\"punch_supported\":true", "\"punch_supported\":false", 1);
+            }
+            _ => {}
         }
     }
     if let Some(p) = st.replay {
@@ -1461,6 +2038,22 @@ fn status_json(st: &St) -> String {
         let end = s[start..].find(|c: char| !c.is_ascii_digit()).map(|x| start + x).unwrap_or(s.len());
         s.replace_range(start..end, &nowu.to_string());
     }
+    // v3.2.0: inject the real forecast model's output (storage.forecast + storage_saver phase and
+    // summary) into every status payload, after all other fixture mutations.
+    let fc = forecast_fixture(st, nowu);
+    object_insert(&mut s, "storage", &format!("\"forecast\":{}", fc.to_json()));
+    object_insert(
+        &mut s,
+        "storage_saver",
+        &format!(
+            "\"phase\":{},\"phase_label\":{},\"summary\":{},\"forecast_headline\":{},\"reserve_first\":{}",
+            jstr(fc.phase),
+            jstr(&fc.phase_label),
+            jstr(&fc.summary),
+            jstr(&fc.headline),
+            fc.reserve_first
+        ),
+    );
     s
 }
 
@@ -2802,6 +3395,34 @@ fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
             }
             if let Some(p) = q.get("punch") {
                 g.punch = match p.as_str() { "unknown" => 1, "false" => 2, _ => 0 };
+            }
+            if let Some(p) = q.get("phase") {
+                g.phase = match p.as_str() {
+                    "filling" => "filling",
+                    "eligible" => "eligible",
+                    "reclaiming" => "reclaiming",
+                    "steady" => "steady",
+                    "postfillcollect" => "postfillcollect",
+                    "paused" => "paused",
+                    "pruneerror" => "pruneerror",
+                    "unsupported" => "unsupported",
+                    "pending" => "pending",
+                    "replaying" => "replaying",
+                    "syncing" => "syncing",
+                    "nodeoffline" => "nodeoffline",
+                    "saver_enabled" | "warming" => "saver_enabled",
+                    "insufficient" => "insufficient",
+                    "truncated" => "truncated",
+                    "stale" => "stale",
+                    "norate" => "norate",
+                    "reservefirst" => "reservefirst",
+                    "reservefirstunknown" => "reservefirstunknown",
+                    "cachesat" => "cachesat",
+                    "projection" => "projection",
+                    "archive" => "archive",
+                    "checkpointbound" => "checkpointbound",
+                    _ => "",
+                };
             }
             if let Some(v) = q.get("stakequeue") {
                 g.stake_queue = v == "1";

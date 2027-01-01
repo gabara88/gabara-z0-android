@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod forecast;
 mod insights;
 mod sha256;
 mod vote_journal;
@@ -894,21 +895,71 @@ const PUNCH_ANSWER_TTL_SECS: u64 = 600;
 /// How long to wait before asking again after a probe that gave no answer (seconds).
 const PUNCH_RETRY_SECS: u64 = 30;
 
-/// In-memory cache for the storage & pruning monitoring (Phase 14.7).
+/// One dashboard storage sample (one per minute, last 6 h kept): unix time, blocks.z0 logical
+/// bytes and allocated bytes, df available KB and the chain tip height. v3.2.0: allocated bytes
+/// and height were added so the dashboard can report chain-only allocated growth and the
+/// observed block cadence (seeded from soak.jsonl lines).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GrowthSample {
+    t: u64,
+    logical: u64,
+    avail_kb: u64,
+    alloc: u64,
+    height: u64,
+}
+
+/// v3.2.0 persisted forecast observation state (`run/storage.observe.json`, dashboard-owned):
+/// when the retention window first became full, when a successful reclaim was first observed,
+/// and the last prune counters so only new activity is attributed. Reset rules: policy change,
+/// store reset, or a scan that lost first_whole.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ObserveState {
+    policy_key: String,
+    fill_complete_at: Option<u64>,
+    fill_since: Option<u64>,
+    last_success_at: Option<u64>,
+    last_reclaim_at: Option<u64>,
+    reclaim_ever: bool,
+    last_events: u64,
+    last_logged_bytes: u64,
+    last_reclaimed_bytes: u64,
+    last_gave_back: u64,
+    last_event: String,
+}
+
+/// In-memory cache for the storage & pruning monitoring (Phase 14.7, v3.2.0 incremental index).
 struct StorageMon {
-    /// One sample per minute of (unix time, blocks.z0 logical bytes, df avail KB), 6 h kept.
-    samples: Mutex<VecDeque<(u64, u64, u64)>>,
-    /// Cached blocks.z0 record scan: (unix time, scan).
-    scan: Mutex<Option<(u64, StoreScan)>>,
+    /// One sample per minute of (unix time, blocks.z0 logical, df avail KB, allocated, height), 6 h kept.
+    samples: Mutex<VecDeque<GrowthSample>>,
+    /// Incremental blocks.z0 record index: (tried, index). Tried=false => the background worker
+    /// has not finished its first walk yet (scan Pending). tried && None => unreadable (Unavailable).
+    scan: Mutex<(bool, Option<StoreIndex>)>,
     /// Hole-punch capability probe cache (tri-state, F077).
     punch: Mutex<PunchProbe>,
     /// Whether the soak.jsonl seeding was attempted.
     seeded: Mutex<bool>,
+    /// Forecast observation state (persisted in run/storage.observe.json).
+    observe: Mutex<ObserveState>,
+    /// Whether the observe state was loaded from disk.
+    observe_loaded: Mutex<bool>,
+    /// Set when status() observed a prune log change: asks the scan worker to revalidate ring heads.
+    ring_revalidate: Mutex<bool>,
+    /// Set by the scan worker when blocks.z0 was replaced or shrank (resets the fill marker).
+    store_reset: Mutex<bool>,
 }
 
 impl Default for StorageMon {
     fn default() -> Self {
-        StorageMon { samples: Mutex::new(VecDeque::new()), scan: Mutex::new(None), punch: Mutex::new(PunchProbe::default()), seeded: Mutex::new(false) }
+        StorageMon {
+            samples: Mutex::new(VecDeque::new()),
+            scan: Mutex::new((false, None)),
+            punch: Mutex::new(PunchProbe::default()),
+            seeded: Mutex::new(false),
+            observe: Mutex::new(ObserveState::default()),
+            observe_loaded: Mutex::new(false),
+            ring_revalidate: Mutex::new(false),
+            store_reset: Mutex::new(false),
+        }
     }
 }
 
@@ -1294,6 +1345,10 @@ const DEFAULT_PRUNE_DEPTH: u64 = 2_880;
 /// z0 3.0.0), bundled
 /// in native/z0/crates/z0-node/checkpoints/main.bin; the unit test ties the two together.
 const MAIN_COMPILED_CHECKPOINT: u64 = 56_400;
+/// The running core version string that matches the bundled z0 3.0.2 core (getinfo `version` /
+/// run/core-version: "3.0.2 (g634501b)"). The compiled checkpoint height is only claimed when
+/// the running core reports exactly this version; a different core leaves it unknown.
+const BUNDLED_CORE_VERSION: &str = "3.0.2 (g634501b)";
 
 /// Prune-eligible height shown by the dashboard (F050/F060): None for archive mode or before
 /// the first block; otherwise tip - depth, capped at the compiled assume-valid checkpoint for
@@ -1452,6 +1507,600 @@ fn scan_store(path: &Path) -> Option<StoreScan> {
     let mut f = fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     Some(scan_store_bytes(&mut f, len))
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 incremental blocks.z0 store index (background worker; status() never walks the store)
+// ---------------------------------------------------------------------------------------------
+
+/// Incremental record index of blocks.z0. Append-only growth continues from `file_len`; prune
+/// passes rewrite records in place (whole -> digest, slot length unchanged), so the first whole
+/// record is re-checked on every refresh and advanced past rewritten records, and recent-ring
+/// heads are revalidated when a rewrite or a prune-log change is observed. Any inconsistency
+/// (file shrank, inode changed, first record signature changed, a record no longer decodes)
+/// falls back to one full walk. `torn` remembers a partial trailing record so a store that stays
+/// cut mid-record is reported as truncated while a live append is simply picked up next time.
+#[derive(Clone, Debug, Default)]
+struct StoreIndex {
+    scan_at: u64,
+    /// Bytes covered by the index (the next record offset).
+    file_len: u64,
+    records: u64,
+    whole: u64,
+    digest: u64,
+    max_digest_height: u64,
+    /// Offset of the lowest full-proof record (0 = none).
+    first_whole_offset: u64,
+    /// Height of the lowest full-proof record (u64::MAX = none).
+    first_whole_height: u64,
+    whole_bytes: u64,
+    digest_actual_bytes: u64,
+    digest_seal_bytes: u64,
+    max_height: u64,
+    /// Recent window: (height, actual bytes, seal bytes, is_whole, offset).
+    ring: VecDeque<(u64, u64, u64, bool, u64)>,
+    truncated: bool,
+    torn: Option<(u64, u64)>,
+    file_id: Option<(u64, u64)>,
+    /// First record signature (length, height) at offset 16: detects a replaced/restored store.
+    /// The record KIND is deliberately excluded: pruning legitimately rewrites whole -> digest.
+    first_sig: Option<(u64, u64)>,
+}
+
+impl StoreIndex {
+    fn to_scan(&self) -> StoreScan {
+        let mut out = StoreScan {
+            records: self.records,
+            whole: self.whole,
+            digest: self.digest,
+            max_digest_height: self.max_digest_height,
+            min_whole_height: if self.first_whole_offset == 0 { u64::MAX } else { self.first_whole_height },
+            truncated: self.truncated,
+            whole_bytes: self.whole_bytes,
+            digest_actual_bytes: self.digest_actual_bytes,
+            digest_seal_bytes: self.digest_seal_bytes,
+            ..Default::default()
+        };
+        for &(_, actual, seal, whole, _) in &self.ring {
+            if whole {
+                out.recent_whole_count += 1;
+                out.recent_whole_bytes += actual;
+            } else {
+                out.recent_digest_count += 1;
+                out.recent_digest_bytes += actual;
+                out.recent_digest_seal_bytes += seal;
+            }
+        }
+        out
+    }
+}
+
+struct Rec {
+    kind: u8,
+    height: u64,
+    len: u64,
+    actual: u64,
+    seal: u64,
+    next: u64,
+}
+
+enum RecDecode {
+    Ok(Rec),
+    /// The record extends past the bytes present (live append or a cut tail).
+    Torn,
+    /// Not a decodable record (wrong length, unknown kind, bad digest body).
+    Bad,
+}
+
+/// Decode one record header at `at` within `file_len` bytes (reads only the fixed head and,
+/// for digest records, the body length — the same layout as scan_store_bytes).
+fn decode_record<R: Read + Seek>(f: &mut R, at: u64, file_len: u64) -> RecDecode {
+    if at + 8 > file_len {
+        return RecDecode::Torn;
+    }
+    let mut lb = [0u8; 8];
+    if !read_at_exact(f, at, &mut lb) {
+        return RecDecode::Torn;
+    }
+    let len = u64::from_be_bytes(lb);
+    if len < RECORD_HEAD || len > (2u64 << 30) {
+        return RecDecode::Bad;
+    }
+    let total = match 8u64.checked_add(len).and_then(|x| x.checked_add(64)) {
+        Some(t) => t,
+        None => return RecDecode::Bad,
+    };
+    let next = match at.checked_add(total) {
+        Some(n) => n,
+        None => return RecDecode::Bad,
+    };
+    if next > file_len {
+        return RecDecode::Torn;
+    }
+    let mut head = [0u8; RECORD_HEAD as usize];
+    if !read_at_exact(f, at + 8, &mut head) {
+        return RecDecode::Bad;
+    }
+    let kind = head[0];
+    let height = u64::from_le_bytes(head[70..78].try_into().unwrap_or([0u8; 8]));
+    match kind {
+        1 => RecDecode::Ok(Rec { kind, height, len, actual: total, seal: 0, next }),
+        2 => {
+            let seal = u32::from_be_bytes(head[182..186].try_into().unwrap_or([0; 4])) as u64;
+            let body_at = match at.checked_add(8 + RECORD_HEAD).and_then(|x| x.checked_add(seal)) {
+                Some(b) => b,
+                None => return RecDecode::Bad,
+            };
+            let mut bb = [0u8; 8];
+            if body_at + 8 > at + 8 + len || !read_at_exact(f, body_at, &mut bb) {
+                return RecDecode::Bad;
+            }
+            let body_len = u64::from_be_bytes(bb);
+            let used = match RECORD_HEAD.checked_add(seal).and_then(|x| x.checked_add(8)).and_then(|x| x.checked_add(body_len)) {
+                Some(u) if u <= len => u,
+                _ => return RecDecode::Bad,
+            };
+            RecDecode::Ok(Rec { kind, height, len, actual: 8 + used + 64, seal, next })
+        }
+        _ => RecDecode::Bad,
+    }
+}
+
+fn record_sig<R: Read + Seek>(f: &mut R, at: u64, file_len: u64) -> Option<(u64, u64)> {
+    if at + 8 + RECORD_HEAD > file_len {
+        return None;
+    }
+    let mut lb = [0u8; 8];
+    let mut head = [0u8; RECORD_HEAD as usize];
+    if !read_at_exact(f, at, &mut lb) || !read_at_exact(f, at + 8, &mut head) {
+        return None;
+    }
+    let len = u64::from_be_bytes(lb);
+    let height = u64::from_le_bytes(head[70..78].try_into().unwrap_or([0u8; 8]));
+    Some((len, height))
+}
+
+fn file_identity(md: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        None
+    }
+}
+
+fn index_apply(idx: &mut StoreIndex, r: &Rec, at: u64) {
+    idx.records += 1;
+    let whole = r.kind == 1;
+    if whole {
+        idx.whole += 1;
+        idx.whole_bytes += r.actual;
+        if idx.first_whole_offset == 0 {
+            idx.first_whole_offset = at;
+            idx.first_whole_height = r.height;
+        }
+    } else {
+        idx.digest += 1;
+        idx.digest_actual_bytes += r.actual;
+        idx.digest_seal_bytes += r.seal;
+        if r.height > idx.max_digest_height {
+            idx.max_digest_height = r.height;
+        }
+    }
+    if r.height > idx.max_height {
+        idx.max_height = r.height;
+    }
+    let recent_from = idx.max_height.saturating_sub(RECENT_BLOCKS - 1);
+    if r.height != 0 && r.height >= recent_from {
+        idx.ring.push_back((r.height, r.actual, r.seal, whole, at));
+    }
+    while let Some(front) = idx.ring.front() {
+        if front.0 < recent_from {
+            idx.ring.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn store_index_full<R: Read + Seek>(f: &mut R, file_len: u64, scan_at: u64) -> StoreIndex {
+    let mut idx = StoreIndex { scan_at, truncated: true, first_whole_height: u64::MAX, ..Default::default() };
+    // Always read the magic from the start: a full rebuild after an incremental probe shares the handle.
+    if f.seek(std::io::SeekFrom::Start(0)).is_err() {
+        return idx;
+    }
+    let mut magic = [0u8; 16];
+    if f.read_exact(&mut magic).is_err() || &magic != BLOCKS_MAGIC {
+        return idx;
+    }
+    idx.first_sig = record_sig(f, 16, file_len);
+    let mut at: u64 = 16;
+    let mut truncated = false;
+    loop {
+        if at >= file_len {
+            break;
+        }
+        if at + 8 > file_len {
+            idx.torn = Some((at, file_len));
+            break;
+        }
+        match decode_record(f, at, file_len) {
+            RecDecode::Ok(r) => {
+                let next = r.next;
+                index_apply(&mut idx, &r, at);
+                at = next;
+            }
+            RecDecode::Torn => {
+                idx.torn = Some((at, file_len));
+                break;
+            }
+            RecDecode::Bad => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    idx.file_len = at;
+    idx.truncated = truncated;
+    idx
+}
+
+/// Update the store index from the previous one (None = first walk). Returns (index, reset):
+/// reset is true when the store was replaced or shrank (a full rebuild happened after a previous
+/// index existed), which clears the persisted fill-complete marker.
+fn store_index_update(prev: Option<&StoreIndex>, path: &Path, now: u64, reval_ring: bool) -> (Option<StoreIndex>, bool) {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return (None, false),
+    };
+    let md = match f.metadata() {
+        Ok(m) => m,
+        Err(_) => return (None, false),
+    };
+    let len = md.len();
+    let fid = file_identity(&md);
+    let Some(prev) = prev else {
+        return (Some(store_index_full(&mut f, len, now)), false);
+    };
+    let mut need_full = false;
+    let mut magic = [0u8; 16];
+    if f.read_exact(&mut magic).is_err() || &magic != BLOCKS_MAGIC {
+        return (Some(StoreIndex { scan_at: now, truncated: true, first_whole_height: u64::MAX, ..Default::default() }), false);
+    }
+    if len < prev.file_len {
+        need_full = true;
+    }
+    if prev.file_id.is_some() && fid.is_some() && prev.file_id != fid {
+        need_full = true;
+    }
+    let sig = record_sig(&mut f, 16, len);
+    if prev.first_sig.is_some() && sig.is_some() && prev.first_sig != sig {
+        need_full = true;
+    }
+    if need_full {
+        let mut full = store_index_full(&mut f, len, now);
+        full.file_id = fid;
+        return (Some(full), true);
+    }
+    let mut idx = prev.clone();
+    idx.scan_at = now;
+    idx.file_id = fid;
+    let covered_end = prev.file_len.min(len);
+    // 1. advance the first whole record past in-place rewrites (whole -> digest, same slot)
+    let mut converted: u64 = 0;
+    if idx.first_whole_offset != 0 {
+        loop {
+            let off = idx.first_whole_offset;
+            if off + 8 + RECORD_HEAD > covered_end {
+                idx.first_whole_offset = 0;
+                idx.first_whole_height = u64::MAX;
+                break;
+            }
+            match decode_record(&mut f, off, covered_end) {
+                RecDecode::Ok(r) => {
+                    if r.kind == 1 {
+                        idx.first_whole_height = r.height;
+                        break;
+                    }
+                    let old_total = 8 + r.len + 64;
+                    idx.whole = idx.whole.saturating_sub(1);
+                    idx.digest += 1;
+                    idx.whole_bytes = idx.whole_bytes.saturating_sub(old_total);
+                    idx.digest_actual_bytes += r.actual;
+                    idx.digest_seal_bytes += r.seal;
+                    if r.height > idx.max_digest_height {
+                        idx.max_digest_height = r.height;
+                    }
+                    for e in idx.ring.iter_mut() {
+                        if e.4 == off && e.3 {
+                            e.1 = r.actual;
+                            e.2 = r.seal;
+                            e.3 = false;
+                        }
+                    }
+                    converted += 1;
+                    let next = off + old_total;
+                    if next + 8 + RECORD_HEAD > covered_end && next < covered_end {
+                        idx.first_whole_offset = 0;
+                        idx.first_whole_height = u64::MAX;
+                        break;
+                    }
+                    if next >= covered_end {
+                        idx.first_whole_offset = 0;
+                        idx.first_whole_height = u64::MAX;
+                        break;
+                    }
+                    idx.first_whole_offset = next;
+                }
+                _ => {
+                    need_full = true;
+                    break;
+                }
+            }
+        }
+    }
+    if need_full {
+        let mut full = store_index_full(&mut f, len, now);
+        full.file_id = fid;
+        return (Some(full), true);
+    }
+    // 2. revalidate whole ring entries after a rewrite or a prune log change
+    if converted > 0 || reval_ring {
+        let mut ring = std::mem::take(&mut idx.ring);
+        let mut bad = false;
+        for e in ring.iter_mut() {
+            if !e.3 {
+                continue;
+            }
+            match decode_record(&mut f, e.4, covered_end) {
+                RecDecode::Ok(r) if r.kind == 1 => {}
+                RecDecode::Ok(r) if r.kind == 2 => {
+                    let old_total = 8 + r.len + 64;
+                    idx.whole = idx.whole.saturating_sub(1);
+                    idx.digest += 1;
+                    idx.whole_bytes = idx.whole_bytes.saturating_sub(old_total);
+                    idx.digest_actual_bytes += r.actual;
+                    idx.digest_seal_bytes += r.seal;
+                    if r.height > idx.max_digest_height {
+                        idx.max_digest_height = r.height;
+                    }
+                    e.1 = r.actual;
+                    e.2 = r.seal;
+                    e.3 = false;
+                }
+                _ => {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        idx.ring = ring;
+        if bad {
+            let mut full = store_index_full(&mut f, len, now);
+            full.file_id = fid;
+            return (Some(full), true);
+        }
+    }
+    // 3. append records added since the cursor
+    let mut at = covered_end;
+    let mut torn: Option<(u64, u64)> = None;
+    let mut truncated = false;
+    loop {
+        if at >= len {
+            break;
+        }
+        if at + 8 > len {
+            torn = Some((at, len));
+            break;
+        }
+        match decode_record(&mut f, at, len) {
+            RecDecode::Ok(r) => {
+                let next = r.next;
+                index_apply(&mut idx, &r, at);
+                at = next;
+            }
+            RecDecode::Torn => {
+                torn = Some((at, len));
+                break;
+            }
+            RecDecode::Bad => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if let Some((tat, tlen)) = torn {
+        if let Some((pat, plen)) = prev.torn {
+            if pat == tat && plen == tlen {
+                truncated = true;
+            }
+        }
+    }
+    idx.torn = torn;
+    idx.file_len = at;
+    idx.truncated = truncated;
+    (Some(idx), false)
+}
+
+/// Background scan refresh: one full walk on the first call, then incremental updates.
+fn refresh_store_index(b: &Base, now: u64) {
+    let chain = b.root.join("data/blocks.z0");
+    let reval = {
+        let mut g = b.storage.ring_revalidate.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    let prev = {
+        let g = b.storage.scan.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 { g.1.clone() } else { None }
+    };
+    let (next, reset) = store_index_update(prev.as_ref(), &chain, now, reval);
+    {
+        let mut g = b.storage.scan.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        g.1 = next;
+    }
+    if reset {
+        let mut r = b.storage.store_reset.lock().unwrap_or_else(|e| e.into_inner());
+        *r = true;
+    }
+}
+
+/// Load the persisted forecast observation state (`run/storage.observe.json`, dashboard-owned).
+fn observe_load(root: &Path) -> ObserveState {
+    let mut o = ObserveState::default();
+    let j = fs::read_to_string(root.join("run/storage.observe.json")).ok().and_then(|s| parse_json(&s).ok());
+    if let Some(j) = j {
+        let u = |k: &str| j.get(k).and_then(|v| v.f()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as u64);
+        o.policy_key = j.get("policy_key").and_then(|v| v.s()).unwrap_or("").to_string();
+        o.fill_complete_at = u("fill_complete_at");
+        o.fill_since = u("fill_since");
+        o.last_success_at = u("last_success_at");
+        o.last_reclaim_at = u("last_reclaim_at");
+        o.reclaim_ever = j.get("reclaim_ever").and_then(|v| v.b()).unwrap_or(false);
+        o.last_events = u("last_events").unwrap_or(0);
+        o.last_logged_bytes = u("last_logged_bytes").unwrap_or(0);
+        o.last_reclaimed_bytes = u("last_reclaimed_bytes").unwrap_or(0);
+        o.last_gave_back = u("last_gave_back").unwrap_or(0);
+        o.last_event = j.get("last_event").and_then(|v| v.s()).unwrap_or("").to_string();
+    }
+    if o.fill_since.is_none() {
+        if let Ok(t) = fs::read_to_string(root.join("run/storage.fill-since")) {
+            o.fill_since = t.trim().parse::<u64>().ok().filter(|v| *v > 0);
+        }
+    }
+    o
+}
+
+fn observe_to_json(o: &ObserveState) -> String {
+    let on = |v: Option<u64>| v.map(|x| J::Num(x as f64)).unwrap_or(J::Null);
+    J::Obj(vec![
+        ("v".into(), J::Num(forecast::OBSERVE_VERSION as f64)),
+        ("policy_key".into(), J::Str(o.policy_key.clone())),
+        ("fill_complete_at".into(), on(o.fill_complete_at)),
+        ("fill_since".into(), on(o.fill_since)),
+        ("last_success_at".into(), on(o.last_success_at)),
+        ("last_reclaim_at".into(), on(o.last_reclaim_at)),
+        ("reclaim_ever".into(), J::Bool(o.reclaim_ever)),
+        ("last_events".into(), J::Num(o.last_events as f64)),
+        ("last_logged_bytes".into(), J::Num(o.last_logged_bytes as f64)),
+        ("last_reclaimed_bytes".into(), J::Num(o.last_reclaimed_bytes as f64)),
+        ("last_gave_back".into(), J::Num(o.last_gave_back as f64)),
+        ("last_event".into(), J::Str(o.last_event.clone())),
+    ])
+    .to_json()
+}
+
+/// Write `path` atomically only when its content differs (no disk churn).
+fn write_if_changed_atomic(path: &Path, content: &str) -> bool {
+    let same = fs::read_to_string(path).map(|s| s == content).unwrap_or(false);
+    if same {
+        return false;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    saver_write_atomic(path, content)
+}
+
+/// Forecast scan summary from the cached store index (no I/O).
+fn scan_info_of(tried: bool, idx: Option<&StoreIndex>, now: u64) -> forecast::ScanInfo {
+    if !tried {
+        return forecast::ScanInfo::Pending;
+    }
+    let Some(i) = idx else {
+        return forecast::ScanInfo::Unavailable;
+    };
+    if i.truncated {
+        return forecast::ScanInfo::Truncated;
+    }
+    let sc = i.to_scan();
+    forecast::ScanInfo::Complete(forecast::ScanComplete {
+        age_secs: now.saturating_sub(i.scan_at),
+        first_whole: (i.first_whole_offset != 0).then_some(i.first_whole_height),
+        whole_blocks: i.whole,
+        digest_blocks: i.digest,
+        max_digest_height: (i.digest > 0).then_some(i.max_digest_height),
+        recent_whole_count: sc.recent_whole_count,
+        recent_whole_mean_bytes: (sc.recent_whole_count > 0).then(|| sc.recent_whole_bytes as f64 / sc.recent_whole_count as f64),
+        recent_digest_count: sc.recent_digest_count,
+        recent_digest_mean_bytes: (sc.recent_digest_count > 0).then(|| sc.recent_digest_bytes as f64 / sc.recent_digest_count as f64),
+        recent_digest_seal_mean_bytes: (sc.recent_digest_count > 0).then(|| sc.recent_digest_seal_bytes as f64 / sc.recent_digest_count as f64),
+        all_digest_mean_bytes: (i.digest > 0).then(|| i.digest_actual_bytes as f64 / i.digest as f64),
+        all_digest_seal_mean_bytes: (i.digest > 0).then(|| i.digest_seal_bytes as f64 / i.digest as f64),
+    })
+}
+
+/// Update the persisted forecast observation state from the current prune counters and return
+/// a snapshot. New activity is only attributed when a counter INCREASES (log rotation/truncation
+/// never looks like a pass); the timestamps are dashboard observation times, never z0d timing.
+/// The fill-complete marker is cleared when the running policy changes, the store was replaced
+/// or shrank, or the scan lost first_whole.
+#[allow(clippy::too_many_arguments)]
+fn observe_update(b: &Base, now: u64, policy_key: &str, scan_ok: bool, events: u64, logged: u64, reclaimed: u64, gave_back: u64, last_event: &str) -> ObserveState {
+    let store_reset = {
+        let mut g = b.storage.store_reset.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    let mut ob = b.storage.observe.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut loaded = b.storage.observe_loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if !*loaded {
+            *ob = observe_load(&b.root);
+            *loaded = true;
+        }
+    }
+    let mut dirty = false;
+    if ob.policy_key != policy_key {
+        if !ob.policy_key.is_empty() && !policy_key.is_empty() {
+            // Running profile changed: the previous fill/reclaim observations do not apply.
+            ob.fill_complete_at = None;
+            ob.fill_since = None;
+            ob.last_reclaim_at = None;
+            ob.last_success_at = None;
+            ob.reclaim_ever = false;
+            let _ = fs::remove_file(b.root.join("run/storage.fill-since"));
+            dirty = true;
+        }
+        ob.policy_key = policy_key.to_string();
+        dirty = true;
+    }
+    if (store_reset || !scan_ok) && (ob.fill_complete_at.is_some() || ob.fill_since.is_some() || ob.reclaim_ever) {
+        ob.fill_complete_at = None;
+        ob.fill_since = None;
+        ob.last_reclaim_at = None;
+        ob.reclaim_ever = false;
+        let _ = fs::remove_file(b.root.join("run/storage.fill-since"));
+        dirty = true;
+    }
+    let success_line = last_event.contains("dropped the proofs of") && last_event.contains("MiB reclaimed");
+    let activity = logged > ob.last_logged_bytes
+        || reclaimed > ob.last_reclaimed_bytes
+        || gave_back > ob.last_gave_back
+        || (events > ob.last_events && success_line);
+    if activity {
+        ob.last_reclaim_at = Some(now);
+        ob.reclaim_ever = true;
+        if success_line || logged > ob.last_logged_bytes || gave_back > ob.last_gave_back || reclaimed > ob.last_reclaimed_bytes {
+            ob.last_success_at = Some(now);
+        }
+        dirty = true;
+    }
+    if ob.last_events != events || ob.last_logged_bytes != logged || ob.last_reclaimed_bytes != reclaimed || ob.last_gave_back != gave_back || ob.last_event != last_event {
+        ob.last_events = events;
+        ob.last_logged_bytes = logged;
+        ob.last_reclaimed_bytes = reclaimed;
+        ob.last_gave_back = gave_back;
+        ob.last_event = last_event.to_string();
+        dirty = true;
+    }
+    if dirty {
+        let _ = write_if_changed_atomic(&b.root.join("run/storage.observe.json"), &observe_to_json(&ob));
+    }
+    ob.clone()
 }
 
 /// (logical size in bytes, allocated bytes on disk). On Unix the allocated size comes from
@@ -1888,8 +2537,9 @@ fn parse_reclaimed_log_bytes(log: &str) -> u64 {
 }
 
 /// Record one growth sample (throttled to one per minute; the last 6 h are kept). On the first
-/// call after start, existing samples are seeded from the new-format lines of logs/soak.jsonl.
-fn note_sample(b: &Base, logical: u64, avail_kb: u64) {
+/// call after start, existing samples are seeded from the new-format lines of logs/soak.jsonl
+/// (logical bytes, allocated bytes, free KB and chain height when the line carries them).
+fn note_sample(b: &Base, logical: u64, avail_kb: u64, alloc: u64, height: u64) {
     let now = now_unix();
     {
         let mut seeded = b.storage.seeded.lock().unwrap_or_else(|e| e.into_inner());
@@ -1902,16 +2552,24 @@ fn note_sample(b: &Base, logical: u64, avail_kb: u64) {
                 if let Ok(j) = parse_json(line) {
                     let t = j.get("now").and_then(|v| v.f());
                     let l = j.get("storage").and_then(|s| s.get("chain_logical_bytes")).and_then(|v| v.f());
+                    let a = j.get("storage").and_then(|s| s.get("chain_allocated_bytes")).and_then(|v| v.f());
                     let kb = j.get("system").and_then(|s| s.get("storage_avail_kb")).and_then(|v| v.f());
+                    let h = j.get("node").and_then(|s| s.get("height")).and_then(|v| v.f());
                     if let (Some(t), Some(l)) = (t, l) {
                         if now.saturating_sub(t as u64) <= 6 * 3600 {
-                            q.push_back((t as u64, l as u64, kb.unwrap_or(0.0) as u64));
+                            q.push_back(GrowthSample {
+                                t: t as u64,
+                                logical: l as u64,
+                                avail_kb: kb.unwrap_or(0.0) as u64,
+                                alloc: a.unwrap_or(0.0) as u64,
+                                height: h.map(|v| v.max(0.0) as u64).unwrap_or(0),
+                            });
                         }
                     }
                 }
             }
-            while let Some(&(t, _, _)) = q.front() {
-                if now.saturating_sub(t) > 6 * 3600 {
+            while let Some(s) = q.front() {
+                if now.saturating_sub(s.t) > 6 * 3600 {
                     q.pop_front();
                 } else {
                     break;
@@ -1923,14 +2581,14 @@ fn note_sample(b: &Base, logical: u64, avail_kb: u64) {
         return;
     }
     let mut q = b.storage.samples.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(t, _, _)) = q.back() {
-        if now.saturating_sub(t) < 55 {
+    if let Some(s) = q.back() {
+        if now.saturating_sub(s.t) < 55 {
             return;
         }
     }
-    q.push_back((now, logical, avail_kb));
-    while let Some(&(t, _, _)) = q.front() {
-        if now.saturating_sub(t) > 6 * 3600 {
+    q.push_back(GrowthSample { t: now, logical, avail_kb, alloc, height });
+    while let Some(s) = q.front() {
+        if now.saturating_sub(s.t) > 6 * 3600 {
             q.pop_front();
         } else {
             break;
@@ -1938,19 +2596,45 @@ fn note_sample(b: &Base, logical: u64, avail_kb: u64) {
     }
 }
 
-/// Growth rate over the samples within the last 6 h: (MiB per day, window minutes).
-fn growth_rate(samples: &VecDeque<(u64, u64, u64)>, now: u64) -> Option<(f64, u64)> {
-    let first = samples.iter().find(|&&(t, _, _)| now.saturating_sub(t) <= 6 * 3600)?;
+/// Growth rate over the samples within the last 6 h: (MiB per day, window minutes) for the
+/// value selected by `pick` (logical or allocated bytes of blocks.z0).
+fn sample_growth_rate(samples: &VecDeque<GrowthSample>, now: u64, pick: impl Fn(&GrowthSample) -> u64) -> Option<(f64, u64)> {
+    let first = samples.iter().find(|s| now.saturating_sub(s.t) <= 6 * 3600)?;
     let last = samples.back()?;
-    let span = last.0.checked_sub(first.0)?;
+    let span = last.t.checked_sub(first.t)?;
     if span < 120 {
         return None;
     }
-    let grew = last.1.saturating_sub(first.1);
+    let grew = pick(last).saturating_sub(pick(first));
     if grew == 0 {
         return None;
     }
     Some((grew as f64 / 1_048_576.0 * 86_400.0 / span as f64, span / 60))
+}
+
+/// Measured block cadence over the last 6 h of samples (blocks per day): needs a span of at
+/// least 20 minutes and a height that grew. None when the samples cannot support it.
+fn blocks_per_day_rate(samples: &VecDeque<GrowthSample>, now: u64) -> Option<f64> {
+    let first = samples.iter().find(|s| now.saturating_sub(s.t) <= 6 * 3600 && s.height > 0)?;
+    let last = samples.back()?;
+    if last.height <= first.height {
+        return None;
+    }
+    let span = last.t.checked_sub(first.t)?;
+    if span < 1_200 {
+        return None;
+    }
+    Some((last.height - first.height) as f64 * 86_400.0 / span as f64)
+}
+
+/// Legacy logical growth rate over the samples within the last 6 h: (MiB per day, window minutes).
+fn growth_rate(samples: &VecDeque<GrowthSample>, now: u64) -> Option<(f64, u64)> {
+    sample_growth_rate(samples, now, |s| s.logical)
+}
+
+/// Chain-only allocated growth (blocks.z0 st_blocks, MiB per day, window minutes).
+fn chain_alloc_growth_rate(samples: &VecDeque<GrowthSample>, now: u64) -> Option<(f64, u64)> {
+    sample_growth_rate(samples, now, |s| s.alloc)
 }
 
 /// Hashrate from one official z0-miner log line, in MH/s. The miner prints the number and the
@@ -3492,21 +4176,22 @@ fn status(b: &Arc<Base>) -> String {
     let (stmts_bytes, _) = file_sizes(&root.join("data/blocks.z0.statements"));
     let (ckpt_bytes, _) = file_sizes(&root.join("data/checkpoint.z0"));
     let (prune_journal_bytes, _) = file_sizes(&root.join("data/blocks.z0.prune"));
-    note_sample(b, chain_logical, stor_avail as u64);
-    let (growth_mbd, growth_win) = {
+    let tip_h = info.as_ref().and_then(|i| i.get("height")).and_then(|v| v.f()).map(|v| v as u64).unwrap_or(0);
+    note_sample(b, chain_logical, stor_avail as u64, chain_alloc, tip_h);
+    let (growth_mbd, growth_win, chain_alloc_mbd, chain_alloc_win, blocks_per_day_measured) = {
         let q = b.storage.samples.lock().unwrap_or_else(|e| e.into_inner());
-        growth_rate(&q, now_unix()).map_or((None, 0u64), |(r, w)| (Some(r), w))
-    };
-    let scan = {
-        let mut g = b.storage.scan.lock().unwrap_or_else(|e| e.into_inner());
         let nowu = now_unix();
-        if g.as_ref().map_or(true, |(t, _)| nowu.saturating_sub(*t) > 300) {
-            if let Some(s) = scan_store(&chain_path) {
-                *g = Some((nowu, s));
-            }
-        }
-        g.as_ref().map(|(_, s)| *s)
+        let (g, w) = growth_rate(&q, nowu).map_or((None, 0u64), |(r, w)| (Some(r), w));
+        let (ca, cw) = chain_alloc_growth_rate(&q, nowu).map_or((None, 0u64), |(r, w)| (Some(r), w));
+        (g, w, ca, cw, blocks_per_day_rate(&q, nowu))
     };
+    // v3.2.0: status() never walks blocks.z0 synchronously. The background worker maintains the
+    // incremental store index (first walk on start, then appended records + first-whole check).
+    let (scan_tried, scan_index): (bool, Option<StoreIndex>) = {
+        let g = b.storage.scan.lock().unwrap_or_else(|e| e.into_inner());
+        (g.0, g.1.clone())
+    };
+    let scan: Option<StoreScan> = scan_index.as_ref().filter(|i| !i.truncated).map(|i| i.to_scan());
     let punch_supported: Option<bool> = {
         let mut g = b.storage.punch.lock().unwrap_or_else(|e| e.into_inner());
         punch_cached(&mut g, now_unix(), || probe_punch(&root.join("data")))
@@ -3809,15 +4494,174 @@ fn status(b: &Arc<Base>) -> String {
     if saver_cfg_changed {
         obs.configured = prune_config(root, &z0d_pids);
     }
-    let saver_j = saver_view(&saver_a, &obs, &last_prune_error, punch_supported);
+    let mut saver_j = saver_view(&saver_a, &obs, &last_prune_error, punch_supported);
+
+    // ---- v3.2.0 Storage Saver forecast (pure model in forecast.rs; read-only) ----
+    // One deterministic phase + forecast over the running profile, the actual stored full-proof
+    // records, the local tip, the reorg boundary, the compiled checkpoint policy and the
+    // measured allocated growth. Observation state is persisted in run/storage.observe.json;
+    // run/storage.fill-since tells the Android service when the post-fill measurement window
+    // starts. Nothing here writes data/z0d.json, requests a restart or triggers pruning.
+    let now_fc = now_unix();
+    let core_matches_bundled = {
+        let v = core_running_version.trim();
+        !v.is_empty() && v == BUNDLED_CORE_VERSION
+    };
+    let checkpoint_h: Option<u64> = if core_matches_bundled { Some(MAIN_COMPILED_CHECKPOINT) } else { None };
+    let reorg_j = fin.and_then(|f| f.get("reorg"));
+    let reorg_rpc_horizon = reorg_j.and_then(|r| r.get("horizon_blocks")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
+    let reorg_beyond = reorg_j.and_then(|r| r.get("beyond_horizon")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
+    let reorg_deepest = reorg_j.and_then(|r| r.get("deepest")).and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
+    let scan_info = scan_info_of(scan_tried, scan_index.as_ref(), now_fc);
+    let scan_ok = matches!(&scan_info, forecast::ScanInfo::Complete(c) if c.age_secs <= forecast::SCAN_STALE_SECS && c.first_whole.is_some());
+    let policy_key = if running_known && !running.archive {
+        format!("d{}:{}:c{}", prune_depth.unwrap_or(0), if checkpoint_only { "checkpoint" } else { "finality" }, cache_mb.unwrap_or(0))
+    } else {
+        String::new()
+    };
+    let gave_back_count = plog.lines().filter(|l| l.contains("z0d: gave back ")).count() as u64;
+    // A Pending scan (the background worker's first walk after a dashboard restart) keeps the
+    // persisted fill-complete marker; only a decisive scan that lost first_whole clears it.
+    let scan_keeps_marker = match &scan_info {
+        forecast::ScanInfo::Pending => true,
+        _ => scan_ok,
+    };
+    let mut ob = observe_update(b, now_fc, &policy_key, scan_keeps_marker, prune_events_len as u64, reclaimed_logged, reclaimed, gave_back_count, &last_prune_event);
+    // App telemetry (manager.state) is trusted only while fresh; a stale file contributes no
+    // app-wide rate, so the model falls back to the whole-record projection or an honest unknown.
+    let app_fresh = mstate_fresh;
+    let est_num = |k: &str| if app_fresh { est_f(k) } else { None };
+    let est_str = |k: &str| if app_fresh { est_s(k) } else { String::new() };
+    let reserve_bytes = est_num("stop_threshold_mb").filter(|v| *v > 0.0).map(|mb| (mb * 1_048_576.0) as u64).unwrap_or(forecast::STOP_RESERVE_BYTES);
+    let free_bytes: u64 = (stor_avail * 1024.0).max(0.0) as u64;
+    let mut fin_i = forecast::Inputs {
+        now: now_fc,
+        node_running: !z0d_pids.is_empty(),
+        rpc_ok: info.is_some(),
+        replaying: replay_active,
+        caught_up,
+        low_storage_stop: node_low_storage,
+        pending_restart,
+        policy_known: running_known,
+        running_archive: running.archive,
+        checkpoint_only: running.checkpoint_only,
+        depth: running.depth,
+        cache_mb: if running.cache_failed && running.cache_mb.is_none() { None } else { running.cache_mb },
+        cache_failed: running.cache_failed && running.cache_mb.is_none(),
+        configured_archive: configured.archive,
+        configured_checkpoint_only: configured.checkpoint_only,
+        configured_depth: cfg_depth,
+        saver_active: false,
+        tip: tip_h,
+        finalized: fin_h,
+        block_target_secs: bps,
+        blocks_per_day_measured,
+        checkpoint_h,
+        reorg_rpc_horizon,
+        reorg_beyond_horizon: reorg_beyond,
+        reorg_deepest,
+        scan: scan_info.clone(),
+        free_bytes,
+        reserve_bytes,
+        phys_state: est_str("forecast_state"),
+        phys_mib_per_day: est_num("physical_mb_per_day"),
+        phys_window_min: est_num("physical_window_min").unwrap_or(0.0).max(0.0) as u64,
+        phys_samples: est_num("physical_samples").unwrap_or(0.0).max(0.0) as u64,
+        phys_low_mib_per_day: est_num("physical_rate_low_mb_per_day"),
+        phys_high_mib_per_day: est_num("physical_rate_high_mb_per_day"),
+        post_fill_state: est_str("post_fill_state"),
+        post_fill_mib_per_day: est_num("post_fill_mb_per_day"),
+        post_fill_window_min: est_num("post_fill_window_min").unwrap_or(0.0).max(0.0) as u64,
+        post_fill_samples: est_num("post_fill_samples").unwrap_or(0.0).max(0.0) as u64,
+        post_fill_low_mib_per_day: est_num("post_fill_rate_low_mb_per_day"),
+        post_fill_high_mib_per_day: est_num("post_fill_rate_high_mb_per_day"),
+        last_prune_error: last_prune_error.clone(),
+        last_prune_event: last_prune_event.clone(),
+        punch_supported,
+        reclaimed_logged_bytes: reclaimed_logged,
+        reclaimed_bytes: reclaimed,
+        prune_events_in_log: prune_events_len as u64,
+        last_success_at: ob.last_success_at,
+        last_reclaim_at: ob.last_reclaim_at,
+        reclaim_ever: ob.reclaim_ever,
+        fill_complete_at: ob.fill_complete_at,
+        post_fill_since: ob.fill_since,
+        statements_bytes: stmts_bytes,
+    };
+    let mut fc = forecast::evaluate(&fin_i);
+    // Persist the first observation of a full retention window (cleared on policy change, store
+    // reset or a scan that lost first_whole).
+    if fc.fill_complete && fin_i.fill_complete_at.is_none() && scan_ok && running_known && !running.archive {
+        let mut g = b.storage.observe.lock().unwrap_or_else(|e| e.into_inner());
+        if g.fill_complete_at.is_none() && g.policy_key == policy_key {
+            g.fill_complete_at = Some(now_fc);
+            let _ = write_if_changed_atomic(&root.join("run/storage.observe.json"), &observe_to_json(&g));
+        }
+        if let Some(t) = g.fill_complete_at {
+            ob.fill_complete_at = Some(t);
+            fin_i.fill_complete_at = Some(t);
+            fc = forecast::evaluate(&fin_i);
+        }
+    }
+    // The app post-fill window marker: once the window is full AND a reclaim pass was observed.
+    if fc.fill_complete && fin_i.fill_complete_at.is_some() && scan_ok && running_known && !running.archive {
+        let mut g = b.storage.observe.lock().unwrap_or_else(|e| e.into_inner());
+        if g.policy_key == policy_key {
+            if g.fill_since.is_none() && (g.reclaim_ever || g.last_reclaim_at.is_some()) {
+                g.fill_since = Some(now_fc);
+                let _ = write_if_changed_atomic(&root.join("run/storage.observe.json"), &observe_to_json(&g));
+            }
+            if let Some(t) = g.fill_since {
+                let _ = write_if_changed_atomic(&root.join("run/storage.fill-since"), &format!("{t}\n"));
+                if fin_i.post_fill_since != Some(t) {
+                    ob.fill_since = Some(t);
+                    fin_i.post_fill_since = Some(t);
+                    fc = forecast::evaluate(&fin_i);
+                }
+            }
+        }
+    }
+    // Storage Saver wording: once the saver view reports Active, re-evaluate so the summary says
+    // "Storage Saver is active" (the forecast itself never depends on the switch, only the words).
+    let saver_active_now = saver_j.get("state").and_then(|v| v.s()) == Some("active");
+    if saver_active_now && !fin_i.saver_active {
+        fin_i.saver_active = true;
+        fc = forecast::evaluate(&fin_i);
+    }
+    let forecast_json = parse_json(&fc.to_json()).unwrap_or(J::Null);
     if let J::Obj(ref mut v) = storage_json {
+        // eligible_height keeps its name and meaning (highest prune-eligible height) but now
+        // follows the reorg boundary and checkpoint policy; the legacy helper stays as fallback.
+        for (k, val) in v.iter_mut() {
+            if k == "eligible_height" {
+                *val = num_or_null(fc.cutoff.or(eligible));
+            }
+        }
+        v.push(("forecast".into(), forecast_json.clone()));
+        v.push(("scan".into(), forecast_json.get("scan").cloned().unwrap_or(J::Null)));
+        v.push(("prune".into(), forecast_json.get("prune").cloned().unwrap_or(J::Null)));
+        v.push(("reorg".into(), forecast_json.get("reorg").cloned().unwrap_or(J::Null)));
+        v.push(("checkpoint".into(), forecast_json.get("checkpoint").cloned().unwrap_or(J::Null)));
+        v.push(("post_fill".into(), forecast_json.get("post_fill").cloned().unwrap_or(J::Null)));
+        v.push(("forecast_phase".into(), J::Str(fc.phase.into())));
+        v.push(("chain_allocated_growth_mb_per_day".into(), num_opt(chain_alloc_mbd)));
+        v.push(("chain_allocated_growth_window_min".into(), J::Num(chain_alloc_win as f64)));
+        v.push(("blocks_per_day_measured".into(), num_opt(blocks_per_day_measured)));
         let sync_phase = if saver_caught_up(&obs) { "synced" } else if obs.node_running && obs.rpc_ok { "syncing" } else { "offline" };
         v.push(("sync_phase".into(), J::Str(sync_phase.into())));
+    }
+    // storage_saver carries the forecast phase and the single readable summary (API/native/sidecar).
+    if let J::Obj(ref mut v) = saver_j {
+        v.push(("phase".into(), J::Str(fc.phase.into())));
+        v.push(("phase_label".into(), J::Str(fc.phase_label.clone())));
+        v.push(("summary".into(), J::Str(fc.summary.clone())));
+        v.push(("forecast_headline".into(), J::Str(fc.headline.clone())));
+        v.push(("reserve_first".into(), J::Bool(fc.reserve_first)));
     }
     // Compact state file read by the Android native node screen (run/storage-saver.json).
     {
         let mut mini = match &saver_j { J::Obj(v) => v.clone(), _ => Vec::new() };
-        mini.retain(|(k, _)| matches!(k.as_str(), "state" | "label" | "sub" | "detail" | "switch_on" | "auto" | "user"));
+        mini.retain(|(k, _)| matches!(k.as_str(), "state" | "label" | "sub" | "detail" | "switch_on" | "auto" | "user" | "phase" | "phase_label" | "summary" | "forecast_headline"));
         mini.push(("updated".into(), J::Num(saver_now as f64)));
         mini.push(("chain_height".into(), J::Num(tip_h as f64)));
         let content = J::Obj(mini).to_json();
@@ -3827,7 +4671,6 @@ fn status(b: &Arc<Base>) -> String {
             let _ = saver_write_atomic(&p, &content);
         }
     }
-
     let voter_key = root.join("data/voter/voter.key").exists();
     let voter_paired = root.join("data/voter/voter.json").exists();
 
@@ -5148,7 +5991,8 @@ async function tick(){
     +row('Whole / digest blocks', (st.whole_blocks!=null?Number(st.whole_blocks).toLocaleString():'—')+' / '+(st.digest_blocks!=null?Number(st.digest_blocks).toLocaleString():'—'))
     +row('Digest up to height', st.digest_blocks>0&&st.max_digest_height!=null?Number(st.max_digest_height).toLocaleString():'—')
     +row('Growth', st.growth_mb_per_day!=null?st.growth_mb_per_day.toFixed(1)+' MB/day'+(st.growth_window_min?` (${st.growth_window_min} min)`:''):'— (warming up)')
-    +row('Est. full', st.days_left!=null?st.days_left.toFixed(1)+' days':'—', st.days_left!=null&&st.days_left<3?'bad':(st.days_left!=null&&st.days_left<8?'warn':''))
+    +row('Retention phase', (st.forecast&&st.forecast.phase_label)?esc(st.forecast.phase_label):'—')
+    +row('Time to the stop reserve', (st.forecast&&st.forecast.reserve_first===true)?((st.forecast.reserve_first_time_days!=null)?'~'+Number(st.forecast.reserve_first_time_days).toFixed(1)+' days (reached before fill)':'reserve reached before fill — time unknown'):((st.forecast&&st.forecast.time_to_reserve&&st.forecast.time_to_reserve.days!=null)?'~'+Number(st.forecast.time_to_reserve.days).toFixed(1)+' days':'not estimable yet'), (st.forecast&&st.forecast.reserve_first===true)?'warn':'')
     +row('Prune events', st.last_prune_event?esc(st.last_prune_event):'none')
     +(st.last_prune_error?row('Prune error', esc(st.last_prune_error),'bad'):'')
   );
@@ -5266,6 +6110,16 @@ fn main() {
         first_seen: Mutex::new(FirstSeen::default()),
     });
     let _ = &base.token;
+    // v3.2.0: background incremental blocks.z0 store index (one full walk on start, then
+    // appended records + first-whole/prune-rewrite checks every 60 s). status() never walks the
+    // store, so a refresh stays cheap.
+    {
+        let b = base.clone();
+        std::thread::spawn(move || loop {
+            refresh_store_index(&b, now_unix());
+            std::thread::sleep(Duration::from_secs(60));
+        });
+    }
     eprintln!("z0-dashboard: listening on {listen} (base {}, token file {})", root.display(), root.join("run/dashboard-token").display());
     // Soak log: one JSON status line per minute into logs/soak.jsonl (kept for the 24 h test
     // and later); rotated to soak.jsonl.1 at 5 MB. The same sample is compacted into
@@ -5343,20 +6197,223 @@ mod tests {
 
     #[test]
     fn growth_rate_over_the_window() {
-        let mut q: VecDeque<(u64, u64, u64)> = VecDeque::new();
+        let gs = |t: u64, logical: u64, alloc: u64, height: u64| GrowthSample { t, logical, avail_kb: 0, alloc, height };
+        let mut q: VecDeque<GrowthSample> = VecDeque::new();
         assert_eq!(growth_rate(&q, 1000), None);
-        q.push_back((1000, 1_000_000_000, 0));
-        q.push_back((1060, 1_100_000_000, 0));
+        q.push_back(gs(1000, 1_000_000_000, 500_000_000, 100));
+        q.push_back(gs(1060, 1_100_000_000, 510_000_000, 102));
         assert_eq!(growth_rate(&q, 1060), None, "under two minutes is not enough");
-        q.push_back((4600, 1_000_000_000 + 300 * 1_048_576, 0));
+        q.push_back(gs(4600, 1_000_000_000 + 300 * 1_048_576, 500_000_000 + 150 * 1_048_576, 200));
         let (mbd, win) = growth_rate(&q, 4600).unwrap();
         assert!((mbd - 7200.0).abs() < 1.0, "{mbd}");
         assert_eq!(win, 60);
+        // chain-only allocated growth uses the same window
+        let (ca, cw) = chain_alloc_growth_rate(&q, 4600).unwrap();
+        assert!((ca - 3600.0).abs() < 1.0, "{ca}");
+        assert_eq!(cw, 60);
+        // measured block cadence: 100 blocks over 60 min = 2,400 blocks/day
+        let bpd = blocks_per_day_rate(&q, 4600).unwrap();
+        assert!((bpd - 2400.0).abs() < 1.0, "{bpd}");
+        // under 20 minutes of samples is not enough for a cadence
+        let mut short: VecDeque<GrowthSample> = VecDeque::new();
+        short.push_back(gs(1000, 10, 10, 100));
+        short.push_back(gs(1600, 20, 20, 110));
+        assert_eq!(blocks_per_day_rate(&short, 1600), None);
+        assert_eq!(blocks_per_day_rate(&short, 1600), None);
         // samples older than 6 h are ignored: a lone recent sample gives no rate
-        let mut q2: VecDeque<(u64, u64, u64)> = VecDeque::new();
-        q2.push_back((0, 1, 0));
-        q2.push_back((30000, 1_100_000, 0));
+        let mut q2: VecDeque<GrowthSample> = VecDeque::new();
+        q2.push_back(gs(0, 1, 1, 1));
+        q2.push_back(gs(30000, 1_100_000, 1_050_000, 5_000));
         assert_eq!(growth_rate(&q2, 30000), None);
+    }
+
+    #[test]
+    fn store_index_full_walk_append_prune_rewrite_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("z0-store-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocks.z0");
+        // 5 whole records, heights 100..104, payload len 400
+        let recs: Vec<(u8, u64, u64)> = (0..5).map(|i| (1u8, 100 + i, 400u64)).collect();
+        let mut buf = min_store(&recs);
+        fs::write(&path, &buf).unwrap();
+        let rec_len = 8 + 400 + 64;
+        let (idx0, reset0) = store_index_update(None, &path, 1000, false);
+        let mut idx = idx0.unwrap();
+        assert!(!reset0, "the first walk is not a reset");
+        assert_eq!((idx.records, idx.whole, idx.digest, idx.truncated), (5, 5, 0, false));
+        assert_eq!((idx.first_whole_height, idx.first_whole_offset), (100, 16));
+        let sc = idx.to_scan();
+        assert_eq!((sc.min_whole_height, sc.recent_whole_count, sc.recent_whole_bytes), (100, 5, 5 * rec_len as u64));
+
+        // append two more whole records: incremental (records 0..5 untouched)
+        let more = min_store(&[(1, 105, 400), (1, 106, 400)]);
+        buf.extend_from_slice(&more[16..]);
+        fs::write(&path, &buf).unwrap();
+        let (idx1, reset1) = store_index_update(Some(&idx), &path, 1060, false);
+        idx = idx1.unwrap();
+        assert!(!reset1);
+        assert_eq!((idx.records, idx.whole, idx.digest, idx.first_whole_height), (7, 7, 0, 100));
+        let sc1 = idx.to_scan();
+        assert_eq!((sc1.recent_whole_count, sc1.recent_whole_bytes), (7, 7 * rec_len as u64));
+
+        // prune rewrites records 100 and 101 in place (whole -> digest, seal 32, body 100)
+        for k in 0..2usize {
+            let p = 16 + k * rec_len as usize + 8;
+            buf[p] = 2;
+            buf[p + 182..p + 186].copy_from_slice(&32u32.to_be_bytes());
+            let body_at = p + 186 + 32;
+            buf[body_at..body_at + 8].copy_from_slice(&100u64.to_be_bytes());
+        }
+        fs::write(&path, &buf).unwrap();
+        let (idx2, reset2) = store_index_update(Some(&idx), &path, 1120, false);
+        idx = idx2.unwrap();
+        assert!(!reset2);
+        assert_eq!((idx.records, idx.whole, idx.digest), (7, 5, 2));
+        assert_eq!((idx.first_whole_height, idx.first_whole_offset), (102, 16 + 2 * rec_len as u64));
+        assert_eq!(idx.max_digest_height, 101);
+        let digest_actual = 8 + (186 + 32 + 8 + 100) + 64;
+        let sc2 = idx.to_scan();
+        assert_eq!(sc2.whole_bytes, 5 * rec_len as u64);
+        assert_eq!(sc2.digest_actual_bytes, 2 * digest_actual as u64);
+        assert_eq!((sc2.recent_whole_count, sc2.recent_digest_count, sc2.min_whole_height), (5, 2, 102));
+
+        // no change: the next refresh is identical (no re-walk drift)
+        let (idx3, _) = store_index_update(Some(&idx), &path, 1180, false);
+        assert_eq!(idx3.unwrap().to_scan(), sc2);
+
+        // a torn trailing record (cut mid-record): picked up later, not an error on the first read
+        let cut = buf[..buf.len() - 10].to_vec();
+        fs::write(&path, &cut).unwrap();
+        let (idx4, _) = store_index_update(Some(&idx), &path, 1240, false);
+        let i4 = idx4.unwrap();
+        assert!(!i4.truncated, "a torn tail is live-append tolerance on the first refresh: truncated={} torn={:?} records={} file_len={} cut_len={}", i4.truncated, i4.torn, i4.records, i4.file_len, cut.len());
+        assert_eq!(i4.records, 6, "the incomplete record is not counted");
+        // the same torn tail on the next refresh is a genuinely truncated store
+        let (idx5, _) = store_index_update(Some(&i4), &path, 1300, false);
+        let i5 = idx5.unwrap();
+        assert!(i5.truncated, "unchanged torn tail -> truncated store");
+        assert!(matches!(scan_info_of(true, Some(&i5), 1300), forecast::ScanInfo::Truncated));
+
+        // a shorter replacement store (resync/restore) triggers a full rebuild + reset flag
+        let small = min_store(&[(1, 500, 400)]);
+        fs::write(&path, &small).unwrap();
+        let (idx6, reset6) = store_index_update(Some(&i4), &path, 1360, false);
+        let i6 = idx6.unwrap();
+        assert!(reset6, "a shrunken/replaced store resets the fill marker");
+        assert_eq!((i6.records, i6.whole, i6.first_whole_height, i6.truncated), (1, 1, 500, false));
+
+        // a missing file is unavailable (never a fabricated empty scan)
+        let (gone, reset7) = store_index_update(Some(&i6), &dir.join("missing.z0"), 1420, false);
+        assert!(gone.is_none() && !reset7);
+        assert_eq!(scan_info_of(true, None, 1420), forecast::ScanInfo::Unavailable);
+        assert_eq!(scan_info_of(false, None, 1420), forecast::ScanInfo::Pending);
+
+        // bad magic is a truncated/unreadable store, not a complete empty one
+        fs::write(&path, b"NOT-A-Z0-STORE!!").unwrap();
+        let (bad, _) = store_index_update(Some(&i6), &path, 1480, false);
+        assert!(bad.unwrap().truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fc_test_base(tag: &str) -> (Arc<Base>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("z0-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let b = Arc::new(Base {
+            root: dir.clone(),
+            token: String::new(),
+            dash_token: Mutex::new(String::new()),
+            csrf: "test".into(),
+            sessions: Mutex::new(HashMap::new()),
+            sessions_saved: Mutex::new(0),
+            login_fails: Mutex::new((0, 0)),
+            ui_html: String::new(),
+            classic_html: String::new(),
+            cpu: Mutex::new(None),
+            storage: StorageMon::default(),
+            wallet: Arc::new(wallet::WalletMon::new(&dir)),
+            saver_lock: Mutex::new(()),
+            progress: Mutex::new(HeightProgress::default()),
+            first_seen: Mutex::new(FirstSeen::default()),
+        });
+        (b, dir)
+    }
+
+    #[test]
+    fn forecast_inputs_from_status_fixture_and_observe_rules() {
+        // The pure model regression fixture is driven through the dashboard's own status():
+        // a synthetic base with a blocks.z0 store (whole records 53,001..53,004), a fresh
+        // manager.state and the 3.0.2 startup banner. No device, no wallet, no node.
+        let (b, dir) = fc_test_base("fc-status");
+        let recs: Vec<(u8, u64, u64)> = vec![(2, 53_000, 400), (1, 53_001, 400), (1, 53_002, 400)];
+        fs::write(dir.join("data/blocks.z0"), min_store(&recs)).unwrap();
+        let now = now_unix();
+        fs::write(dir.join("run/manager.state"), format!(
+            r#"{{"updated":{now},"height":57793,"rpc_ok":true,"core_running_version":"3.0.2 (g634501b)","storage":{{"forecast_state":"estimate","physical_mb_per_day":6322.87548828125,"physical_window_min":355,"physical_samples":36,"stop_threshold_mb":5120,"available_mb":71525,"low_storage_stop":false}}}}"#
+        )).unwrap();
+        // refresh the store index synchronously (the background thread is not running in tests)
+        refresh_store_index(&b, now);
+        let st = parse_json(&status(&b)).unwrap();
+        let fc = st.get("storage").and_then(|s| s.get("forecast")).expect("storage.forecast");
+        // Without a running z0d the phase is paused (node_paused) and no cutoff/rate is claimed.
+        assert_eq!(fc.get("phase").and_then(|v| v.s()), Some("paused_blocked"));
+        assert_eq!(fc.get("reason").and_then(|v| v.s()), Some("node_paused"));
+        assert_eq!(fc.get("cutoff"), Some(&J::Null));
+        assert_eq!(fc.get("time_to_reserve").and_then(|t| t.get("days")), Some(&J::Null));
+        assert_eq!(fc.get("scenario").and_then(|t| t.get("applicable")).and_then(|v| v.b()), Some(false));
+        // The store scan fields still come from the incremental index (legacy + scan object)
+        let scan = st.get("storage").and_then(|s| s.get("scan")).unwrap();
+        assert_eq!(scan.get("first_whole_height").and_then(|v| v.f()), Some(53_001.0));
+        assert_eq!(scan.get("whole_blocks").and_then(|v| v.f()), Some(2.0));
+        // The legacy storage fields stay present and backwards compatible
+        let storage = st.get("storage").unwrap();
+        assert!(storage.get("lifespan_days").is_some() && storage.get("growth_optimised_mb_per_day").is_some());
+        assert_eq!(storage.get("min_whole_height").and_then(|v| v.f()), Some(53_001.0));
+        assert!(storage.get("reorg").is_some() && storage.get("checkpoint").is_some() && storage.get("prune").is_some() && storage.get("post_fill").is_some());
+        // Saver phase/summary are exposed on storage_saver and in the sidecar
+        let ss = st.get("storage_saver").unwrap();
+        assert_eq!(ss.get("phase").and_then(|v| v.s()), Some("paused_blocked"));
+        assert!(ss.get("summary").and_then(|v| v.s()).map_or(false, |s| !s.is_empty()));
+        assert!(ss.get("forecast_headline").and_then(|v| v.s()).is_some());
+        let side = fs::read_to_string(dir.join("run/storage-saver.json")).unwrap();
+        assert!(side.contains("\"phase\":\"paused_blocked\""), "{side}");
+        assert!(side.contains("\"summary\":"), "{side}");
+        // Observe state: fill_complete_at persisted once the window is full (seed it by hand:
+        // running policy confirmed is not reachable in this synthetic base without a process).
+        fs::write(
+            dir.join("run/storage.observe.json"),
+            r#"{"v":1,"policy_key":"d2880:finality:c256","fill_complete_at":5000,"fill_since":5100,"last_events":0,"last_logged_bytes":0,"last_reclaimed_bytes":0,"last_gave_back":0,"last_event":""}"#,
+        ).unwrap();
+        *b.storage.observe_loaded.lock().unwrap() = false;
+        let ob = observe_update(&b, 20_000, "d2880:finality:c256", true, 0, 0, 0, 0, "");
+        assert_eq!(ob.fill_complete_at, Some(5000));
+        assert_eq!(ob.fill_since, Some(5100));
+        // new success line (counter increase) is attributed to now; the same counters later are not
+        let ev = "z0d: dropped the proofs of 1 stored blocks (2 MiB reclaimed)";
+        let ob = observe_update(&b, 20_060, "d2880:finality:c256", true, 1, 2_097_152, 0, 0, ev);
+        assert!(ob.reclaim_ever);
+        assert_eq!((ob.last_reclaim_at, ob.last_success_at), (Some(20_060), Some(20_060)));
+        let ob = observe_update(&b, 20_600, "d2880:finality:c256", true, 1, 2_097_152, 0, 0, ev);
+        assert_eq!(ob.last_reclaim_at, Some(20_060), "no new activity is attributed twice");
+        // log rotation/truncation lowers the counters: never looks like a pass
+        let ob = observe_update(&b, 21_200, "d2880:finality:c256", true, 0, 0, 0, 0, "");
+        assert_eq!(ob.last_reclaim_at, Some(20_060));
+        // a scan that loses first_whole clears the fill marker and the fill-since file
+        let ob = observe_update(&b, 21_300, "d2880:finality:c256", false, 0, 0, 0, 0, "");
+        assert!(ob.fill_complete_at.is_none() && ob.fill_since.is_none() && !ob.reclaim_ever);
+        // a policy change clears the previous profile's observation
+        fs::write(
+            dir.join("run/storage.observe.json"),
+            r#"{"v":1,"policy_key":"d2880:finality:c256","fill_complete_at":5000,"fill_since":5100,"reclaim_ever":true,"last_reclaim_at":7000,"last_events":0,"last_logged_bytes":0,"last_reclaimed_bytes":0,"last_gave_back":0,"last_event":""}"#,
+        ).unwrap();
+        *b.storage.observe_loaded.lock().unwrap() = false;
+        let ob = observe_update(&b, 21_400, "d20160:finality:c256", true, 0, 0, 0, 0, "");
+        assert!(ob.fill_complete_at.is_none() && ob.fill_since.is_none() && ob.last_reclaim_at.is_none() && !ob.reclaim_ever);
+        assert_eq!(ob.policy_key, "d20160:finality:c256");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

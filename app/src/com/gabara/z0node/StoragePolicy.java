@@ -87,8 +87,15 @@ public final class StoragePolicy {
         public final String state;
         /** Allocated growth in bytes per day (null when there is no usable trend). */
         public final Double physicalBytesPerDay;
-        /** Days until available space reaches the 5 GiB reserve (only when state = estimate). */
+        /**
+         * Days until available space reaches the 5 GiB reserve (only when state = estimate).
+         * Legacy linear figure measured over this window: the dashboard's v3.2.0 forecast model
+         * never shows it as a headline (it would assume the measured rate continues unchanged).
+         */
         public final Double daysToStop;
+        /** Lower / upper quartile of the pairwise slopes (only when state = estimate). */
+        public final Double rateLowBytesPerDay;
+        public final Double rateHighBytesPerDay;
         /** Span of the stable window used, minutes (0 when none). */
         public final int windowMin;
         /** Stable samples in the window (0 when none). */
@@ -97,9 +104,15 @@ public final class StoragePolicy {
         public final long available;
 
         Forecast(String state, Double physicalBytesPerDay, Double daysToStop, int windowMin, int samples, long allocated, long available) {
+            this(state, physicalBytesPerDay, daysToStop, null, null, windowMin, samples, allocated, available);
+        }
+
+        Forecast(String state, Double physicalBytesPerDay, Double daysToStop, Double rateLowBytesPerDay, Double rateHighBytesPerDay, int windowMin, int samples, long allocated, long available) {
             this.state = state;
             this.physicalBytesPerDay = physicalBytesPerDay;
             this.daysToStop = daysToStop;
+            this.rateLowBytesPerDay = rateLowBytesPerDay;
+            this.rateHighBytesPerDay = rateHighBytesPerDay;
             this.windowMin = windowMin;
             this.samples = samples;
             this.allocated = allocated;
@@ -120,6 +133,20 @@ public final class StoragePolicy {
      * schema version or a sample older than 6 hours.
      */
     public static Forecast estimate(Sample[] rows, long nowElapsed) {
+        return estimateFrom(rows, nowElapsed, 0L, false);
+    }
+
+    /**
+     * Forecast over the samples taken at or after the post-fill marker ({@code sinceWallMs}, wall
+     * clock milliseconds, e.g. from run/storage.fill-since). The same rules as {@link #estimate}
+     * apply, and the window never reaches back before the marker: a sample taken before it ends
+     * the window. Returns an "insufficient" forecast when there is no sample after the marker.
+     */
+    public static Forecast estimateSince(Sample[] rows, long nowElapsed, long sinceWallMs) {
+        return estimateFrom(rows, nowElapsed, sinceWallMs, true);
+    }
+
+    private static Forecast estimateFrom(Sample[] rows, long nowElapsed, long sinceWallMs, boolean requireSince) {
         if (rows == null || rows.length == 0) return unknown(STATE_INSUFFICIENT, -1, -1);
         Sample last = rows[rows.length - 1];
         if (last.version != VERSION || last.mount == null || last.mount.isEmpty() || last.allocated < 0 || last.available < 0) {
@@ -128,6 +155,9 @@ public final class StoragePolicy {
         if (last.elapsed > nowElapsed || nowElapsed - last.elapsed > STALE_MS) {
             return unknown(STATE_STALE, last.allocated, last.available);
         }
+        if (requireSince && (sinceWallMs <= 0L || last.wall < sinceWallMs)) {
+            return new Forecast(STATE_INSUFFICIENT, null, null, 0, 0, last.allocated, last.available);
+        }
         if (!last.stable) return unknown(STATE_TEMPORARY, last.allocated, last.available);
         List<Sample> window = new ArrayList<Sample>();
         Sample prev = null;
@@ -135,6 +165,7 @@ public final class StoragePolicy {
             Sample s = rows[i];
             if (s.version != VERSION || !last.mount.equals(s.mount) || s.allocated < 0 || last.elapsed - s.elapsed > MAX_WINDOW_MS) break;
             if (s.elapsed > last.elapsed) break;
+            if (requireSince && s.wall < sinceWallMs) break;
             if (prev != null) {
                 long dt = prev.elapsed - s.elapsed;
                 if (dt <= 0 || dt > MAX_STEP_MS || Math.abs((prev.wall - s.wall) - dt) > MAX_CLOCK_SKEW_MS) break;
@@ -166,7 +197,8 @@ public final class StoragePolicy {
             return new Forecast(STATE_VARIABLE, rate, null, windowMin, n, last.allocated, last.available);
         }
         double days = Math.max(0.0, (double) (last.available - STOP_RESERVE_BYTES)) / rate;
-        return new Forecast(STATE_ESTIMATE, rate, days, windowMin, n, last.allocated, last.available);
+        // The quartiles are the uncertainty range of the measured rate (v3.2.0 forecast model).
+        return new Forecast(STATE_ESTIMATE, rate, days, slopes[k / 4], slopes[(3 * k) / 4], windowMin, n, last.allocated, last.available);
     }
 
     /** One history line ("v2 ..." without the leading marker; see {@link #HEADER}). Null if malformed. */

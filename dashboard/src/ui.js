@@ -4393,15 +4393,50 @@ function viewOverview() {
   const finalityActive = f.mode && f.mode !== "none";
   const voteTxt = !v.running ? "Not running" : finalityActive ? "Voting active" : "Ready";
   const voteSub = v.running ? "Voter running · " + offences + " offence" + (offences === 1 ? "" : "s") : "Voter process is not running";
-  const storeTxt = est.low_storage_stop ? "Low-storage stop" : dl != null ? (dl < 3 ? "Critical" : dl < 5 ? "Monitor" : "Healthy") : y.storage_avail_kb != null ? "Free " + fmtKb(y.storage_avail_kb) : "—";
+  // v3.2.0: the Storage tile is phase-aware and never shows the old linear lifespan; the tone
+  // comes from the low-storage hold or the reserve-first warning only.
+  const ovFc = fcOf(st);
   const ovSaver = saverInfo(st, s);
-  const storeLead = dl != null ? daysLeftText(dl, true) + " to safe stop" : syncPhaseOv === "syncing" ? "Calculating after synchronisation" : "storage forecast warming up";
-  const storeSub = storeLead + " · " + saverShortLabel(ovSaver);
+  const ovTimeDays = ovFc && ovFc.time_to_reserve && ovFc.time_to_reserve.state === "estimate" ? numOrNull(ovFc.time_to_reserve.days) : null;
+  const ovReserveDays = ovFc ? numOrNull(ovFc.reserve_first_time_days) : null;
+  const storeTxt = est.low_storage_stop
+    ? "Low-storage stop"
+    : !ovFc
+      ? (dl != null ? (dl < 3 ? "Critical" : dl < 5 ? "Monitor" : "Healthy") : y.storage_avail_kb != null ? "Free " + fmtKb(y.storage_avail_kb) : "—")
+      : ovFc.phase === "paused_blocked"
+        ? "Paused or blocked"
+        : ovFc.phase === "insufficient_data"
+          ? "Insufficient data"
+          : ovFc.reserve_first === true && (ovFc.phase === "filling" || ovFc.phase === "eligible")
+            ? "Reserve before fill"
+            : "Healthy";
+  let ovLead;
+  if (ovFc) {
+    if (ovFc.phase === "filling") {
+      ovLead = ovFc.reserve_first === true
+        ? "Reserve reached before fill" + (ovReserveDays != null ? " — ~" + fcDays2(ovReserveDays) + " days" : "")
+        : (numOrNull(ovFc.eligibility_eta_days) != null ? "Filling — ~" + fcDays2(ovFc.eligibility_eta_days) + " days to full window" : "Filling retention window");
+    } else if (ovFc.phase === "eligible") {
+      ovLead = "Eligible for pruning";
+    } else if (ovFc.phase === "reclaiming") {
+      ovLead = "Reclaiming space";
+    } else if (ovFc.phase === "steady_growth") {
+      ovLead = ovTimeDays != null ? "~" + fcDays2(ovTimeDays) + " days to stop reserve (measured)" : "Steady growth measured";
+    } else if (ovFc.phase === "off") {
+      ovLead = "Archive mode — nothing pruned";
+    } else {
+      ovLead = String(ovFc.phase_label || ovFc.phase);
+    }
+  } else {
+    ovLead = syncPhaseOv === "syncing" ? "Calculating after synchronisation" : "storage forecast unavailable";
+  }
+  const storeSub = ovLead + " · " + saverShortLabel(ovSaver);
+  const storeTone = est.low_storage_stop || (ovFc && ovFc.reserve_first === true && ovReserveDays != null && ovReserveDays < 3) ? "red" : (ovFc && (ovFc.reserve_first === true || (ovTimeDays != null && ovTimeDays < 5)) || (dl != null && !ovFc && dl < 3)) ? "amber" : "";
   html += `<div class="stats mt16">
     ${statCard({ icon: "server", k: "Node Sync", v: esc(sync), s: "Height " + fmtN(n.height) + (peers != null ? " · " + peers + " peer" + (peers === 1 ? "" : "s") : ""), tone: syncTone(syncSt) })}
     ${statCard({ icon: "layers", k: "Staking Daemon", v: daemonTxt, s: ws.daemonPaused ? "paused for the running wallet operation — resumes automatically" : ws.staking ? (S.bonds ? S.bonds.count + " bonds · epoch " + (n.epoch != null ? n.epoch : "—") : "epoch " + (n.epoch != null ? n.epoch : "—")) + (ws.stakingLocked ? " · spending locked" : "") : "automatic attestations off", tone: ws.daemonPaused ? "amber" : ws.staking ? "blue" : "neutral" })}
     ${statCard({ icon: "users", k: "Voting Readiness", v: esc(voteTxt), s: esc(voteSub), tone: v.running ? (finalityActive ? "" : "violet") : "amber" })}
-    ${statCard({ icon: "drive", k: "Storage", v: esc(storeTxt), s: fmtKb(y.storage_avail_kb) + " free · " + esc(storeSub), tone: est.low_storage_stop || (dl != null && dl < 3) ? "red" : dl != null && dl < 5 ? "amber" : "" })}
+    ${statCard({ icon: "drive", k: "Storage", v: esc(storeTxt), s: fmtKb(y.storage_avail_kb) + " free · " + esc(storeSub), tone: storeTone })}
   </div>`;
 
   // CHARTS
@@ -4431,7 +4466,7 @@ function viewOverview() {
   if (spLog.length >= 2) ovSeries.push({ points: spLog.map((p) => [p.t, p.chain_logical / 1e9]), color: chartColors().blue, fill: spPhys.length < 2 });
   S.charts["ovStorage"] = { kind: "line", spec: { series: ovSeries, leftFmt: (v) => v.toFixed(1) + " GB", zero: false } };
   const ovPg = saverGrowthPhysical(st, est, syncPhaseOv);
-  const stLegend = `<span><i style="background:var(--emerald)"></i> Physical (GB)</span><span><i style="background:var(--blue,#5b9dff)"></i> Logical (GB)</span><span style="color:var(--fg-2);font-weight:600">${esc(ovPg.text)}</span>`;
+  const stLegend = `<span><i style="background:var(--emerald)"></i> Physical (GB)</span><span><i style="background:var(--blue,#5b9dff)"></i> Logical (GB)</span><span style="color:var(--fg-2);font-weight:600">${esc(ovPg.text)} · ${esc(ovPg.sub)}</span>`;
   chartHtml += chartCard("ovStorage", "Data Growth", "database", "", sp.length >= chartMin, `<span class="spinner"></span><span>Collecting storage data… (${sp.length}/${chartMin} samples)</span>`, stLegend, "");
   // system health chart
   const hs = hist.filter((p) => p && p.t != null && (p.cpu != null || p.bat_temp != null));
@@ -6951,12 +6986,91 @@ function storageSyncPhase(st, y) {
   if (ph === "synced" || ph === "syncing" || ph === "offline") return ph;
   return nodeSyncState(S.status || {}) === "offline" ? "offline" : ((S.status && S.status.node && S.status.node.running) ? "syncing" : "offline");
 }
+// ---- v3.2.0 Storage Saver forecast presentation (formatting only; the model is in main.rs) ----
+// The server computes storage.forecast (phase, cutoff/eligibility, fill plan, reserve-first
+// warning, post-fill rate, time to the stop reserve, constant-rate scenario, summary). The UI
+// never does rate arithmetic: it formats these fields. The old linear "days to reserve" is no
+// longer a headline anywhere; it only appears as the labelled constant-rate scenario.
+function fcOf(st) {
+  return st && st.forecast && typeof st.forecast === "object" ? st.forecast : null;
+}
+// Days text for a forecast duration: under a day in words, otherwise ~X days (2 decimals < 10).
+function fcDays(d) {
+  const v = numOrNull(d);
+  if (v == null || v < 0) return "Unknown";
+  if (v === 0) return "Reserve reached";
+  if (v < 1) return "Less than a day";
+  return "~" + Number(v).toFixed(v >= 10 ? 1 : 2) + " days";
+}
+function fcDays2(d) {
+  const v = numOrNull(d);
+  if (v == null || v < 0) return "unknown";
+  if (v === 0) return "0";
+  if (v >= 10) return Number(v).toFixed(1);
+  return Number(v).toFixed(2);
+}
+// Growth text: a tiny measured rate keeps the estimate state and says "Below 1 MB/day".
+function fcRate(bytes) {
+  const b = numOrNull(bytes);
+  if (b == null || b < 0) return "Unknown";
+  if (b < 1048576) return "Below 1 MB/day";
+  return fmtBytes(b) + "/day";
+}
+const FC_PHASE_META = {
+  off: { tone: "neutral", dot: "⚪" },
+  paused_blocked: { tone: "bad", dot: "🔴" },
+  insufficient_data: { tone: "warn", dot: "🟡" },
+  saver_enabled: { tone: "info", dot: "🔵" },
+  filling: { tone: "info", dot: "🔵" },
+  eligible: { tone: "warn", dot: "🟡" },
+  reclaiming: { tone: "ok", dot: "🟢" },
+  steady_growth: { tone: "ok", dot: "🟢" },
+};
+function fcMeta(phase) {
+  return FC_PHASE_META[phase] || { tone: "neutral", dot: "⚪" };
+}
+function fcChipCls(tone) {
+  return tone === "ok" ? "ok" : tone === "bad" ? "bad" : tone === "warn" ? "warn" : tone === "info" ? "blue" : "neutral";
+}
+const FC_BASIS = { depth: "prune depth", reorg_base: "reorganisation horizon bound", checkpoint_cap: "assume-valid checkpoint cap", none: "unknown" };
+const FC_TIME_BASIS = {
+  reserve_first: "reserve reached first at the current measured rate",
+  measured_post_fill: "measured post-fill rate",
+  fill_then_measured_post_fill: "fill, then measured post-fill rate",
+  none: "post-fill rate unknown",
+};
+// App-wide measured allocated growth (StoragePolicy, data directory). Used by the Storage Saver
+// card, the Overview legend and the device views; a forecast-first formatter with a legacy
+// fallback for payloads without storage.forecast.
 function saverGrowthPhysical(st, est, syncPhase) {
+  const fc = fcOf(st);
+  if (syncPhase === "syncing" && !fc) return { tone: "info", text: "Calculating after synchronisation", sub: "measured allocated growth appears after the initial sync" };
+  if (syncPhase === "offline" && !fc) return { tone: "warn", text: "Waiting for node", sub: "storage growth is measured once the node is running and synced" };
+  if (fc) {
+    if (["syncing", "node_unavailable", "no_chain_tip"].indexOf(String(fc.reason || "")) >= 0 && (fc.phase === "insufficient_data" || fc.phase === "paused_blocked")) {
+      return { tone: "info", text: "Calculating after synchronisation", sub: "storage growth is measured once the node is running and synced" };
+    }
+    if (fc.phase === "paused_blocked" && ["replaying", "node_paused", "pending_restart"].indexOf(String(fc.reason || "")) >= 0) {
+      return { tone: "info", text: "Calculating after synchronisation", sub: "storage growth is measured once the node is running and synced" };
+    }
+    const aw = fc.app_wide || {};
+    const state = String(aw.forecast_state || "");
+    const b = numOrNull(aw.physical_bytes_per_day);
+    if (state === "estimate" && b != null) {
+      const tiny = b < 1048576;
+      return { tone: "ok", text: tiny ? "Below 1 MB/day" : fmtBytes(b) + "/day", sub: "measured allocated growth (app-wide)" + (numOrNull(aw.window_min) != null ? " · " + aw.window_min + " min window" : "") };
+    }
+    if (state === "variable") return { tone: "warn", text: "Growth varies", sub: "allocation trend too variable for a daily rate" };
+    if (state === "flat or shrinking") return { tone: "ok", text: "Not growing", sub: "allocated data size flat or shrinking" };
+    if (state === "unavailable") return { tone: "warn", text: "Unavailable", sub: "allocation reading unavailable" };
+    if (state === "stale") return { tone: "warn", text: "Collecting samples", sub: "no recent allocation sample (stale telemetry)" };
+    if (state === "temporary write") return { tone: "warn", text: "Collecting samples", sub: "checkpoint write in progress — sample unstable" };
+    if (state === "insufficient") return { tone: "warn", text: "Collecting samples", sub: "3 stable samples over 20 min needed" };
+    return { tone: "warn", text: "Unknown", sub: "app telemetry not reported or stale — no app-wide rate" };
+  }
   const state = String(st.growth_measured_physical_state || (est && est.forecast_state) || "");
   const val = mbToBytes(st.growth_measured_physical_mb_per_day);
   const win = num(est && est.physical_window_min) || num(st.growth_window_min);
-  if (syncPhase === "syncing") return { tone: "info", text: "Calculating after synchronisation", sub: "measured allocated growth appears after the initial sync" };
-  if (syncPhase === "offline") return { tone: "warn", text: "Waiting for node", sub: "storage growth is measured once the node is running and synced" };
   // F076: tiny measured rates keep the estimate state and say "Below 1 MB/day" instead of
   // rounding to 0 or falling through to "Collecting samples".
   if (state === "estimate" && val != null) {
@@ -6970,21 +7084,233 @@ function saverGrowthPhysical(st, est, syncPhase) {
   if (state === "temporary write") return { tone: "warn", text: "Collecting samples", sub: "checkpoint write in progress — sample unstable" };
   return { tone: "warn", text: "Collecting samples", sub: "3 stable samples over 20 min needed" };
 }
-// Estimated remaining storage lifespan from measured physical (allocated) growth only.
-function saverLifespan(st, est, syncPhase) {
-  const state = String((est && est.forecast_state) || st.growth_measured_physical_state || "");
-  const days = num(est && est.days_to_stop_physical);
-  if (syncPhase === "syncing") return { tone: "info", text: "Calculating after synchronisation", sub: "estimated remaining lifespan appears after the initial sync" };
-  if (syncPhase === "offline") return { tone: "warn", text: "Waiting for node", sub: "lifespan appears when the node is running and synced" };
-  // F076: 0 days (at/below the reserve) and fractions under a day are valid estimates.
-  if (state === "estimate" && days != null && days >= 0) {
-    const txt = days < 1 ? "Less than a day" : "~" + Number(days).toFixed(1) + " days";
-    return { tone: "ok", text: txt, sub: "measured physical growth to the " + fmtBytes(5120 * 1048576) + " stop reserve — estimate, not a guarantee" };
+// One formatted view of storage.forecast: tiles, warnings, scenario and details text. Returns
+// null when the payload has no forecast object (older backend) — the caller then shows the
+// legacy explanation with an "unavailable" note instead of inventing numbers.
+function saverForecastView(st, s) {
+  const fc = fcOf(st);
+  if (!fc) return null;
+  const phase = String(fc.phase || "");
+  const reason = String(fc.reason || "");
+  const meta = fcMeta(phase);
+  const label = String(fc.phase_label || phase || "Unknown");
+  const freeB = numOrNull(fc.free_bytes);
+  const reserveB = numOrNull(fc.reserve_bytes);
+  const reserveS = reserveB != null ? fmtBytes(reserveB) : "—";
+  const fill = fc.fill || {};
+  const tt = fc.time_to_reserve || {};
+  const sc = fc.scenario || {};
+  const pf = fc.post_fill || {};
+  const aw = fc.app_wide || {};
+  const pr = fc.prune || {};
+  const rg = fc.reorg || {};
+  const ck = fc.checkpoint || {};
+  const pol = fc.policy || {};
+  const firstWhole = numOrNull(fc.first_whole_height);
+  const cutoff = numOrNull(fc.cutoff);
+  const eligH = numOrNull(fc.eligibility_height);
+  const eligB = numOrNull(fc.eligibility_blocks);
+  const eligDays = numOrNull(fc.eligibility_eta_days);
+  const days = numOrNull(tt.days);
+  const lowD = numOrNull(tt.low_days);
+  const highD = numOrNull(tt.high_days);
+  const projFree = numOrNull(fc.projected_free_bytes);
+  const rf = numOrNull(fc.reserve_first_time_days);
+  const activePhases = ["filling", "eligible", "reclaiming", "steady_growth"];
+
+  // ---- time to the configured stop reserve (headline; never the linear fill rate)
+  let timeText = "Not estimable yet";
+  let timeSub = FC_TIME_BASIS[tt.basis || "none"] || "post-fill rate unknown";
+  let timeTone = "neutral";
+  if (phase === "off" || phase === "paused_blocked" || phase === "insufficient_data" || phase === "saver_enabled") {
+    timeText = "No forecast";
+    timeSub = phase === "off" ? "archive mode keeps every proof" : "no retention forecast while " + label.toLowerCase();
+  } else if (fc.reserve_first) {
+    timeText = rf != null ? fcDays(rf) : "Time unknown";
+    timeSub = rf != null ? "stop reserve reached before the retention window fills — at the current measured rate" : "stop reserve reached before the retention window fills — no measured allocation rate";
+    timeTone = "warn";
+  } else if (tt.state === "estimate" && days != null) {
+    timeText = fcDays(days);
+    timeTone = "ok";
+    if (tt.basis === "fill_then_measured_post_fill") {
+      timeSub = "fill ≈" + fcDays2(eligDays) + " days, then measured post-fill rate " + fcRate(pf.measured_bytes_per_day);
+    } else if (tt.basis === "measured_post_fill") {
+      timeSub = "measured post-fill rate " + fcRate(pf.measured_bytes_per_day) + (lowD != null && highD != null ? " · range " + fcDays(lowD) + "–" + fcDays(highD) + " at the measured rate quartiles" : " · uncertainty not quantified");
+    } else {
+      timeSub = FC_TIME_BASIS[tt.basis || "none"] || "";
+    }
+  } else if (phase === "steady_growth") {
+    timeText = pf.rate_state === "measured" ? "Not estimable yet" : "No countdown";
+    timeSub = pf.rate_state === "measured" ? "post-fill rate measured but not positive" : "post-fill growth is " + (String(pf.measured_state || "") === "variable" ? "variable (no countdown)" : "flat or shrinking");
+  } else if (phase === "filling") {
+    const bits = ["post-fill rate unknown"];
+    if (eligDays != null) bits.push("fills in ≈" + fcDays2(eligDays) + " days");
+    if (projFree != null) bits.push("≈" + fmtBytes(projFree) + " free when full");
+    if (sc.applicable && numOrNull(sc.days) != null) bits.push("constant-rate scenario ~" + fcDays2(sc.days) + " days (not a forecast)");
+    timeSub = bits.join(" · ");
+    timeTone = "info";
+  } else if (phase === "eligible") {
+    timeSub = "fill complete — post-fill growth not measured yet";
+    timeTone = "info";
+  } else if (phase === "reclaiming") {
+    timeSub = "growth measurement paused while prune passes settle";
+    timeTone = "info";
   }
-  if (state === "flat or shrinking") return { tone: "ok", text: "Not growing", sub: "allocated data size flat or shrinking" };
-  if (state === "variable") return { tone: "warn", text: "Growth varies", sub: "allocation trend too variable for a countdown" };
-  if (state === "unavailable") return { tone: "warn", text: "Unavailable", sub: "allocation reading unavailable" };
-  return { tone: "warn", text: "Collecting samples", sub: "3 stable allocated samples over 20 min needed" };
+
+  // ---- retention phase tile
+  let phaseSub = "";
+  if (activePhases.indexOf(phase) >= 0) {
+    phaseSub = "cutoff " + (cutoff != null ? fmtN(cutoff) : "unknown") + " (" + (FC_BASIS[fc.cutoff_basis] || "unknown") + ") · oldest full proof " + (firstWhole != null ? fmtN(firstWhole) : "unknown");
+  } else if (phase === "off") {
+    phaseSub = "archive mode";
+  } else {
+    phaseSub = reason ? String(reason).replace(/_/g, " ") : "";
+  }
+
+  // ---- eligibility tile
+  let eligText = "Unknown";
+  let eligSub = reason ? String(reason).replace(/_/g, " ") : "no eligibility data";
+  if (phase === "filling" && eligH != null) {
+    eligText = "Eligible at tip " + fmtN(eligH);
+    eligSub = "oldest full proof " + fmtN(firstWhole) + " + " + fmtN(pol.lag_blocks) + " blocks · ≈" + fmtN(eligB) + " blocks · " + (eligDays != null ? "≈" + fcDays2(eligDays) + " days" : "time unknown");
+  } else if (phase === "eligible") {
+    if (cutoff != null && firstWhole != null && cutoff >= firstWhole) {
+      eligText = "Eligible now (≤ " + fmtN(cutoff) + ")";
+      eligSub = "oldest full proof " + fmtN(firstWhole) + " · " + (reason === "awaiting_pass" ? "z0d runs a prune pass every 10 minutes" : "last pass reported nothing new");
+    } else {
+      eligText = eligH != null ? "Next eligible at tip " + fmtN(eligH) : "Unknown";
+      eligSub = "oldest retained full proof " + (firstWhole != null ? fmtN(firstWhole) : "unknown") + (eligB != null ? " · ≈" + fmtN(eligB) + " blocks" : "") + (eligDays != null ? " · ≈" + fcDays2(eligDays) + " days" : "");
+    }
+  } else if (phase === "reclaiming" || phase === "steady_growth") {
+    eligText = cutoff != null ? "Eligible ≤ " + fmtN(cutoff) : "Unknown";
+    eligSub = "oldest full proof " + (firstWhole != null ? fmtN(firstWhole) : "unknown") + " · " + (FC_BASIS[fc.cutoff_basis] || "unknown");
+  } else if (phase === "paused_blocked" && reason === "checkpoint_bound") {
+    eligSub = "every stored full proof is above the assume-valid checkpoint " + (ck.bundled_height != null ? fmtN(ck.bundled_height) : "unknown") + " — nothing prunable in this profile";
+  }
+
+  // ---- additional fill tile
+  let fillText = "—";
+  let fillSub = "only while the retention window fills";
+  if (phase === "filling") {
+    if (numOrNull(fill.bytes) != null) {
+      fillText = "≈" + fmtBytes(fill.bytes);
+      if (fill.source === "measured_rate") fillSub = "measured allocated rate" + (numOrNull(fill.window_min) ? " · " + fill.window_min + " min window" : "");
+      else if (fill.source === "whole_record_model") fillSub = "projection: recent whole-record mean" + (numOrNull(fill.whole_record_mean_bytes) != null ? " (" + fmtBytes(fill.whole_record_mean_bytes) + "/block)" : "") + " — projection, not measured";
+      else fillSub = "source unknown";
+      if (fill.model_disagrees === true) fillSub += " · whole-record cross-check differs by more than 35 %";
+    } else {
+      fillText = "Unknown";
+      fillSub = "no measured allocated rate and no whole-record mean — no number invented";
+    }
+  }
+
+  // ---- free space now → at fill end
+  let freeText = freeB != null ? fmtBytes(freeB) : "Unknown";
+  if (projFree != null) freeText += " → ≈" + fmtBytes(projFree);
+  let freeSub = "stop reserve " + reserveS + " (configured)";
+  if (projFree != null) {
+    const above = numOrNull(fc.projected_free_above_reserve_bytes);
+    freeSub += " · " + (above != null && above < 0 ? "below reserve by " + fmtBytes(-above) : "above reserve by " + fmtBytes(above != null ? above : 0));
+  }
+  if (phase === "filling" && numOrNull(fill.bytes) == null) freeSub += " · additional fill unknown";
+
+  // ---- app-wide measured allocated growth tile
+  const pg = saverGrowthPhysical(st, null, "synced");
+  let growthSub = pg.sub;
+  if (phase === "filling" && String(aw.forecast_state || "") === "estimate") growthSub += " · fill-phase rate (not post-fill)";
+  if (numOrNull(aw.rate_low_mib_per_day) != null && numOrNull(aw.rate_high_mib_per_day) != null) {
+    growthSub += " · range " + fcRate(aw.rate_low_mib_per_day * 1048576) + "–" + fcRate(aw.rate_high_mib_per_day * 1048576);
+  }
+
+  // ---- post-fill growth tile
+  let pfText = "Unknown";
+  let pfSub = "not measured yet — needs a post-fill window (3 stable samples over 20 min) after the window is full and a reclaim pass";
+  let pfTone = "neutral";
+  if (pf.rate_state === "measured") {
+    if (String(pf.measured_state || "") === "flat or shrinking") {
+      pfText = "Not growing";
+      pfSub = "measured, post-fill · allocated size flat or shrinking";
+    } else if (String(pf.measured_state || "") === "variable") {
+      pfText = "Growth varies";
+      pfSub = "measured, post-fill · trend too variable for a countdown";
+    } else {
+      pfText = fcRate(pf.measured_bytes_per_day);
+      pfSub = "measured, post-fill · " + (numOrNull(pf.measured_window_min) || 0) + " min window · " + (numOrNull(pf.measured_samples) || 0) + " samples";
+      if (numOrNull(pf.measured_low_bytes_per_day) != null && numOrNull(pf.measured_high_bytes_per_day) != null) {
+        pfSub += " · range " + fcRate(pf.measured_low_bytes_per_day) + "–" + fcRate(pf.measured_high_bytes_per_day);
+      } else {
+        pfSub += " · uncertainty not quantified";
+      }
+      pfTone = "ok";
+    }
+  } else if (pf.rate_state === "projection") {
+    pfText = "≈" + fmtBytes(pf.model_bytes_per_day) + "/day";
+    const capNote = pf.cache_capped ? "statements capped: 0 extra growth" : (pf.model_source === "all_digest" ? "older cohort · unbounded statements index" : "unbounded statements index");
+    pfSub = "model projection (digest records · " + capNote + ") — projection, not measured";
+    if (numOrNull(pf.reduction_pct_projection) != null) pfSub += " · ≈" + Number(pf.reduction_pct_projection).toFixed(1) + " % below the current fill rate (projection, not measured)";
+  }
+
+  // ---- chain-only file tile
+  const chainAllocB = numOrNull(st && st.chain_allocated_bytes);
+  const chainLogB = numOrNull(st && st.chain_logical_bytes);
+  const chainText = chainAllocB != null ? fmtBytes(chainAllocB) + " allocated" : (chainLogB != null ? fmtBytes(chainLogB) + " logical" : "Unknown");
+  const chainSub = "logical " + fmtBytes(chainLogB != null ? chainLogB : 0) + " · punched " + fmtBytes(numOrNull(st && st.reclaimed_bytes) || 0) + " · chain file only (blocks.z0), separate from the app-wide figure";
+
+  // ---- prune passes reported tile
+  const reported = numOrNull(pr.reported_bytes) || 0;
+  const pruneText = fmtBytes(reported) + (pr.zero_normal === true ? " (normal while filling)" : "");
+  let pruneSub = String(pr.zero_text || "0 B reported in the current log tail") + " · separate figure, never added to punched bytes";
+  if (numOrNull(pr.last_success_blocks) != null) {
+    pruneSub += " · last pass: " + fmtN(pr.last_success_blocks) + " blocks, " + fmtBytes(numOrNull(pr.last_success_bytes) || 0) + " reported" + (numOrNull(pr.last_success_at) != null ? " (observed " + fmtDateTime(pr.last_success_at) + ")" : "");
+  } else if (numOrNull(pr.gave_back_bytes) != null) {
+    pruneSub += " · startup reclaim gave back " + fmtBytes(pr.gave_back_bytes);
+  } else {
+    pruneSub += " · no successful prune observed yet";
+  }
+
+  // ---- reserve-first warning (visible, never collapsed)
+  const reserveWarn = fc.reserve_first === true && activePhases.indexOf(phase) >= 0
+    ? `<div class="banner ${phase === "filling" ? "warn" : "bad"} mt8" data-saver-warning="reserve">${icon("alert")}<div class="bn-body"><b>Stop reserve reached before the retention window fills.</b> ${rf != null ? "At the current measured rate the " + reserveS + " stop reserve is reached in " + esc(fcDays(rf)) + (eligDays != null && phase === "filling" ? " (the window itself needs ≈" + esc(fcDays2(eligDays)) + " days)" : "") + "." : "The remaining time is unknown because no measured allocation rate is available."} Low-storage protection stops the node gracefully below the reserve; the retention forecast does not change it.</div></div>`
+    : "";
+  const pruneWarn = pr.last_error
+    ? `<div class="saver-reason bad" data-saver-warning="prune">Prune error: ${esc(String(pr.last_error))}</div>`
+    : "";
+
+  // ---- constant-rate scenario (subordinate, explicitly not a forecast or an expiry date)
+  let scenarioHtml = "";
+  if (sc.applicable === true && numOrNull(sc.days) != null) {
+    const range = numOrNull(sc.low_days) != null && numOrNull(sc.high_days) != null ? " (range ~" + fcDays2(sc.low_days) + "–" + fcDays2(sc.high_days) + " days at the measured rate quartiles)" : "";
+    scenarioHtml = `<div class="saver-scenario" data-saver-scenario><b>Constant-rate scenario:</b> ~${esc(fcDays2(sc.days))} days to the ${esc(reserveS)} stop reserve${esc(range)} — assumes the current ${esc(fcRate(sc.rate_bytes_per_day))} fill rate continues unchanged. It is not a forecast, a projection of post-fill growth, or an expiry date.</div>`;
+  }
+
+  // ---- details rows
+  const rightNow = fc.finalized_height != null ? " · finalized height " + fmtN(fc.finalized_height) : "";
+  const reorgRow = "horizon " + fmtN(numOrNull(rg.horizon_blocks) || 0) + " blocks · derived base " + fmtN(numOrNull(rg.base_derived) || 0) + " = max(tip − horizon, finalized)" + rightNow + (numOrNull(rg.rpc_horizon_blocks) != null ? " · z0d reorg stats horizon " + fmtN(rg.rpc_horizon_blocks) : "") + (numOrNull(rg.beyond_horizon) != null ? " · beyond-horizon reorgs reported " + fmtN(rg.beyond_horizon) : "") + (numOrNull(rg.deepest) != null ? " · deepest " + fmtN(rg.deepest) : "");
+  const ckRow = ck.known === true
+    ? "height " + fmtN(ck.bundled_height) + " (bundled core checkpoint; cap " + fmtN(ck.cap != null ? ck.cap : 0) + " for checkpoint-only profiles)"
+    : "unknown — the running core version does not match the bundled core, so no checkpoint height is claimed";
+  const basisRow = (FC_BASIS[fc.cutoff_basis] || "unknown") + (pol.depth != null ? " · depth " + fmtN(pol.depth) + " blocks" : "") + " · window full: " + (fc.window_full === true ? "yes" : "no") + " · fill complete observed: " + (fc.fill_complete === true ? "yes" : "no") + (fc.scan_age_secs != null ? " · store scan " + fc.scan_age_secs + " s old" : "");
+  const postFillDetail = pf.rate_state === "measured"
+    ? "measured over the post-fill window (" + (numOrNull(pf.measured_window_min) || 0) + " min, " + (numOrNull(pf.measured_samples) || 0) + " samples)"
+    : pf.rate_state === "projection"
+      ? "projection from digest records (" + (pf.cache_capped ? "statements cache at its cap: no statements growth modelled" : "statements index growth modelled") + ") — not measured"
+      : "unknown — no comparable post-fill measurement yet";
+  const fcLimitNote = "The oldest full-proof height comes from the scanned blocks.z0 records, never from the compiled checkpoint list (a checkpoint list upgrade does not establish which local proofs are present). Prune-log lines carry no z0d timestamps: observed times are when the dashboard first saw the change. Saved bytes are never added together.";
+
+  return {
+    fc, phase, reason, label, meta,
+    tone: meta.tone, dot: meta.dot, chipCls: fcChipCls(meta.tone),
+    summary: String(fc.summary || ""),
+    headline: String(fc.headline || ""),
+    reserveS, reserveWarn, pruneWarn, scenarioHtml,
+    timeText, timeSub, timeTone,
+    phaseSub, eligText, eligSub, fillText, fillSub, freeText, freeSub,
+    pg, growthSub, pfText, pfSub, pfTone,
+    chainText, chainSub, pruneText, pruneSub,
+    reorgRow, ckRow, basisRow, postFillDetail, fcLimitNote,
+    cutoffText: cutoff != null ? "≤ " + fmtN(cutoff) + " (tip " + fmtN(numOrNull(fc.tip_height) || 0) + ")" : null,
+    prefillText: pf.rate_state === "projection" && numOrNull(pf.model_bytes_per_day) != null ? "≈" + fmtBytes(pf.model_bytes_per_day) + "/day" : "unknown",
+  };
 }
 function saverGrowthLogical(st) {
   const val = mbToBytes(st.growth_measured_logical_mb_per_day != null ? st.growth_measured_logical_mb_per_day : st.growth_mb_per_day);
@@ -6996,21 +7322,33 @@ function saverBytesMiB(bytes) {
   const b = num(bytes);
   return b != null && b >= 0 ? (b / 1048576).toFixed(1) : null;
 }
-function saverCacheInfo(st) {
+function saverCacheInfo(st, fc) {
   const capMb = num(st.statements_cache_limit_mb);
   const sizeB = num(st.statements_bytes);
   const on = st.statements_cache_enabled === true;
+  const c = fc && fc.cache ? fc.cache : null;
+  const saturated = !!(c && c.saturated === true);
+  const failed = !!(c && c.failed === true);
   if (!on) {
     const sizeMiB = sizeB != null ? saverBytesMiB(sizeB) : null;
     return { on: false, tone: "neutral", text: "Unbounded", sub: sizeMiB != null ? "current statements index " + sizeMiB + " MiB · no limit (stock)" : "no limit (stock)" };
   }
   const sizeMiB = sizeB != null ? saverBytesMiB(sizeB) : null;
-  const pct = sizeB != null && capMb && capMb > 0 ? (sizeB / (capMb * 1048576)) * 100 : null;
+  if (failed) {
+    // The node confirmed at startup that the bounded cache could not be compacted and runs the
+    // stock unbounded index until its next start: never claim the 256 MiB bound is active.
+    return { on: true, tone: "warn", text: "Unbounded (fallback)", sub: "startup compaction failed: running unbounded until the next node start" + (sizeMiB != null ? " · current statements index " + sizeMiB + " MiB" : "") + " · one-time compaction is separate" };
+  }
+  const pct = sizeB != null && capMb && capMb > 0 ? (sizeB / (capMb * 1048576)) * 100 : (c && c.pct != null ? Number(c.pct) : null);
+  let sub = (pct != null ? pct.toFixed(1) + "% of limit" : "limit " + fmtN(capMb) + " MiB") + " · oldest entries dropped first";
+  if (saturated) sub += " · at limit — write amplification, not growth";
+  if (sizeMiB != null) sub += " · startup compaction is separate";
+  if (failed) sub += " · startup compaction failed: running unbounded until the next node start";
   return {
     on: true,
     tone: pct != null && pct >= 90 ? "warn" : "ok",
     text: (sizeMiB != null ? sizeMiB + " / " : "") + fmtN(capMb) + " MiB",
-    sub: (pct != null ? pct.toFixed(1) + "% of limit" : "limit " + fmtN(capMb) + " MiB") + (sizeMiB != null ? " · startup compaction is separate" : ""),
+    sub,
   };
 }
 // WP2 C3 (F077): hole-punch capability is tri-state: true supported, false unsupported, null /
@@ -7214,114 +7552,121 @@ function saverInfo(st, s) {
 function storageSaverHtml(st, opts) {
   opts = opts || {};
   const s = opts.status || S.status || {};
-  const y = s.system || {};
-  const est = y.storage_est || {};
-  const syncPhase = storageSyncPhase(st, y);
   const info = saverInfo(st, s);
   info.short = saverShortLabel(info);
-  const z = storageStats(st, y);
-  const pg = saverGrowthPhysical(st, est, syncPhase);
-  const life = saverLifespan(st, est, syncPhase);
-  const lg = saverGrowthLogical(st);
-  const ca = saverCacheInfo(st);
-  const optB = mbToBytes(st.growth_optimised_mb_per_day);
-  const optSrc = String(st.growth_optimised_source || "");
-  let optText = "—", optSub = "No growth projection available", optTone = "neutral";
-  if (optB != null && optSrc.indexOf("model") === 0) {
-    optText = fmtBytes(optB) + "/day";
-    optSub = "Projection (" + growthSourceLabel(optSrc) + ") — model estimate, not measured";
-  } else if (optB != null && optSrc === "measured_physical") {
-    optText = fmtBytes(optB) + "/day";
-    optSub = "Measured allocated trend";
-    optTone = "ok";
-  } else if (optB != null) {
-    optText = fmtBytes(optB) + "/day";
-    optSub = growthSourceLabel(optSrc);
-  }
-  const chipCls = info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral";
+  const fv = saverForecastView(st, s);
+  const chipCls = fcChipCls(info.tone);
   const finChip = `<span class="chip ${info.finalityOn ? "ok" : "neutral"}" data-saver-finality title="Network finality is a network-wide protocol state, separate from Gabara Storage Saver and never required for it.">Network finality · ${info.finalityOn ? "Active" : "Inactive"}</span>`;
-  const metric = (k, v, sub, tone, attr) =>
-    `<div class="saver-metric ${tone || ""}"><span class="sk">${esc(k)}</span><span class="sv"${attr ? " " + attr : ""}>${esc(v)}</span><span class="ss">${esc(sub || "")}</span></div>`;
-  const allocB = num(st.chain_allocated_bytes);
-  const logicalB = num(st.chain_logical_bytes);
-  const physSizeB = allocB != null ? allocB : logicalB;
-  const metrics = [
-    metric("Available storage", fmtBytes(z.availB), z.totalB != null ? "of " + fmtBytes(z.totalB) + " total" : "app storage", "", 'data-saver-free'),
-    metric("Physical blockchain size", fmtBytes(physSizeB), allocB != null ? "allocated (st_blocks) of blocks.z0 · logical " + fmtBytes(logicalB) : "logical size (allocation not reported on this platform)", "", 'data-saver-size'),
-    metric("Actual space reclaimed", fmtBytes(st.reclaimed_bytes || 0), "blocks.z0 logical − allocated (punched); prune logs report " + fmtBytes(st.reclaimed_logged_bytes || 0) + " separately", (st.reclaimed_bytes || 0) > 0 ? "ok" : "", 'data-saver-reclaimed'),
-    metric("Measured daily growth", pg.text, pg.sub, pg.tone === "ok" ? "ok" : pg.tone === "info" ? "info" : "warn", 'data-saver-growth'),
-    metric("Estimated remaining lifespan", life.text, life.sub, life.tone === "ok" ? "ok" : life.tone === "info" ? "info" : "warn", 'data-saver-lifespan'),
-    metric("Storage Saver status", info.dot + " " + info.label, info.sub === "active" ? info.policyText : (info.detail || info.policyText), info.tone, 'data-saver-status-metric'),
-    metric("Statements cache", ca.text, ca.sub, ca.tone, 'data-saver-cache'),
-    metric("Prune passes reported", fmtBytes(st.reclaimed_logged_bytes || 0), "bytes reported in prune logs — separate figure, never added", "", 'data-saver-logged'),
-    metric("Logical growth (blocks.z0)", lg.text, lg.sub, "", 'data-saver-logical'),
-    metric("Optimised growth (projection)", optText, optSub, optTone, 'data-saver-opt'),
-  ].join("");
-  const standdown = info.customPolicy === true && info.state === "disabled";
-  // WP2 C3 review (F025): while the running policy is unconfirmed (no current startup banner,
-  // replaying, or the node stopped) the dashboard's running fields only echo the configured
-  // policy back; never present that as the running node's policy.
+  const setupChip = `<span class="chip ${chipCls}" data-saver-status title="${esc(info.policyText)}" aria-label="${esc(STORAGE_SAVER_NAME + " status: " + info.label)}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span>`;
+  const metric = (k, v, sub, tone, attr, valAttr) =>
+    `<div class="saver-metric ${tone || ""}"><span class="sk">${esc(k)}</span><span class="sv"${attr ? " " + attr : ""}>${valAttr ? `<span ${valAttr}>${esc(v)}</span>` : esc(v)}</span><span class="ss">${esc(sub || "")}</span></div>`;
   const pendingRows = info.state === "pending"
     ? `${krow("Saved profile", esc(saverPolicyText(info.cfg)) + " — not yet loaded by the node")}${krow("Running node", info.known ? esc(saverPolicyText(info.run)) : "not confirmed yet (no current startup banner / replaying)")}`
-    : standdown
+    : info.customPolicy === true && info.state === "disabled"
       ? krow("Configured vs running", info.known ? (info.pending ? "different — Storage Saver does not restart the node; restart it yourself to apply the hand-edited policy" : "running node matches the custom policy") : "running node policy not confirmed")
       : krow("Configured vs running", info.known ? (info.pending ? "different — restart required" : "running node matches the saved profile") : "running node policy not confirmed");
-  const details = `<details class="saver-details" ${detAttr("saver-recovery")}>
+  const ca = saverCacheInfo(st, fv ? fv.fc : null);
+  const errLine = info.errNote ? `<div class="saver-reason bad" data-saver-error>${esc(info.errNote)}</div>` : "";
+  const riskLine = "Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed — see <b>How pruning affects recovery</b>.";
+  const recovery = `<details class="saver-details saver-recovery" ${detAttr("saver-recovery")}>
     <summary>How pruning affects recovery</summary>
     <div class="saver-note" style="margin-top:8px"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Independent verification of those proofs requires a backup containing them or an available peer that still has them.</div>
     <div class="saver-note"><b>Equivocation evidence:</b> attestation and registration proofs in blocks older than the retention depth are removed, so slashing evidence for those blocks cannot be built from this node's store; run an archive node or obtain the proofs from a peer. Attesting, claiming, exiting and withdrawing are unaffected.</div>
-    <div class="rows tight">
+    <div class="saver-note">A reorganisation deeper than the retention window (reorg horizon in the details above) is not followed. The ON/OFF switch (here, in Settings → Storage and in Node &amp; Storage → Storage) controls the Storage Saver profile. If a change needs a restart, the app performs one controlled, graceful restart when no wallet operation or voting duty is in progress. Technical details: <code>docs/PRUNING.md</code>.</div>
+  </details>`;
+  if (!fv) {
+    return `<section class="saver-card mt16" data-storage-saver data-saver-state="${esc(info.state)}" data-saver-sub="${esc(info.sub)}" data-saver-phase="" role="region" aria-label="Gabara Storage Saver">
+    <div class="saver-head">
+      <div class="card-ic">${icon("filter")}</div>
+      <h2>${STORAGE_SAVER_NAME}</h2>
+      <span class="sp"></span>
+      <div class="saver-badges">${setupChip}${finChip}</div>
+    </div>
+    <p class="saver-explain" data-saver-summary data-saver-explain>${esc(info.explanation)}</p>
+    <div class="saver-reason info" data-saver-forecast-unavailable>Forecast unavailable — the dashboard did not report a retention forecast (older backend). No numbers are shown.</div>
+    ${info.reason && info.reason !== info.explanation ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-reason>${esc(info.reason)}</div>` : ""}
+    ${errLine}
+    <div class="saver-note">${riskLine}</div>
+    ${recovery}
+  </section>`;
+  }
+  const tiles = [
+    metric("Retention phase", fv.label, fv.phaseSub, fv.tone === "bad" ? "bad" : fv.tone, "data-saver-phase-metric", ""),
+    metric("Time to the " + fv.reserveS + " stop reserve", fv.timeText, fv.timeSub, fv.timeTone === "ok" ? "ok" : fv.timeTone === "warn" ? "warn" : fv.timeTone === "info" ? "info" : "", "data-saver-reserve", "data-saver-headline"),
+    metric("Eligibility", fv.eligText, fv.eligSub, "", "data-saver-elig", ""),
+    metric("Additional fill", fv.fillText, fv.fillSub, "", "data-saver-fill", ""),
+    metric("Free space now → at fill end", fv.freeText, fv.freeSub, fv.fc.reserve_first === true ? "warn" : "", "data-saver-free", ""),
+    metric("Measured allocated growth (app-wide)", fv.pg.text, fv.growthSub, fv.pg.tone === "ok" ? "ok" : fv.pg.tone === "info" ? "info" : fv.pg.tone === "warn" ? "warn" : "", "data-saver-growth", ""),
+    metric("Post-fill growth", fv.pfText, fv.pfSub, fv.pfTone, "data-saver-postfill", ""),
+    metric("Chain file (blocks.z0 only)", fv.chainText, fv.chainSub, "", "data-saver-chain", ""),
+    metric("Prune passes reported", fv.pruneText, fv.pruneSub, "", "data-saver-logged", ""),
+    metric("Statements cache", ca.text, ca.sub, ca.tone, "data-saver-cache", ""),
+  ].join("");
+  const details = `<details class="saver-details" open>
+    <summary>Retention, pruning &amp; forecast details</summary>
+    <div class="rows tight" style="margin-top:8px">
       ${krow("Effective policy", esc(info.policyText))}
       ${krow("CLI flags", `<code>${esc(info.flagsText)}</code>`)}
       ${krow("z0d.json keys", "<code>prune_depth</code>, <code>prune_without_finality</code>, <code>statements_cache_mb</code> (and <code>archive</code>) in <code>data/z0d.json</code>")}
-      ${krow("Eligible height", esc(info.eligText))}
+      ${krow("Eligible height", esc(fv.cutoffText || info.eligText))}
+      ${krow("Eligibility basis", esc(fv.basisRow))}
+      ${krow("Reorg horizon / base", esc(fv.reorgRow))}
+      ${krow("Assume-valid checkpoint", esc(fv.ckRow))}
       ${krow("Network finality", (info.finalityOn ? "Active" : "Inactive") + (info.finHeight ? " · finalized height " + fmtN(info.finHeight) : " · finalized height 0") + " — not required for Storage Saver")}
       ${krow("Filesystem", esc(String(st.fs_type || "—")) + " · hole punch " + punchText(st.punch_supported))}
+      ${krow("Post-fill measurement", esc(fv.postFillDetail))}
       ${pendingRows}
       ${krow("Prune events in log", fmtN(st.prune_events_in_log) + (st.last_prune_event ? " · last: " + String(st.last_prune_event).trim() : ""))}
       ${st.last_prune_error ? krow("Last prune error", esc(String(st.last_prune_error)), "bad") : ""}
-      ${krow("Statements cache", ca.on ? esc(ca.text) + " — oldest entries dropped first, misses rebuilt from blocks.z0; startup compaction is one-time and not added to reclaimed bytes" : "unbounded (stock)")}
+      ${krow("Statements cache", ca.on ? esc(ca.text) + " — " + esc(ca.sub) + "; misses rebuilt from blocks.z0; the one-time startup compaction is not added to reclaimed bytes" : "unbounded (stock)")}
+      ${krow("App-wide vs chain-only", "Measured allocated growth is the whole app data directory (StoragePolicy samples); the Chain file tile is blocks.z0 alone (logical length, allocated blocks, punched bytes). Separate scopes, shown separately, never added.")}
+      ${krow("Forecast limits", esc(fv.fcLimitNote))}
       ${krow("Upstream distinction", "Gabara Storage Saver is Gabara's own local storage feature layered on the official z0 node's pruning and statements index. It does not change consensus, proof verification, block ids or protocol rules and is not an official Z0 feature; long-term reliability is not guaranteed.")}
     </div>
-    <div class="saver-note">The ON/OFF switch (here, in Settings → Storage and in Node &amp; Storage → Storage) controls the Storage Saver profile. If a change needs a restart, the app performs one controlled, graceful restart when no wallet operation or voting duty is in progress. Technical details: <code>docs/PRUNING.md</code>.</div>
   </details>`;
-  const riskLine = "Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed — see <b>How pruning affects recovery</b>.";
-  const errLine = info.errNote ? `<div class="saver-reason bad" data-saver-error>${esc(info.errNote)}</div>` : "";
-  return `<section class="saver-card mt16" data-storage-saver data-saver-state="${esc(info.state)}" data-saver-sub="${esc(info.sub)}" role="region" aria-label="Gabara Storage Saver">
+  return `<section class="saver-card mt16" data-storage-saver data-saver-state="${esc(info.state)}" data-saver-sub="${esc(info.sub)}" data-saver-phase="${esc(fv.phase)}" role="region" aria-label="Gabara Storage Saver">
     <div class="saver-head">
       <div class="card-ic">${icon("filter")}</div>
       <h2>${STORAGE_SAVER_NAME}</h2>
       <span class="sp"></span>
       <div class="saver-badges">
-        <span class="chip ${chipCls}" data-saver-status title="${esc(info.policyText)}" aria-label="${esc(STORAGE_SAVER_NAME + " status: " + info.label)}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span>
+        <span class="chip ${fv.chipCls}" data-saver-phase-chip title="${esc(fv.phaseSub || fv.label)}"><span class="sv-dot" data-saver-phase-dot="${esc(fv.phase)}">${fv.dot}</span> ${esc(fv.label)}</span>
+        ${setupChip}
         ${finChip}
       </div>
     </div>
-    <p class="saver-explain" data-saver-explain>${esc(info.explanation)}</p>
-    ${info.reason && info.reason !== info.explanation ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-reason>${esc(info.reason)}</div>` : ""}
+    <p class="saver-explain" data-saver-summary${info.state === "active" ? " data-saver-explain" : ""}>${esc(fv.summary)}</p>
+    ${info.state !== "active" && info.detail && info.detail !== fv.summary ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-detail data-saver-explain>${esc(info.detail)}</div>` : ""}
+    ${fv.reserveWarn}
+    ${fv.pruneWarn}
     ${errLine}
-    <div class="saver-metrics">${metrics}</div>
-    <div class="saver-note">Physical savings, prune-log-reported bytes and the one-time statements-cache startup compaction are distinct figures and are never added together. Logical growth is labelled separately. Model estimates are projections, not guarantees.</div>
+    ${fv.scenarioHtml}
+    <div class="saver-metrics">${tiles}</div>
+    <div class="saver-note">Punched allocation bytes, prune-log-reported bytes and the one-time statements-cache startup compaction are separate figures and are never added together. A model projection is labelled as a projection, not a measurement. A checkpoint list upgrade does not establish which local proofs are stored.</div>
     <div class="saver-note">${riskLine}</div>
     ${details}
+    ${recovery}
   </section>`;
 }
 
 // Permanent ON/OFF switch for Gabara Storage Saver (rc11): shown in Settings → Storage and in
 // Node & Storage → Storage / Pruning. Status uses the five coloured-dot states; the switch posts
-// the user's explicit decision to /api/storage/saver.
+// the user's explicit decision to /api/storage/saver. One line: the forecast summary (or the
+// legacy explanation); the full forecast, policy and recovery details live in the saver card.
 function saverSwitchHtml(st, s) {
   const info = saverInfo(st, s || S.status || {});
+  const fc = fcOf(st);
   const on = info.switchOn === true;
-  const chipCls = info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral";
+  const chipCls = fcChipCls(info.tone);
+  const line = fc && fc.summary ? String(fc.summary) : info.explanation;
   return `<div class="card saver-switch-card mt16" data-saver-switch-card>
     <div class="lrow wrap">
       <div class="lr-ic neutral">${icon("filter")}</div>
       <div class="lr-main">
         <div class="lr-t">${STORAGE_SAVER_NAME}</div>
         <div class="lr-s"><span class="chip ${chipCls}" data-saver-status><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span></div>
-        <div class="lr-s mt8" data-saver-switch-detail>${esc(info.explanation)}</div>
-        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> Enabling keeps the latest 20,160 blocks of full proofs (seven days) and limits the statements cache to 256 MiB. In z0 3.0.0 proofs are pruned past the assume-valid checkpoint; disabling switches to the stock retention profile (40,320 blocks, pruned only below the checkpoint). A change is applied with one graceful node restart when safe — never during a wallet operation or voting duty.${info.customPolicy ? " Your data/z0d.json storage configuration is a custom or archive policy: Storage Saver never overwrites it and does not restart the node for it; an explicit, confirmed Storage Saver profile replaces it once." : ""}</div>
+        <div class="lr-s mt8" data-saver-switch-detail>${esc(line)}</div>
+        <div class="lr-s mt8"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> The card below has the retention forecast, policy and recovery details.${info.customPolicy ? " Your data/z0d.json storage configuration is a custom or archive policy: Storage Saver never overwrites it and does not restart the node for it; an explicit, confirmed Storage Saver profile replaces it once." : ""}</div>
       </div>
       <div class="lr-right">
         <button class="switch ${on ? "on" : ""}" id="saverSwitch" role="switch" aria-checked="${on}" aria-label="${STORAGE_SAVER_NAME} on or off" data-saver-switch data-on="${on}" onclick="toggleStorageSaver()"></button>
@@ -7492,14 +7837,11 @@ function nodeStorage() {
   const y = s.system || {};
   const z = storageStats(st, y);
   const hist = (S.history && S.history.points) || [];
-  const pg = saverGrowthPhysical(st, y.storage_est || {}, z.syncPhase);
-  const life = saverLifespan(st, y.storage_est || {}, z.syncPhase);
-  const lg = saverGrowthLogical(st);
-  const ca = saverCacheInfo(st);
+  const fv = saverForecastView(st, s);
   const info = saverInfo(st, s);
   let html = "";
   if (z.lowStop) html += `<div class="banner bad mb12">${icon("alert")}<div class="bn-body"><b>Low-storage stop is active.</b> The node stopped gracefully to protect data. Free space and start it again. <button class="link-btn" onclick="openTab('node','node')">Node controls</button></div></div>`;
-  else if (z.warnTier || (z.daysLeft != null && z.daysLeft < 3)) html += `<div class="banner warn mb12">${icon("alert")}<div class="bn-body"><b>Storage warning${z.warnTier ? " (" + esc(String(z.warnTier)) + ")" : ""}:</b> ${fmtBytes(z.availB != null ? z.availB : null)} free${z.daysLeft != null ? " · " + daysLeftText(z.daysLeft, false) + " to the 5 GiB stop reserve at the measured physical growth" : ""}.</div></div>`;
+  else if (z.warnTier || (fv && fv.fc.reserve_first === true)) html += `<div class="banner warn mb12">${icon("alert")}<div class="bn-body"><b>Storage warning${z.warnTier ? " (" + esc(String(z.warnTier)) + ")" : ""}:</b> ${fmtBytes(z.availB != null ? z.availB : null)} free${fv && fv.fc.reserve_first === true ? " · stop reserve reached before the retention window fills" : ""}.</div></div>`;
   html += saverSwitchHtml(st, s);
   html += saverProfilesHtml(st, s);
   html += storageSaverHtml(st, { status: s });
@@ -7509,14 +7851,6 @@ function nodeStorage() {
     <div class="prog ${pctUsed > 90 ? "red" : pctUsed > 80 ? "amber" : ""}" style="height:12px"><i style="width:${pctUsed}%"></i></div>
     <div class="rowf mt8"><span class="note"><b>${fmtBytes(z.usedB)}</b> used</span><span class="sp"></span><span class="note"><b>${fmtBytes(z.availB)}</b> free of <b>${fmtBytes(z.totalB)}</b></span></div>
     <div class="note mt8">Units are decimal GB (1 GB = 1,000,000,000 bytes) throughout this dashboard, converted from the device's KiB/MiB values. Chain data lives in the app's private storage (<code>data/blocks.z0</code>).</div>
-  </div>`;
-  // stat cards — measured physical growth, free space, allocation reclaimed by pruning and the
-  // bounded statements cache come first; logical size lives in the Database card and the saver panel.
-  html += `<div class="stats mt16">
-    ${statCard({ icon: "activity", k: "Measured Daily Growth", v: pg.text, s: pg.sub, tone: pg.tone === "ok" ? "" : pg.tone === "warn" ? "amber" : "neutral" })}
-    ${statCard({ icon: "drive", k: "Available Storage", v: fmtBytes(z.availB), s: z.totalB != null ? "of " + fmtBytes(z.totalB) + " total" : "app storage", tone: "" })}
-    ${statCard({ icon: "filter", k: "Reclaimed by Pruning", v: fmtBytes(st.reclaimed_bytes || 0), s: "allocated released · log reports " + fmtBytes(st.reclaimed_logged_bytes || 0) + " separately", tone: (st.reclaimed_bytes || 0) > 0 ? "" : "neutral" })}
-    ${statCard({ icon: "database", k: "Statements Cache", v: ca.text, s: ca.sub, tone: ca.tone === "warn" ? "amber" : ca.tone === "ok" ? "" : "neutral" })}
   </div>`;
   // growth history chart: physical allocated first, logical kept as a separately labelled series
   const ptsLog = hist.filter((p) => p && p.chain_logical != null && p.t != null);
@@ -7532,23 +7866,10 @@ function nodeStorage() {
     ${chartCard("nsGrowth", "Data Growth History", "database", "", pts.length >= 3, `<b>Collecting storage history</b><span>Samples: ${pts.length}/3. The dashboard records one sample per minute (and imported the existing soak log).</span>`, `<span><i style="background:var(--emerald)"></i> Physical allocated (GB), last 24 h</span><span><i style="background:var(--blue,#5b9dff)"></i> Logical file size (GB)</span>`, "")}
     ${chartCard("nsFree", "Free Space History", "drive", "", freePts.length >= 3, `<b>Collecting free-space history</b><span>Samples: ${freePts.length}/3.</span>`, `<span>${icon("drive", "sm")} Device free space (GB), last 24 h</span>`, "")}
   </div>`;
-  // projections + filesystem
+  // One forecast lives in the Storage Saver card above; the old duplicate "Storage Forecast &
+  // Safe-Stop" card and the four stat cards are merged into it. Only the file-level database
+  // facts stay here, kept separate from the app-wide forecast.
   html += `<div class="split mt16">
-    <div class="card"><div class="card-h"><div class="card-ic amber">${icon("clock")}</div><h2>Storage Forecast &amp; Safe-Stop</h2></div>
-      <div class="rows tight">
-        ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? ` <span class="mut">of ${fmtBytes(z.totalB)} total</span>` : ""))}
-        ${krow("Physical blockchain size", fmtBytes(st.chain_allocated_bytes != null ? st.chain_allocated_bytes : st.chain_logical_bytes) + (st.chain_allocated_bytes != null ? ` allocated <span class="mut">· logical ${fmtBytes(st.chain_logical_bytes)}</span>` : " logical"))}
-        ${krow("Actual space reclaimed", fmtBytes(st.reclaimed_bytes || 0) + ` <span class="mut">punched in blocks.z0 · prune logs report ${fmtBytes(st.reclaimed_logged_bytes || 0)} separately</span>`, (st.reclaimed_bytes || 0) > 0 ? "ok" : "")}
-        ${krow("Measured daily growth", `<span data-forecast-growth>${esc(pg.text)}</span> <span class="mut">— ${esc(pg.sub)}</span>`, pg.tone === "warn" ? "warn" : pg.tone === "ok" ? "ok" : "")}
-        ${krow("Estimated remaining storage lifespan", `<span data-forecast-life>${esc(life.text)}</span> <span class="mut">— ${esc(life.sub)}</span>`, life.tone === "ok" ? "ok" : life.tone === "warn" ? "warn" : "")}
-        ${krow("Storage Saver status", `<span data-saver-inline="${esc(info.state)}">${info.dot} ${esc(info.label)}</span> <span class="mut">— ${esc(info.explanation)}</span>`, info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : "")}
-        ${krow("Warning tier", z.warnTier ? `<span class="warn">${esc(String(z.warnTier))}</span>` : "none")}
-        ${krow("Physical forecast samples", esc(physStateLabel(z)) + (z.allocSrc ? " · " + esc(String(z.allocSrc)) : "") + (z.physWindow ? " · " + esc(String(z.physWindow)) + " min window" : "") + (z.physSamples ? " · " + esc(String(z.physSamples)) + " samples" : ""))}
-        ${krow("Data dir allocated / logical", fmtMiB(z.allocMB) + " / " + fmtMiB(z.logicalMB))}
-        ${krow("Logical growth (blocks.z0, secondary)", esc(lg.text) + " — " + esc(lg.sub))}
-      </div>
-      <div class="note mt8">Daily growth and remaining lifespan come only from <b>measured physical (allocated)</b> samples of the data directory (3 stable samples over 20 min). Before the first full synchronisation the panel shows “Calculating after synchronisation”; with too little history it shows “Collecting samples” or “Growth varies” instead of a number. Logical file length and model projections are labelled separately and are never presented as measured results. The Android service stops the node gracefully below the 5 GiB safe-stop reserve.</div>
-    </div>
     <div class="card"><div class="card-h"><div class="card-ic">${icon("database")}</div><h2>Database &amp; Filesystem</h2></div>
       <div class="rows tight">
         ${krow("Chain file", `<span class="mono">${esc(String(st.chain_file || "data/blocks.z0"))}</span>`)}
@@ -7558,12 +7879,23 @@ function nodeStorage() {
         ${krow("Statements index", fmtBytes(st.statements_bytes || 0))}
         ${krow("Checkpoint file", fmtBytes(st.checkpoint_bytes || 0))}
         ${krow("Prune journal", fmtBytes(st.prune_journal_bytes || 0))}
-        ${krow("Filesystem", `${esc(String(st.fs_type || "—"))} · hole punch ${st.punch_supported === true ? `<span class="ok">supported</span>` : st.punch_supported === false ? `<span class="warn">unsupported</span>` : `<span class="warn">unknown (checking)</span>`}`)}
+        ${krow("Filesystem", `${esc(String(st.fs_type || "—"))} · hole punch ${punchText(st.punch_supported)}`)}
         ${krow("Whole / digest block records", fmtN(st.whole_blocks) + " / " + fmtN(st.digest_blocks) + (st.scan_truncated === true ? ` <span class="warn">(scan truncated)</span>` : ""))}
         ${krow("Digest records up to height", st.digest_blocks > 0 && st.max_digest_height != null ? fmtN(st.max_digest_height) : "—")}
         ${krow("Earliest whole block", st.min_whole_height != null ? fmtN(st.min_whole_height) : "—")}
       </div>
-      <div class="note mt8"><b>Logical</b> is the file length; <b>physical</b> is what the filesystem actually allocated (st_blocks). On filesystems with hole punching (F2FS, ext4) the difference is space released by pruning.</div>
+      <div class="note mt8"><b>Logical</b> is the file length; <b>physical</b> is what the filesystem actually allocated (st_blocks). On filesystems with hole punching (F2FS, ext4) the difference is space released by pruning. These are chain-file facts; measured allocated growth for the whole data directory is in the Storage Saver card.</div>
+    </div>
+    <div class="card"><div class="card-h"><div class="card-ic amber">${icon("clock")}</div><h2>Storage Signals &amp; Filesystem Notes</h2></div>
+      <div class="rows tight">
+        ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? ` <span class="mut">of ${fmtBytes(z.totalB)} total</span>` : ""))}
+        ${krow("Warning tier", z.warnTier ? `<span class="warn">${esc(String(z.warnTier))}</span>` : "none")}
+        ${krow("Physical forecast samples", esc(physStateLabel(z)) + (z.allocSrc ? " · " + esc(String(z.allocSrc)) : "") + (z.physWindow ? " · " + esc(String(z.physWindow)) + " min window" : "") + (z.physSamples ? " · " + esc(String(z.physSamples)) + " samples" : ""))}
+        ${krow("Data dir allocated / logical", fmtMiB(z.allocMB) + " / " + fmtMiB(z.logicalMB))}
+        ${krow("Logical growth (blocks.z0, chain-only)", esc(saverGrowthLogical(st).text) + " — " + esc(saverGrowthLogical(st).sub))}
+        ${krow("Storage Saver status", `<span data-saver-inline="${esc(info.state)}">${info.dot} ${esc(info.label)}</span> <span class="mut">— ${esc(fv ? fv.label : info.explanation)}</span>`, info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : "")}
+      </div>
+      <div class="note mt8">The Android service keeps its low-storage protection unchanged: warnings at 30 / 20 / 10 / 5 GiB, one graceful stop below 5 GiB and a hold until free space is 8 GiB or more. Measured growth comes from <b>measured allocated</b> samples of the data directory (3 stable samples over 20 min); projections are labelled and never presented as measurements. The forecast never changes the profile or runs pruning.</div>
     </div>
   </div>`;
   // external storage
@@ -7573,7 +7905,7 @@ function nodeStorage() {
 function nodePruning() {
   const s = S.status || {};
   const st = s.storage || {};
-  return saverSwitchHtml(st, s) + saverProfilesHtml(st, s) + storageSaverHtml(st, { status: s }) + `<div class="note mt12"><b>Older proofs may be permanently removed. Disabling Storage Saver cannot restore proofs that were already removed.</b> The switch above (also in Node &amp; Storage → Storage and Settings → Storage) saves the Storage Saver profile (<code>prune_depth 20160</code>, <code>prune_without_finality true</code>, <code>statements_cache_mb 256</code>) to <code>data/z0d.json</code> and requests one graceful node restart when safe. Technical details, upstream distinction and validation history are in <code>docs/PRUNING.md</code>.</div>`;
+  return saverSwitchHtml(st, s) + saverProfilesHtml(st, s) + storageSaverHtml(st, { status: s }) + `<div class="note mt12">The switch above (also in Node &amp; Storage → Storage and Settings → Storage) saves the chosen Storage Saver profile to <code>data/z0d.json</code> and requests one graceful node restart when safe — the forecast itself never changes the profile, restarts the node or runs pruning. Forecast, policy, recovery and upstream-distinction details are in the Storage Saver card above; technical details and validation history are in <code>docs/PRUNING.md</code>.</div>`;
 }
 function nodeUpdates() {
   const s = S.status || {};
@@ -7891,25 +8223,19 @@ function settingsStorage() {
   const y = s.system || {};
   const z = storageStats(st, y);
   const info = saverInfo(st, s);
-  const pg = saverGrowthPhysical(st, y.storage_est || {}, z.syncPhase);
-  const life = saverLifespan(st, y.storage_est || {}, z.syncPhase);
-  const ca = saverCacheInfo(st);
+  const fv = saverForecastView(st, s);
+  const ca = saverCacheInfo(st, fv ? fv.fc : null);
   return `${saverSwitchHtml(st, s)}${saverProfilesHtml(st, s)}<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Settings &amp; Estimator</h2></div>
     <div class="rows tight">
-      ${krow(STORAGE_SAVER_NAME, `<span class="chip ${info.tone === "ok" ? "ok" : info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "blue" : "neutral"}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span> — ${esc(info.explanation)}`)}
+      ${krow(STORAGE_SAVER_NAME, `<span class="chip ${fcChipCls(info.tone)}"><span class="sv-dot" data-saver-dot="${esc(info.state)}">${info.dot}</span> ${esc(info.label)}</span>${fv ? ` — <span data-saver-summary>${esc(fv.label)}</span>` : ""}`)}
       ${krow("Storage Saver profile", saverProfileRowHtml(info))}
-      ${krow("Network finality", info.finalityOn ? "Active" : "Inactive" + " — not required for Storage Saver")}
-      ${krow("Available storage", fmtBytes(z.availB) + (z.totalB != null ? " of " + fmtBytes(z.totalB) + " total" : ""))}
-      ${krow("Physical blockchain size", fmtBytes(st.chain_allocated_bytes != null ? st.chain_allocated_bytes : st.chain_logical_bytes) + (st.chain_allocated_bytes != null ? " allocated · logical " + fmtBytes(st.chain_logical_bytes) : " logical"))}
-      ${krow("Actual space reclaimed", fmtBytes(st.reclaimed_bytes || 0) + " punched (prune logs: " + fmtBytes(st.reclaimed_logged_bytes || 0) + " separately)")}
-      ${krow("Measured daily growth", esc(pg.text) + " — " + esc(pg.sub))}
-      ${krow("Estimated remaining storage lifespan", esc(life.text) + " — " + esc(life.sub))}
+      ${krow("Time to the stop reserve", fv ? `<span data-saver-headline>${esc(fv.timeText)}</span> — ${esc(fv.timeSub)}` : "Forecast unavailable — no forecast reported by the dashboard")}
       ${krow("Statements cache", esc(ca.text) + " — " + esc(ca.sub))}
       ${krow("Low-storage stop threshold", z.stopThresholdB != null ? fmtBytes(z.stopThresholdB) : "—")}
       ${krow("Warning tier", z.warnTier ? `<span class="warn">${esc(String(z.warnTier))}</span>` : "none")}
       ${krow("Low-storage stop active", z.lowStop ? `<span class="bad">yes</span>` : "no")}
     </div>
-    <div class="note mt8">Daily growth and remaining lifespan use measured physical (allocated) samples only. During the initial synchronisation the panel shows “Calculating after synchronisation”; until 3 stable samples over 20 min exist it shows “Collecting samples”. Thresholds are compiled into the Android service.</div>
+    <div class="note mt8">Storage Saver keeps full proofs for the chosen retention window; the forecast, eligibility, fill plan and post-fill measurement are on the Storage Saver card. Low-storage protection warns at 30 / 20 / 10 / 5 GiB, stops the node gracefully below the configured stop reserve and resumes above the resume threshold.</div>
     <div class="rowf mt12"><button class="btn btn-soft" onclick="openTab('node','storage')">${icon("drive")}Storage details &amp; history</button><button class="btn btn-ghost" onclick="openTab('node','pruning')">${icon("filter")}Gabara Storage Saver</button></div>
   </div>`;
 }
@@ -8455,8 +8781,8 @@ function systemDevice() {
   </div>`;
   html += `<div class="split mt16">
     <div class="card"><div class="card-h"><div class="card-ic">${icon("drive")}</div><h2>Storage Sizing</h2></div>
-      <div class="rows tight">${krow("Chain data now", chainGb != null ? fmtBytes(chainGb * 1e9) + " logical" + (st.chain_allocated_bytes != null ? " · " + fmtBytes(st.chain_allocated_bytes) + " allocated" : "") : "—")}${krow("Measured daily growth", sizing.growthB != null ? (sizing.growthB < 1048576 ? "Below 1 MB/day (measured physical)" : fmtBytes(sizing.growthB) + "/day (measured physical)") : sizing.syncPhase === "syncing" ? "Calculating after synchronisation" : "— (collecting samples)")}${krow("Available storage", freeGb != null ? fmtBytes(freeGb * 1e9) : "—")}${krow("Estimated remaining lifespan", daysLeft != null ? (daysLeft < 1 ? "Less than a day to the 5 GiB safe-stop reserve (measured physical growth)" : `≈ ${Number(daysLeft).toFixed(1)} days to the 5 GiB safe-stop reserve (measured physical growth)`) : sizing.syncPhase === "syncing" ? "Calculating after synchronisation" : "—")}</div>
-      <div class="note mt8">Requirement for an unpruned full node: 60 GB or more free — requirements grow as the blockchain grows. Storage estimates come from measured physical (allocated) growth after the initial synchronisation; model projections are never shown as measurements. The storage guard warns at 30 / 20 / 10 / 5 GB and stops z0d gracefully below 5 GB free (it resumes above 8 GB); your keys and chain data are never deleted.</div>
+      <div class="rows tight">${krow("Chain data now", chainGb != null ? fmtBytes(chainGb * 1e9) + " logical" + (st.chain_allocated_bytes != null ? " · " + fmtBytes(st.chain_allocated_bytes) + " allocated" : "") : "—")}${krow("Measured daily growth", sizing.growthB != null ? (sizing.growthB < 1048576 ? "Below 1 MB/day (measured physical)" : fmtBytes(sizing.growthB) + "/day (measured physical)") : sizing.syncPhase === "syncing" ? "Calculating after synchronisation" : "— (collecting samples)")}${krow("Available storage", freeGb != null ? fmtBytes(freeGb * 1e9) : "—")}${krow("Time to the stop reserve", (() => { const fv = saverForecastView(st, S.status || {}); if (!fv) return "Forecast unavailable"; return `${esc(fv.timeText)} — ${esc(fv.timeSub)}` + (fv.fc.scenario && fv.fc.scenario.applicable === true && numOrNull(fv.fc.scenario.days) != null ? " · constant-rate scenario ~" + esc(fcDays2(fv.fc.scenario.days)) + " days (not a forecast or an expiry date)" : ""); })())}</div>
+      <div class="note mt8">Requirement for an unpruned full node: 60 GB or more free — requirements grow as the blockchain grows. Time to the stop reserve comes from the retention forecast (measured post-fill growth only; the constant-rate scenario is labelled and is not a forecast). Model projections are never shown as measurements. The storage guard warns at 30 / 20 / 10 / 5 GB and stops z0d gracefully below the configured stop reserve (it resumes above 8 GB); your keys and chain data are never deleted.</div>
     </div>
     <div class="card"><div class="card-h"><div class="card-ic amber">${icon("battery")}</div><h2>Background Reliability — ${esc(guide.name)}</h2></div>
       <div class="note">The app already uses an Android foreground service, START_STICKY restart, a 15-minute watchdog alarm and boot restart. Some manufacturers still freeze or kill background apps; use these settings for this device:</div>

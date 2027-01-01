@@ -1798,7 +1798,7 @@ has "$ROOT/docs/FEATURE_INVENTORY.md" 'New subaddress' "FEATURE_INVENTORY uses t
 lacks "$ROOT/docs/FEATURE_INVENTORY.md" 'New address flow' "FEATURE_INVENTORY no longer says New address flow (F116)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'Node screen' "FEATURE_INVENTORY has the Node screen entry (F116)"
 has "$ROOT/docs/FEATURE_INVENTORY.md" 'POST /api/storage/profile' "FEATURE_INVENTORY lists the retention profiles endpoint (F116)"
-has "$ROOT/docs/FEATURE_INVENTORY.md" '593 steps' "FEATURE_INVENTORY states the current selftest step count (F102/F112)"
+has "$ROOT/docs/FEATURE_INVENTORY.md" '624 steps' "FEATURE_INVENTORY states the current selftest step count (F102/F112)"
 has "$ROOT/README.md" 'ci.yml' "README states the CI status accurately (F113)"
 lacks "$ROOT/README.md" 'not yet executed' "README no longer says the workflows were never executed (F113)"
 has "$CIT" 'test_update_android.sh' "ci.yml runs tests/host/test_update_android.sh (F113)"
@@ -1812,7 +1812,7 @@ has "$ABW" 'bash scripts/secret_scan.sh' "android-build.yml runs the privacy sca
 has "$ABW" 'NOT yet executed on a CI runner' "android-build.yml status stays honest (F113)"
 has "$ROOT/tests/ui/README.md" 'POST /api/storage/profile' "tests/ui/README fixture row names POST /api/storage/profile (F112)"
 has "$ROOT/tests/ui/README.md" 'replay=' "tests/ui/README fixture row names the &replay=N progress fixture (F112)"
-has "$ROOT/tests/ui/README.md" 'ok:true, total:593, passed:593, failed:0' "tests/ui/README reports the current selftest result row (F102/F112)"
+has "$ROOT/tests/ui/README.md" 'ok:true, total:624, passed:624, failed:0' "tests/ui/README reports the current selftest result row (F102/F112)"
 lacks "$ROOT/tests/ui/README.md" 'total:301' "tests/ui/README no longer reports the 301-step v2.2.0 result as latest (F112)"
 has "$APIMD" '# Dashboard HTTP routes and native bridge reference' "docs/API.md exists with the route/bridge reference (F118)"
 has "$APIMD" 'secureStoreAvailable()` | no (uncalled)' "docs/API.md marks the uncalled bridge helpers (F118)"
@@ -2015,10 +2015,10 @@ has "$RN" 'android-lock-fallbacks' "G8: run_native_tests.sh applies android-lock
 has "$AR" 'flock(2)`, kernel-released; no owner file' "G8: ARCHITECTURE describes the vote-journal lock as kernel flock(2) with no owner file"
 has "$MG" 'No owner files; leftover `*.owner` files from 3.0.3 or older are ignored' "G8: MIGRATION_V3 says no owner files exist and leftover *.owner files are ignored"
 # G9: tests/ui/README checked-in self-test row names the tracked 593-step v3.2.0 report and the JSON agrees.
-has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 593-step v3.2.0 report**' "G9: tests/ui/README.md names the checked-in report as the 593-step v3.2.0 report"
+has "$ROOT/tests/ui/README.md" 'Checked-in self-test result: **the 624-step v3.2.0 report**' "G9: tests/ui/README.md names the checked-in report as the 624-step v3.2.0 report"
 lacks "$ROOT/tests/ui/README.md" 'the 527-step WP3 report**' "G9: the stale '527-step WP3 report' checked-in claim is gone"
 lacks "$ROOT/tests/ui/README.md" 'is the 478-step C4 report' "G9: the stale 'is the 478-step C4 report' checked-in claim is gone"
-if grep -aq '"total":593,"passed":593,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 593-step v3.2.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 547/547/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 547/547/0 report the README row names" "tracked JSON or README mismatch"; fi
+if grep -aq '"total":624,"passed":624,"failed":0' "$ROOT/tests/ui/selftest-report.json" && grep -Fq 'Checked-in self-test result: **the 624-step v3.2.0 report**' "$ROOT/tests/ui/README.md"; then ok "G9: the tracked selftest-report.json is the 624/624/0 report the README row names"; else bad "G9: the tracked selftest-report.json is the 624/624/0 report the README row names" "tracked JSON or README mismatch"; fi
 # G10: sensitive clipboard (F095): EXTRA_IS_SENSITIVE on API 33+ and the 45 s clear timer.
 has "$DA" 'ClipDescription.EXTRA_IS_SENSITIVE' "G10: copySensitive marks the clip EXTRA_IS_SENSITIVE (API 33+)"
 has "$DA" 'private static final long CLIP_CLEAR_MS = 45_000L;' "G10: the sensitive clipboard clear timer is 45 s"

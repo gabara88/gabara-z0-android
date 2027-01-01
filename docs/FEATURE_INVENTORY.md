@@ -19,8 +19,8 @@
 This inventory maps every capability of the v2.1.0-rc1 dashboard (v6, 12 tabs) to its location
 in the current dashboard (v7, 8 sections, plus the native **Node screen** entry) and lists what
 is new. Each row was checked against the UI source (`dashboard/src/ui.js`), the API smoke test
-(`tests/ui/api_smoke.sh`) and the UI self-test (`tests/ui/selftest.js`, 593 steps — 547 at v3.1.0: 478 at WP2
-C4, +48 WP3 steps, +1 WP3 review-fix step and +15 WP4 steps; +46 v3.2.0 recovery steps).
+(`tests/ui/api_smoke.sh`) and the UI self-test (`tests/ui/selftest.js`, 624 steps — 547 at v3.1.0: 478 at WP2
+C4, +48 WP3 steps, +1 WP3 review-fix step and +15 WP4 steps; +46 v3.2.0 recovery steps; +31 v3.2.0 Storage Saver forecast steps).
 
 **Nothing was removed.** Endpoints, wallet modes, confirmations and safety rules are unchanged;
 new requirements (CSRF header, fresh re-authentication for value-moving actions, explicit consent

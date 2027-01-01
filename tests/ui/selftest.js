@@ -1332,40 +1332,173 @@
     z.stopPolling(); // storage fixture mutations below must not be overwritten by a background poll
     let stv = txt("#view");
     step("storage: capacity bar + used/free/total in GB", !!q("#view .prog > i") && /GB/.test(stv) && /used/.test(stv) && /free of/.test(stv));
-    step("storage: prioritised measured growth, available storage, reclaimed by pruning and cache cards", /Measured Daily Growth/.test(stv) && /8\.05 GB\/day/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /Available Storage/.test(stv) && /50\.8 GB/.test(stv) && /Reclaimed by Pruning/.test(stv) && /Statements Cache/.test(stv) && /Unbounded/.test(stv) && !/6\.5 GB/.test(stv));
-    step("storage: forecast panel lists available storage, physical size, reclaimed, measured growth, lifespan and saver status", /Storage Forecast & Safe-Stop/.test(stv) && /Available storage/.test(stv) && /Physical blockchain size/.test(stv) && /Actual space reclaimed/.test(stv) && /Measured daily growth/.test(stv) && /Estimated remaining storage lifespan/.test(stv) && /Storage Saver status/.test(stv) && /measured physical \(allocated\) growth/.test(stv) && /~5\.2 days/.test(stv) && /Physical forecast samples/.test(stv) && /measured allocated trend/.test(stv) && /lstat/.test(stv) && /Data dir allocated \/ logical/.test(stv) && /Logical growth \(blocks\.z0, secondary\)/.test(stv) && !/Projected full/.test(stv) && !/6\.5 GB/.test(stv));
+    step("storage: duplicate forecast cards and stat cards removed; one Storage Saver card carries the forecast", !/Storage Forecast & Safe-Stop/.test(stv) && qa("#view .stats").length === 0 && qa("#view [data-storage-saver]").length === 1 && !!q("#view [data-saver-summary]") && !!q("#view [data-saver-phase-chip]") && !/Estimated remaining storage lifespan|Estimated remaining lifespan/.test(txt(q("#view [data-storage-saver]"))));
+    step("storage: measured allocated growth, chain file, reclaimed and cache appear once in the saver card; backup signals kept separate", /Measured allocated growth \(app-wide\)/.test(stv) && /Chain file \(blocks\.z0 only\)/.test(stv) && /Statements cache/.test(stv) && /Unbounded/.test(stv) && /Data dir allocated \/ logical/.test(stv) && /Logical growth \(blocks\.z0, chain-only\)/.test(stv) && !/6\.5 GB/.test(stv));
     await until(() => canvasDrawn("canvas[data-chart='nsGrowth']"), 4000);
     step("storage: data growth history chart drawn (physical + logical series)", canvasDrawn("canvas[data-chart='nsGrowth']"));
     step("storage: filesystem compatibility (f2fs + punch supported)", /f2fs · hole punch supported/.test(cardRow("Database & Filesystem", "Filesystem")) && /f2fs/.test(stv) && /hole punch supported/.test(stv));
     step("storage: external storage identified as not implemented", /External Storage/.test(stv) && /Not implemented in this build/.test(stv));
-    step("storage: logical size, physical allocation, reclaimed/punched and prune journal kept separately", /Logical size/.test(stv) && /Physical allocated/.test(stv) && /Reclaimed \(punched\)/.test(stv) && /Prune journal/.test(stv) && /Logical growth \(blocks\.z0\)/.test(stv) && /Actual space reclaimed/.test(stv) && /Prune passes reported/.test(stv) && /Optimised growth \(projection\)/.test(stv));
-    // rc11: Gabara Storage Saver — five displayed states, ON/OFF switch, automatic activation states and estimates
+    step("storage: logical size, physical allocation, reclaimed/punched and prune journal kept separately", /Logical size/.test(stv) && /Physical allocated/.test(stv) && /Reclaimed \(punched\)/.test(stv) && /Prune journal/.test(stv) && /never added/.test(stv));
+
+    // ---- v3.2.0 Storage Saver forecast: ONE summary + expandable details; base = stock legacy
     const _stOrig = JSON.parse(JSON.stringify(S.status.storage));
     const _estOrig = JSON.parse(JSON.stringify(S.status.system.storage_est || {}));
     let baseSaver = q("#view [data-storage-saver]");
-    step("saver: stock defaults show ⚪ Disabled + Network finality · Inactive; irreversible-removal warning shown", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "stock-legacy" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && /Gabara Storage Saver is off\. Stock retention \(z0 2\.2\.0\): full proofs are kept for the latest 40,320 blocks \(two weeks\) and are only pruned below the assume-valid checkpoint; statements cache unbounded\./.test(txt(q("#view [data-saver-explain]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)));
-    step("saver: accessible region/status labels and expandable How pruning affects recovery", !!baseSaver && baseSaver.getAttribute("role") === "region" && baseSaver.getAttribute("aria-label") === "Gabara Storage Saver" && (q("#view [data-storage-saver] [data-saver-status]").getAttribute("aria-label") || "") === "Gabara Storage Saver status: Disabled" && !!q("#view details.saver-details > summary") && /How pruning affects recovery/.test(txt(q("#view details.saver-details > summary"))) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && /backup containing them or an available peer/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /--prune-depth 40320 --prune-checkpoint-only/.test(txt(baseSaver)) && /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)));
+    const baseSum = txt(q("#view [data-saver-summary]"));
+    step("saver v3.2: stock legacy fixture shows ⚪ Disabled setup chip and the forecast phase chip (Eligible for pruning) separately", !!baseSaver && baseSaver.getAttribute("data-saver-state") === "disabled" && baseSaver.getAttribute("data-saver-sub") === "stock-legacy" && /⚪\s*Disabled/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "⚪" && baseSaver.getAttribute("data-saver-phase") === "eligible" && /Eligible for pruning/.test(txt(q("#view [data-saver-phase-chip]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && !/Experimental pruning/i.test(stv) && !/Owner approval/.test(stv), baseSaver ? baseSaver.getAttribute("data-saver-phase") : "no card");
+    step("saver v3.2: ONE readable summary (policy + phase + cutoff) appears exactly once; irreversible warning stays visible", /Gabara Storage Saver is off \(stock checkpoint-only retention\)/.test(baseSum) && /assume-valid checkpoint 56,400/.test(baseSum) && /oldest full-proof block stored is 1/.test(baseSum) && /prune cutoff is 7,291 \(prune depth\)/.test(baseSum) && /Pruning is eligible up to the cutoff/.test(baseSum) && /Older proofs may be permanently removed\. Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(baseSaver)) && qa("#view [data-saver-summary]").length === 1 && (baseSum.match(/full proofs are kept below the assume-valid checkpoint/g) || []).length === 1 && !/Waiting for eligible blocks/.test(txt(baseSaver)), baseSum.slice(0, 220));
+    step("saver v3.2: expandable details carry policy, flags, keys, eligibility basis, reorg, checkpoint, recovery and equivocation evidence", /Retention, pruning & forecast details/.test(txt(qa("#view details.saver-details")[0])) && /How pruning affects recovery/.test(txt(qa("#view details.saver-details")[1])) && /--prune-depth 40320 --prune-checkpoint-only/.test(txt(baseSaver)) && /prune_depth/.test(txt(baseSaver)) && /prune_without_finality/.test(txt(baseSaver)) && /statements_cache_mb/.test(txt(baseSaver)) && /Eligibility basis/.test(txt(baseSaver)) && /prune depth · depth 40,320 blocks · window full: yes/.test(txt(baseSaver)) && /Reorg horizon \/ base/.test(txt(baseSaver)) && /horizon 20,160 blocks/.test(txt(baseSaver)) && /Assume-valid checkpoint/.test(txt(baseSaver)) && /height 56,400 \(bundled core checkpoint/.test(txt(baseSaver)) && /Equivocation evidence:/.test(txt(baseSaver)) && /cannot be built from this node's store/.test(txt(baseSaver)) && /run an archive node or obtain the proofs from a peer/.test(txt(baseSaver)) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt(baseSaver)) && /not an official Z0 feature/.test(txt(baseSaver)) && /ON\/OFF switch/.test(txt(baseSaver)));
+    step("saver v3.2: base details show the eligible height from the forecast (≤ 7,291, tip 47,611); no linear lifespan headline", /≤ 7,291 \(tip 47,611\)/.test(txt(baseSaver)) && !/Estimated remaining lifespan/.test(txt(baseSaver)) && txt(q("#view [data-saver-headline]")) === "Not estimable yet" && /fill complete — post-fill growth not measured yet/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && !!q("#view [data-saver-scenario]") && /Constant-rate scenario: ~5\.64 days/.test(txt(q("#view [data-saver-scenario]"))) && !/Optimised growth/.test(txt(baseSaver)), txt(q("#view [data-saver-reserve]").closest(".saver-metric")));
     step("saver: Node & Storage → Storage shows the permanent ON/OFF switch, OFF for stock defaults", !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && q("#view [data-saver-switch]").getAttribute("data-on") === "false" && !!q("#view [data-saver-switch-card]") && /Older proofs may be permanently removed/.test(txt(q("#view [data-saver-switch-card]"))));
+
+    // ---- owner-device regression fixture (inputs only): filling, 0 B prune result, eligible at tip 73,161
+    await setState("full", "&phase=filling");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    let cardF = q("#view [data-storage-saver]");
+    const sumF = txt(q("#view [data-saver-summary]"));
+    step("forecast filling: phase chip 'Filling retention window' and the 🟢 Active setup chip are separate; finality stays separate", !!cardF && cardF.getAttribute("data-saver-phase") === "filling" && /Filling retention window/.test(txt(q("#view [data-saver-phase-chip]"))) && cardF.getAttribute("data-saver-state") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))), cardF ? cardF.getAttribute("data-saver-phase") : "no card");
+    step("forecast filling: one summary states the fill plan (53,001 → tip 73,161, 15,368 blocks, ≈5.34 days), free 75.0 GB → ≈39.6 GB, reserve 5.37 GB and the unknown post-fill time", /keeps 20,160 blocks of full proofs \(seven days\)/.test(sumF) && /oldest full-proof block stored is 53,001/.test(sumF) && /eligible for pruning at chain height 73,161/.test(sumF) && /15,368 blocks \(≈5\.34 days\)/.test(sumF) && /75\.0 GB/.test(sumF) && /≈39\.6 GB/.test(sumF) && /5\.37 GB stop reserve/.test(sumF) && /Post-fill growth is not measured yet, so the time to the stop reserve after filling is not estimated\./.test(sumF) && /0 B prune result is normal while filling/.test(sumF) && qa("#view [data-saver-summary]").length === 1 && sumF.indexOf("20,160 blocks of full proofs") === sumF.lastIndexOf("20,160 blocks of full proofs"), sumF.slice(0, 240));
+    const headF = txt(q("#view [data-saver-headline]"));
+    const resTileF = txt(q("#view [data-saver-reserve]").closest(".saver-metric"));
+    step("forecast filling: headline time to the 5.37 GB stop reserve is 'Not estimable yet' (post-fill rate unknown), never the linear 10.5 days", headF === "Not estimable yet" && /Time to the 5\.37 GB stop reserve/.test(resTileF) && /post-fill rate unknown/.test(resTileF) && /fills in ≈5\.34 days/.test(resTileF) && /≈39\.6 GB free when full/.test(resTileF) && /constant-rate scenario ~10\.5 days \(not a forecast\)/.test(resTileF), resTileF.slice(0, 220));
+    step("forecast filling: eligibility tile shows tip 73,161, oldest full proof 53,001 + 20,160 blocks, ≈15,368 blocks, ≈5.34 days", /Eligible at tip 73,161/.test(txt(q("#view [data-saver-elig]"))) && /oldest full proof 53,001 \+ 20,160 blocks · ≈15,368 blocks · ≈5\.34 days/.test(txt(q("#view [data-saver-elig]").closest(".saver-metric"))), txt(q("#view [data-saver-elig]").closest(".saver-metric")));
+    step("forecast filling: additional fill ≈35.4 GB from the measured allocated rate (355 min window)", /≈35\.4 GB/.test(txt(q("#view [data-saver-fill]"))) && /measured allocated rate · 355 min window/.test(txt(q("#view [data-saver-fill]").closest(".saver-metric"))), txt(q("#view [data-saver-fill]").closest(".saver-metric")));
+    step("forecast filling: free space 75.0 GB → ≈39.6 GB, reserve 5.37 GB, above reserve by ≈34.3 GB", /75\.0 GB → ≈39\.6 GB/.test(txt(q("#view [data-saver-free]"))) && /stop reserve 5\.37 GB/.test(txt(q("#view [data-saver-free]").closest(".saver-metric"))) && /above reserve by 34\.3 GB/.test(txt(q("#view [data-saver-free]").closest(".saver-metric"))), txt(q("#view [data-saver-free]").closest(".saver-metric")));
+    step("forecast filling: measured allocated growth 6.63 GB/day over 355 min, labelled app-wide and fill-phase (not post-fill)", /6\.63 GB\/day/.test(txt(q("#view [data-saver-growth]"))) && /measured allocated growth \(app-wide\)/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))) && /355 min window/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))) && /fill-phase rate \(not post-fill\)/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))), txt(q("#view [data-saver-growth]").closest(".saver-metric")));
+    step("forecast filling: post-fill growth is labelled as a model projection (digest records, statements capped), not measured", /≈114 MB\/day/.test(txt(q("#view [data-saver-postfill]"))) && /model projection \(digest records · statements capped: 0 extra growth\) — projection, not measured/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+    step("forecast filling: chain file (blocks.z0 only) shown separately from the app-wide figure", /allocated/.test(txt(q("#view [data-saver-chain]"))) && /chain file only \(blocks\.z0\), separate from the app-wide figure/.test(txt(q("#view [data-saver-chain]").closest(".saver-metric"))), txt(q("#view [data-saver-chain]").closest(".saver-metric")));
+    step("forecast filling: 0 B prune result is normal while filling, never an error, never added to punched bytes", /0 B \(normal while filling\)/.test(txt(q("#view [data-saver-logged]"))) && /0 B reported — normal while filling \(oldest full proof 53,001 becomes eligible at tip 73,161\)/.test(txt(q("#view [data-saver-logged]").closest(".saver-metric"))) && /never added to punched bytes/.test(txt(q("#view [data-saver-logged]").closest(".saver-metric"))) && !q("#view [data-saver-error]") && !q("#view [data-saver-warning='prune']"), txt(q("#view [data-saver-logged]").closest(".saver-metric")));
+    const scenF = q("#view [data-saver-scenario]");
+    step("forecast filling: the old ~10.5-day linear figure appears ONLY as the labelled constant-rate scenario (not a forecast or an expiry date)", !!scenF && /Constant-rate scenario: ~10\.5 days to the 5\.37 GB stop reserve/.test(txt(scenF)) && /assumes the current 6\.63 GB\/day fill rate continues unchanged/.test(txt(scenF)) && /It is not a forecast, a projection of post-fill growth, or an expiry date\./.test(txt(scenF)) && !/10\.5 days/.test(txt(q("#view [data-saver-headline]"))) && !/10\.5 days/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric")).replace(/constant-rate scenario ~10\.5 days \(not a forecast\)/, "")) && cardF.getAttribute("data-saver-phase") === "filling", scenF ? txt(scenF).slice(0, 200) : "no scenario");
+    step("forecast filling: statements cache tile shows 224.8 / 256 MiB, 87.8 % of limit, oldest entries dropped first, startup compaction separate", /224\.8 \/ 256 MiB/.test(txt(q("#view [data-saver-cache]"))) && /87\.8% of limit/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /oldest entries dropped first/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /startup compaction is separate/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))), txt(q("#view [data-saver-cache]").closest(".saver-metric")));
+
+    // ---- steady growth measured: time to reserve from the measured post-fill rate, with quartile range
+    await setState("full", "&phase=steady");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const sumS = txt(q("#view [data-saver-summary]"));
+    step("forecast steady: phase chip 'Steady growth measured'; measured post-fill rate 250 MB/day drives the stop-reserve time ≈218.5 days with a quartile range", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "steady_growth" && /Steady growth measured/.test(txt(q("#view [data-saver-phase-chip]"))) && /Post-fill growth is measured at 250 MB\/day over 45 min \(5 stable samples\), rate range 200 MB–300 MB\/day/.test(sumS) && /≈218\.5 days \(range ≈182\.1–273\.2 days/.test(sumS) && txt(q("#view [data-saver-headline]")) === "~218.5 days" && /measured post-fill rate 250 MB\/day/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && /range ~182\.1 days–~273\.2 days/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && /measured, post-fill · 45 min window · 5 samples · range 200 MB\/day–300 MB\/day/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), sumS.slice(0, 240));
+
+    // ---- reclaiming: no countdown while prune passes settle
+    await setState("full", "&phase=reclaiming");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast reclaiming: phase chip 'Reclaiming space', last pass 1 block / 2.10 MB reported, no countdown while passes settle", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "reclaiming" && /Reclaiming space/.test(txt(q("#view [data-saver-phase-chip]"))) && /Reclamation is in progress: the last reported prune pass dropped 1 stored block\(s\) \(2\.10 MB reported reclaimed/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "Not estimable yet" && /growth measurement paused while prune passes settle/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-summary]")).slice(0, 220));
+
+    // ---- reserve-first warning (free 30 GB)
+    await setState("full", "&phase=reservefirst");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    const rfw = q("#view [data-saver-warning='reserve']");
+    step("forecast reserve-first: visible warning when free space reaches the stop reserve before the window fills; headline ~3.72 days; scenario hidden", !!rfw && /Stop reserve reached before the retention window fills\./.test(txt(rfw)) && /reached in ~3\.72 days/.test(txt(rfw)) && /the window itself needs ≈5\.34 days/.test(txt(rfw)) && txt(q("#view [data-saver-headline]")) === "~3.72 days" && /stop reserve reached before the retention window fills — at the current measured rate/.test(txt(q("#view [data-saver-reserve]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]") && /exceeds the usable space above the 5\.37 GB stop reserve, so the reserve is reached before the retention window fills: at the measured fill rate the reserve is reached in ≈3\.72 days/.test(txt(q("#view [data-saver-summary]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "filling", rfw ? txt(rfw).slice(0, 200) : "no warning");
+    await setState("full", "&phase=reservefirstunknown");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast reserve-first without a measured rate: warning still shown with time unknown, fill via whole-record projection, no scenario", !!q("#view [data-saver-warning='reserve']") && /remaining time is unknown because no measured allocation rate is available/.test(txt(q("#view [data-saver-warning='reserve']"))) && txt(q("#view [data-saver-headline]")) === "Time unknown" && /projection: recent whole-record mean/.test(txt(q("#view [data-saver-fill]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-headline]")));
+    // ---- no measured rate: fill via whole-record projection, no scenario, eligibility still shown
+    await setState("full", "&phase=norate");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast norate: fill projected from the recent whole-record mean (not measured), scenario omitted, eligibility height/time still shown", /≈35\.4 GB/.test(txt(q("#view [data-saver-fill]"))) && /projection: recent whole-record mean \(2\.30 MB\/block\) — projection, not measured/.test(txt(q("#view [data-saver-fill]").closest(".saver-metric"))) && /Eligible at tip 73,161/.test(txt(q("#view [data-saver-elig]"))) && !q("#view [data-saver-scenario]") && /Collecting samples/.test(txt(q("#view [data-saver-growth]"))) && txt(q("#view [data-saver-headline]")) === "Not estimable yet", txt(q("#view [data-saver-fill]").closest(".saver-metric")));
+    // ---- cache saturation: at limit — write amplification, not growth
+    await setState("full", "&phase=cachesat");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast cache saturation: statements cache 238.4 / 256 MiB (93.1 %) warns 'at limit — write amplification, not growth'; projection adds no statements growth", /238\.4 \/ 256 MiB/.test(txt(q("#view [data-saver-cache]"))) && /93\.1% of limit/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /at limit — write amplification, not growth/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /statements capped: 0 extra growth/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))), txt(q("#view [data-saver-cache]").closest(".saver-metric")));
+    // ---- digest projection with the statements cache capped (no double counting)
+    await setState("full", "&phase=projection");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast projection: post-fill growth is a labelled digest-records model projection (~114 MB/day); a reduction is quoted only as a projection, never a measured 96–97 % claim", /≈114 MB\/day/.test(txt(q("#view [data-saver-postfill]"))) && /projection, not measured/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && /below the current fill rate \(projection, not measured\)/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && /statements capped: 0 extra growth/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+    // ---- post-fill window still collecting after a reclaim pass
+    await setState("full", "&phase=postfillcollect");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast post-fill collecting: window full and a pass observed, but no post-fill measurement yet -> eligible, no countdown, post-fill row is only the labelled model projection, scenario stays labelled", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "eligible" && txt(q("#view [data-saver-headline]")) === "Not estimable yet" && /≈114 MB\/day/.test(txt(q("#view [data-saver-postfill]"))) && /projection, not measured/.test(txt(q("#view [data-saver-postfill]").closest(".saver-metric"))) && !!q("#view [data-saver-scenario]") && /not a forecast/.test(txt(q("#view [data-saver-scenario]"))) && /last prune pass reported nothing new/.test(txt(q("#view [data-saver-summary]"))), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+
+    // ---- paused / blocked / insufficient / warming / checkpoint-bound / archive phases
+    await setState("full", "&phase=paused");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast paused: low-storage stop is 'Paused or blocked — low storage' with no forecast and no scenario", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — low storage/.test(txt(q("#view [data-saver-phase-chip]"))) && /Low-storage stop is active/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && !q("#view [data-saver-scenario]") && !q("#view [data-saver-warning='reserve']"));
+    await setState("full", "&phase=pruneerror");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast prune error: 'Paused or blocked — prune error', visible prune-error warning, 0 B is not treated as normal", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — prune error/.test(txt(q("#view [data-saver-phase-chip]"))) && /The last prune pass failed: z0d: proof pruning: disk error \(synthetic fixture\)/.test(txt(q("#view [data-saver-summary]"))) && !!q("#view [data-saver-warning='prune']") && !/normal while filling/.test(txt(q("#view [data-saver-logged]"))), txt(q("#view [data-saver-summary]")).slice(0, 200));
+    await setState("full", "&phase=unsupported");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast unsupported filesystem: 'Paused or blocked — unsupported filesystem', hole punch unsupported, no forecast", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — unsupported filesystem/.test(txt(q("#view [data-saver-phase-chip]"))) && /does not support hole punching/.test(txt(q("#view [data-saver-summary]"))) && /hole punch unsupported/.test(txt(q("#view [data-storage-saver]"))));
+    await setState("full", "&phase=pending");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast pending restart: 'Paused or blocked — restart pending' (no profile change, no forecast)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — restart pending/.test(txt(q("#view [data-saver-phase-chip]"))) && /one graceful restart is required/.test(txt(q("#view [data-saver-summary]"))) && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=saver_enabled");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast saver_enabled: policy confirmed, first store measurement pending -> 'Storage Saver enabled — collecting measurements', eligibility Unknown (no invented numbers)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "saver_enabled" && /Storage Saver enabled — collecting measurements/.test(txt(q("#view [data-saver-phase-chip]"))) && /collecting its first store measurement/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && txt(q("#view [data-saver-elig]")) === "Unknown" && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=insufficient");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast insufficient: fresh store with no full-proof record yet -> 'Insufficient data — no full-proof record stored yet', eligibility Unknown (no invented height)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — no full-proof record stored yet/.test(txt(q("#view [data-saver-phase-chip]"))) && /No full-proof record is stored yet/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-elig]")) === "Unknown" && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=truncated");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast truncated scan: 'Insufficient data — store scan incomplete (truncated)', eligibility Unknown (never max_digest_height as a substitute)", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — store scan incomplete \(truncated\)/.test(txt(q("#view [data-saver-phase-chip]"))) && /did not complete \(truncated or unreadable\)/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-elig]")) === "Unknown" && /store scan truncated/.test(txt(q("#view [data-saver-elig]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-elig]").closest(".saver-metric")));
+    await setState("full", "&phase=stale");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast stale telemetry: store scan older than 900 s -> 'Insufficient data — store scan out of date', no eligibility or fill number", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — store scan out of date/.test(txt(q("#view [data-saver-phase-chip]"))) && /store measurement is out of date/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-elig]")) === "Unknown" && !q("#view [data-saver-scenario]"));
+    await setState("full", "&phase=checkpointbound");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast checkpoint-bound stock profile: every stored full proof is above the checkpoint -> 'Paused or blocked — checkpoint limit', no fill ETA invented", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — checkpoint limit/.test(txt(q("#view [data-saver-phase-chip]"))) && /nothing stored can ever be pruned in this profile, so no fill forecast exists/.test(txt(q("#view [data-saver-summary]"))) && /every stored full proof is above the assume-valid checkpoint 56,400/.test(txt(q("#view [data-saver-elig]").closest(".saver-metric"))) && !q("#view [data-saver-scenario]"), txt(q("#view [data-saver-summary]")).slice(0, 200));
+    await setState("full", "&phase=archive");
+    z.stopPolling();
+    sub("Storage");
+    await sleep(200);
+    step("forecast archive (off): 'Storage Saver off (archive)', nothing pruned, no retention forecast", q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "off" && /Storage Saver off \(archive\)/.test(txt(q("#view [data-saver-phase-chip]"))) && /nothing is pruned, so no retention forecast is produced/.test(txt(q("#view [data-saver-summary]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && !q("#view [data-saver-scenario]"));
+
+    // ---- five setup states with forecast phases
     await setState("full", "&saver=waiting");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
     let svW = txt("#view");
-    step("saver: fresh-install default shows 🔵 Waiting for initial sync with the switch ON and Calculating after synchronisation", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "waiting" && /🔵\s*Waiting for initial sync/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🔵" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "true" && /Waiting for initial sync — the node has not caught up with the network yet\./.test(txt(q("#view [data-saver-explain]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))) && !/6\.5 GB/.test(svW) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))), svW.slice(0, 200));
+    step("saver: fresh-install default shows 🔵 Waiting for initial sync with the switch ON; forecast 'Insufficient data — node not synced yet' and Calculating after synchronisation", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "waiting" && /🔵\s*Waiting for initial sync/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🔵" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "true" && /Waiting for initial sync — the node has not caught up with the network yet\./.test(txt(q("#view [data-saver-explain]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — node not synced yet/.test(txt(q("#view [data-saver-phase-chip]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && !/6\.5 GB/.test(svW) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))), svW.slice(0, 200));
     await setState("full", "&saver=pending");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
-    step("saver: verified and saved profile awaiting the graceful restart shows 🟡 Activation pending", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟡" && /one graceful node restart applies the saved Storage Saver profile/.test(txt(q("#view [data-saver-explain]"))) && /20,160/.test(txt(q("#view [data-storage-saver]"))));
+    step("saver: verified and saved profile awaiting the graceful restart shows 🟡 Activation pending and 'Paused or blocked — restart pending'", q("#view [data-storage-saver]").getAttribute("data-saver-state") === "pending" && /🟡\s*Activation pending/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟡" && /one graceful node restart applies the saved Storage Saver profile/.test(txt(q("#view [data-saver-explain]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — restart pending/.test(txt(q("#view [data-saver-phase-chip]"))) && /20,160/.test(txt(q("#view [data-storage-saver]"))));
     await setState("full", "&saver=active");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
     let svA = txt("#view");
     let saverA = q("#view [data-storage-saver]");
-    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && /Full proofs are kept for the latest 20,160 blocks\. Older proofs are rewritten to digest form and may be removed; a reorganisation deeper than 20,160 blocks is not followed\./.test(txt(q("#view [data-saver-explain]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
-    step("saver: metrics show available storage, physical size, reclaimed, measured physical growth, lifespan, status and cache distinctly", /Available storage/.test(svA) && /Physical blockchain size/.test(svA) && /Actual space reclaimed/.test(svA) && /488 MB/.test(svA) && /Measured daily growth/.test(svA) && /8\.05 GB\/day/.test(svA) && /measured physical \(allocated\) growth/.test(svA) && /Estimated remaining lifespan/.test(svA) && /~5\.2 days/.test(svA) && /Storage Saver status/.test(svA) && /🟢 Active/.test(svA) && /Statements cache/.test(svA) && /192\.0 \/ 256 MiB/.test(svA) && /75\.0% of limit/.test(svA) && /Prune passes reported/.test(svA) && /600 MB/.test(svA) && /Logical growth \(blocks\.z0\)/.test(svA) && /Optimised growth \(projection\)/.test(svA) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svA), txt(saverA).slice(0, 260));
-    step("saver: active details carry exact CLI flags, z0d.json keys, eligible height, recovery risk and the switch note", /--prune-depth 20160 --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 7,291 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
+    step("saver: active without finality shows 🟢 Active and Network finality · Inactive separately; phase chip 'Eligible for pruning'", !!saverA && saverA.getAttribute("data-saver-state") === "active" && saverA.getAttribute("data-saver-sub") === "active" && /🟢\s*Active/.test(txt(q("#view [data-saver-status]"))) && q("#view [data-saver-dot]").textContent === "🟢" && /Network finality · Inactive/.test(txt(q("#view [data-saver-finality]"))) && saverA.getAttribute("data-saver-phase") === "eligible" && /Eligible for pruning/.test(txt(q("#view [data-saver-phase-chip]"))) && /Storage Saver is active and keeps 20,160 blocks of full proofs \(seven days\)/.test(txt(q("#view [data-saver-summary]"))) && !/Not ready/.test(svA) && !/Experimental pruning/i.test(svA), txt(saverA).slice(0, 220));
+    step("saver: active metrics show measured allocated growth 8.05 GB/day (60 min window), cache 192.0 / 256 MiB (75.0 %), prune-log bytes 600 MB separately and no linear lifespan headline", /Measured allocated growth \(app-wide\)/.test(svA) && /8\.05 GB\/day/.test(txt(q("#view [data-saver-growth]"))) && /measured allocated growth \(app-wide\) · 60 min window/.test(txt(q("#view [data-saver-growth]").closest(".saver-metric"))) && /192\.0 \/ 256 MiB/.test(txt(q("#view [data-saver-cache]"))) && /75\.0% of limit/.test(txt(q("#view [data-saver-cache]").closest(".saver-metric"))) && /600 MB/.test(txt(q("#view [data-saver-logged]"))) && /never added to punched bytes/.test(txt(q("#view [data-saver-logged]").closest(".saver-metric"))) && !/Estimated remaining lifespan/.test(svA) && !/Optimised growth/.test(svA) && !q("#view [data-saver-lifespan]"), txt(q("#view [data-saver-postfill]").closest(".saver-metric")));
+    step("saver: active details carry exact CLI flags, z0d.json keys, forecast cutoff, configured-vs-running and recovery risk", /--prune-depth 20160 --statements-cache-mb 256/.test(txt(saverA)) && /prune_depth/.test(txt(saverA)) && /prune_without_finality/.test(txt(saverA)) && /statements_cache_mb/.test(txt(saverA)) && /Eligible height/.test(txt(saverA)) && /≤ 27,451 \(tip 47,611\)/.test(txt(saverA)) && /Configured vs running/.test(txt(saverA)) && /running node matches the saved profile/.test(txt(saverA)) && /Disabling Storage Saver cannot restore proofs that were already removed/.test(txt(saverA)) && /ON\/OFF switch/.test(txt(saverA)) && /not required for Storage Saver/.test(txt(saverA)));
     sub("Pruning");
     await sleep(250);
     let pvA = txt("#view");
@@ -1406,18 +1539,6 @@
     await until(() => hasAction("storage_saver:off"), 3000);
     await sleep(500);
     step("saver switch: confirming sends storage_saver off and shows ⚪ Disabled (switch OFF)", (await hasAction("storage_saver:off")) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "disabled" && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false");
-    // no measured growth yet after sync: collecting samples instead of a hardcoded fallback
-    S.status.storage = Object.assign({}, JSON.parse(JSON.stringify(_stOrig)), { growth_measured_physical_state: "insufficient", growth_measured_physical_mb_per_day: null, growth_window_min: 0 });
-    S.status.system.storage_est = Object.assign({}, JSON.parse(JSON.stringify(_estOrig)), { forecast_state: "insufficient", physical_mb_per_day: null, days_to_stop_physical: null, physical_stop_at: null });
-    z.renderView(true);
-    await sleep(60);
-    let svI = txt("#view");
-    step("saver: insufficient physical samples show Collecting samples and keep projections labelled, never a fallback rate", /Collecting samples/.test(svI) && /3 stable samples over 20 min needed/.test(svI) && /Projection \(model: [^)]+\) — model estimate, not measured/.test(svI) && !/6\.5 GB/.test(svI) && !/[0-9.]+ GB\/day/.test(txt(q("#view [data-saver-growth]"))) && !/98\s*%/.test(svI), svI.slice(0, 200));
-    S.status.storage.growth_measured_physical_state = "variable";
-    S.status.system.storage_est.forecast_state = "variable";
-    z.renderView(true);
-    await sleep(60);
-    step("saver: variable allocation growth shows Growth varies instead of a countdown", /Growth varies/.test(txt("#view [data-saver-growth]")) && /allocation trend too variable for a daily rate/.test(txt("#view")));
     // v3.0.0: optional storage retention profiles (explicit, consented choices posted to
     // /api/storage/profile) — seven days (20,160), one day (2,880, upstream default), stock.
     // WP1 (F003/F075): owner-managed custom policy — Storage Saver stands down, never rewrites or restarts.
@@ -1472,7 +1593,7 @@
     step("replay: replay banner shows the reported percentage (37%) and the running core version", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(rb0) && /z0d log/.test(rb0) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rb0) && /last checkpoint/.test(rb0) && /Proofs already verified are not checked again/.test(rb0) && !/3\.0\.0 core/.test(rb0) && !/validates every stored block/.test(rb0) && !/after the upgrade/.test(rb0) && !/First replay after the core update/.test(rb0), rb0.slice(0, 280));
     sub("Storage");
     await sleep(200);
-    step("replay: during the replay storage estimates show Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && /Calculating after synchronisation/.test(txt(q("#view [data-saver-lifespan]"))), txt(q("#view [data-saver-growth]")));
+    step("replay: during the replay the forecast shows 'Paused or blocked — replaying' and growth stays Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — replaying/.test(txt(q("#view [data-saver-phase-chip]"))) && txt(q("#view [data-saver-headline]")) === "No forecast", txt(q("#view [data-saver-growth]")));
     // WP2 C1 (D1): one synchronisation state drives the Overview Node Sync tile, the Node panel
     // chip/rows, the storage phase, the wallet banner and the voting-only hero. A late tip
     // while catching up is "Catching up", never "Stalled"; a frozen height (900 s) or a stalled
@@ -1614,8 +1735,7 @@
       sub("Storage");
       await sleep(230);
       const sgT = txt("#view [data-saver-growth]");
-      const slT = txt("#view [data-saver-lifespan]");
-      step("sync state (D1): Storage card stays Calculating after synchronisation while " + sv, /Calculating after synchronisation/.test(sgT) && /Calculating after synchronisation/.test(slT) && !/[0-9.]+ GB\/day/.test(sgT), sgT + " | " + slT);
+      step("sync state (D1): Storage card stays Calculating after synchronisation while " + sv, /Calculating after synchronisation/.test(sgT) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "insufficient_data" && /Insufficient data — node not synced yet/.test(txt(q("#view [data-saver-phase-chip]"))) && txt(q("#view [data-saver-headline]")) === "No forecast" && !/[0-9.]+ GB\/day/.test(sgT), sgT);
     }
     await setState("full", "&sync=catchup");
     z.stopPolling();
@@ -1847,18 +1967,14 @@
     await sleep(200);
     let c3g = txt("#view [data-saver-growth]");
     const c3gm = txt(q("#view [data-saver-growth]").closest(".saver-metric"));
-    let c3l = txt("#view [data-saver-lifespan]");
-    const c3fg = txt("#view [data-forecast-growth]");
-    const c3fl = txt("#view [data-forecast-life]");
-    step("phys=tiny: measured growth shows 'Below 1 MB/day' (not 0 MB/day, never Collecting samples)", /Below 1 MB\/day/.test(c3g) && /measured physical \(allocated\) growth/.test(c3gm) && /Below 1 MB\/day/.test(c3fg) && !/Collecting samples/.test(c3gm) && !/0(\.0+)? (MB|GB)\/day/.test(c3gm), c3g + " | " + c3fg);
-    step("phys=tiny: measured lifespan under a day shows 'Less than a day' (never Collecting samples)", /Less than a day/.test(c3l) && /Less than a day/.test(c3fl) && !/Collecting samples/.test(c3l) && !/~0\.0 days/.test(c3l), c3l + " | " + c3fl);
+    step("phys=tiny: measured allocated growth shows 'Below 1 MB/day' (not 0 MB/day, never Collecting samples)", /Below 1 MB\/day/.test(c3g) && /measured allocated growth \(app-wide\)/.test(c3gm) && !/Collecting samples/.test(c3gm) && !/0(\.0+)? (MB|GB)\/day/.test(c3gm), c3g + " | " + c3gm.slice(0, 120));
+    step("phys=tiny: a tiny measured rate is never turned into a sub-day expiry headline (no ~0.0 days; headline is Not estimable yet)", txt(q("#view [data-saver-headline]")) === "Not estimable yet" && !/~0\.0 days/.test(txt(q("#view [data-storage-saver]"))) && !/Estimated remaining lifespan/.test(txt(q("#view [data-storage-saver]"))), txt(q("#view [data-saver-headline]")));
     await setState("full", "&phys=flat&saver=active");
     z.stopPolling();
     sub("Storage");
     await sleep(200);
     c3g = txt("#view [data-saver-growth]");
-    c3l = txt("#view [data-saver-lifespan]");
-    step("phys=flat: flat forecast shows 'Not growing' for growth and lifespan (no Collecting samples) and stays Active", /Not growing/.test(c3g) && /Not growing/.test(c3l) && !/Collecting samples/.test(c3g + c3l) && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active", c3g + " | " + c3l);
+    step("phys=flat: flat allocated growth shows 'Not growing' (no Collecting samples), no constant-rate scenario, stays Active", /Not growing/.test(c3g) && !/Collecting samples/.test(c3g) && !q("#view [data-saver-scenario]") && q("#view [data-storage-saver]").getAttribute("data-saver-state") === "active", c3g);
     // C3 (F077): tri-state hole-punch probe: unknown is shown as "unknown (checking)", never unsupported.
     await setState("full", "&punch=unknown&saver=active");
     z.stopPolling();
@@ -1876,9 +1992,11 @@
     // Function-level tri-state rules (pure helpers).
     step("punchText: true/false/null/undefined -> supported / unsupported / unknown (checking)", punchText(true) === "supported" && punchText(false) === "unsupported" && punchText(null) === "unknown (checking)" && punchText(undefined) === "unknown (checking)");
     const c3lg = saverGrowthPhysical({ growth_measured_physical_state: "estimate", growth_measured_physical_mb_per_day: 0.05 }, {}, "synced");
-    const c3ll = saverLifespan({}, { forecast_state: "estimate", days_to_stop_physical: 0 }, "synced");
-    const c3ll2 = saverLifespan({}, { forecast_state: "estimate", days_to_stop_physical: 0.4 }, "synced");
-    step("saverGrowthPhysical/saverLifespan: estimate 0.05 MiB/day -> Below 1 MB/day; days 0 and 0.4 -> Less than a day", c3lg.text === "Below 1 MB/day" && c3ll.text === "Less than a day" && c3ll2.text === "Less than a day", c3lg.text + " | " + c3ll.text + " | " + c3ll2.text);
+    const c3rate = c3lg.text === "Below 1 MB/day" && fcRate(0.05 * 1048576) === "Below 1 MB/day" && fcRate(6_630_000_000) === "6.63 GB/day" && fcRate(0) === "Below 1 MB/day";
+    const c3days = fcDays(0) === "Reserve reached" && fcDays(0.4) === "Less than a day" && fcDays(5.336) === "~5.34 days" && fcDays(10.5025) === "~10.5 days" && fcDays(218.525) === "~218.5 days";
+    step("forecast formatters: tiny measured rate -> Below 1 MB/day; days 0 -> Reserve reached, 0.4 -> Less than a day, 5.34 / 10.5 / 218.5 -> ~ days", c3rate && c3days, c3lg.text + " | " + fcDays(0.4) + " | " + fcDays(10.5025));
+    const c3fcv = saverForecastView({ forecast: { phase: "filling", phase_label: "Filling retention window", reason: "", summary: "s", headline: "h", policy: {}, fill: {}, time_to_reserve: { state: "unknown", basis: "none" }, scenario: {}, post_fill: {}, app_wide: {}, prune: {}, reorg: {}, checkpoint: {}, cache: {}, free_bytes: 75000000000, reserve_bytes: 5368709120, eligibility_height: 73161, first_whole_height: 53001, eligibility_blocks: 15368, eligibility_eta_days: 5.336 } }, {});
+    step("saverForecastView: while filling without a post-fill rate the headline time is 'Not estimable yet' (never the linear 10.5 days)", !!c3fcv && c3fcv.timeText === "Not estimable yet" && /post-fill rate unknown/.test(c3fcv.timeSub) && /fills in ≈5\.34 days/.test(c3fcv.timeSub) && c3fcv.scenarioHtml === "", c3fcv ? c3fcv.timeText + " | " + c3fcv.timeSub : "null");
     const c3sFalse = JSON.parse(JSON.stringify(S.status));
     delete c3sFalse.storage_saver;
     c3sFalse.storage.punch_supported = false;
@@ -1888,7 +2006,7 @@
     const c3iNull = saverInfo(c3sNull.storage, c3sNull);
     step("saverInfo: punch_supported false -> Error unsupported; null (unknown) -> never unsupported", c3iFalse.state === "error" && c3iFalse.sub === "unsupported" && c3iNull.state !== "error" && c3iNull.sub !== "unsupported", c3iFalse.state + "/" + c3iFalse.sub + " | " + c3iNull.state + "/" + c3iNull.sub);
     // C3 (F131): the recovery details explain that slashing evidence for pruned blocks needs an archive node or a peer.
-    step("saver details: How pruning affects recovery explains equivocation evidence for pruned blocks", /Equivocation evidence:/.test(txt("#view details.saver-details")) && /cannot be built from this node's store/.test(txt("#view details.saver-details")) && /run an archive node or obtain the proofs from a peer/.test(txt("#view details.saver-details")) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt("#view details.saver-details")));
+    step("saver details: How pruning affects recovery explains equivocation evidence for pruned blocks", /Equivocation evidence:/.test(txt(qa("#view details.saver-details")[1])) && /cannot be built from this node's store/.test(txt(qa("#view details.saver-details")[1])) && /run an archive node or obtain the proofs from a peer/.test(txt(qa("#view details.saver-details")[1])) && /Attesting, claiming, exiting and withdrawing are unaffected/.test(txt(qa("#view details.saver-details")[1])));
     // C3 fix (F135/F025 review): Active one-day profile whose startup statements-cache compaction
     // failed: the node runs the unbounded index (statements_cache_running_mb null) and the
     // configured 256 MiB cache still matches. The card stays Active, the details row says the
@@ -1904,7 +2022,7 @@
     const c3cfExpl = txt("#view [data-saver-explain]");
     const c3cfVs = rowIn("#view .saver-details", "Configured vs running");
     const c3cfInfo = saverInfo(S.status.storage, S.status);
-    step("saver cache-failed: Active one-day profile with the confirmed unbounded-cache fallback explains itself as the one-day profile (not 'Storage Saver is off')", !!c3cf && c3cf.getAttribute("data-saver-state") === "active" && /One-day profile \(upstream z0 3\.0\.0 default\): one day of proofs \(2,880 blocks\)/.test(c3cfExpl) && /statements cache could not be compacted at startup, so the node runs the unbounded statements index until the next node start/.test(c3cfExpl) && !/Gabara Storage Saver is off/.test(c3cfExpl) && !/Statements cache bounded to 256 MiB/.test(c3cfExpl), c3cfExpl);
+    step("saver cache-failed: Active one-day profile with the confirmed unbounded-cache fallback explains itself as the one-day profile with the unbounded index (not 'Storage Saver is off', never 'bounded to 256 MiB')", !!c3cf && c3cf.getAttribute("data-saver-state") === "active" && /one-day profile/.test(c3cfExpl) && /2,880 blocks of full proofs/.test(c3cfExpl) && /startup compaction failed: running unbounded until the next node start/.test(txt(c3cf)) && /Unbounded \(fallback\)/.test(txt(q("#view [data-saver-cache]"))) && !/Gabara Storage Saver is off/.test(c3cfExpl) && !/bounded to 256 MiB/i.test(txt(c3cf)), c3cfExpl + " | " + txt(q("#view [data-saver-cache]")));
     step("saver cache-failed: configured 256 MiB cache matches the confirmed fallback (details row 'running node matches the saved profile', no 'different — restart required')", /running node matches the saved profile/.test(c3cfVs) && !/different/.test(c3cfVs) && c3cfInfo.known === true && c3cfInfo.pending === false && c3cfInfo.run.cacheFailed === true && c3cfInfo.run.cacheMb === null && c3cfInfo.state === "active" && c3cfInfo.sub === "active", c3cfVs + " | " + JSON.stringify({ pending: c3cfInfo.pending, cacheMb: c3cfInfo.run.cacheMb, cacheFailed: c3cfInfo.run.cacheFailed }));
     // C3 fix (F025 review): a pending card whose running policy is unconfirmed (prune_running_known
     // false) shows "not confirmed yet" for the running node, never the saved profile echoed as running.
@@ -2049,7 +2167,7 @@
     const devv = txt("#view");
     step("device: hardware detection (manufacturer/model/Android/CPU/RAM/WebView)", /Device Detection/.test(devv) && /gabara DemoTab A11/i.test(devv) && /16 · API 36/.test(devv) && /arm64-v8a/.test(devv) && /RAM total \/ available/.test(devv) && /Android WebView/.test(devv) && /Chromium/.test(devv));
     step("device: feature compatibility verdicts computed", /Feature Compatibility/.test(devv) && /Full node \(z0d\)/.test(devv) && /Supported/.test(devv) && /External storage/.test(devv) && /Not in this build/.test(devv) && /x86_64 emulators/.test(devv) && /Unsupported/.test(devv));
-    step("device: storage sizing from measured physical chain size/growth", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Estimated remaining lifespan/.test(devv) && /≈ 5\.2 days to the 5 GiB safe-stop reserve/.test(devv) && /Available storage/.test(devv) && /60 GB or more/.test(devv) && !/6\.5 GB/.test(devv));
+    step("device: storage sizing from measured physical chain size/growth + forecast time to the stop reserve (no linear lifespan)", /Storage Sizing/.test(devv) && /Chain data now/.test(devv) && /Measured daily growth/.test(devv) && /8\.05 GB\/day \(measured physical\)/.test(devv) && /Time to the stop reserve/.test(devv) && /Not estimable yet/.test(cardRow("Storage Sizing", "Time to the stop reserve")) && /constant-rate scenario ~5\.64 days \(not a forecast or an expiry date\)/.test(cardRow("Storage Sizing", "Time to the stop reserve")) && /Available storage/.test(devv) && /60 GB or more/.test(devv) && !/Estimated remaining lifespan/.test(devv) && !/6\.5 GB/.test(devv), cardRow("Storage Sizing", "Time to the stop reserve"));
     step("device: manufacturer-specific background guide for detected brand", /Background Reliability — Other Android devices/.test(devv) && /Unrestricted/.test(devv));
 
     // ---------------------------------------------------------------- settings
@@ -2118,7 +2236,7 @@
     step("settings/node: node configuration + controls", /Node Configuration & Controls/.test(txt("#view")) && !!anyBtn(q("#view"), "Restart"));
     sub("Storage");
     await sleep(250);
-    step("settings/storage: ON/OFF switch, profile row, estimator info and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 40320/.test(txt("#view")) && /prune_without_finality false/.test(txt("#view")) && /statements_cache_mb unbounded/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
+    step("settings/storage: ON/OFF switch, profile row, phase + time-to-reserve summary and links", /Storage Settings & Estimator/.test(txt("#view")) && !!q("#view [data-saver-switch-card]") && !!q("#view [data-saver-switch]") && q("#view [data-saver-switch]").getAttribute("aria-checked") === "false" && /prune_depth 40320/.test(txt("#view")) && /prune_without_finality false/.test(txt("#view")) && /statements_cache_mb unbounded/.test(txt("#view")) && /Low-storage stop threshold/.test(txt("#view")) && /Gabara Storage Saver/.test(txt("#view")) && /Gabara Storage Saver is off/.test(txt("#view")) && /Time to the stop reserve/.test(txt("#view")) && /Not estimable yet/.test(txt("#view")) && /Eligible for pruning/.test(txt("#view")) && !!anyBtn(q("#view"), "Gabara Storage Saver") && !/Experimental pruning/i.test(txt("#view")) && !/No storage\/estimator knobs are writable/.test(txt("#view")));
     // WP4 F079: the Storage Saver profile row is rendered from the actual configured profile
     // (no hardcoded 20,160 string) and states the v3 OFF semantics (stock profile written, keys
     // not removed). The fresh-install one-day profile and the seven-day switch profile render

@@ -788,6 +788,9 @@ body.reduce-anim *,body.reduce-anim *::before,body.reduce-anim *::after{animatio
 [data-theme="light"] .saver-metric.ok .sv{color:var(--emerald-deep)}
 [data-theme="light"] .saver-metric.warn .sv{color:var(--amber-deep)}
 [data-theme="light"] .saver-metric.bad .sv{color:var(--red-deep)}
+/* v3.2.0: subordinate constant-rate scenario (never a forecast or an expiry date) */
+.saver-scenario{font-size:12px;color:var(--mut);line-height:1.5;margin-top:10px;padding:8px 10px;border:1px dashed var(--line);border-radius:10px;background:var(--surface-2)}
+.saver-scenario b{color:var(--fg-2);font-weight:600}
 .saver-details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
 .saver-details>summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--fg-2)}
 .saver-details>summary:focus-visible{outline:2px solid var(--focus, #80edff);outline-offset:2px}

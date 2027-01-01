@@ -104,6 +104,12 @@ public class NodeService extends Service {
     // logical-size history (run/storage.history) keeps being written for compatibility; the two
     // schemas are never mixed.
     private static final String STORAGE_ALLOC_HISTORY = "storage.alloc.history";
+    // v3.2.0: the dashboard writes run/storage.fill-since (Unix seconds) the first time it observes
+    // the retention window full AND a reclaim pass; the post-fill forecast window is computed over
+    // v2 samples whose wall time is at/after that marker. Ignored when older than 7 days, in the
+    // future, or when the mount changed (no samples after it on the current mount).
+    private static final String STORAGE_FILL_SINCE_FILE = "storage.fill-since";
+    private static final long FILL_SINCE_MAX_AGE_SECS = 7L * 86400L;
     private static final long STORAGE_ALLOC_SAMPLE_MS = 10L * 60 * 1000;
     private static final long STORAGE_SCAN_EVERY_MS = 60L * 1000;
     private static final int STORAGE_ALLOC_MAX_LINES = 200;
@@ -3287,10 +3293,24 @@ public class NodeService extends Service {
             long availBytes = freeMb >= 0 ? freeMb * 1048576L : -1;
             if (availBytes >= 0) s.put("available_mb", availBytes / 1048576L);
             else s.put("available_mb", JSONObject.NULL);
-            StoragePolicy.Forecast fc = null;
+            // v3.2.0 forecast: exact free bytes and the reserve / resume / warning thresholds the
+            // service enforces (the dashboard forecast reads them instead of hardcoded numbers).
+            long simFc = simFreeMb();
+            long availExact = simFc >= 0 ? simFc * 1048576L : (allocSnap != null && allocSnap.available >= 0 ? allocSnap.available : -1);
+            if (availExact >= 0) s.put("available_bytes", availExact);
+            else s.put("available_bytes", JSONObject.NULL);
+            s.put("stop_reserve_bytes", LOW_STORAGE_STOP_MB * 1048576L);
+            s.put("resume_bytes", LOW_STORAGE_RESUME_MB * 1048576L);
+            JSONArray tierBytes = new JSONArray();
+            for (long t : STORAGE_TIERS_MB) tierBytes.put(t * 1048576L);
+            s.put("warn_tiers_bytes", tierBytes);
+            StoragePolicy.Sample[] rows = new StoragePolicy.Sample[0];
             if (allocSnap != null) {
                 File af = new File(run, STORAGE_ALLOC_HISTORY);
-                StoragePolicy.Sample[] rows = StoragePolicy.parseHistory(af.exists() ? readText(af) : "");
+                rows = StoragePolicy.parseHistory(af.exists() ? readText(af) : "");
+            }
+            StoragePolicy.Forecast fc = null;
+            if (allocSnap != null) {
                 fc = StoragePolicy.estimate(rows, SystemClock.elapsedRealtime());
                 s.put("allocated_mb", allocSnap.allocated / 1048576L);
                 s.put("alloc_src", "lstat");
@@ -3313,6 +3333,14 @@ public class NodeService extends Service {
                     s.put("days_to_stop_physical", JSONObject.NULL);
                     s.put("physical_stop_at", JSONObject.NULL);
                 }
+                // v3.2.0: measured-rate quartiles (uncertainty range) only in the estimate state.
+                if (estState && fc.rateLowBytesPerDay != null && fc.rateHighBytesPerDay != null) {
+                    s.put("physical_rate_low_mb_per_day", fc.rateLowBytesPerDay / 1048576.0);
+                    s.put("physical_rate_high_mb_per_day", fc.rateHighBytesPerDay / 1048576.0);
+                } else {
+                    s.put("physical_rate_low_mb_per_day", JSONObject.NULL);
+                    s.put("physical_rate_high_mb_per_day", JSONObject.NULL);
+                }
             } else {
                 s.put("allocated_mb", JSONObject.NULL);
                 s.put("alloc_src", "unavailable");
@@ -3323,7 +3351,40 @@ public class NodeService extends Service {
                 s.put("physical_mb_per_day", JSONObject.NULL);
                 s.put("days_to_stop_physical", JSONObject.NULL);
                 s.put("physical_stop_at", JSONObject.NULL);
+                s.put("physical_rate_low_mb_per_day", JSONObject.NULL);
+                s.put("physical_rate_high_mb_per_day", JSONObject.NULL);
                 if (!allocError.isEmpty()) s.put("alloc_error", allocError);
+            }
+            // ---- v3.2.0 post-fill window (run/storage.fill-since written by the dashboard) ----
+            long nowSecs = System.currentTimeMillis() / 1000;
+            long marker = readFillSince();
+            boolean markerOk = marker > 0 && marker <= nowSecs + 60 && nowSecs - marker <= FILL_SINCE_MAX_AGE_SECS;
+            StoragePolicy.Forecast pf = markerOk && allocSnap != null
+                    ? StoragePolicy.estimateSince(rows, SystemClock.elapsedRealtime(), marker * 1000L)
+                    : null;
+            if (pf != null) {
+                boolean pEst = StoragePolicy.STATE_ESTIMATE.equals(pf.state);
+                s.put("post_fill_state", pf.state);
+                s.put("post_fill_samples", pf.samples);
+                s.put("post_fill_window_min", pf.windowMin);
+                if (pEst && pf.physicalBytesPerDay != null && pf.physicalBytesPerDay > 0) s.put("post_fill_mb_per_day", pf.physicalBytesPerDay / 1048576.0);
+                else s.put("post_fill_mb_per_day", JSONObject.NULL);
+                if (pEst && pf.rateLowBytesPerDay != null && pf.rateHighBytesPerDay != null) {
+                    s.put("post_fill_rate_low_mb_per_day", pf.rateLowBytesPerDay / 1048576.0);
+                    s.put("post_fill_rate_high_mb_per_day", pf.rateHighBytesPerDay / 1048576.0);
+                } else {
+                    s.put("post_fill_rate_low_mb_per_day", JSONObject.NULL);
+                    s.put("post_fill_rate_high_mb_per_day", JSONObject.NULL);
+                }
+                s.put("post_fill_since", marker);
+            } else {
+                s.put("post_fill_state", StoragePolicy.STATE_INSUFFICIENT);
+                s.put("post_fill_samples", 0);
+                s.put("post_fill_window_min", 0);
+                s.put("post_fill_mb_per_day", JSONObject.NULL);
+                s.put("post_fill_rate_low_mb_per_day", JSONObject.NULL);
+                s.put("post_fill_rate_high_mb_per_day", JSONObject.NULL);
+                s.put("post_fill_since", markerOk ? Long.valueOf(marker) : JSONObject.NULL);
             }
             storageEstErrorLogged = false;
         } catch (Throwable t) {
@@ -3515,6 +3576,18 @@ public class NodeService extends Service {
         } catch (Throwable t) {
             log("start z0-miner failed: " + t);
             minerGuard.onStartFailed(now);
+        }
+    }
+
+    /** The post-fill marker run/storage.fill-since (Unix seconds) written by the dashboard, or -1. */
+    private long readFillSince() {
+        try {
+            File f = new File(run, STORAGE_FILL_SINCE_FILE);
+            if (!f.exists()) return -1;
+            long v = Long.parseLong(readText(f).trim());
+            return v > 0 ? v : -1;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 
