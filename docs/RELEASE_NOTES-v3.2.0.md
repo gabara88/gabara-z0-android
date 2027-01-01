@@ -486,14 +486,26 @@ authentication and confirmation, never by a locked background signer.
   fixture server with the Phase 2 card); the Android hardening contract (2015 checks with the
   Phase 2 pins; route rows/arms and the bridge pin stay as pinned by the Rust stage) gains 210
   Phase 2 pins for the delivery/category wiring (all passing). The
-  new UI cards are styled through the existing theme tokens so all five themes apply; no
-  screenshots of the new cards have been captured yet.
-- Acceptance harness: 62 approval-mode scenarios from the owner's package; adapter core verified
-  at API/runtime level with 0 mismatches against the comparator contract; the real-UI acceptance
-  run (`tests/acceptance/run_acceptance.sh` / `acceptance.js`, test-only `ACC_MODE=1` fixture
-  server, evidence under `tests/acceptance/out/` by default) and the final candidate
-  identification (commit, APK SHA-256) are recorded in the final v3.2.0 engineering report,
-  together with the comparator outcome and evidence path.
+  new UI cards are styled through the existing theme tokens so all five themes apply; Phase 4
+  captured all five themes (Eclipse, Nineveh, Kyoto, Light, Dark) showing the live balance
+  snapshot and Automatic Staking card on the local isolated Android 16 emulator
+  (`v321/evidence/phase4-final/themes/`).
+- Acceptance harness (final candidate): 62 approval-mode scenarios from the owner's package ran
+  through the production UI (`tests/acceptance/run_acceptance.sh` / `acceptance.js`, test-only
+  `ACC_MODE=1` fixture server) against the final candidate APK
+  `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5` at commit
+  `e105a6024225378f7c4b16668731a1a9c0e7f33a`: **ACCEPTANCE ok=True total=62 passed=62 failed=0**,
+  and the owner's comparator `check.py --mode approval check` exited 0 ("62 supplied scenarios
+  agree with the contract"). Evidence: `v321/evidence/phase4-final/acceptance/`.
+- Phase 4 emulator verification (local isolated x86_64 Android 16 API 36 emulator, actual ARM64
+  APK through NDK translation, local synthetic devnet): live scanner enrolment/Live-while-locked,
+  block/screen-off/forced-Doze refresh, restart/bridge/reboot recovery, notifications on channel
+  `z0-wallet-alerts` (`vis=SECRET`, generic public version) for seven kinds, restart dedupe,
+  automatic-staking prepare→commit→devnet bond #1 at height 115→confirmation at height 117,
+  failed-attempt classification and retry, five-theme screenshots, and the upgrade chain
+  v3.0.3 (33) → v3.1.0 (34) → v3.1.1 (35) → v3.2.0 (36) `UPGRADE_OK` with data preserved.
+  Evidence: `v321/evidence/phase4-final/`; matrix: `v321/phase4/TEST_MATRIX.md`. Remaining
+  limitations are listed in the README Known limitations and the Phase 5 engineering report.
 - Dashboard Rust (Windows / Linux Docker), Java host checks, UI self-test (five themes, guided
   recovery and Storage Saver steps), Android hardening contract, API smoke test, update tooling
   tests, secret/privacy scan, isolated upgrade simulations and two clean builds: recorded in

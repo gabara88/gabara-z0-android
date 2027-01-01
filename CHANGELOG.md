@@ -9,6 +9,39 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
 
 ## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
 
+- **v3.2.0 final completion — Phase 4 emulator verification, Phase 5 security re-review and final candidate build.**
+  Local isolated x86_64 Android 16 (API 36) emulator + local synthetic devnet, actual ARM64 APK
+  through NDK translation: watch enrolment/Keystore-sealed view material and Live snapshots while
+  spending is locked; block-driven (114→117), screen-off (117→118) and forced-Doze deep-idle
+  (118→119) refresh; restart, bridge-loss and reboot (after first unlock) recovery with alerts
+  `monitor_failed`/`monitor_recovered`; Android notifications on channel `z0-wallet-alerts`
+  (`vis=SECRET`, generic public version, no duplicates after restart, no content on a secure
+  keyguard) for deposit, mining_reward, autostake_proposal, bond_confirmed, bond_failed,
+  monitor_failed and monitor_recovered; automatic-staking prepare→commit→devnet bond #1 (height
+  115, id `7c36c77b…5159`) → bonds-cache confirmation at height 117, plus a failed pre-submit
+  attempt classified `error_before_submit`/Failed with `bond_failed`; all five themes screenshots;
+  upgrade chain v3.0.3 (33) → v3.1.0 (34) → v3.1.1 (35) → v3.2.0 (36) `UPGRADE_OK` with data
+  preserved. Security re-review fixes: preview fingerprint hold + dry-job finalizer RPC-restart
+  skip (the emulator prepare failure root cause: a job finalizer restarting the hot wallet-rpc
+  rewrote the wallet file after the dry run), identity-mismatch guards on status/reconcile/dismiss,
+  alert tick baseline ordering, ledger fail-closed when `bonds_known:false`, matured-fallback
+  removal and per-kind immature attribution, NodeService SharedPreferences commit checks,
+  notification-tap extra consumption, stale stake-queue/retry limitation documented, docs/counts
+  reconciled. Final candidate: commit `e105a6024225378f7c4b16668731a1a9c0e7f33a`; APK
+  49,410,571 B SHA-256 `867623ae4452b03cc64f9df075444c956a959cc1c0106163d3413ef069795ca5`
+  (test-signed throwaway `z0-test-upgrade.jks`, cert `1dde7f39…e5d2`, debuggable; NOT production);
+  Rust 359/0, Java 3080/0, hardening 2015/0, API smoke 392/0, UI selftest 666/666/0, update
+  97/0 + 220/0 + 44/0 + 20/0, deterministic APK 20/0, 62/62 acceptance + comparator exit 0,
+  upgrade verification 99/0. Residual limitations: physical tablet not accessed; devnet bond
+  creation used the dev-native transport with the bundled SA2 prover renamed on the test device
+  (upstream `stake_proof_suite` prefers a configured SA2 prover before checking dev-native;
+  mainnet OpenVM nodes use the prover normally); after a clean pre-submit failure the wallet
+  stake queue keeps the planned entry and the next automatic prepare refuses until it is
+  resumed/cleared; `staking_reward`/`mining_mature`/`staking_mature` and the prep/merge path were
+  not triggered on the devnet (synthetic/route tests cover them); reboot monitoring resumes after
+  first unlock; Storage Saver real pruning/mode not exercised on the devnet emulator; upstream
+  SA2/PA2 prover binaries are not bit-for-bit reproducible. Evidence: `v321/evidence/phase4-final/`,
+  matrix `v321/phase4/TEST_MATRIX.md`, report `v321/V321_COMPLETION_REPORT.md`.
 - **v3.2.0 final completion — Phase 3 automatic staking: same-wallet preparation, accurate fee
   preview and enforced fee cap, result-JSON reconciliation and recovery.** Native patch 11
   `patches/upstream-wallet-stake-json.patch` (4772 lines, sha256 `a00d5b25…0ba0`, eleventh/last in
