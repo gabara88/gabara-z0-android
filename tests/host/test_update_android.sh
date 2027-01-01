@@ -38,7 +38,12 @@ lacks() {
 if bash -n "$SCRIPT"; then ok "update_android.sh parses (bash -n)"; else bad "update_android.sh has a syntax error"; fi
 
 # ---------------------------------------------------------------- static contract checks
-code_has() { if grep -v '^[[:space:]]*#' "$SCRIPT" | grep -Fq -- "$1"; then ok "$2"; else bad "$2 (missing code [$1])"; fi; }
+# Filter comments once and match with a shell pattern. No early-exit consumer sits downstream of
+# grep under `set -o pipefail`: a `grep -q` consumer that closes the pipe on its first match can
+# make the upstream `grep -v` die with SIGPIPE, which reports present code as missing
+# intermittently on CI runners.
+NOCOMMENTS="$(grep -v '^[[:space:]]*#' "$SCRIPT")"
+code_has() { case "$NOCOMMENTS" in *"$1"*) ok "$2" ;; *) bad "$2 (missing code [$1])" ;; esac; }
 code_has 'apk_is_debuggable "$apk"' "F029: deploy refuses a non-debuggable candidate via apk_is_debuggable"
 code_has 'run_as_available' "F029: deploy checks adb shell run-as availability up front"
 code_has 'needs a debuggable' "F029: refusal message says the verified flow needs a debuggable build"
@@ -46,8 +51,8 @@ code_has 'wallet_guard "pre-install"' "F042: wallet-busy guard runs before the i
 code_has 'wallet_guard "install"' "F042: wallet-busy guard is re-checked right before pm install"
 code_has 'ps -A' "F042: wallet process check reads adb shell ps"
 code_has '/api/wallet/busy' "F042/F148: wallet busy guard uses the tiny /api/wallet/busy probe"
-if grep -v '^[[:space:]]*#' "$SCRIPT" | grep -Fq -- '--force'; then ok "F042: --force option exists (overrides only an unreadable busy state)"; else bad "F042: --force option missing"; fi
-if grep -v '^[[:space:]]*#' "$SCRIPT" | grep -Fq -- '--apk'; then ok "F040: --apk override exists"; else bad "F040: --apk override missing"; fi
+case "$NOCOMMENTS" in *'--force'*) ok "F042: --force option exists (overrides only an unreadable busy state)" ;; *) bad "F042: --force option missing" ;; esac
+case "$NOCOMMENTS" in *'--apk'*) ok "F040: --apk override exists" ;; *) bad "F040: --apk override missing" ;; esac
 code_has 'rm -f "$BUILT" "$BUILT.sha256" "$BUILT.idsig"' "F040: --build removes the stale output of this build type first"
 code_has 'apk_mtime' "F040: --build verifies the candidate was produced by this build (mtime)"
 code_has 'Z0_RELEASE="$REL" bash "$ROOT/scripts/build_apk.sh"' "F040: --build passes Z0_RELEASE to build_apk.sh"
