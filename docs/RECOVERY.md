@@ -370,9 +370,14 @@ replaced:
   or missing identity; revoking wipes `run/watch.snapshot.json` and records
   `secret_accessible:false`. On Android `ViewVault.wipe()` deletes `run/watch.sealed` and its
   Keystore key alias on opt-out or identity change, and `open()` returns nothing for missing,
-  corrupt, tampered or invalidated material. (In this candidate the Android scanner that would
-  create the snapshot is not wired, so the dashboard reports Unavailable/red; the view key is
-  never exported.)
+  corrupt, tampered or invalidated material. After a restore the scanner material no longer
+  matches the restored wallet identity: `WatchMonitor.java` stops its watch-only `z0-wallet-rpc`,
+  wipes the seal + `data/watch/z0-wallet.json` + `run/watch-rpc-token` + `run/watch.scan.json` +
+  `run/watch.snapshot.json` and POSTs `/api/watch/disable`, so live balances must be enrolled
+  again (fresh authentication) for the restored wallet. Restore quiesce stops the watch-only rpc
+  first and excludes it from the hot-wallet process check, so an enabled monitor never blocks a
+  backup restore; `resumeAfterRestore(true)` wakes it again. The view key never leaves the device
+  and the dashboard never receives it.
 - **Wallet notifications** (Settings → Alerts) start off after a restore or on a new
   installation; the in-app alert history is per installation.
 - **Backups never carry these files.** `run/autostake.json`, `run/watch.json`,

@@ -22,6 +22,13 @@ import javax.crypto.spec.GCMParameterSpec;
 /**
  * Keystore-backed wrapping of the sealed live-balance view material (v3.2.0).
  *
+ * v3.2.0 Phase 1 wiring: {@code Z0Native.watchEnrol} seals the watch-wallet passphrase envelope
+ * {@code {"v":1,"kind":"watch-wallet-passphrase","pass":"<64 hex>","identity":"<z0w1:…>",
+ * "fingerprint":"…"}} written by the bridge; {@code WatchMonitor} opens it to spawn the isolated
+ * watch-only {@code z0-wallet-rpc} and wipes it on opt-out or identity mismatch. The envelope
+ * decrypts only the read-only watch-only wallet (full view key, no spending keys), never the
+ * signing wallet.
+ *
  * The view material (the watch material imported for read-only locked-wallet monitoring) is
  * NEVER written in plaintext to disk, logs, SharedPreferences, notifications or backups. It is
  * encrypted with an AES-256-GCM key held in the Android Keystore (hardware-backed where the

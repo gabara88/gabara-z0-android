@@ -111,11 +111,15 @@ never prints them).
   Settings → Wallet security `#liveBalancesCard`, Settings → Alerts `#setAlerts`, Overview/Wallet/
   Rewards snapshot cards, Storage `#saverForecastV2`) are verified separately by the test-only
   acceptance harness in `tests/acceptance/` (62 approval-mode cases on a synthetic offline chain)
-  and by the dashboard Rust suite (**298 passed / 0 failed**, including 12 new route tests for
+  and by the dashboard Rust suite (**359 passed / 0 failed** on Windows (Phase 1 331, +22 Phase 3 staking tests; 298 at the Rust stage, including 12 new route tests for
   `/api/autostake/*`, `/api/watch/*`, `/api/alerts/*`, `/api/storage/forecast`) and the Java
-  host tests (**1696 passed / 0 failed**, including `WalletAlertsPolicyTest` 320 checks; the
-  existing pinned string `367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks` is the v3.1.0
-  line, plus 276 VoteJournalRecovery, StoragePolicy 63→88 and 320 WalletAlertsPolicy). The
+  host tests (**3080 passed / 0 failed**, including `WalletAlertsPolicyTest` 453 checks,
+  `WalletAlertsDeliveryTest` 433 checks for the v3.2.0 Phase 2 Android alert delivery policy,
+  `WatchHelpersTest` 517 checks and `WatchScannerTest` 301 checks for the v3.2.0 Phase 1
+  live-balance scanner; the existing pinned string `367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks` is the v3.1.0
+  line, plus 276 VoteJournalRecovery, StoragePolicy 63→88, 453 WalletAlertsPolicy (320 → 453
+  with the ten-kind Phase 2 loops), 433 WalletAlertsDelivery, 517 WatchHelpers and 301
+  WatchScanner). The
   fixture server serves the real `forecast.rs` model and needs `rustc --edition 2021`. The real-UI
   acceptance run (`tests/acceptance/run_acceptance.sh --apk <candidate.apk>` with `acceptance.js`,
   which drives the production UI in headless Chrome against the `ACC_MODE=1` fixture server and

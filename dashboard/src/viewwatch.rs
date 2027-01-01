@@ -9,8 +9,11 @@
 //!   a cancelled or failed authentication persists nothing.
 //! * The monitor is read-only and uses the official FULL view key: exact spendable via the
 //!   nullifier scan, immature, incoming/history. Bonds and staking rewards come from a separately
-//!   verified read-only source and are never added to spendable. An incoming-only view is an
-//!   upper bound and is always reported as Unavailable.
+//!   verified read-only source and are never added to spendable. When the scanner reports that
+//!   bond cache absent or stale (`bonds_known: false`) the bond-derived figures (and the total,
+//!   which includes bonded) are withheld and labelled `unavailable`, never shown as zero; legacy
+//!   snapshots without the flag keep them known. An incoming-only view is an upper bound and is
+//!   always reported as Unavailable.
 //! * Balances are eligible only when the view is Live: watching enabled, full view key readable,
 //!   connected, canonical, fresh (within the snapshot age bound) and synced to the node tip.
 //!   Stale / Unavailable / Cached statuses never expose fresh numbers.
@@ -511,6 +514,16 @@ pub struct WatchInputs {
     pub snapshot_expired: bool,
     pub ledger: Ledger,
     pub lag_reason: String,
+    /// Additive v3.2.0 bond provenance: true when the bonded / bond_count / staking_rewards
+    /// figures come from a separately verified read-only bond cache. When false (the scanner
+    /// reports the cache absent or stale) those figures are withheld (null) and labelled
+    /// `unavailable` instead of being shown as zero. Legacy snapshots without the flag default
+    /// to true.
+    pub bonds_known: bool,
+    /// Unix time of the separately verified bond cache (0 = not reported; display provenance).
+    pub bond_cache_at: u64,
+    /// Node height the bond cache was read at (0 = not reported; display provenance).
+    pub bond_cache_height: u64,
 }
 
 impl Default for WatchInputs {
@@ -535,6 +548,9 @@ impl Default for WatchInputs {
             snapshot_expired: false,
             ledger: Ledger::default(),
             lag_reason: String::new(),
+            bonds_known: true,
+            bond_cache_at: 0,
+            bond_cache_height: 0,
         }
     }
 }
@@ -567,17 +583,42 @@ pub struct WatchStatus {
     pub stale_reason: Option<String>,
     /// Field → source label (`full_view`, `read_only_verified`, `separate`, `unavailable`).
     pub fields: Vec<(&'static str, &'static str)>,
+    /// Additive bond provenance (see [`WatchInputs::bonds_known`]): raw scanner flag; when false
+    /// the bonded / bond_count / staking_rewards figures are withheld and their `fields` source
+    /// is `unavailable`.
+    pub bonds_known: bool,
+    /// Unix time / height of the separately verified bond cache (0 = not reported).
+    pub bond_cache_at: u64,
+    pub bond_cache_height: u64,
+}
+
+/// Provenance of the bond-derived fields for a Live status: `read_only_verified` when the bond
+/// cache was verified (`known`), `unavailable` when the scanner reported it absent/stale.
+fn bond_field_source(known: bool) -> &'static str {
+    if known {
+        "read_only_verified"
+    } else {
+        "unavailable"
+    }
 }
 
 fn live_fields() -> Vec<(&'static str, &'static str)> {
+    live_fields_with_bonds(true)
+}
+
+/// Live field provenance with explicit bond provenance: the bonded, bond_count and
+/// staking_rewards fields are `read_only_verified` only when the separately verified bond cache
+/// is known; otherwise they are `unavailable` and their figures are withheld.
+fn live_fields_with_bonds(bonds_known: bool) -> Vec<(&'static str, &'static str)> {
+    let b = bond_field_source(bonds_known);
     vec![
         ("spendable", "full_view"),
         ("immature", "full_view"),
         ("deposits", "full_view"),
         ("mining_rewards", "full_view"),
-        ("bonded", "read_only_verified"),
-        ("bond_count", "read_only_verified"),
-        ("staking_rewards", "read_only_verified"),
+        ("bonded", b),
+        ("bond_count", b),
+        ("staking_rewards", b),
         ("pending_change", "separate"),
         ("pending_out", "separate"),
     ]
@@ -630,6 +671,9 @@ fn blank_status(
         },
         stale_reason: None,
         fields: unavailable_fields(),
+        bonds_known: ins.bonds_known,
+        bond_cache_at: ins.bond_cache_at,
+        bond_cache_height: ins.bond_cache_height,
     }
 }
 
@@ -799,6 +843,11 @@ pub fn evaluate(ins: &WatchInputs) -> WatchStatus {
     }
     let l = &ins.ledger;
     let last_success = if ins.snapshot_at > 0 { ins.snapshot_at } else { ins.now };
+    // Bond provenance: the bonded / bond_count / staking_rewards figures come from the separately
+    // verified bond cache. When the scanner reports that cache absent/stale (`bonds_known:false`)
+    // those figures (and the total, which includes bonded) are withheld rather than shown as
+    // zero; the full-view figures stay available.
+    let bk = ins.bonds_known;
     WatchStatus {
         balance_state: BalanceState::Live,
         indicator: Indicator::Green,
@@ -813,19 +862,38 @@ pub fn evaluate(ins: &WatchInputs) -> WatchStatus {
         stale: false,
         spendable_atoms: Some(l.spendable_atoms),
         immature_atoms: Some(l.immature_atoms),
-        bonded_atoms: Some(l.bonded_atoms),
-        total_atoms: Some(l.total_atoms()),
-        bond_count: Some(l.bond_count),
+        bonded_atoms: if bk { Some(l.bonded_atoms) } else { None },
+        total_atoms: if bk { Some(l.total_atoms()) } else { None },
+        bond_count: if bk { Some(l.bond_count) } else { None },
         pending_change_atoms: Some(l.pending_change_atoms),
         pending_out_atoms: Some(l.pending_out_atoms),
         deposits_atoms: Some(l.deposits_atoms),
         mining_rewards_atoms: Some(l.mining_rewards_atoms),
-        staking_rewards_atoms: Some(l.staking_rewards_atoms),
+        staking_rewards_atoms: if bk { Some(l.staking_rewards_atoms) } else { None },
         scan_height: Some(ins.node_height),
         node_height: Some(ins.node_height),
         last_success_at: Some(last_success),
         stale_reason: None,
-        fields: live_fields(),
+        fields: live_fields_with_bonds(bk),
+        bonds_known: bk,
+        bond_cache_at: ins.bond_cache_at,
+        bond_cache_height: ins.bond_cache_height,
+    }
+}
+
+impl WatchStatus {
+    /// Honest bond provenance for the current status: `"verified_cache"` when a Live status
+    /// exposes bond figures backed by the separately verified bond cache, `"unknown"` when the
+    /// scanner reported the cache absent/stale (`bonds_known:false`, figures withheld), and
+    /// `"unavailable"` whenever the state is not Live (no figures are exposed at all).
+    pub fn bonds_source(&self) -> &'static str {
+        if self.balance_state != BalanceState::Live {
+            "unavailable"
+        } else if self.bonds_known {
+            "verified_cache"
+        } else {
+            "unknown"
+        }
     }
 }
 
@@ -1236,14 +1304,18 @@ pub fn enable_watch(
 }
 
 /// Revoke live-balance monitoring: `watch = false`, `alerts = false`,
-/// `secret_accessible = false`; `unlock_until` (and `auto`, the bound identity and the fallback
-/// interval) are left unchanged. The monitor must not scan the next block after this.
+/// `secret_accessible = false` and the bound identity is cleared so a later enrolment can bind
+/// the current wallet again (review fix: keeping a stale `bound_identity` made re-enrolment
+/// after a wallet change impossible — `enable` refused for ever and "disable first" was a
+/// no-op). `unlock_until`, `auto` and the fallback interval are left unchanged. Re-enabling
+/// still requires fresh owner authentication. The monitor must not scan the next block.
 pub fn disable_watch(cur: &WatchSettingsFile, _now: u64) -> WatchSettingsFile {
     let mut f = cur.clone();
     f.settings.watch = false;
     f.settings.alerts = false;
     f.settings.background_permission = false;
     f.secret_accessible = false;
+    f.bound_identity = String::new();
     f
 }
 
@@ -1502,6 +1574,10 @@ impl WatchStatus {
             ("last_success_at", JW::opt_u64(self.last_success_at)),
             ("stale_reason", JW::opt_str(&self.stale_reason)),
             ("fields", JW::Arr(fields)),
+            // Additive bond provenance (optional for older readers; 0/absent is emitted null).
+            ("bonds_known", JW::Bool(self.bonds_known)),
+            ("bond_cache_at", JW::opt_u64((self.bond_cache_at > 0).then_some(self.bond_cache_at))),
+            ("bond_cache_height", JW::opt_u64((self.bond_cache_height > 0).then_some(self.bond_cache_height))),
         ]);
         obj.to_json()
     }
@@ -1524,10 +1600,16 @@ impl WatchStatus {
         let eye_open = opt_bool(o, "eye_open")?.unwrap_or(false);
         let balance_eligible = opt_bool(o, "balance_eligible")?.unwrap_or(false);
         let stale = opt_bool(o, "stale")?.unwrap_or(balance_state == BalanceState::Stale);
+        // Additive bond provenance: a serialized Live status without the flag is a legacy
+        // (pre-provenance) Live status and therefore had known bonds; non-Live states never
+        // expose bond figures, so false is the safe default there.
+        let bonds_known = opt_bool(o, "bonds_known")?.unwrap_or(balance_state == BalanceState::Live);
+        let bond_cache_at = opt_u64(o, "bond_cache_at")?.unwrap_or(0);
+        let bond_cache_height = opt_u64(o, "bond_cache_height")?.unwrap_or(0);
         let fields = match jget(o, "fields") {
             None | Some(JV::Null) => {
                 if balance_state == BalanceState::Live {
-                    live_fields()
+                    live_fields_with_bonds(bonds_known)
                 } else {
                     unavailable_fields()
                 }
@@ -1579,6 +1661,9 @@ impl WatchStatus {
             last_success_at: opt_u64(o, "last_success_at")?,
             stale_reason: opt_str(o, "stale_reason")?,
             fields,
+            bonds_known,
+            bond_cache_at,
+            bond_cache_height,
         })
     }
 }
@@ -1955,6 +2040,9 @@ mod tests {
             snapshot_expired: false,
             ledger: Ledger::default(),
             lag_reason: String::new(),
+            bonds_known: true,
+            bond_cache_at: 0,
+            bond_cache_height: 0,
         }
     }
 
@@ -3263,7 +3351,7 @@ mod tests {
         assert_eq!(d.unlock_until, 1_060, "unlock_until is unchanged by disable");
         assert_eq!(d.settings.fallback_seconds, 60);
         assert!(d.settings.auto, "disabling watch does not change automatic staking");
-        assert_eq!(d.bound_identity, "wallet:synth-1");
+        assert_eq!(d.bound_identity, "", "disable clears the stale binding so a changed wallet can be enrolled again");
         assert!(!d.settings.background_permission);
         // re-enabling after revoke requires a fresh owner auth
         let (again, persisted) = enable_watch(&d, false, 60, "wallet:synth-1", 2_000);
@@ -3629,5 +3717,109 @@ mod tests {
             "9".repeat(40)
         );
         assert!(WatchStatus::from_json(&big).is_err());
+    }
+
+    #[test]
+    fn bonds_provenance_unknown_withholds_bond_figures_and_stays_live() {
+        // Live with a verified bond cache: every figure exposed, bonds labelled read_only_verified.
+        let mut known = base_inputs();
+        known.now = 5_000;
+        known.snapshot_at = 4_950;
+        known.ledger = Ledger {
+            spendable_atoms: 9_635_430_000,
+            immature_atoms: 12,
+            bonded_atoms: 140_000_000_000,
+            bond_count: 14,
+            staking_rewards_atoms: 400_000_000,
+            deposits_atoms: 2_500_000_000,
+            mining_rewards_atoms: 300_000_000,
+            note_count: 4,
+            ..Ledger::default()
+        };
+        known.bonds_known = true;
+        known.bond_cache_at = 4_900;
+        known.bond_cache_height = 58_300;
+        let st = evaluate(&known);
+        assert_eq!(st.balance_state, BalanceState::Live);
+        assert_eq!(st.bonds_source(), "verified_cache");
+        assert!(st.bonds_known);
+        assert_eq!(st.bond_cache_at, 4_900);
+        assert_eq!(st.bond_cache_height, 58_300);
+        assert_eq!(st.bonded_atoms, Some(140_000_000_000));
+        assert_eq!(st.bond_count, Some(14));
+        assert_eq!(st.staking_rewards_atoms, Some(400_000_000));
+        assert_eq!(st.total_atoms, Some(9_635_430_000 + 12 + 140_000_000_000));
+        assert_eq!(st.fields, live_fields());
+        let js = st.to_json();
+        assert!(js.contains("\"bonds_known\":true"), "{js}");
+        assert!(js.contains("\"bond_cache_at\":4900"), "{js}");
+        assert!(js.contains("\"bond_cache_height\":58300"), "{js}");
+        assert_eq!(WatchStatus::from_json(&js).unwrap(), st, "provenance round-trips");
+
+        // Scanner reports the bond cache absent/stale (`bonds_known:false`): the full-view
+        // figures stay exposed, the bond-derived figures (and the total) are withheld and their
+        // provenance is `unavailable` instead of claiming read_only_verified zeros.
+        let mut unknown = known.clone();
+        unknown.bonds_known = false;
+        unknown.bond_cache_at = 0;
+        unknown.bond_cache_height = 0;
+        let st = evaluate(&unknown);
+        assert_eq!(st.balance_state, BalanceState::Live, "a missing bond cache does not hide the live full-view balance");
+        assert_eq!(st.indicator, Indicator::Green);
+        assert_eq!(st.bonds_source(), "unknown");
+        assert!(!st.bonds_known);
+        assert_eq!(st.spendable_atoms, Some(9_635_430_000));
+        assert_eq!(st.immature_atoms, Some(12));
+        assert_eq!(st.deposits_atoms, Some(2_500_000_000));
+        assert_eq!(st.mining_rewards_atoms, Some(300_000_000));
+        assert_eq!(st.bonded_atoms, None, "unknown bonds are never shown as zero");
+        assert_eq!(st.bond_count, None);
+        assert_eq!(st.staking_rewards_atoms, None);
+        assert_eq!(st.total_atoms, None, "the total includes bonded and is withheld too");
+        let find = |name: &str| st.fields.iter().find(|(f, _)| *f == name).map(|(_, s)| *s);
+        assert_eq!(find("spendable"), Some("full_view"));
+        assert_eq!(find("immature"), Some("full_view"));
+        assert_eq!(find("deposits"), Some("full_view"));
+        assert_eq!(find("mining_rewards"), Some("full_view"));
+        assert_eq!(find("bonded"), Some("unavailable"));
+        assert_eq!(find("bond_count"), Some("unavailable"));
+        assert_eq!(find("staking_rewards"), Some("unavailable"));
+        assert_eq!(find("pending_change"), Some("separate"));
+        assert_eq!(find("pending_out"), Some("separate"));
+        assert_eq!(st.fields.len(), 9);
+        let js = st.to_json();
+        assert!(js.contains("\"bonds_known\":false"), "{js}");
+        assert!(js.contains("\"bonded_atoms\":null"), "{js}");
+        assert!(js.contains("\"bond_cache_at\":null"), "{js}");
+        assert!(js.contains("[\"bonded\",\"unavailable\"]"), "{js}");
+        assert_eq!(WatchStatus::from_json(&js).unwrap(), st, "unknown provenance round-trips");
+
+        // Non-Live states never expose bond figures: the source is always unavailable.
+        let mut stale = known.clone();
+        stale.scan_height = 58_300;
+        let st = evaluate(&stale);
+        assert_eq!(st.balance_state, BalanceState::Stale);
+        assert_eq!(st.bonds_source(), "unavailable");
+        assert_eq!(st.bonded_atoms, None);
+        let mut stale_unknown = unknown.clone();
+        stale_unknown.scan_height = 58_300;
+        assert_eq!(evaluate(&stale_unknown).bonds_source(), "unavailable");
+
+        // Legacy serialized Live status without the provenance keys: treated as known and the
+        // missing fields default to the live provenance for known bonds.
+        let legacy = "{\"balance_state\":\"live\",\"indicator\":\"green\",\"status_text\":\"x\",\"spendable_atoms\":5}";
+        let back = WatchStatus::from_json(legacy).unwrap();
+        assert!(back.bonds_known);
+        assert_eq!(back.bond_cache_at, 0);
+        assert_eq!(back.bond_cache_height, 0);
+        assert_eq!(back.fields, live_fields());
+        // Unknown provenance in a serialized Live status without a fields list: provenance is
+        // derived from bonds_known, never claiming read_only_verified.
+        let legacy_unknown = "{\"balance_state\":\"live\",\"indicator\":\"green\",\"status_text\":\"x\",\"bonds_known\":false}";
+        let back = WatchStatus::from_json(legacy_unknown).unwrap();
+        assert!(!back.bonds_known);
+        assert_eq!(back.bonds_source(), "unknown");
+        assert!(back.fields.iter().find(|(f, _)| *f == "bonded").map(|(_, s)| *s) == Some("unavailable"));
+        assert!(back.fields.iter().find(|(f, _)| *f == "spendable").map(|(_, s)| *s) == Some("full_view"));
     }
 }

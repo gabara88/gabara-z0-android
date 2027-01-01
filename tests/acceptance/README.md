@@ -113,9 +113,13 @@ file.
   synthetic ledger; the browser driver reads UI values from the rendered DOM and API/runtime
   values from the real routes and adapter.
 - It **does not** prove real native `z0-wallet` / `z0d` dev-chain bond broadcast, real Android
-  device behaviour (Keystore round-trip for `ViewVault`, lock screen and notifications, reboot,
-  Doze catch-up), a real on-device view scan (the Android background scanner is not wired in this
-  candidate) or physical storage reclamation on Android. Those remain device/release items.
+  device behaviour or physical storage reclamation on Android. Those were exercised separately
+  in Phase 4 on a local isolated x86_64 Android 16 emulator running the actual ARM64 APK against
+  a local synthetic devnet (Keystore ViewVault seal/open, live scanner incl. screen-off/Doze and
+  restart/reboot recovery, notifications, automatic-staking bond creation/confirmation and
+  failure paths) — see the engineering report; the physical tablet was not accessed, and
+  first-scan latency, large-wallet history and pruned-node behaviour on a physical device
+  remain unexercised.
 - The headless adapter core (`acc_selftest.exe --oracle`) is verified at API/runtime level
   against the owner's 62 approval-mode cases with 0 mismatches against the comparator contract at
   that level; that is not a substitute for the complete real-UI submission produced by

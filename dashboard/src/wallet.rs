@@ -336,6 +336,10 @@ struct St {
     last_sync_error_at: Option<u64>,
     /// The last sync metadata written to disk (avoids rewriting the small file on every poll).
     sync_saved: String,
+    /// Count of active read-only preview fingerprints (automatic staking prepare/re-plan). While
+    /// non-zero the hot wallet RPC is not restarted (its start-up sync could rewrite the wallet
+    /// file inside the fingerprint window); it restarts on demand when the hold ends.
+    preview_hold: u32,
 }
 
 struct Job {
@@ -354,6 +358,10 @@ struct Job {
     /// Number of bonds in the cached bond list when a stake job started (so the UI can show
     /// how many of the newly submitted bonds have since been confirmed); `None` when no cache.
     bonds_before: Option<u64>,
+    /// v3.2.0 Phase 1: the `--birthday` height handed to a `create`/`restore` job. Written to
+    /// `run/wallet.birthday` (0600) only when the job exits 0, so a later live-balance enrolment
+    /// starts the isolated watch-only wallet from exactly the signing wallet's scan start.
+    birthday: Option<u64>,
 }
 
 pub struct WalletMon {
@@ -547,6 +555,42 @@ fn clear_wallet_identity(root: &Path) {
     let _ = fs::remove_file(wallet_identity_path(root));
 }
 
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 Phase 1: recorded scan start height of the signing wallet (`run/wallet.birthday`).
+// Written 0600 (atomic tmp+rename) by the dashboard when a `create` or `restore` CLI job exits 0
+// with the exact `--birthday` value it handed to `z0-wallet`. Read by the live-balance enrolment
+// so the isolated watch-only wallet starts from the same (lowest safe) height. A missing or
+// unreadable file is ignored: enrolment then falls back to the hot wallet's transfer history.
+// ---------------------------------------------------------------------------------------------
+
+const WALLET_BIRTHDAY_REL: &str = "run/wallet.birthday";
+
+fn write_wallet_birthday(root: &Path, birthday: u64) -> bool {
+    let dir = root.join("run");
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join("wallet.birthday.tmp");
+    if fs::write(&tmp, format!("{birthday}\n")).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, dir.join("wallet.birthday")).is_ok()
+}
+
+fn read_wallet_birthday(root: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(root.join(WALLET_BIRTHDAY_REL)).ok()?;
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 20 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<u64>().ok()
+}
+
 fn tail_text(path: &Path, max: usize) -> String {
     let s = fs::read_to_string(path).unwrap_or_default();
     let t = s.trim();
@@ -670,6 +714,124 @@ fn cmd_needs_fresh(cmd: &str, dry: bool) -> bool {
     }
 }
 
+/// Hard policy cap for the stake `--max-fee-atoms` flag: 10 Z0 in atoms (mirrors
+/// `ACC_MAX_FEE_ATOMS` in main.rs). A request can never forward a higher cap to the CLI.
+pub const STAKE_MAX_FEE_CAP_ATOMS: u64 = 10 * 100_000_000;
+
+/// Server-fixed plan file names under `<root>/run/` that a stake request may name
+/// (`--plan-json`). A request supplies one of these bare file names (never a path); anything
+/// else (absolute paths, `..`, separators, arbitrary names) is refused.
+pub const STAKE_PLAN_BASENAMES: &[&str] = &["autostake.plan.json", "autostake.commit.plan.json"];
+/// Server-fixed result file names under `<root>/run/` that a stake request may name
+/// (`--result-json`).
+pub const STAKE_RESULT_BASENAMES: &[&str] = &["autostake.result.json"];
+
+/// Map a server-fixed stake plan/result file name to `<root>/run/<name>`. Only the allowlisted
+/// bare file names are accepted: absolute paths, parent components, separators and unknown names
+/// are refused, so a request can never choose where the CLI writes (or reads) a JSON document.
+fn stake_json_path_in(root: &Path, name: &str, allow: &[&str], what: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() || n.len() > 64 || !n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'-') {
+        return Err(format!("bad {what} path: only a server-fixed file name under run/ is accepted (no paths)"));
+    }
+    let p = Path::new(n);
+    if p.is_absolute() || p.components().count() != 1 || p.file_name().and_then(|x| x.to_str()) != Some(n) || n.contains("..") {
+        return Err(format!("bad {what} path: absolute paths and parent components are not accepted"));
+    }
+    if !allow.contains(&n) {
+        return Err(format!("bad {what} path: only the server-fixed autostake files under run/ are accepted"));
+    }
+    Ok(root.join("run").join(n).to_string_lossy().to_string())
+}
+
+/// Map a server-fixed stake plan file name to `<root>/run/<name>`.
+pub fn stake_plan_json_path(root: &Path, name: &str) -> Result<String, String> {
+    stake_json_path_in(root, name, STAKE_PLAN_BASENAMES, "plan_json")
+}
+
+/// Map a server-fixed stake result file name to `<root>/run/<name>`.
+pub fn stake_result_json_path(root: &Path, name: &str) -> Result<String, String> {
+    stake_json_path_in(root, name, STAKE_RESULT_BASENAMES, "result_json")
+}
+
+/// Strict stake fee value: a standard tier name (zero/low/normal/high) or an exact Z0 decimal
+/// with up to 8 fractional digits (the same grammar the official CLI `parse_fee` accepts).
+pub fn valid_stake_fee(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 24 {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(lower.as_str(), "zero" | "low" | "normal" | "high") {
+        return true;
+    }
+    let (whole, frac) = match t.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (t, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        return false;
+    }
+    if frac.len() > 8 {
+        return false;
+    }
+    whole.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit())
+}
+
+/// Exact integer atoms from a JSON request value: a non-negative whole JSON number or a decimal
+/// digit string. Floats, negatives, booleans and strings with anything else are refused.
+fn stake_arg_u64(v: &J, what: &str) -> Result<u64, String> {
+    match v {
+        J::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= 9_007_199_254_740_991.0 => Ok(*n as u64),
+        J::Str(s) if !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit()) => s.parse::<u64>().map_err(|_| format!("bad {what}")),
+        _ => Err(format!("bad {what}: expected a non-negative whole number of atoms")),
+    }
+}
+
+/// The Phase 3 stake-only extra argv of `z0-wallet stake` (fee, send_fee, max_fee_atoms,
+/// plan_json, result_json) with strict validation. Pure (no process is started), so the argv
+/// forwarding and every rejection are unit-testable without the wallet binaries.
+///
+/// * `fee` / `send_fee`: a standard fee tier name or an exact Z0 decimal (<= 8 decimals).
+/// * `max_fee_atoms`: integer atoms, at most [`STAKE_MAX_FEE_CAP_ATOMS`] (10 Z0).
+/// * `plan_json` / `result_json`: a server-fixed file name from [`STAKE_JSON_BASENAMES`], mapped
+///   to `<root>/run/<name>`; absolute paths, `..` and any other name are refused.
+pub fn stake_extra_args(root: &Path, a: &J) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let present = |k: &str| a.get(k).map_or(false, |v| !matches!(v, J::Null));
+    for (key, flag) in [("fee", "--fee"), ("send_fee", "--send-fee")] {
+        match a.get(key) {
+            None | Some(J::Null) => {}
+            Some(v) => {
+                let s = v.s().ok_or_else(|| format!("bad {key}: expected a fee tier name or an exact Z0 amount"))?;
+                let t = s.trim();
+                if !valid_stake_fee(t) {
+                    return Err(format!("bad {key}: expected a fee tier name (zero/low/normal/high) or an exact Z0 amount with up to 8 decimals"));
+                }
+                out.push(flag.into());
+                out.push(t.to_string());
+            }
+        }
+    }
+    if present("max_fee_atoms") {
+        let atoms = stake_arg_u64(a.get("max_fee_atoms").unwrap(), "max_fee_atoms")?;
+        if atoms > STAKE_MAX_FEE_CAP_ATOMS {
+            return Err(format!("bad max_fee_atoms: {} atoms is above the {} Z0 fee cap", atoms, STAKE_MAX_FEE_CAP_ATOMS / 100_000_000));
+        }
+        out.push("--max-fee-atoms".into());
+        out.push(atoms.to_string());
+    }
+    for key in ["plan_json", "result_json"] {
+        if present(key) {
+            let name = a.get(key).and_then(|v| v.s()).ok_or_else(|| format!("bad {key}: expected a server-fixed file name under run/"))?;
+            let p = if key == "plan_json" { stake_plan_json_path(root, name) } else { stake_result_json_path(root, name) }.map_err(|e| format!("bad {key}: {e}"))?;
+            out.push(if key == "plan_json" { "--plan-json".to_string() } else { "--result-json".to_string() });
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
 /// What a finished CLI job must restart, in the order the wallet file allows exactly one writer:
 /// first a staking daemon this job paused (its start-up save completes before its ready line),
 /// and only then the hot wallet RPC.
@@ -781,6 +943,18 @@ fn temp_pid_alive(pid: u32) -> bool {
 /// The "-p<pid>" owner tag of a wallet-job temp file name (`...-p1234.json`, `...-p1234.out`),
 /// or None for legacy untagged names.
 fn temp_owner_pid(name: &str) -> Option<u32> {
+    // Atomic private writes (`<name>.tmp-<childpid>`, e.g. store::write_private for a
+    // viewkey export or a secret file) are owned by that child pid (review fix: the generic
+    // "-p<pid>" scan below does not see through the ".tmp-<pid>" suffix and kept a killed
+    // child's plaintext temp for 24 h).
+    if let Some(i) = name.rfind(".tmp-") {
+        let d = &name[i + 5..];
+        if !d.is_empty() && d.len() <= 10 && d.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(pid) = d.parse::<u32>() {
+                return Some(pid);
+            }
+        }
+    }
     let stem = name.strip_suffix(".out").or_else(|| name.strip_suffix(".err")).unwrap_or(name);
     let stem = match stem.rfind('.') {
         Some(i) => &stem[..i],
@@ -1306,6 +1480,132 @@ fn run_cli(root: &Path, args: &[String], envs: &[(String, SecretBytes)], post: P
     (so, se, code)
 }
 
+/// Result of one bounded-wait `z0-wallet` run ([`run_cli_timeout`]).
+struct CliRun {
+    out: String,
+    err: String,
+    code: Option<i32>,
+    timed_out: bool,
+}
+
+/// Cap on each captured stdout/stderr pipe of a bounded CLI run (the watch-enrolment commands
+/// print a single line; anything larger is discarded after the cap).
+const CLI_RUN_CAP: usize = 64 * 1024;
+
+fn read_capped<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+/// Run one official `z0-wallet` CLI process with a bounded wait (v3.2.0 Phase 1 watch-only
+/// enrolment; never used for the long-running signing jobs). The child environment never
+/// inherits `Z0_WALLET_PASSPHRASE`, `Z0_RESTORE_PHRASE`, `Z0_WALLET_FILE` or the prover paths
+/// from the dashboard process: `envs` is the complete set of secrets the child may receive.
+/// On timeout the child is terminated (SIGTERM then SIGKILL on unix) and `timed_out` is set with
+/// `code` None (never reported as success). stdout/stderr are captured with pipe readers so a
+/// full pipe can never block the child, and both are capped.
+fn run_cli_timeout(root: &Path, args: &[String], envs: &[(String, SecretBytes)], timeout: Duration) -> CliRun {
+    let bin = exe(root, "z0-wallet");
+    let mut cmd = Command::new(&bin);
+    cmd.args(args);
+    cmd.env_remove(PASS_ENV);
+    cmd.env_remove(PHRASE_ENV);
+    cmd.env_remove("Z0_WALLET_FILE");
+    cmd.env_remove("Z0_PA2_PROVER");
+    cmd.env_remove("Z0_SA2_PROVER");
+    for (k, v) in envs {
+        env_bytes(&mut cmd, k, v.as_slice());
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CliRun { out: String::new(), err: format!("cannot start z0-wallet: {e}"), code: None, timed_out: false };
+        }
+    };
+    // Pipe readers send their capped output over a channel: collection after the wait is bounded
+    // too, so a timed-out child (or a lingering descendant holding a pipe) can never hang the
+    // enrolment on a join.
+    let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
+    let mut expected = 0usize;
+    if let Some(p) = child.stdout.take() {
+        expected += 1;
+        let tx1 = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx1.send((0, read_capped(p, CLI_RUN_CAP)));
+        });
+    }
+    if let Some(p) = child.stderr.take() {
+        expected += 1;
+        let tx2 = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx2.send((1, read_capped(p, CLI_RUN_CAP)));
+        });
+    }
+    drop(tx);
+    let t0 = Instant::now();
+    let mut timed_out = false;
+    let mut code: Option<i32> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                code = status.code();
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if t0.elapsed() >= timeout {
+            timed_out = true;
+            terminate(&mut child);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if timed_out {
+        // terminate() already reaped the child; a killed run is never a success.
+        code = None;
+    }
+    let mut out = String::new();
+    let mut err = String::new();
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = 0usize;
+    while got < expected {
+        let remain = collect_deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remain) {
+            Ok((0, b)) => {
+                out = String::from_utf8_lossy(&b).to_string();
+                got += 1;
+            }
+            Ok((_, b)) => {
+                err = String::from_utf8_lossy(&b).to_string();
+                got += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    CliRun { out, err, code, timed_out }
+}
+
 #[cfg(unix)]
 pub(crate) fn env_bytes(cmd: &mut Command, k: &str, v: &[u8]) {
     use std::os::unix::ffi::OsStrExt;
@@ -1351,6 +1651,32 @@ fn terminate_pid(pid: u32) {
 
 #[cfg(not(unix))]
 fn terminate_pid(_pid: u32) {}
+
+/// Whether a wallet process command line names this installation's SIGNING (hot) wallet file.
+/// Used by the orphan cleanup to tell a leftover signing-wallet process (stopped/adopted) from
+/// the v3.2.0 Phase 1 isolated read-only monitor processes, which must never be mistaken for
+/// the hot wallet: the watch-only `z0-wallet-rpc` (`--wallet <base>/data/watch/z0-wallet.json
+/// --token-file <base>/run/watch-rpc-token`), the scanner helpers and the watch enrolment CLI
+/// (`create-watch`, `export-view-key` from `watch_enrol`) all point at `data/watch/` instead of
+/// `data/wallet/`. The hot wallet path is matched as a whole path segment so a watch-wallet path
+/// can never match it (and vice versa).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn cmdline_is_hot_wallet(args: &[String], hot_wallet: &str) -> bool {
+    if hot_wallet.is_empty() {
+        return false;
+    }
+    // Watch-only scanner / enrolment commands are never the signing wallet, whatever base path.
+    if args.iter().any(|a| {
+        a.contains("watch-rpc-token")
+            || a.contains("/data/watch/")
+            || a.contains("\\data\\watch\\")
+            || a.ends_with("/data/watch")
+            || a.ends_with("\\data\\watch")
+    }) {
+        return false;
+    }
+    args.iter().any(|a| a.contains(hot_wallet))
+}
 
 /// Handle wallet processes left behind by a previous dashboard instance for this same base:
 /// * an orphaned `z0-wallet-rpc` (hot wallet) or a `z0-wallet` CLI job still running is stopped
@@ -1398,7 +1724,10 @@ fn adopt_or_kill_orphans(wallet: &Path, allow_adopt: bool) -> Option<u32> {
             if base != "z0-wallet-rpc" && base != "z0-wallet" {
                 continue;
             }
-            if !args.iter().any(|a| a.contains(&wallet_s)) {
+            // v3.2.0 Phase 1: the isolated read-only watch-only wallet processes (`data/watch/`,
+            // `run/watch-rpc-token`) belong to the live-balance monitor and are never treated as
+            // hot-wallet orphans here.
+            if !cmdline_is_hot_wallet(&args, &wallet_s) {
                 continue;
             }
             if allow_adopt && base == "z0-wallet" && args.iter().any(|a| a == "staking-daemon") {
@@ -1440,6 +1769,288 @@ fn adopt_or_kill_orphans(wallet: &Path, allow_adopt: bool) -> Option<u32> {
 #[cfg(not(unix))]
 fn adopt_or_kill_orphans(_wallet: &Path, _allow_adopt: bool) -> Option<u32> {
     None
+}
+
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 Phase 1: live-balance enrolment (`POST /api/watch/enroll`, WalletMon::watch_enrol).
+//
+// The signing wallet's FULL view key is exported with the official CLI into a 0600 temp file in
+// run/secrets/ and immediately turned into an isolated watch-only wallet under data/watch/; the
+// view key never reaches a job log, the API response or the WebView, and the temp files are
+// deleted on every exit path. The watch-only wallet gets its own passphrase (generated on the
+// device, 64 lowercase hex) which the dashboard only ever writes to a 0600 temp file for the
+// `create-watch` child; the hot-wallet passphrase reaches only the `export-view-key` child's
+// environment and never the `create-watch` child (its env has Z0_WALLET_PASSPHRASE,
+// Z0_RESTORE_PHRASE and Z0_WALLET_FILE removed).
+// ---------------------------------------------------------------------------------------------
+
+const WATCH_DIR_REL: &str = "data/watch";
+const WATCH_WALLET_REL: &str = "data/watch/z0-wallet.json";
+/// Bound on each official CLI call during enrolment (two Argon2id opens of the signing wallet).
+const WATCH_CLI_TIMEOUT_SECS: u64 = 60;
+
+fn valid_watch_passphrase(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Exact non-negative integer below 2^53 from a parsed JSON number (`J::Num` is f64).
+fn j_exact_u64(v: &J) -> Option<u64> {
+    let n = v.f()?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n >= 9_007_199_254_740_992.0 {
+        return None;
+    }
+    Some(n as u64)
+}
+
+/// Hot-wallet `get_transfers` summary used to choose the watch-only scan start: the lowest
+/// incoming transfer height (if any) and the wallet's own persisted scan tip (`result.height`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchHistory {
+    min_incoming: Option<u64>,
+    wallet_tip: Option<u64>,
+}
+
+/// Choose the scan start (birthday) height for the watch-only wallet. Priority:
+/// * the recorded `run/wallet.birthday` (the exact `--birthday` of create/restore), else
+/// * the lowest incoming transfer height minus one (floor 1), else
+/// * the hot wallet's own synced scan tip (`result.height`) when the transfer list is empty:
+///   notes already on chain below that tip were scanned by the hot wallet and would have shown
+///   up as transfers, so nothing below the tip can be missed; using the NODE height instead
+///   would skip notes the hot wallet has not scanned yet (and the watch would then report
+///   Live/Green with an understated balance). Without a wallet tip the birthday is unknown and
+///   enrolment refuses (never guess node height).
+/// The result is clamped to `[1, min(wallet_tip, node_height)]` (a too-high value would miss
+/// notes; a too-low one is safe only when the node still serves the blocks).
+fn watch_pick_birthday(file_birthday: Option<u64>, history: Option<WatchHistory>, node_height: u64) -> Option<u64> {
+    let hist = match history {
+        Some(h) => Some(h),
+        None => None,
+    };
+    let hi = match hist.as_ref().and_then(|h| h.wallet_tip) {
+        Some(t) => t.min(node_height.max(1)).max(1),
+        None => node_height.max(1),
+    };
+    let raw = match file_birthday {
+        Some(b) => b,
+        None => {
+            let h = hist?;
+            match h.min_incoming {
+                Some(min_h) => min_h.saturating_sub(1).max(1),
+                None => match h.wallet_tip {
+                    Some(t) => t.max(1),
+                    None => return None,
+                },
+            }
+        }
+    };
+    Some(raw.clamp(1, hi))
+}
+
+/// Parse a hot-wallet `get_transfers` reply into [`WatchHistory`]: the lowest positive `height`
+/// among `result.transfers` and the wallet's scan tip `result.height` (required for choosing a
+/// safe birthday when the history is empty). A malformed reply/entry is an error: the enrolment
+/// refuses rather than guessing a birthday.
+fn watch_parse_history(resp: &J) -> Result<WatchHistory, String> {
+    let res = resp.get("result").ok_or_else(|| "the wallet service returned no result".to_string())?;
+    let list = match res.get("transfers") {
+        Some(J::Arr(a)) => a,
+        _ => return Err("the wallet service reply has no transfer list".to_string()),
+    };
+    let wallet_tip = match res.get("height") {
+        None | Some(J::Null) => None,
+        Some(v) => Some(j_exact_u64(v).ok_or_else(|| "the wallet service reply has a malformed scan height".to_string())?),
+    };
+    let mut min_h: Option<u64> = None;
+    for t in list {
+        if !matches!(t, J::Obj(_)) {
+            return Err("the wallet transfer list is malformed".to_string());
+        }
+        match t.get("height") {
+            None | Some(J::Null) => continue,
+            Some(v) => {
+                let h = j_exact_u64(v).ok_or_else(|| "the wallet transfer list is malformed".to_string())?;
+                min_h = Some(min_h.map_or(h, |m| m.min(h)));
+            }
+        }
+    }
+    Ok(WatchHistory { min_incoming: min_h, wallet_tip })
+}
+
+/// Verify the PUBLIC v2 header of the freshly created watch-only wallet and return its network.
+/// Never reads or exposes the encrypted payload. Requires `format == "z0-wallet"`, `version == 2`,
+/// a non-empty `salt` (the scanner derives the wallet identity from it) and a bounded `network`.
+fn wallet_header_network(path: &Path) -> Result<String, String> {
+    let md = fs::metadata(path).map_err(|_| "the watch-only wallet file was not created".to_string())?;
+    if !md.is_file() || md.len() == 0 || md.len() > WALLET_IDENTITY_MAX_FILE_BYTES {
+        return Err("the watch-only wallet file is empty or unreadable".to_string());
+    }
+    let raw = fs::read_to_string(path).map_err(|_| "the watch-only wallet file is unreadable".to_string())?;
+    let j = crate::parse_json(&raw).map_err(|_| "the watch-only wallet file is not valid JSON".to_string())?;
+    if j.get("format").and_then(|v| v.s()) != Some("z0-wallet") || j.get("version").and_then(|v| v.f()) != Some(2.0) {
+        return Err("the watch-only wallet file is not a v2 z0-wallet".to_string());
+    }
+    let salt = j.get("salt").and_then(|v| v.s()).map(|s| s.trim()).filter(|s| !s.is_empty() && s.len() <= 128);
+    if salt.is_none() {
+        return Err("the watch-only wallet header has no salt".to_string());
+    }
+    let net = j.get("network").and_then(|v| v.s()).map(|s| s.trim()).unwrap_or("");
+    if net.is_empty() || net.len() > 24 || !net.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err("the watch-only wallet header has no valid network".to_string());
+    }
+    Ok(net.to_string())
+}
+
+/// Validate the exported view key file's format/level WITHOUT retaining, logging or returning
+/// its content: JSON `format == "z0-view-key"` and `level == "full"` only. The file bytes are
+/// wiped after the check.
+fn view_key_file_is_full(path: &Path) -> bool {
+    let md = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if !md.is_file() || md.len() == 0 || md.len() > 1024 * 1024 {
+        return false;
+    }
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let ok = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|s| crate::parse_json(s).ok())
+        .map(|j| {
+            j.get("format").and_then(|v| v.s()) == Some("z0-view-key")
+                && j.get("level").and_then(|v| v.s()) == Some("full")
+        })
+        .unwrap_or(false);
+    wipe_bytes(&mut raw);
+    ok
+}
+
+/// `<...> fingerprint <fp>` from the official `create-watch` stdout line -> a short sanitized
+/// fingerprint token (public value; never a key or passphrase).
+fn watch_fingerprint_from_stdout(out: &str) -> Option<String> {
+    // The official line is `watch-only wallet <path> on <net>; fingerprint <fp>`; also accept a
+    // line that starts with `fingerprint ` (the other CLI prints).
+    let mut fp_raw: Option<&str> = None;
+    for line in out.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("fingerprint ") {
+            fp_raw = Some(rest);
+            break;
+        }
+        if let Some(i) = t.rfind("; fingerprint ") {
+            fp_raw = Some(&t[i + "; fingerprint ".len()..]);
+            break;
+        }
+    }
+    let fp = fp_raw?.trim();
+    let fp: String = fp.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')).take(64).collect();
+    if fp.is_empty() {
+        None
+    } else {
+        Some(fp)
+    }
+}
+
+/// Short, secret-free error summary for a failed enrolment CLI run: redacts known credential
+/// material, hides the dashboard base path, collapses whitespace and caps the length.
+fn cli_error_summary(root: &Path, out: &str, err: &str, code: Option<i32>, timed_out: bool, what: &str) -> String {
+    if timed_out {
+        return format!("{what} timed out");
+    }
+    let raw = redact_wallet_log(root, if err.trim().is_empty() { out } else { err });
+    let base = root.to_string_lossy().to_string();
+    let mut t = if base.is_empty() { raw } else { raw.replace(&base, "<base>") };
+    t = t.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" / ");
+    if t.chars().count() > 200 {
+        t = t.chars().take(200).collect::<String>();
+    }
+    match code {
+        Some(c) => format!("{what} failed (exit {c}){}{}", if t.is_empty() { "" } else { ": " }, t),
+        None => format!("{what} failed{}{}", if t.is_empty() { "" } else { ": " }, t),
+    }
+}
+
+/// Node `getinfo` fields needed by the enrolment: the current height (birthday clamp) and the
+/// network name (watch-wallet header check). Direct z0d RPC on the local port, like the
+/// scanner; returns None when the node does not answer or the reply is unusable.
+struct EnrolNodeInfo {
+    height: u64,
+    network: String,
+}
+
+/// RAII cleanup of a watch enrolment: removes the temp secrets and any `data/watch/*.tmp*`
+/// leftovers, releases the reserved busy slot and restarts the hot signing RPC when the session
+/// is still unlocked (mirrors the CLI job finalizer). `finish()` runs it explicitly before the
+/// job is reported complete; `Drop` is the safety net for every early return.
+struct WatchEnrolGuard<'a> {
+    mon: &'a WalletMon,
+    job_id: u64,
+    clean: Vec<PathBuf>,
+    finished: bool,
+}
+
+impl<'a> WatchEnrolGuard<'a> {
+    fn new(mon: &'a WalletMon, job_id: u64) -> WatchEnrolGuard<'a> {
+        WatchEnrolGuard { mon, job_id, clean: Vec::new(), finished: false }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        for p in &self.clean {
+            let _ = fs::remove_file(p);
+            // Also remove the private-write temp siblings `<name>.tmp-<childpid>`: a killed
+            // export-view-key child can leave the plaintext full view key there (review fix).
+            if let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|s| s.to_str())) {
+                let pre = format!("{name}.tmp-");
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with(&pre) {
+                            let _ = fs::remove_file(e.path());
+                        }
+                    }
+                }
+            }
+        }
+        self.clean.clear();
+        remove_watch_tmps(&self.mon.root);
+        let mut st = self.mon.st.lock().unwrap_or_else(|e| e.into_inner());
+        let was_ours = st.busy == Some(self.job_id);
+        if was_ours {
+            st.busy = None;
+            st.busy_name.clear();
+        }
+        if was_ours && st.pass.is_some() && !st.daemon_starting && !st.recovering {
+            if let Err(e) = self.mon.ensure_rpc(&mut st) {
+                st.last_error = e;
+                self.mon.stop_spending(&mut st);
+            }
+        }
+    }
+}
+
+impl Drop for WatchEnrolGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Remove scanner/atomic temp leftovers under `data/watch/` (`*.tmp`, `*.tmp-*`); never touches
+/// the wallet file itself.
+fn remove_watch_tmps(root: &Path) {
+    if let Ok(rd) = fs::read_dir(root.join(WATCH_DIR_REL)) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.contains(".tmp-") || name.ends_with(".tmp") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 impl WalletMon {
@@ -1501,6 +2112,7 @@ impl WalletMon {
                 last_sync_ok: saved_last_ok,
                 last_sync_error_at: snum("error_unix"),
                 sync_saved,
+                preview_hold: 0,
             }),
             fresh_gate: Mutex::new(()),
             jobs: Mutex::new(Vec::new()),
@@ -1672,6 +2284,22 @@ impl WalletMon {
             "external" => "external".into(),
             _ => "voting-only".into(),
         }
+    }
+
+    /// Network name recorded in the PUBLIC v2 wallet header (`data/wallet/z0-wallet.json`), if
+    /// the file exists and carries a valid bounded name. Never reads or exposes the encrypted
+    /// payload. Used to check the stake plan's `chain`/`wallet_network` against this wallet.
+    pub fn wallet_network(&self) -> Option<String> {
+        if self.restore_pending() {
+            return None;
+        }
+        let raw = fs::read_to_string(self.wallet_path()).ok()?;
+        let j = crate::parse_json(&raw).ok()?;
+        let net = j.get("network").and_then(|v| v.s()).map(|s| s.trim()).unwrap_or("");
+        if net.is_empty() || net.len() > 24 || !net.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            return None;
+        }
+        Some(net.to_string())
     }
 
     fn lock_minutes(&self) -> u64 {
@@ -1862,8 +2490,17 @@ impl WalletMon {
     }
 
     fn stop_rpc(&self, st: &mut St) {
+        self.stop_rpc_mode(st, true);
+    }
+
+    /// Stop the hot wallet-rpc. `flush_save`: ask it to refresh (which saves/re-encrypts the
+    /// wallet file unconditionally). Dry-run previews stop the child WITHOUT a flush save
+    /// (after the route has already flushed the synced state and fingerprinted the files), so
+    /// the preview job itself leaves the wallet bytes unchanged; otherwise every prepare on a
+    /// device with a running hot wallet-rpc would fail the fingerprint check (emulator finding).
+    fn stop_rpc_mode(&self, st: &mut St, flush_save: bool) {
         if let Some(mut c) = st.rpc.take() {
-            if st.pass.is_some() {
+            if flush_save && st.pass.is_some() {
                 let tok = self.rpc_token();
                 // Ask the server to sync and save now and wait for its answer: the explicit
                 // refresh saves the wallet file unconditionally (patches/upstream-wallet-rpc-flush-save.patch),
@@ -1873,6 +2510,37 @@ impl WalletMon {
             }
             terminate(&mut c);
         }
+    }
+
+    /// Open a read-only preview fingerprint window: until [`preview_fingerprint_end`], the hot
+    /// wallet RPC is neither restarted by finished dry jobs nor started on demand by an RPC
+    /// request, so nothing can rewrite the wallet files inside the fingerprint comparison.
+    pub fn preview_fingerprint_begin(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.preview_hold = st.preview_hold.saturating_add(1);
+    }
+
+    /// Close one preview fingerprint window (see [`preview_fingerprint_begin`]).
+    pub fn preview_fingerprint_end(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.preview_hold = st.preview_hold.saturating_sub(1);
+    }
+
+    /// Flush the hot wallet-rpc's synced state to disk and stop it (without a second
+    /// flush-save) before a read-only preview fingerprints the wallet files. Stopping the rpc
+    /// first closes the window in which its background sync thread could rewrite the wallet
+    /// file between the fingerprint and the preview job (emulator finding). Best effort; no-op
+    /// when the rpc is not running.
+    pub fn stop_rpc_for_preview(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.rpc.is_none() {
+            return;
+        }
+        if st.pass.is_some() {
+            let tok = self.rpc_token();
+            let _ = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"refresh\",\"params\":{}}", 8000);
+        }
+        self.stop_rpc_mode(&mut st, false);
     }
 
     /// Lock the spending session: stop the hot wallet-rpc process, wipe the passphrase and drop
@@ -2092,6 +2760,9 @@ impl WalletMon {
         }
         if st.recovering {
             return Err(RECOVERING_MSG.into());
+        }
+        if st.preview_hold > 0 {
+            return Err("a stake preview is in progress; try again shortly".into());
         }
         if self.rpc_alive(st) {
             // a session started while the node had no payment-air suite yet: upgrade it once the
@@ -2338,8 +3009,16 @@ impl WalletMon {
 
     fn new_job(&self, name: &str, sensitive: bool, dry: bool) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(0, Job { id, name: name.to_string(), started: now(), ended: 0, running: true, exit: None, out: String::new(), err: String::new(), sensitive, taken: false, dry, bonds_before: None });
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(0, Job { id, name: name.to_string(), started: now(), ended: 0, running: true, exit: None, out: String::new(), err: String::new(), sensitive, taken: false, dry, bonds_before: None, birthday: None });
         id
+    }
+
+    /// Record the birthday height of a create/restore job (written out on success only).
+    fn set_job_birthday(&self, id: u64, birthday: u64) {
+        let mut js = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = js.iter_mut().find(|j| j.id == id) {
+            j.birthday = Some(birthday);
+        }
     }
 
     /// Count of bond rows in the cached `run/wallet.bonds.json` output (`#0 ...`, `#1 ...`).
@@ -2354,6 +3033,7 @@ impl WalletMon {
     fn finish_job(&self, id: u64, out: (String, String, Option<i32>)) {
         let mut cached: Option<(String, String)> = None;
         let mut stat_rec: Option<(String, u64, u64, u64)> = None;
+        let mut birthday_rec: Option<u64> = None;
         // A successful backup export carries the backup file marker; remember when it happened
         // (the files themselves are shown once and deleted).
         let backup_ok = out.2 == Some(0) && out.0.contains("---BACKUP-FILE---");
@@ -2381,10 +3061,21 @@ impl WalletMon {
                     let obj = J::Obj(vec![("at".into(), J::Num(now() as f64)), ("out".into(), J::Str(j.out.clone()))]);
                     cached = Some((self.root.join("run/wallet.bonds.json").to_string_lossy().to_string(), obj.to_json()));
                 }
+                // v3.2.0 Phase 1: record the scan start height of a successfully created or
+                // restored signing wallet so the live-balance enrolment can start the isolated
+                // watch-only wallet from the same height (no hot-wallet history lookup needed).
+                if j.exit == Some(0) && (j.name == "create" || j.name == "restore") {
+                    if let Some(b) = j.birthday {
+                        birthday_rec = Some(b);
+                    }
+                }
             }
         }
         if let Some((name, at, secs, bonds)) = stat_rec {
             record_opstat(&self.root, &name, at, secs, bonds);
+        }
+        if let Some(b) = birthday_rec {
+            let _ = write_wallet_birthday(&self.root, b);
         }
         if let Some((path, body)) = cached {
             let tmp = format!("{path}.tmp");
@@ -2440,6 +3131,7 @@ impl WalletMon {
         restart_daemon: bool,
         activity: bool,
         stream: bool,
+        dry_job: bool,
     ) -> std::io::Result<()> {
         let mon = Arc::clone(self);
         let clean_fail = clean.clone();
@@ -2477,6 +3169,12 @@ impl WalletMon {
                 // wallet clears the intent, so the daemon stays stopped.
                 let daemon_alive = mon.daemon_alive(&mut st);
                 plan = finalize_plan(st.generation == gen, st.pass.is_some(), restart_daemon, st.daemon_paused, daemon_alive);
+                if dry_job {
+                    // A read-only preview must not restart the hot wallet RPC: its start-up sync
+                    // could rewrite the wallet file while the caller checks the preview changed
+                    // nothing (and the RPC restarts on demand at the next RPC request).
+                    plan = RestartPlan::None;
+                }
                 match plan {
                     RestartPlan::DaemonThenRpc => {
                         pass = SecretBytes::new(st.pass.as_ref().map(|p| p.0.clone()).unwrap_or_default());
@@ -2687,6 +3385,11 @@ impl WalletMon {
                     (0, Some("a wallet file already exists (remove data/wallet/z0-wallet.json first if you really want a new one)".to_string()))
                 } else {
                     let id = self.new_job(name, sensitive, false);
+                    // v3.2.0 Phase 1: a successful `create` records its scan start height for
+                    // the live-balance enrolment (`run/wallet.birthday`).
+                    if cmd == "create" {
+                        self.set_job_birthday(id, birthday);
+                    }
                     st.busy = Some(id);
                     st.busy_name = name.to_string();
                     (id, None)
@@ -2706,7 +3409,7 @@ impl WalletMon {
                     let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
                 }
             }
-            if let Err(e) = self.spawn_cli_thread(id, args, envs, clean.clone(), Post::None, None, false, true, stream) {
+            if let Err(e) = self.spawn_cli_thread(id, args, envs, clean.clone(), Post::None, None, false, true, stream, false) {
                 self.clear_busy(id);
                 for p in &clean {
                     let _ = fs::remove_file(p);
@@ -2775,6 +3478,8 @@ impl WalletMon {
                     (0, Some("a wallet file already exists".to_string()))
                 } else {
                     let id = self.new_job("restore", true, false);
+                    // v3.2.0 Phase 1: the restored wallet's `--birthday` is recorded on success.
+                    self.set_job_birthday(id, birthday);
                     st.busy = Some(id);
                     st.busy_name = "restore".to_string();
                     (id, None)
@@ -2789,7 +3494,7 @@ impl WalletMon {
             if let Some(d) = wallet.parent() {
                 let _ = fs::create_dir_all(d);
             }
-            if let Err(e) = self.spawn_cli_thread(id, args, envs, clean.clone(), Post::None, None, false, true, false) {
+            if let Err(e) = self.spawn_cli_thread(id, args, envs, clean.clone(), Post::None, None, false, true, false, false) {
                 self.clear_busy(id);
                 for p in &clean {
                     let _ = fs::remove_file(p);
@@ -2945,15 +3650,11 @@ impl WalletMon {
                     }
                     args.extend(["--max-bonds".into(), n]);
                 }
-                // v3.2.0: optional same-wallet preparation fee tier/amount for the approved
-                // automatic-bond plan (`--send-fee`); omitted the CLI default ("zero") applies.
-                if let Some(sf) = sarg("send_fee") {
-                    let sf = sf.trim().to_string();
-                    if sf.is_empty() || sf.len() > 16 || !sf.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
-                        return Err("bad send_fee".into());
-                    }
-                    args.extend(["--send-fee".into(), sf]);
-                }
+                // v3.2.0 Phase 3 (native patch 11): forward fee, send_fee, max_fee_atoms,
+                // plan_json and result_json with strict validation. plan_json/result_json are
+                // server-fixed file names under <root>/run/ (never client paths); the argv
+                // builder refuses absolute paths, parent components and any other name.
+                args.extend(stake_extra_args(&self.root, &a)?);
             }
             "unstake" => {
                 args.push("unstake".into());
@@ -3200,7 +3901,9 @@ impl WalletMon {
         }
         let gen = st.generation;
         if st.rpc.is_some() {
-            self.stop_rpc(&mut st);
+            // Dry-run previews are read-only on disk: do not flush-save the wallet file while
+            // stopping the rpc (the route already flushed + fingerprinted before starting).
+            self.stop_rpc_mode(&mut st, !dry);
         }
         let id = self.new_job(&cmd, sensitive, dry);
         if cmd == "stake" {
@@ -3221,11 +3924,270 @@ impl WalletMon {
         }
         drop(st);
         let envs: Vec<(String, SecretBytes)> = vec![(PASS_ENV.to_string(), secret)];
-        if let Err(e) = self.spawn_cli_thread(id, args, envs, clean, post, Some(gen), daemon_paused, activity, !sensitive) {
+        if let Err(e) = self.spawn_cli_thread(id, args, envs, clean, post, Some(gen), daemon_paused, activity, !sensitive, dry) {
             self.clear_busy(id);
             return Err(format!("cannot start the wallet job: {e}"));
         }
         Ok(format!("{{\"id\":{id}}}"))
+    }
+
+    // ---------------------------------------------------------------- v3.2.0 live-balance enrolment
+
+    /// Test-only helper for the dashboard route tests: arm an unlocked session with an open
+    /// fresh-auth window (never compiled into the dashboard binary).
+    #[cfg(test)]
+    pub(crate) fn test_arm_session(&self, pass: &str) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.pass = Some(SecretBytes::from_str(pass));
+        st.last_activity = now();
+        st.fresh_until = now() + FRESH_SECS;
+    }
+
+    /// Test-only helper: whether the single busy slot is held.
+    #[cfg(test)]
+    pub(crate) fn test_is_busy(&self) -> bool {
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).busy.is_some()
+    }
+
+    /// Node `getinfo` height + network for the enrolment (direct local z0d RPC).
+    fn enrol_node_info(&self) -> Option<EnrolNodeInfo> {
+        let tok = self.node_rpc_token();
+        if tok.is_empty() {
+            return None;
+        }
+        let resp = Self::http_post("127.0.0.1:9930", &tok, "{\"method\":\"getinfo\",\"params\":{}}", 3000)?;
+        let j = crate::parse_json(&resp).ok()?;
+        let r = j.get("result")?;
+        let height = j_exact_u64(r.get("height")?)?;
+        let net = r.get("network").and_then(|v| v.s()).map(|s| s.trim()).unwrap_or("");
+        let network = if !net.is_empty() && net.len() <= 24 && net.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            net.to_string()
+        } else {
+            "z0-main".to_string()
+        };
+        Some(EnrolNodeInfo { height, network })
+    }
+
+    /// Hot-wallet history summary (lowest incoming height + the wallet's own scan tip) of the
+    /// unlocked signing wallet, read over the hot-wallet RPC BEFORE the RPC is stopped for the
+    /// enrolment. Never guesses: an unavailable RPC is an error telling the owner to unlock first.
+    fn watch_history_min(&self, st: &mut St) -> Result<WatchHistory, String> {
+        if !self.rpc_alive(st) {
+            self.ensure_rpc(st)
+                .map_err(|_| "unlock the wallet first: the wallet service is not available to read the scan start height".to_string())?;
+        }
+        let tok = self.rpc_token();
+        let resp = Self::http_post(RPC_ADDR, &tok, "{\"method\":\"get_transfers\",\"params\":{\"in\":true,\"out\":false}}", 15000)
+            .ok_or_else(|| "unlock the wallet first: the wallet service did not answer".to_string())?;
+        let j = crate::parse_json(&resp).map_err(|_| "the wallet service returned an unreadable transfer list".to_string())?;
+        if j.get("result").is_none() && j.get("error").is_some() {
+            return Err("the wallet service could not list transfers to choose the scan start height".to_string());
+        }
+        watch_parse_history(&j)
+    }
+
+    /// Wipe every previous watch-only wallet artefact before a fresh enrolment: the watch wallet
+    /// file, its temp files, the scanner snapshot/checkpoint and a stale watch RPC token.
+    /// `run/watch.sealed` is owned by the device ViewVault and is never touched here.
+    fn wipe_watch_material(&self) {
+        let _ = fs::remove_file(self.root.join(WATCH_WALLET_REL));
+        for rel in ["run/watch.snapshot.json", "run/watch.snapshot.json.tmp", "run/watch.scan.json", "run/watch.scan.json.tmp", "run/watch-rpc-token"] {
+            let _ = fs::remove_file(self.root.join(rel));
+        }
+        remove_watch_tmps(&self.root);
+    }
+
+    /// v3.2.0 Phase 1: enrol the read-only live-balance scanner (`POST /api/watch/enroll`).
+    /// Exports the signing wallet's FULL view key with the official CLI (the hot passphrase only
+    /// in that child's environment) and creates an isolated watch-only wallet in `data/watch/`.
+    /// `pass_hex` is the NEW watch-only wallet's passphrase (64 lowercase hex, generated on the
+    /// device) — never the signing wallet's. All checks run before any file is touched; a busy
+    /// reservation is taken under the state lock, the hot RPC is stopped while the CLI opens the
+    /// wallet file, temp secrets are always deleted and the hot RPC is restored afterwards.
+    /// Returns only non-secret JSON; errors are short and path-redacted.
+    pub fn watch_enrol(&self, pass_hex: &str, fallback: u64) -> Result<String, String> {
+        let fallback = if fallback == 0 {
+            crate::viewwatch::DEFAULT_FALLBACK_SECONDS
+        } else {
+            fallback.clamp(crate::viewwatch::MIN_FALLBACK_SECONDS, crate::viewwatch::MAX_FALLBACK_SECONDS)
+        };
+        if !valid_watch_passphrase(pass_hex) {
+            return Err("watch-wallet passphrase must be 64 lowercase hex characters".into());
+        }
+        if self.mode() != "full" {
+            return Err("live-balance enrolment requires the full wallet mode".into());
+        }
+        if !self.wallet_exists() {
+            return Err("no wallet file yet: create or import a wallet first".into());
+        }
+        if update_pending(&self.root) {
+            return Err(UPDATE_PENDING_MSG.into());
+        }
+        if self.restore_pending() {
+            return Err(RESTORE_PENDING_MSG.into());
+        }
+        let identity = self.identity_basis();
+        if identity.is_empty() {
+            return Err("wallet identity is not available; unlock the wallet with fresh authentication first".into());
+        }
+        // Every in-memory copy of the watch-wallet passphrase is wiped on drop.
+        let pass_secret = SecretBytes::from_str(pass_hex);
+
+        // ---- guards, busy reservation, birthday lookup and hot-RPC stop under the state lock --
+        let (id, hot_pass, file_birthday, rpc_transfers) = {
+            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            self.tick_locked(&mut st);
+            if st.pass.is_none() || now() > st.fresh_until {
+                return Err(REAUTH_MSG.into());
+            }
+            if self.mode() != "full" {
+                return Err("live-balance enrolment requires the full wallet mode".into());
+            }
+            if update_pending(&self.root) {
+                return Err(UPDATE_PENDING_MSG.into());
+            }
+            if st.recovering {
+                return Err(RECOVERING_MSG.into());
+            }
+            if st.daemon_starting {
+                return Err("the staking daemon is starting; wait for it to finish and try again".into());
+            }
+            if st.busy.is_some() {
+                let what = if st.busy_name.is_empty() { "a wallet operation" } else { st.busy_name.as_str() };
+                return Err(format!("another wallet operation is already running ({what}); wait for it to finish and try again"));
+            }
+            let id = self.new_job("watch-enroll", true, false);
+            st.busy = Some(id);
+            st.busy_name = "watch-enroll".to_string();
+            let hot_pass = SecretBytes::new(st.pass.as_ref().map(|p| p.0.clone()).unwrap_or_default());
+            // Preferred: the birthday recorded when the wallet was created/restored. Otherwise
+            // ask the unlocked hot wallet for its lowest incoming height (before stopping it).
+            let file_birthday = read_wallet_birthday(&self.root);
+            let rpc_transfers = if file_birthday.is_some() { None } else { Some(self.watch_history_min(&mut st)) };
+            // Stop the hot signing RPC while the CLI opens the wallet file (single writer).
+            if st.rpc.is_some() {
+                self.stop_rpc(&mut st);
+            }
+            (id, hot_pass, file_birthday, rpc_transfers)
+        };
+        let mut guard = WatchEnrolGuard::new(self, id);
+        let result = self.watch_enrol_run(&mut guard, &hot_pass, file_birthday, rpc_transfers, fallback, &identity, &pass_secret);
+        // Explicit cleanup BEFORE the job is reported finished (temp secrets deleted, busy
+        // cleared, hot RPC restarted); Drop repeats it as a no-op safety net.
+        guard.finish();
+        let code = if result.is_ok() { Some(0) } else { Some(1) };
+        self.finish_job(id, (String::new(), String::new(), code));
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn watch_enrol_run(
+        &self,
+        guard: &mut WatchEnrolGuard<'_>,
+        hot_pass: &SecretBytes,
+        file_birthday: Option<u64>,
+        rpc_transfers: Option<Result<WatchHistory, String>>,
+        fallback: u64,
+        identity: &str,
+        pass_secret: &SecretBytes,
+    ) -> Result<String, String> {
+        // 1. Scan start height. A hot-wallet history error wins: never guess a birthday.
+        let transfers: Option<WatchHistory> = match rpc_transfers {
+            Some(Ok(h)) => Some(h),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        let node = self.enrol_node_info().ok_or_else(|| "the local node is not reachable; start the node and try again".to_string())?;
+        let birthday = match watch_pick_birthday(file_birthday, transfers, node.height) {
+            Some(b) => b,
+            None => return Err("unlock the wallet first: the wallet history is not available to choose the scan start height".into()),
+        };
+
+        // 2. Wipe previous watch material and prepare data/watch (0700).
+        self.wipe_watch_material();
+        let watch_dir = self.root.join(WATCH_DIR_REL);
+        fs::create_dir_all(&watch_dir).map_err(|_| "cannot create the watch wallet directory".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&watch_dir, fs::Permissions::from_mode(0o700));
+        }
+        let wallet_hot = self.wallet_path();
+        let watch_wallet = self.root.join(WATCH_WALLET_REL);
+
+        // 3. Export the FULL view key to a 0600 run/secrets temp file (hot passphrase only in
+        //    this child's environment). The content is never logged or returned.
+        let vkfile = secret_file(&self.root, "viewkey", "json");
+        let _ = fs::remove_file(&vkfile);
+        guard.clean.push(vkfile.clone());
+        {
+            let args: Vec<String> = vec![
+                "--wallet".into(),
+                wallet_hot.to_string_lossy().into(),
+                "export-view-key".into(),
+                "--out".into(),
+                vkfile.to_string_lossy().into(),
+                "--full".into(),
+            ];
+            let envs = vec![(PASS_ENV.to_string(), SecretBytes::new(hot_pass.as_slice().to_vec()))];
+            let run = run_cli_timeout(&self.root, &args, &envs, Duration::from_secs(WATCH_CLI_TIMEOUT_SECS));
+            // `envs` (the hot-passphrase copy) is wiped when dropped here.
+            drop(envs);
+            if run.timed_out || run.code != Some(0) {
+                return Err(cli_error_summary(&self.root, &run.out, &run.err, run.code, run.timed_out, "view-key export"));
+            }
+        }
+        if !view_key_file_is_full(&vkfile) {
+            return Err("view-key export did not produce a full view key".into());
+        }
+
+        // 4. Create the isolated watch-only wallet. The child environment carries neither the
+        //    hot passphrase nor Z0_WALLET_FILE (run_cli_timeout removes them); the new wallet's
+        //    passphrase is in a 0600 temp file (first line) under run/secrets.
+        let passfile = secret_file(&self.root, "watchpass", "txt");
+        let _ = fs::remove_file(&passfile);
+        guard.clean.push(passfile.clone());
+        write_secret_file(&passfile, pass_secret.as_slice()).map_err(|_| "cannot write the watch wallet passphrase file".to_string())?;
+        let run = {
+            let args: Vec<String> = vec![
+                "--wallet".into(),
+                watch_wallet.to_string_lossy().into(),
+                "--passphrase-file".into(),
+                passfile.to_string_lossy().into(),
+                "create-watch".into(),
+                "--view-key".into(),
+                vkfile.to_string_lossy().into(),
+                "--birthday".into(),
+                birthday.to_string(),
+            ];
+            run_cli_timeout(&self.root, &args, &[], Duration::from_secs(WATCH_CLI_TIMEOUT_SECS))
+        };
+        if run.timed_out || run.code != Some(0) {
+            return Err(cli_error_summary(&self.root, &run.out, &run.err, run.code, run.timed_out, "watch-only wallet creation"));
+        }
+        if !watch_wallet.is_file() {
+            return Err("watch-only wallet creation did not produce a wallet file".into());
+        }
+        // Verify the public header only (format/version/network/salt): the watch-only wallet
+        // must belong to the same network the local node reports.
+        match wallet_header_network(&watch_wallet) {
+            Ok(net) if net == node.network => {}
+            Ok(_) => return Err("the watch-only wallet network does not match the local node".into()),
+            Err(e) => return Err(e),
+        }
+        let fingerprint = watch_fingerprint_from_stdout(&run.out).unwrap_or_default();
+
+        // 5. Non-secret result only: the device seals the watch-wallet passphrase in ViewVault;
+        //    neither the passphrase nor the view key is ever returned here.
+        Ok(J::Obj(vec![
+            ("ok".into(), J::Bool(true)),
+            ("identity".into(), J::Str(identity.to_string())),
+            ("wallet_fingerprint".into(), J::Str(fingerprint)),
+            ("birthday".into(), J::Num(birthday as f64)),
+            ("view_level".into(), J::Str("full".into())),
+            ("fallback_seconds".into(), J::Num(fallback as f64)),
+        ])
+        .to_json())
     }
 
     /// Spawn the official `z0-wallet staking-daemon` and wait (outside the state lock) until it
@@ -5744,6 +6706,115 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Phase 3 (native patch 11): the stake argv builder forwards fee, send_fee, max_fee_atoms,
+    /// plan_json and result_json with strict validation and server-fixed paths under run/.
+    #[test]
+    fn stake_extra_args_forwards_fee_cap_and_fixed_paths() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-stake-args-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let args = |s: &str| crate::parse_json(s).unwrap();
+        // Nothing given -> no extra argv.
+        assert_eq!(stake_extra_args(&dir, &args(r#"{"amount":"100"}"#)).unwrap(), Vec::<String>::new());
+        assert_eq!(stake_extra_args(&dir, &args(r#"{"amount":"100","fee":null,"plan_json":null}"#)).unwrap(), Vec::<String>::new());
+        // Full forwarding: plan_json/result_json become <root>/run/<fixed name>, never client paths.
+        let e = stake_extra_args(
+            &dir,
+            &args(r#"{"amount":"100","max_bonds":"1","fee":"0","send_fee":"zero","max_fee_atoms":"400000","plan_json":"autostake.plan.json","result_json":"autostake.result.json"}"#),
+        )
+        .unwrap();
+        let plan = dir.join("run").join("autostake.plan.json").to_string_lossy().to_string();
+        let result = dir.join("run").join("autostake.result.json").to_string_lossy().to_string();
+        assert_eq!(
+            e,
+            vec!["--fee", "0", "--send-fee", "zero", "--max-fee-atoms", "400000", "--plan-json", plan.as_str(), "--result-json", result.as_str()]
+        );
+        // Commit re-plan plan name and numeric max_fee_atoms (whole JSON number) are accepted.
+        let e = stake_extra_args(&dir, &args(r#"{"fee":"low","send_fee":"0.00001","max_fee_atoms":1000000000,"plan_json":"autostake.commit.plan.json"}"#)).unwrap();
+        assert!(e.contains(&"--fee".to_string()) && e.contains(&"low".to_string()), "{e:?}");
+        assert!(e.contains(&"--max-fee-atoms".to_string()) && e.contains(&"1000000000".to_string()), "{e:?}");
+        assert!(e.iter().any(|x| x.ends_with("autostake.commit.plan.json")), "{e:?}");
+        let e = stake_extra_args(&dir, &args(r#"{"max_fee_atoms":400000}"#)).unwrap();
+        assert_eq!(e, vec!["--max-fee-atoms", "400000"]);
+        // Fee grammar: tier names and exact Z0 decimals up to 8 places; nothing else.
+        for good in ["zero", "LOW", "normal", "high", "0", "0.004", "10", "0.12345678"] {
+            assert!(stake_extra_args(&dir, &args(&format!(r#"{{"fee":"{good}","send_fee":"{good}"}}"#))).is_ok(), "{good}");
+        }
+        for bad in ["", "abc", "1.2.3", "1e5", "0.123456789", ".", "-1", "0.004 Z0", "zero ", "zero extra", "0x10"] {
+            let err = if bad == "zero " { String::new() } else { stake_extra_args(&dir, &args(&format!(r#"{{"fee":"{bad}"}}"#))).unwrap_err() };
+            if err.is_empty() {
+                continue;
+            }
+            assert!(err.contains("bad fee"), "{bad:?}: {err}");
+            assert!(stake_extra_args(&dir, &args(&format!(r#"{{"send_fee":"{bad}"}}"#))).unwrap_err().contains("bad send_fee"), "{bad:?}");
+        }
+        for bad in [r#""-1""#, r#""1.5""#, r#""abc""#, r#"true"#, r#""1000000001""#, "1000000001", "-5", "1.5"] {
+            let err = stake_extra_args(&dir, &args(&format!(r#"{{"max_fee_atoms":{bad}}}"#))).unwrap_err();
+            assert!(err.contains("max_fee_atoms"), "{bad}: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 3: client-supplied paths / plan or result file names are refused by the stake argv
+    /// builder (and therefore by wallet.cmd) before any job is created.
+    #[test]
+    fn stake_extra_args_refuses_client_paths_and_names() {
+        let (w, dir) = unlocked_wallet_fixture("stake-paths");
+        for bad in [
+            r#""run/autostake.plan.json""#,
+            r#""../autostake.plan.json""#,
+            r#""..\\autostake.plan.json""#,
+            r#""/etc/autostake.plan.json""#,
+            r#""C:\\Users\\x\\autostake.plan.json""#,
+            r#""autostake.plan.json/..""#,
+            r#""autostake.result.json""#,
+            r#""other.json""#,
+            r#""""#,
+            "123",
+            "true",
+            "[]",
+        ] {
+            let a = crate::parse_json(&format!(r#"{{"amount":"100","plan_json":{bad}}}"#)).unwrap();
+            let e = stake_extra_args(&dir, &a).unwrap_err();
+            assert!(e.contains("bad plan_json"), "{bad}: {e}");
+        }
+        for bad in [r#""run/autostake.result.json""#, r#""../autostake.result.json""#, r#""autostake.plan.json""#, r#""other.json""#, "7"] {
+            let a = crate::parse_json(&format!(r#"{{"amount":"100","result_json":{bad}}}"#)).unwrap();
+            let e = stake_extra_args(&dir, &a).unwrap_err();
+            assert!(e.contains("bad result_json"), "{bad}: {e}");
+        }
+        // Through wallet.cmd with an open fresh window: refused before any job is created and no
+        // temp file is written.
+        rearm_unlocked(&w, true);
+        for (req, needle) in [
+            (r#"{"cmd":"stake","args":{"amount":"100","plan_json":"../autostake.plan.json","dry_run":true}}"#, "bad plan_json"),
+            (r#"{"cmd":"stake","args":{"amount":"100","result_json":"/tmp/autostake.result.json","dry_run":true}}"#, "bad result_json"),
+            (r#"{"cmd":"stake","args":{"amount":"100","max_fee_atoms":"1000000001","dry_run":true}}"#, "bad max_fee_atoms"),
+            (r#"{"cmd":"stake","args":{"amount":"100","fee":"abc","dry_run":true}}"#, "bad fee"),
+            (r#"{"cmd":"stake","args":{"amount":"100","send_fee":"1e9","dry_run":true}}"#, "bad send_fee"),
+            (r#"{"cmd":"stake","args":{"amount":"100","plan_json":"autostake.other.json","dry_run":true}}"#, "bad plan_json"),
+        ] {
+            let e = w.cmd(&crate::parse_json(req).unwrap()).unwrap_err();
+            assert!(e.contains(needle), "{req}: {e}");
+            assert_eq!(jobs_len(&w), 0, "{req}: no job was created");
+        }
+        assert!(run_dir_files(&dir).is_empty(), "no temp/plan file written: {:?}", run_dir_files(&dir));
+        // The server-fixed allowlisted names are accepted by wallet.cmd's argv builder.
+        for (req, name) in [
+            (r#"{"cmd":"stake","args":{"amount":"100","fee":"0","send_fee":"0","max_fee_atoms":"400000","plan_json":"autostake.plan.json","result_json":"autostake.result.json","dry_run":true}}"#, "autostake.plan.json"),
+            (r#"{"cmd":"stake","args":{"amount":"100","fee":"0","send_fee":"0","max_fee_atoms":"400000","plan_json":"autostake.commit.plan.json","dry_run":true}}"#, "autostake.commit.plan.json"),
+        ] {
+            assert!(stake_extra_args(&dir, crate::parse_json(req).unwrap().get("args").unwrap()).unwrap().iter().any(|x| x.ends_with(name)));
+        }
+        // The wallet network is read from the public v2 header (None when absent/invalid).
+        assert_eq!(w.wallet_network(), None);
+        fs::write(dir.join("data/wallet/z0-wallet.json"), r#"{"format":"z0-wallet","version":2,"network":"z0-main","salt":"0011","nonce":"00","ciphertext":""}"#).unwrap();
+        assert_eq!(w.wallet_network().as_deref(), Some("z0-main"));
+        fs::write(dir.join("data/wallet/z0-wallet.json"), r#"{"format":"z0-wallet","version":2,"network":"BAD NET","salt":"0011"}"#).unwrap();
+        assert_eq!(w.wallet_network(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// F019: the `--dry-run` flag is actually handed to the CLI for `consolidate`, and the job
     /// runs without a fresh window.
     #[cfg(unix)]
@@ -7059,6 +8130,613 @@ exit 0
         // Voter prepare needs the node.
         let r = crate::parse_json(&w.vote_journal_prepare(&crate::parse_json(r#"{"kind":"voter"}"#).unwrap(), false, Some(VJ_CHAIN), false)).unwrap();
         assert_eq!(vj_code(&r).as_deref(), Some("node_unavailable"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // v3.2.0 Phase 1: live-balance enrolment (isolated watch-only wallet under data/watch/)
+    // ---------------------------------------------------------------------------------------
+
+    const WATCH_TEST_PASS: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn v2_header(salt: &str, network: &str) -> String {
+        format!(
+            r#"{{"format":"z0-wallet","version":2,"network":"{network}","kdf":"argon2id-v19","m_cost_kib":65536,"t_cost":3,"p_cost":1,"salt":"{salt}","nonce":"000102030405060708090a0b","ciphertext":"00"}}"#
+        )
+    }
+
+    fn enrol_fixture(tag: &str) -> (Arc<WalletMon>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("z0wallet-enrol-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::create_dir_all(dir.join("data/wallet")).unwrap();
+        fs::create_dir_all(dir.join("data/watch")).unwrap();
+        fs::write(dir.join("data/wallet/z0-wallet.json"), v2_header("00112233445566778899aabbccddeeff", "z0-main")).unwrap();
+        fs::write(dir.join("run/wallet.mode"), "full\n").unwrap();
+        fs::write(dir.join("data/rpc-token"), "nodetoken0123456789abcdef\n").unwrap();
+        let w = Arc::new(WalletMon::new(&dir));
+        (w, dir)
+    }
+
+    /// Previous watch material: the wipe during a real enrolment must remove all of it except
+    /// `run/watch.sealed` (owned by the device ViewVault).
+    fn plant_watch_material(dir: &Path) {
+        fs::create_dir_all(dir.join("data/watch")).unwrap();
+        fs::write(dir.join("data/watch/z0-wallet.json"), "OLD-WATCH-WALLET").unwrap();
+        fs::write(dir.join("data/watch/z0-wallet.json.tmp-1"), "OLD-TMP").unwrap();
+        fs::write(dir.join("run/watch.snapshot.json"), "OLD-SNAPSHOT").unwrap();
+        fs::write(dir.join("run/watch.scan.json"), "OLD-SCAN").unwrap();
+        fs::write(dir.join("run/watch-rpc-token"), "oldwatchrpctoken0123456789abcdef").unwrap();
+        fs::write(dir.join("run/watch.sealed"), "SEALED-OWNED-BY-VIEWVAULT").unwrap();
+    }
+
+    fn secret_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir.join("run/secrets"))
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn arm_fresh(w: &Arc<WalletMon>) {
+        let mut st = w.st.lock().unwrap();
+        st.pass = Some(SecretBytes::new(b"password123".to_vec()));
+        st.last_activity = now();
+        st.fresh_until = now() + FRESH_SECS;
+    }
+
+    #[test]
+    fn watch_enrol_helpers_birthday_parsing_and_cmdline_classification() {
+        // Passphrase shape: exactly 64 lowercase hex characters, nothing else.
+        assert!(valid_watch_passphrase(WATCH_TEST_PASS));
+        assert!(valid_watch_passphrase(&"0123456789abcdef".repeat(4)));
+        for bad in ["", "abc", &"a".repeat(63), &"a".repeat(65), &"AB".repeat(32), &"g".repeat(64), &format!("{} ", "a".repeat(64))] {
+            assert!(!valid_watch_passphrase(bad), "must reject {bad:?}");
+        }
+        // Birthday selection: recorded birthday file > lowest incoming height - 1; an empty
+        // history starts at the hot wallet's OWN scan tip (result.height), never blindly at the
+        // node height (review fix: notes already on chain below the node tip that the hot wallet
+        // has not scanned yet would be missed and a Live/Green balance would understate funds).
+        // Clamped to [1, min(wallet_tip, node_height)].
+        let hist = |min: Option<u64>, tip: Option<u64>| Some(WatchHistory { min_incoming: min, wallet_tip: tip });
+        assert_eq!(watch_pick_birthday(Some(500), None, 1000), Some(500));
+        assert_eq!(watch_pick_birthday(Some(500), hist(Some(57), Some(1000)), 1000), Some(500), "the recorded birthday wins over the transfer list");
+        assert_eq!(watch_pick_birthday(Some(5000), None, 1000), Some(1000), "clamped to the node height");
+        assert_eq!(watch_pick_birthday(Some(0), None, 1000), Some(1), "floor 1");
+        assert_eq!(watch_pick_birthday(None, hist(Some(57), Some(1000)), 1000), Some(56), "lowest incoming height minus one");
+        assert_eq!(watch_pick_birthday(None, hist(Some(1), Some(1000)), 1000), Some(1), "floor 1");
+        assert_eq!(watch_pick_birthday(None, hist(Some(1001), Some(1200)), 1000), Some(1000), "clamped to node height");
+        assert_eq!(watch_pick_birthday(None, hist(None, Some(800)), 1000), Some(800), "empty history starts at the hot wallet's own scan tip, not the node height");
+        assert_eq!(watch_pick_birthday(None, hist(None, Some(800)), 500), Some(500), "wallet tip above node height is clamped to the node height");
+        assert_eq!(watch_pick_birthday(None, hist(None, Some(0)), 1000), Some(1), "wallet tip 0 floors at 1");
+        assert_eq!(watch_pick_birthday(None, hist(None, None), 1000), None, "empty history without a wallet tip: never guess node height");
+        assert_eq!(watch_pick_birthday(None, None, 1000), None, "no history: never guess");
+        assert_eq!(watch_pick_birthday(Some(7), None, 0), Some(1), "degenerate node height still floors at 1");
+        // get_transfers reply parsing (hot wallet history: lowest incoming height + scan tip).
+        let l = |s: &str| crate::parse_json(s).unwrap();
+        assert_eq!(watch_parse_history(&l(r#"{"result":{"transfers":[{"height":1200},{"height":700},{"height":900}],"height":1000}}"#)), Ok(WatchHistory { min_incoming: Some(700), wallet_tip: Some(1000) }));
+        assert_eq!(watch_parse_history(&l(r#"{"result":{"transfers":[{"height":null},{"height":42}],"height":1000}}"#)), Ok(WatchHistory { min_incoming: Some(42), wallet_tip: Some(1000) }));
+        assert_eq!(watch_parse_history(&l(r#"{"result":{"transfers":[],"height":1000}}"#)), Ok(WatchHistory { min_incoming: None, wallet_tip: Some(1000) }));
+        assert_eq!(watch_parse_history(&l(r#"{"result":{"transfers":[]}}"#)), Ok(WatchHistory { min_incoming: None, wallet_tip: None }));
+        assert!(watch_parse_history(&l(r#"{"error":"wallet is syncing"}"#)).is_err());
+        assert!(watch_parse_history(&l(r#"{"result":{"transfers":[{"height":"x"}]}}"#)).is_err());
+        assert!(watch_parse_history(&l(r#"{"result":{"transfers":[{"height":-1}]}}"#)).is_err());
+        assert!(watch_parse_history(&l(r#"{"result":{"transfers":[],"height":"x"}}"#)).is_err());
+        assert!(watch_parse_history(&l(r#"{"result":{}}"#)).is_err());
+        // Fingerprint comes only from the public create-watch line and is sanitized.
+        assert_eq!(watch_fingerprint_from_stdout("watch-only wallet /x/data/watch/z0-wallet.json on z0-main; fingerprint abcd1234ef\n"), Some("abcd1234ef".into()));
+        assert_eq!(watch_fingerprint_from_stdout("nothing to see here"), None);
+        assert_eq!(watch_fingerprint_from_stdout("no fingerprint here"), None);
+        assert_eq!(watch_fingerprint_from_stdout("fingerprint abc<def>\"' ; rm"), Some("abc".into()), "only a safe token prefix is kept");
+        // Orphan cleanup classification: watch-only processes are never the signing wallet.
+        let hot = "/base/data/wallet/z0-wallet.json";
+        let hot_rpc: Vec<String> = vec!["z0-wallet-rpc".into(), "--wallet".into(), hot.into(), "--token-file".into(), "/base/run/wallet-rpc-token".into()];
+        assert!(cmdline_is_hot_wallet(&hot_rpc, hot));
+        let hot_export: Vec<String> = vec!["z0-wallet".into(), "--wallet".into(), hot.into(), "export-view-key".into(), "--out".into(), "/tmp/vk.json".into(), "--full".into()];
+        assert!(cmdline_is_hot_wallet(&hot_export, hot));
+        let watch_rpc: Vec<String> = vec!["z0-wallet-rpc".into(), "--wallet".into(), "/base/data/watch/z0-wallet.json".into(), "--token-file".into(), "/base/run/watch-rpc-token".into()];
+        assert!(!cmdline_is_hot_wallet(&watch_rpc, hot));
+        let watch_create: Vec<String> = vec!["z0-wallet".into(), "--wallet".into(), "/base/data/watch/z0-wallet.json".into(), "--passphrase-file".into(), "/base/run/secrets/watchpass-1.txt".into(), "create-watch".into()];
+        assert!(!cmdline_is_hot_wallet(&watch_create, hot));
+        let other_wallet: Vec<String> = vec!["z0-wallet".into(), "--wallet".into(), "/elsewhere/data/wallet/z0-wallet.json".into(), "balance".into()];
+        assert!(!cmdline_is_hot_wallet(&other_wallet, hot));
+        assert!(!cmdline_is_hot_wallet(&hot_rpc, ""));
+        // Header / view-key file checks.
+        let dir = std::env::temp_dir().join(format!("z0wallet-enrol-helper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hdr = dir.join("w.json");
+        fs::write(&hdr, v2_header("aabbcc", "z0-main")).unwrap();
+        assert_eq!(wallet_header_network(&hdr), Ok("z0-main".to_string()));
+        fs::write(&hdr, r#"{"format":"z0-wallet","version":1,"network":"z0-main","salt":"aa"}"#).unwrap();
+        assert!(wallet_header_network(&hdr).is_err(), "v1 header rejected");
+        fs::write(&hdr, r#"{"format":"z0-wallet","version":2,"network":"z0-main"}"#).unwrap();
+        assert!(wallet_header_network(&hdr).is_err(), "missing salt rejected");
+        fs::write(&hdr, r#"{"format":"z0-wallet","version":2,"network":"Z0 Main!","salt":"aa"}"#).unwrap();
+        assert!(wallet_header_network(&hdr).is_err(), "bad network rejected");
+        assert!(wallet_header_network(&dir.join("missing.json")).is_err());
+        let vk = dir.join("vk.json");
+        fs::write(&vk, r#"{"format":"z0-view-key","version":1,"network":"z0-main","level":"full","primary":"SECRET"}"#).unwrap();
+        assert!(view_key_file_is_full(&vk));
+        fs::write(&vk, r#"{"format":"z0-view-key","version":1,"network":"z0-main","level":"incoming"}"#).unwrap();
+        assert!(!view_key_file_is_full(&vk), "incoming-only view key is not accepted");
+        fs::write(&vk, "not json").unwrap();
+        assert!(!view_key_file_is_full(&vk));
+        assert!(!view_key_file_is_full(&dir.join("missing.json")));
+        // Error summaries: path-redacted, bounded, never a secret.
+        let err = format!("error: cannot open {}/data/wallet/z0-wallet.json: boom\nsecond line", dir.to_string_lossy());
+        let s = cli_error_summary(&dir, "", &err, Some(1), false, "view-key export");
+        assert!(s.starts_with("view-key export failed (exit 1): "), "{s}");
+        assert!(s.contains("<base>/data/wallet/z0-wallet.json") && !s.contains(&dir.to_string_lossy().to_string()), "{s}");
+        assert!(cli_error_summary(&dir, "", "", None, true, "view-key export").contains("timed out"));
+        let long_out = "x".repeat(1000);
+        let long = cli_error_summary(&dir, &long_out, "", Some(2), false, "watch-only wallet creation");
+        assert!(long.chars().count() <= 280, "{}", long.chars().count());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_enrol_guards_refuse_before_touching_files_and_clean_up_on_failure() {
+        let (w, dir) = enrol_fixture("guards");
+        plant_watch_material(&dir);
+        // 1. Locked session (no fresh window) -> reauth; nothing is touched.
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.contains("reauth required"), "{e}");
+        assert_eq!(fs::read_to_string(dir.join("run/watch.snapshot.json")).unwrap(), "OLD-SNAPSHOT");
+        assert!(w.st.lock().unwrap().busy.is_none());
+        assert_eq!(jobs_len(&w), 0);
+        // 2. Bad passphrase shapes are refused without echoing the value.
+        arm_fresh(&w);
+        let long65 = format!("{}0", "a".repeat(64));
+        for bad in ["", "abc", "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB", &"g".repeat(64), &long65, &"a".repeat(63)] {
+            let e = w.watch_enrol(bad, 60).unwrap_err();
+            assert!(e.contains("64 lowercase hex"), "{e}");
+            if !bad.is_empty() {
+                assert!(!e.contains(bad), "the passphrase is never echoed: {e}");
+            }
+        }
+        // 3. Update pending, recovery in flight, daemon start window and a busy slot refuse
+        //    before any file or reservation is touched.
+        fs::write(dir.join("run/update.pending"), "nonce\n").unwrap();
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("app update is pending"));
+        fs::remove_file(dir.join("run/update.pending")).unwrap();
+        w.st.lock().unwrap().recovering = true;
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("recovery is in progress"));
+        w.st.lock().unwrap().recovering = false;
+        w.st.lock().unwrap().daemon_starting = true;
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("staking daemon is starting"));
+        w.st.lock().unwrap().daemon_starting = false;
+        {
+            let mut st = w.st.lock().unwrap();
+            st.busy = Some(4242);
+            st.busy_name = "send".into();
+        }
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("another wallet operation is already running (send)"));
+        assert_eq!(w.st.lock().unwrap().busy, Some(4242), "a refused request never touches another job's reservation");
+        {
+            let mut st = w.st.lock().unwrap();
+            st.busy = None;
+            st.busy_name.clear();
+        }
+        // 4. Mode and stale fresh window.
+        w.set_mode("voting-only").unwrap();
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("full wallet mode"));
+        w.set_mode("full").unwrap();
+        w.st.lock().unwrap().fresh_until = 0;
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("reauth required"));
+        arm_fresh(&w);
+        // 5. Restore pending fails closed before anything is touched.
+        fs::write(dir.join("run/restore.pending.json"), "{}").unwrap();
+        assert!(w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err().contains("restored from a backup"));
+        fs::remove_file(dir.join("run/restore.pending.json")).unwrap();
+        // No refusal above touched any file or reserved a job.
+        assert_eq!(fs::read_to_string(dir.join("run/watch.snapshot.json")).unwrap(), "OLD-SNAPSHOT");
+        assert_eq!(fs::read_to_string(dir.join("data/watch/z0-wallet.json")).unwrap(), "OLD-WATCH-WALLET");
+        assert_eq!(fs::read_to_string(dir.join("run/watch.sealed")).unwrap(), "SEALED-OWNED-BY-VIEWVAULT");
+        assert!(secret_files(&dir).is_empty(), "no temp secret was created by a refused request");
+        assert_eq!(jobs_len(&w), 0, "no job was reserved by a refused request");
+        assert!(w.st.lock().unwrap().busy.is_none());
+        // 6. A valid request with a recorded birthday but no reachable node fails closed BEFORE
+        //    wiping the previous watch material; reservation and job are cleaned up and the hot
+        //    RPC restore is attempted (it cannot start in this root, so the session locks).
+        fs::write(dir.join("run/wallet.birthday"), "500\n").unwrap();
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.contains("local node is not reachable"), "{e}");
+        assert!(!e.contains(WATCH_TEST_PASS) && !e.contains("password123"), "{e}");
+        assert_eq!(fs::read_to_string(dir.join("run/watch.snapshot.json")).unwrap(), "OLD-SNAPSHOT", "the wipe happens only after the birthday is chosen");
+        {
+            let st = w.st.lock().unwrap();
+            assert!(st.busy.is_none(), "busy slot released on failure");
+            assert!(st.pass.is_none(), "hot RPC cannot restart in this root: the session fails closed (locked)");
+            assert!(st.last_error.contains("z0-wallet-rpc"), "hot RPC restore was attempted: {}", st.last_error);
+        }
+        assert!(secret_files(&dir).is_empty(), "no temp secret left after the failure");
+        let jobs = match crate::parse_json(&w.jobs_list()).unwrap().get("jobs").cloned() {
+            Some(J::Arr(a)) => a,
+            _ => panic!("jobs array"),
+        };
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].get("name").and_then(|v| v.s()), Some("watch-enroll"));
+        assert_eq!(jobs[0].get("sensitive").and_then(|v| v.b()), Some(true));
+        assert_eq!(jobs[0].get("running").and_then(|v| v.b()), Some(false));
+        assert_eq!(jobs[0].get("exit").and_then(|v| v.f()), Some(1.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Unix stub tests: the official `z0-wallet` CLI is replaced by `/bin/sh` scripts ----
+
+    /// Serializes the unix tests that bind the fixed local z0d RPC port 127.0.0.1:9930.
+    #[cfg(unix)]
+    static NODE_TEST_PORT: Mutex<()> = Mutex::new(());
+
+    /// Minimal loopback HTTP stub: answers `bodies.len()` requests in order with 200 + JSON body
+    /// and returns the number of requests served. Bounded by a deadline and a read timeout.
+    #[cfg(unix)]
+    fn http_stub_serve(addr: &'static str, bodies: Vec<String>) -> std::thread::JoinHandle<usize> {
+        let listener = std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut served = 0usize;
+            while served < bodies.len() && Instant::now() < deadline {
+                let (mut s, _) = match listener.accept() {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            let txt = String::from_utf8_lossy(&buf).to_string();
+                            if let Some(hp) = txt.find("\r\n\r\n") {
+                                let cl = txt[..hp]
+                                    .lines()
+                                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                if buf.len() >= hp + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let body = &bodies[served];
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                served += 1;
+            }
+            served
+        })
+    }
+
+    #[cfg(unix)]
+    fn node_info_body(height: u64, network: &str) -> String {
+        format!(r#"{{"result":{{"height":{height},"network":"{network}","tip":"{}","finalized_height":0}}}}"#, "ab".repeat(64))
+    }
+
+    /// Synthetic `bin/z0-wallet` stub recording argv + child environment per subcommand and
+    /// running the given `export-view-key` / `create-watch` shell bodies.
+    #[cfg(unix)]
+    fn enrol_stub(dir: &Path, export_body: &str, create_body: &str) -> String {
+        r#"#!/bin/sh
+d="@DIR@"
+sub=""; out=""; vk=""; wal=""; pf=""; bd=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    export-view-key|create-watch) sub="$a" ;;
+    --out) prev="out" ;;
+    --view-key) prev="vk" ;;
+    --birthday) prev="bd" ;;
+    --wallet) prev="wal" ;;
+    --passphrase-file) prev="pf" ;;
+    --full) prev="full" ;;
+    *) case "$prev" in out) out="$a";; vk) vk="$a";; bd) bd="$a";; wal) wal="$a";; pf) pf="$a";; esac; prev="" ;;
+  esac
+done
+printf '%s\n' "$@" > "$d/run/argv-$sub.txt"
+printf 'PASS=%s\nZ0WALLETFILE=%s\nRESTORE=%s\n' "${Z0_WALLET_PASSPHRASE-unset}" "${Z0_WALLET_FILE-unset}" "${Z0_RESTORE_PHRASE-unset}" > "$d/run/env-$sub.txt"
+if [ "$sub" = "export-view-key" ]; then
+:
+@EXPORT@
+fi
+if [ "$sub" = "create-watch" ]; then
+:
+@CREATE@
+fi
+exit 2
+"#
+        .replace("@DIR@", &dir.to_string_lossy())
+        .replace("@EXPORT@", export_body)
+        .replace("@CREATE@", create_body)
+    }
+
+    #[cfg(unix)]
+    const STUB_EXPORT_OK: &str = r#"printf '%s' '{"format":"z0-view-key","version":1,"network":"z0-main","level":"full","primary":"SYNTHVIEWKEYSECRET0001"}' > "$out"
+exit 0"#;
+
+    #[cfg(unix)]
+    const STUB_CREATE_OK: &str = r#"cat "$pf" > "$d/run/watchpass-seen.txt"
+mkdir -p "$(dirname "$wal")"
+printf '%s' '{"format":"z0-wallet","version":2,"network":"z0-main","kdf":"argon2id-v19","m_cost_kib":65536,"t_cost":3,"p_cost":1,"salt":"aabbccddeeff00112233445566778899","nonce":"000102030405060708090a0b","ciphertext":"00"}' > "$wal"
+printf 'watch-only wallet %s on z0-main; fingerprint synthfp0123456789abcdef\n' "$wal"
+exit 0"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_enrol_unix_success_cleans_up_and_isolates_child_env() {
+        let _rpc_guard = RPC_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let _node_guard = NODE_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, dir) = enrol_fixture("unix-ok");
+        plant_watch_material(&dir);
+        fs::write(dir.join("run/wallet.birthday"), "500\n").unwrap();
+        write_sh_stub(&dir, &enrol_stub(&dir, STUB_EXPORT_OK, STUB_CREATE_OK));
+        arm_fresh(&w);
+        let node = http_stub_serve("127.0.0.1:9930", vec![node_info_body(1000, "z0-main")]);
+        let resp = w.watch_enrol(WATCH_TEST_PASS, 45).expect("enrolment succeeds");
+        assert_eq!(node.join().unwrap(), 1, "exactly one node getinfo for the birthday cap");
+        // Non-secret response only.
+        assert!(!resp.contains(WATCH_TEST_PASS) && !resp.contains("password123") && !resp.contains("SYNTHVIEWKEYSECRET"), "{resp}");
+        let j = crate::parse_json(&resp).unwrap();
+        assert_eq!(j.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(j.get("identity").and_then(|v| v.s()), Some(w.identity_basis().as_str()));
+        assert_eq!(j.get("wallet_fingerprint").and_then(|v| v.s()), Some("synthfp0123456789abcdef"));
+        assert_eq!(j.get("birthday").and_then(|v| v.f()), Some(500.0));
+        assert_eq!(j.get("view_level").and_then(|v| v.s()), Some("full"));
+        assert_eq!(j.get("fallback_seconds").and_then(|v| v.f()), Some(45.0));
+        // The isolated watch-only wallet was created with the tripwire passphrase from the temp file.
+        let dir_s = dir.to_string_lossy().to_string();
+        let ww = fs::read_to_string(dir.join("data/watch/z0-wallet.json")).unwrap();
+        assert!(ww.contains("\"network\":\"z0-main\"") && ww.contains("aabbccddeeff00112233445566778899"), "{ww}");
+        assert_eq!(fs::read_to_string(dir.join("run/watchpass-seen.txt")).unwrap(), WATCH_TEST_PASS);
+        // Exact CLI argv of both steps (official flag order from the design).
+        let exp: Vec<String> = fs::read_to_string(dir.join("run/argv-export-view-key.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(exp[0], "--wallet");
+        assert_eq!(exp[1], dir.join("data/wallet/z0-wallet.json").to_string_lossy());
+        assert_eq!(&exp[2], "export-view-key");
+        assert_eq!(&exp[3], "--out");
+        let vkfile = exp[4].clone();
+        assert!(vkfile.starts_with(&format!("{dir_s}/run/secrets")) && vkfile.contains("viewkey-") && vkfile.ends_with(".json"), "{vkfile}");
+        assert_eq!(&exp[5], "--full");
+        assert_eq!(exp.len(), 6);
+        let cr: Vec<String> = fs::read_to_string(dir.join("run/argv-create-watch.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(cr[0], "--wallet");
+        assert_eq!(cr[1], dir.join("data/watch/z0-wallet.json").to_string_lossy());
+        assert_eq!(&cr[2], "--passphrase-file");
+        let passfile = cr[3].clone();
+        assert!(passfile.starts_with(&format!("{dir_s}/run/secrets")) && passfile.contains("watchpass-"), "{passfile}");
+        assert_eq!(&cr[4], "create-watch");
+        assert_eq!(&cr[5], "--view-key");
+        assert_eq!(cr[6], vkfile, "the same temp view-key file");
+        assert_eq!(&cr[7], "--birthday");
+        assert_eq!(&cr[8], "500");
+        assert_eq!(cr.len(), 9);
+        // Child environments: the hot passphrase reaches ONLY export-view-key; create-watch has
+        // Z0_WALLET_PASSPHRASE, Z0_WALLET_FILE and Z0_RESTORE_PHRASE removed.
+        let env_exp = fs::read_to_string(dir.join("run/env-export-view-key.txt")).unwrap();
+        assert!(env_exp.contains("PASS=password123"), "{env_exp}");
+        assert!(env_exp.contains("Z0WALLETFILE=unset") && env_exp.contains("RESTORE=unset"), "{env_exp}");
+        let env_cr = fs::read_to_string(dir.join("run/env-create-watch.txt")).unwrap();
+        assert!(env_cr.contains("PASS=unset"), "create-watch never receives the hot passphrase: {env_cr}");
+        assert!(env_cr.contains("Z0WALLETFILE=unset"), "create-watch never inherits Z0_WALLET_FILE: {env_cr}");
+        assert!(env_cr.contains("RESTORE=unset"), "{env_cr}");
+        // Temp secrets are always deleted; the previous watch material was wiped/replaced while
+        // the ViewVault-owned sealed file stayed untouched.
+        assert!(secret_files(&dir).is_empty(), "temp secrets removed: {:?}", secret_files(&dir));
+        assert!(!dir.join("data/watch/z0-wallet.json.tmp-1").exists());
+        assert!(!dir.join("run/watch.snapshot.json").exists());
+        assert!(!dir.join("run/watch.scan.json").exists());
+        assert!(!dir.join("run/watch-rpc-token").exists());
+        assert_eq!(fs::read_to_string(dir.join("run/watch.sealed")).unwrap(), "SEALED-OWNED-BY-VIEWVAULT");
+        // Busy slot released; job recorded as a finished sensitive job with no stored output.
+        assert!(w.st.lock().unwrap().busy.is_none());
+        let jobs = match crate::parse_json(&w.jobs_list()).unwrap().get("jobs").cloned() {
+            Some(J::Arr(a)) => a,
+            _ => panic!("jobs array"),
+        };
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].get("name").and_then(|v| v.s()), Some("watch-enroll"));
+        assert_eq!(jobs[0].get("running").and_then(|v| v.b()), Some(false));
+        assert_eq!(jobs[0].get("exit").and_then(|v| v.f()), Some(0.0));
+        let job_id = jobs[0].get("id").and_then(|v| v.f()).unwrap() as u64;
+        let jd = crate::parse_json(&w.job(job_id).unwrap()).unwrap();
+        assert_eq!(jd.get("out").and_then(|v| v.s()), Some(""), "no CLI output stored for the sensitive enrolment job");
+        assert_eq!(jd.get("err").and_then(|v| v.s()), Some(""));
+        // The hot RPC restore was attempted; without the rpc binary the session fails closed.
+        {
+            let st = w.st.lock().unwrap();
+            assert!(st.pass.is_none());
+            assert!(st.last_error.contains("z0-wallet-rpc"), "{}", st.last_error);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_enrol_unix_failures_clean_temp_secrets_and_report_short_errors() {
+        let _node_guard = NODE_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, dir) = enrol_fixture("unix-fail");
+        let dir_s = dir.to_string_lossy().to_string();
+        fs::write(dir.join("run/wallet.birthday"), "500\n").unwrap();
+        plant_watch_material(&dir);
+        arm_fresh(&w);
+        // Five failing enrolments; each consumes one node getinfo.
+        let node = http_stub_serve(
+            "127.0.0.1:9930",
+            vec![node_info_body(1000, "z0-main"), node_info_body(1000, "z0-main"), node_info_body(1000, "z0-main"), node_info_body(1000, "z0-main"), node_info_body(1000, "z0-main")],
+        );
+
+        // (a) export-view-key fails: the error is short, path-redacted, secret-free; temp files
+        //     and busy are cleaned up; the previous watch material was wiped, sealed untouched.
+        let export_fail = r#"printf 'error: cannot open %s/data/wallet/z0-wallet.json: boom\n' "$d" >&2
+exit 1"#;
+        write_sh_stub(&dir, &enrol_stub(&dir, export_fail, STUB_CREATE_OK));
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.starts_with("view-key export failed (exit 1): "), "{e}");
+        assert!(e.contains("<base>/data/wallet/z0-wallet.json") && e.contains("boom"), "{e}");
+        assert!(!e.contains(&dir_s), "the dashboard base path is redacted: {e}");
+        assert!(!e.contains(WATCH_TEST_PASS) && !e.contains("password123") && !e.contains("SYNTHVIEWKEYSECRET"), "{e}");
+        assert!(secret_files(&dir).is_empty(), "view-key temp removed after a failed export: {:?}", secret_files(&dir));
+        assert!(!dir.join("run/watch.snapshot.json").exists());
+        assert!(!dir.join("run/watch.scan.json").exists());
+        assert!(!dir.join("run/watch-rpc-token").exists());
+        assert!(!dir.join("data/watch/z0-wallet.json").exists(), "no watch wallet after a failed export");
+        assert_eq!(fs::read_to_string(dir.join("run/watch.sealed")).unwrap(), "SEALED-OWNED-BY-VIEWVAULT");
+        assert!(w.st.lock().unwrap().busy.is_none());
+        assert!(!fs::read_to_string(dir.join("run/argv-export-view-key.txt")).unwrap().contains("--full\n--full"), "sanity");
+
+        // (b) export produces an incoming-only view key -> refused before create-watch runs.
+        arm_fresh(&w);
+        let incoming = r#"printf '%s' '{"format":"z0-view-key","version":1,"network":"z0-main","level":"incoming","primary":"SYNTHVIEWKEYSECRET0001"}' > "$out"
+exit 0"#;
+        write_sh_stub(&dir, &enrol_stub(&dir, incoming, STUB_CREATE_OK));
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.contains("did not produce a full view key"), "{e}");
+        assert!(!dir.join("run/argv-create-watch.txt").exists(), "create-watch never ran for an incoming-only view key");
+        assert!(secret_files(&dir).is_empty());
+        assert!(!dir.join("data/watch/z0-wallet.json").exists());
+
+        // (c) create-watch fails (exit 5).
+        arm_fresh(&w);
+        let create_fail = r#"printf 'error: watch-only wallet already exists\n' >&2
+exit 5"#;
+        write_sh_stub(&dir, &enrol_stub(&dir, STUB_EXPORT_OK, create_fail));
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.starts_with("watch-only wallet creation failed (exit 5): ") && e.contains("already exists"), "{e}");
+        assert!(!e.contains(WATCH_TEST_PASS), "{e}");
+        assert!(secret_files(&dir).is_empty(), "view-key and passphrase temps removed after a failed create: {:?}", secret_files(&dir));
+        assert!(!dir.join("data/watch/z0-wallet.json").exists());
+
+        // (d) create-watch produces a wallet on another network -> refused by the header check.
+        arm_fresh(&w);
+        let wrong_net = r#"mkdir -p "$(dirname "$wal")"
+printf '%s' '{"format":"z0-wallet","version":2,"network":"z0-dev","salt":"aabbccddeeff00112233445566778899","ciphertext":"00"}' > "$wal"
+exit 0"#;
+        write_sh_stub(&dir, &enrol_stub(&dir, STUB_EXPORT_OK, wrong_net));
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.contains("network does not match the local node"), "{e}");
+        assert!(secret_files(&dir).is_empty());
+
+        // (e) create-watch exits 0 without producing a wallet file -> refused.
+        arm_fresh(&w);
+        write_sh_stub(&dir, &enrol_stub(&dir, STUB_EXPORT_OK, "exit 0"));
+        let e = w.watch_enrol(WATCH_TEST_PASS, 60).unwrap_err();
+        assert!(e.contains("did not produce a wallet file"), "{e}");
+        assert!(secret_files(&dir).is_empty());
+        assert_eq!(fs::read_to_string(dir.join("run/watch.sealed")).unwrap(), "SEALED-OWNED-BY-VIEWVAULT");
+        assert!(w.st.lock().unwrap().busy.is_none(), "busy slot released after every failure");
+        let jobs = match crate::parse_json(&w.jobs_list()).unwrap().get("jobs").cloned() {
+            Some(J::Arr(a)) => a,
+            _ => panic!("jobs array"),
+        };
+        assert_eq!(jobs.len(), 5, "one finished job per attempt, none left running");
+        assert!(jobs.iter().all(|j| j.get("running").and_then(|v| v.b()) == Some(false) && j.get("exit").and_then(|v| v.f()) == Some(1.0)));
+        assert_eq!(node.join().unwrap(), 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_enrol_unix_birthday_from_hot_rpc_transfers_and_node_height() {
+        let _rpc_guard = RPC_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let _node_guard = NODE_TEST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        // (a) no run/wallet.birthday: the lowest incoming transfer height (700) minus one = 699.
+        let (w, dir) = enrol_fixture("unix-bd-rpc");
+        write_sh_stub(&dir, &enrol_stub(&dir, STUB_EXPORT_OK, STUB_CREATE_OK));
+        let rpc = http_stub_serve(
+            "127.0.0.1:9940",
+            vec![
+                r#"{"result":{"transfers":[{"type":"in","amount":5,"height":1200},{"type":"in","amount":7,"height":700},{"type":"in","amount":9,"height":900}],"height":1000,"finalized_height":0}}"#.to_string(),
+                "{}".to_string(),
+            ],
+        );
+        let node = http_stub_serve("127.0.0.1:9930", vec![node_info_body(1000, "z0-main")]);
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+        }
+        arm_fresh(&w);
+        w.watch_enrol(WATCH_TEST_PASS, 60).expect("enrolment with RPC birthday");
+        assert_eq!(rpc.join().unwrap(), 2, "get_transfers before the hot RPC stop, then the stop refresh");
+        assert_eq!(node.join().unwrap(), 1);
+        let cr: Vec<String> = fs::read_to_string(dir.join("run/argv-create-watch.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(cr[cr.iter().position(|x| x == "--birthday").unwrap() + 1], "699");
+        assert!(w.st.lock().unwrap().rpc.is_none(), "the dummy hot RPC child was terminated for the export");
+        let _ = fs::remove_dir_all(&dir);
+
+        // (b) empty transfer list -> the hot wallet's own scan tip (800), NOT the node height
+        //     (1000): notes between 800 and 1000 may already be on chain unscanned by the hot
+        //     wallet. (c) recorded birthday above the node height -> clamped to the node height;
+        //     (d) recorded birthday 0 -> floor 1.
+        let (w, dir) = enrol_fixture("unix-bd-node");
+        write_sh_stub(&dir, &enrol_stub(&dir, STUB_EXPORT_OK, STUB_CREATE_OK));
+        let node = http_stub_serve(
+            "127.0.0.1:9930",
+            vec![node_info_body(1000, "z0-main"), node_info_body(1000, "z0-main"), node_info_body(1000, "z0-main")],
+        );
+        // (b)
+        let rpc = http_stub_serve("127.0.0.1:9940", vec![r#"{"result":{"transfers":[],"height":800,"finalized_height":0}}"#.to_string(), "{}".to_string()]);
+        {
+            let mut st = w.st.lock().unwrap();
+            st.rpc = Some(dummy_child());
+        }
+        arm_fresh(&w);
+        w.watch_enrol(WATCH_TEST_PASS, 60).expect("enrolment with an empty history");
+        assert_eq!(rpc.join().unwrap(), 2);
+        let cr: Vec<String> = fs::read_to_string(dir.join("run/argv-create-watch.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(cr[cr.iter().position(|x| x == "--birthday").unwrap() + 1], "800", "empty history starts at the hot wallet's own scan tip, not the node height");
+        // (c)
+        fs::write(dir.join("run/wallet.birthday"), "5000\n").unwrap();
+        arm_fresh(&w);
+        w.watch_enrol(WATCH_TEST_PASS, 60).expect("enrolment with a recorded birthday");
+        let cr: Vec<String> = fs::read_to_string(dir.join("run/argv-create-watch.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(cr[cr.iter().position(|x| x == "--birthday").unwrap() + 1], "1000", "recorded birthday clamped to the node height");
+        // (d)
+        fs::write(dir.join("run/wallet.birthday"), "0\n").unwrap();
+        arm_fresh(&w);
+        w.watch_enrol(WATCH_TEST_PASS, 60).expect("enrolment with a zero birthday");
+        let cr: Vec<String> = fs::read_to_string(dir.join("run/argv-create-watch.txt")).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(cr[cr.iter().position(|x| x == "--birthday").unwrap() + 1], "1", "birthday floor is 1");
+        assert_eq!(node.join().unwrap(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_timeout_unix_bounds_slow_children_and_captures_output() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-cliw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Success output is captured.
+        write_sh_stub(&dir, "#!/bin/sh\necho ok-line\nexit 0\n");
+        let r = run_cli_timeout(&dir, &[], &[], Duration::from_millis(2000));
+        assert!(!r.timed_out && r.code == Some(0) && r.out.contains("ok-line"), "{} {}", r.out, r.err);
+        // Failure exit code and stderr are captured.
+        write_sh_stub(&dir, "#!/bin/sh\necho bad-thing >&2\nexit 7\n");
+        let r = run_cli_timeout(&dir, &[], &[], Duration::from_millis(2000));
+        assert!(!r.timed_out && r.code == Some(7) && r.err.contains("bad-thing"), "{} {}", r.out, r.err);
+        // A child that never exits is terminated at the bound and is never reported as success.
+        write_sh_stub(&dir, "#!/bin/sh\nexec sleep 30\n");
+        let t0 = Instant::now();
+        let r = run_cli_timeout(&dir, &[], &[], Duration::from_millis(250));
+        let el = t0.elapsed();
+        assert!(r.timed_out && r.code.is_none(), "timed out={} code={:?}", r.timed_out, r.code);
+        assert!(el >= Duration::from_millis(230) && el < Duration::from_secs(5), "bounded wait ({el:?})");
+        // Only explicit envs reach the child; PASS_ENV/PHRASE_ENV/Z0_WALLET_FILE are removed.
+        write_sh_stub(&dir, "#!/bin/sh\nprintf 'PASS=%s\\nFILE=%s\\nRESTORE=%s\\n' \"${Z0_WALLET_PASSPHRASE-unset}\" \"${Z0_WALLET_FILE-unset}\" \"${Z0_RESTORE_PHRASE-unset}\"\nexit 0\n");
+        let envs = vec![(PASS_ENV.to_string(), SecretBytes::from_str("only-for-this-child"))];
+        let r = run_cli_timeout(&dir, &[], &envs, Duration::from_millis(2000));
+        assert_eq!(r.out.trim(), "PASS=only-for-this-child\nFILE=unset\nRESTORE=unset", "{}", r.out);
+        let r = run_cli_timeout(&dir, &[], &[], Duration::from_millis(2000));
+        assert_eq!(r.out.trim(), "PASS=unset\nFILE=unset\nRESTORE=unset", "{}", r.out);
         let _ = fs::remove_dir_all(&dir);
     }
 }

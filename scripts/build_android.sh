@@ -37,7 +37,11 @@
 #                  staking daemon loads the paired voter's keys at start, refreshes them at the
 #                  top of step_until and lazily in claim_binding, so the first attestation
 #                  already binds the claim to the paired voter's weekly key; no consensus
-#                  change; applied last, after android-log-privacy)
+#                  change)
+#                  + patches/upstream-wallet-stake-json.patch (v3.2.0 Phase 3: `stake
+#                  --plan-json`, `--result-json`, `--max-fee-atoms`; shared planner/executor,
+#                  exact-note/prep/merge fee preview, runtime fee cap before every proof,
+#                  lost-submitbond expected stake id; wallet-only; applied 11th/last)
 #   z0-miner       CPU miner (bundled as an optional binary, off by default; pool mode only;
 #                  upstream z0-Miner v1.0.0 + patches/miner-parent-watch.patch: with
 #                  Z0_MINER_PARENT_WATCH=1 (set by NodeService only for z0-miner) the miner
@@ -180,6 +184,12 @@ apply_patch "$ROOT/native/z0" "$ROOT/patches/android-log-privacy.patch"
 # weekly key instead of treating "not loaded yet" as "no voter key". Applied last, after
 # android-log-privacy; apply_patch is idempotent (reverse-check). No consensus change.
 apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-claim-binding-pairing.patch"
+# Phase 3 (v3.2.0): machine-readable stake plan/result JSON and the enforced fee cap for the
+# automatic-staking approval flow (`stake --plan-json --result-json --max-fee-atoms`). Applied
+# 11th/last, after upstream-wallet-claim-binding-pairing; apply_patch is idempotent
+# (reverse-check). Wallet-only; no consensus change. Companion:
+# patches/upstream-wallet-stake-json.md.
+apply_patch "$ROOT/native/z0" "$ROOT/patches/upstream-wallet-stake-json.patch"
 # WP2 F090 follow-up (Phase 1): parent-process watch for the bundled z0-miner. Applied to
 # native/z0-Miner (upstream z0-Miner v1.0.0) in the same idempotent style (reverse-check then
 # apply): with Z0_MINER_PARENT_WATCH=1 (NodeService sets it for z0-miner only; the argv is

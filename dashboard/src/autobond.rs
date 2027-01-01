@@ -230,6 +230,13 @@ pub struct BondInputs {
     pub recovery_pending: bool,
     /// A durable earlier intent has an unresolved broadcast outcome.
     pub prior_intent_unknown: bool,
+    /// v3.2.0 Phase 3: the validated machine-readable stake plan terms (patch 11 plan JSON).
+    /// When present the engine plans, digests and compares the FULL approval-relevant plan
+    /// (bond fee, preparing payment inputs/fee/floor/change, merges, total fee, remaining notes,
+    /// plan digest, chain, tip, identity) instead of only the bond fee and note amounts.
+    /// `None` keeps the legacy note-based planning used by older tests/states; a legacy plan
+    /// can never be committed from a route that requires a validated plan.
+    pub approval: Option<ApprovalTerms>,
 }
 
 impl Default for BondInputs {
@@ -256,8 +263,244 @@ impl Default for BondInputs {
             term_approved: true,
             recovery_pending: false,
             prior_intent_unknown: false,
+            approval: None,
         }
     }
+}
+
+/// Full approval-relevant terms of a validated CLI stake plan. Every field is exact integer
+/// atoms (no floats). Built only from a plan that passed the strict plan-JSON validation.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ApprovalTerms {
+    /// Chain name the plan was computed for (`plan.chain`); must equal the wallet network.
+    pub chain: String,
+    /// Bond creation fee (`--fee`, per bond), atoms.
+    pub bond_fee_atoms: u128,
+    /// Sender fee per preparing/merge payment (`--send-fee`), atoms.
+    pub send_fee_atoms: u128,
+    /// A new same-wallet preparing payment is needed for the bond.
+    pub prep_required: bool,
+    /// Number of input notes of the preparing payment.
+    pub prep_input_count: usize,
+    /// Atom amounts of the preparing payment's input notes (plan order).
+    pub prep_input_atoms: Vec<u128>,
+    /// FNV-1a-128 hex over the preparing payment's input notes (commitment or "-" and amount).
+    pub prep_inputs_hash: String,
+    /// The exact note amount sent to this wallet (`100 Z0 + bond fee`).
+    pub prep_to_self_atoms: u128,
+    /// Chain fee floor of the preparing payment's shape (0 when no new payment).
+    pub prep_fee_floor_atoms: u128,
+    /// Statement fee of the preparing payment: send fee + fee floor (0 when no new payment).
+    pub prep_payment_fee_atoms: u128,
+    /// Change the preparing payment returns to this wallet.
+    pub prep_change_atoms: u128,
+    /// Number of consolidation merge payments predicted before the preparing payment.
+    pub merge_count: usize,
+    /// Total input notes of all predicted merges.
+    pub merge_input_count: usize,
+    /// Total fees of the predicted merges (send fee + floor of each).
+    pub merge_fee_atoms: u128,
+    /// Total chain fee floors of the predicted merges.
+    pub merge_fee_floor_atoms: u128,
+    /// Total atoms of all merge inputs.
+    pub merge_input_total_atoms: u128,
+    /// All fees of the plan: bond fee + preparing payment fee + merge fees.
+    pub total_fee_atoms: u128,
+    /// Unspent, unlocked notes after the plan (atoms, ascending).
+    pub notes_after_atoms: Vec<u128>,
+    /// Sum of `notes_after_atoms`.
+    pub remaining_after_atoms: u128,
+    /// SHA3-256 hex of the CLI plan (`plan_digest`).
+    pub plan_digest: String,
+    /// Owner-approved fee limit (`settings.max_fee_atoms`) the plan was validated against.
+    pub fee_limit_atoms: u128,
+    /// Chain tip height when the CLI planned the preview.
+    pub tip_height: u64,
+    /// Witness reference height the plan reported for a creation built now.
+    pub reference_height: Option<u64>,
+}
+
+impl ApprovalTerms {
+    /// Whether the terms are internally consistent. Never trusts a caller: every arithmetic
+    /// relation the CLI plan guarantees is re-checked here before a plan can be committed.
+    pub fn wellformed(&self, ins: &BondInputs) -> bool {
+        if self.chain.trim().is_empty() || self.chain.len() > 32 {
+            return false;
+        }
+        if self.plan_digest.len() != 64 || !self.plan_digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        if self.prep_inputs_hash.len() != 32 || !self.prep_inputs_hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Some(need) = BOND_ATOMS.checked_add(self.bond_fee_atoms) else { return false };
+        if need != self.prep_to_self_atoms {
+            return false;
+        }
+        let Some(payment_fee) = self.send_fee_atoms.checked_add(self.prep_fee_floor_atoms) else { return false };
+        if payment_fee != self.prep_payment_fee_atoms {
+            return false;
+        }
+        // Each merge pays send_fee + its chain floor.
+        let Some(merge_expect) = self.send_fee_atoms.checked_mul(self.merge_count as u128).and_then(|x| x.checked_add(self.merge_fee_floor_atoms)) else { return false };
+        if merge_expect != self.merge_fee_atoms {
+            return false;
+        }
+        let prep_fee_part = if self.prep_required { self.prep_payment_fee_atoms } else { 0 };
+        let Some(total) = self.bond_fee_atoms.checked_add(prep_fee_part).and_then(|x| x.checked_add(self.merge_fee_atoms)) else { return false };
+        if total != self.total_fee_atoms || total != ins.fee_atoms {
+            return false;
+        }
+        if self.prep_required {
+            if self.prep_input_count == 0 || self.prep_input_count > MAX_PREP_INPUTS {
+                return false;
+            }
+            if self.prep_input_atoms.len() != self.prep_input_count {
+                return false;
+            }
+            let mut sum: u128 = 0;
+            for &a in &self.prep_input_atoms {
+                if a == 0 {
+                    return false;
+                }
+                let Some(s) = sum.checked_add(a) else { return false };
+                sum = s;
+            }
+            let Some(parts) = self.prep_to_self_atoms.checked_add(self.prep_payment_fee_atoms).and_then(|x| x.checked_add(self.prep_change_atoms)) else { return false };
+            if sum != parts {
+                return false;
+            }
+        } else {
+            // Exact prepared note: no new payment, no change, no merge.
+            if self.prep_payment_fee_atoms != 0 || self.prep_fee_floor_atoms != 0 || self.prep_change_atoms != 0 {
+                return false;
+            }
+            if self.merge_count != 0 || self.merge_fee_atoms != 0 || self.merge_fee_floor_atoms != 0 {
+                return false;
+            }
+            if self.prep_input_count != 1 || self.prep_input_atoms != vec![need] {
+                return false;
+            }
+        }
+        if self.notes_after_atoms.len() > 4096 {
+            return false;
+        }
+        let mut sum: u128 = 0;
+        let mut prev: u128 = 0;
+        for (i, &n) in self.notes_after_atoms.iter().enumerate() {
+            if n == 0 || (i > 0 && n < prev) {
+                return false;
+            }
+            prev = n;
+            let Some(s) = sum.checked_add(n) else { return false };
+            sum = s;
+        }
+        sum == self.remaining_after_atoms
+    }
+}
+
+/// What a stake result recorded about the preparing or merge payments it submitted.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RecordedPayment {
+    pub id: String,
+    /// `"stake_preparation"` or `"consolidation"`.
+    pub kind: String,
+    pub amount_atoms: u128,
+    pub fee_atoms: u128,
+    pub change_atoms: u128,
+    pub reference_height: u64,
+    pub valid_until_height: u64,
+    pub unconfirmed: bool,
+}
+
+/// What a stake result recorded about a created bond.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RecordedBond {
+    pub index: Option<u64>,
+    /// Stake-pool id (submitbond answer, or the expected stake id when the answer was lost).
+    pub id: String,
+    pub commitment: String,
+    pub reference_height: u64,
+    pub amount_atoms: u128,
+    pub fee_atoms: u128,
+    pub unconfirmed: bool,
+}
+
+/// Durable summary of the stake result JSON the watcher/reconcile read for an intent.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct OutcomeRecord {
+    pub ok: bool,
+    pub phase: String,
+    pub submitted: bool,
+    pub complete: bool,
+    pub error: Option<String>,
+    pub plan_digest: Option<String>,
+    pub fees_paid_atoms: u128,
+    pub bonds: Vec<RecordedBond>,
+    pub prep_payments: Vec<RecordedPayment>,
+    pub merges: Vec<RecordedPayment>,
+    /// Creation deadline of an unconfirmed bond (`reference_height + payment_window + 1`).
+    pub bond_deadline_height: Option<u64>,
+    /// Prep payment finality learned from the public node RPC (`gettxstatus`).
+    pub prep_final: bool,
+    pub prep_final_height: Option<u64>,
+    pub prep_checked_at: u64,
+    pub recorded_at: u64,
+    /// `"watcher"`, `"reconcile"`, `"dismiss"` or `"prepare"`.
+    pub source: String,
+    /// Node-reported conflict surfaced by reconcile (e.g. several new 100 Z0 bonds).
+    pub conflict: Option<String>,
+}
+
+/// Verified evidence the dismiss route computed for an unresolved intent.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DismissEvidence {
+    /// `"dismissed"` (money may have moved / outcome unknown) or `"failed"` (provably no money moved).
+    pub state: String,
+    /// Route-computed reason/evidence summary (no secrets).
+    pub note: String,
+    pub prep_payment_ids: Vec<String>,
+    pub merge_payment_ids: Vec<String>,
+    pub prep_fee_atoms: u128,
+    pub merge_fee_atoms: u128,
+    pub prep_to_self_atoms: u128,
+    pub fees_paid_atoms: u128,
+    pub recorded_bond_index: Option<u64>,
+    pub recorded_bond_commitment: Option<String>,
+    pub recorded_bond_id: Option<String>,
+    /// Baseline of exact 100 Z0 bond indices in the fresh cached bonds list (at dismissal).
+    pub baseline_known: bool,
+    pub baseline_idx: Vec<u64>,
+    /// Owner chose to stop automatic staking after this dismissal.
+    pub stop_after_prep: bool,
+}
+
+/// A dismissed / provably-failed intent kept so a late matching bond is surfaced (never
+/// silently double counted) by reconcile.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DismissedIntent {
+    pub intent_id: u64,
+    pub at: u64,
+    /// `"dismissed"` or `"failed"`.
+    pub state: String,
+    pub baseline_known: bool,
+    pub baseline_idx: Vec<u64>,
+    pub recorded_bond_index: Option<u64>,
+    pub recorded_bond_commitment: Option<String>,
+    pub recorded_bond_id: Option<String>,
+    pub fee_atoms: u128,
+    pub prep_fee_atoms: u128,
+    pub prep_payment_ids: Vec<String>,
+    /// Set when reconcile surfaced a late bond: (index, height, matched_by_recorded_index, at).
+    pub late_bond: Option<LateBond>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LateBond {
+    pub index: u64,
+    pub height: Option<u64>,
+    pub matched: bool,
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -296,15 +539,46 @@ pub struct SelfPayment {
     pub to_self_atoms: u128,
     /// Leftover returned to the SAME wallet as change.
     pub change_atoms: u128,
+    // ---- additive Phase 3 approval fields (legacy note-based plans: zero/empty) ----
+    /// Statement fee of the preparing payment (`send_fee + fee floor`).
+    pub fee_atoms: u128,
+    /// Chain fee floor of the preparing payment's shape.
+    pub fee_floor_atoms: u128,
+    /// Number of consolidation merge payments predicted before this preparing payment.
+    pub merge_count: usize,
+    /// Total fees of the predicted merges.
+    pub merge_fee_atoms: u128,
+    /// Total atoms of all merge inputs.
+    pub merge_input_total_atoms: u128,
+    /// FNV-1a-128 hex over the input notes (commitment or "-" and amount).
+    pub inputs_hash: String,
+}
+
+impl SelfPayment {
+    fn legacy(input_atoms: Vec<u128>, to_self_atoms: u128, change_atoms: u128) -> SelfPayment {
+        SelfPayment { input_atoms, to_self_atoms, change_atoms, fee_atoms: 0, fee_floor_atoms: 0, merge_count: 0, merge_fee_atoms: 0, merge_input_total_atoms: 0, inputs_hash: String::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BondPlan {
     pub bond_atoms: u128,
+    /// Bond creation fee (legacy plans: the only fee).
     pub fee_atoms: u128,
     pub prep: Option<SelfPayment>,
     pub remaining_after_atoms: u128,
     pub notes_after: Vec<u128>,
+    // ---- additive Phase 3 approval fields (legacy plans: defaults) ----
+    /// All fees of the plan: bond fee + preparing payment fee + merge fees.
+    pub total_fee_atoms: u128,
+    /// A new same-wallet preparing payment is needed.
+    pub prep_required: bool,
+    /// CLI plan digest (SHA3-256 hex); empty for legacy plans.
+    pub plan_digest: String,
+    /// Chain name the plan was computed for.
+    pub chain: String,
+    /// Full approval terms (None for legacy note-based plans).
+    pub approval: Option<ApprovalTerms>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +593,10 @@ pub enum IntentState {
     Unknown,
     Cancelled,
     Stopped,
+    /// The same-wallet preparing payment (or merge) was submitted but no bond creation is
+    /// recorded: "prep_paid_bond_missing". Never auto-creates another bond or preparation
+    /// payment; only a matching new bond confirms it, verified evidence dismisses it.
+    PrepPaid,
 }
 
 impl IntentState {
@@ -334,6 +612,7 @@ impl IntentState {
             IntentState::Unknown => "unknown",
             IntentState::Cancelled => "cancelled",
             IntentState::Stopped => "stopped",
+            IntentState::PrepPaid => "prep_paid",
         }
     }
     pub fn parse(s: &str) -> Option<IntentState> {
@@ -348,6 +627,7 @@ impl IntentState {
             "unknown" => Some(IntentState::Unknown),
             "cancelled" => Some(IntentState::Cancelled),
             "stopped" => Some(IntentState::Stopped),
+            "prep_paid" | "prep_paid_bond_missing" => Some(IntentState::PrepPaid),
             _ => None,
         }
     }
@@ -363,6 +643,7 @@ impl IntentState {
             IntentState::Unknown => "Outcome unknown - reconcile",
             IntentState::Cancelled => "Cancelled",
             IntentState::Stopped => "Stopped",
+            IntentState::PrepPaid => "Prepared payment paid - bond missing",
         }
     }
 }
@@ -388,13 +669,22 @@ pub struct Intent {
     pub next_action: String,
     /// Chain tip hash the proposal was prepared against (bound into the digest).
     pub tip_hash: String,
+    // ---- additive Phase 3 approval fields ----
+    /// Run id of the approved prepared preview (`intent:nonce`); empty for legacy intents.
+    pub run_id: String,
+    /// Durable summary of the stake result JSON (None for legacy intents or before a result).
+    pub outcome: Option<OutcomeRecord>,
+    /// Node-reported conflict kept on the intent (several new bonds, mismatching result index).
+    pub conflict: Option<String>,
+    /// When the intent entered PrepPaid (0 = never).
+    pub prep_paid_at: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub id: u64,
     pub at: u64,
-    /// "confirmed" | "failed" | "stopped".
+    /// "confirmed" | "failed" | "stopped" | "dismissed" | "late_bond".
     pub state: String,
     pub amount_atoms: u128,
     pub fee_atoms: u128,
@@ -402,6 +692,43 @@ pub struct HistoryEntry {
     pub confirmed_height: Option<u64>,
     pub next_action: String,
     pub note: String,
+    // ---- additive Phase 3 approval fields ----
+    /// Total fees paid (bond fee + preparing/merge payment fees).
+    pub total_fee_atoms: u128,
+    pub prep_fee_atoms: u128,
+    pub merge_fee_atoms: u128,
+    pub bond_index: Option<u64>,
+    pub bond_id: Option<String>,
+    pub bond_reference: Option<u64>,
+    pub plan_digest: String,
+    pub prep_payment_ids: Vec<String>,
+    pub merge_payment_ids: Vec<String>,
+}
+
+impl HistoryEntry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(id: u64, at: u64, state: &str, amount_atoms: u128, fee_atoms: u128, prep_atoms: u128, confirmed_height: Option<u64>, next_action: &str, note: String) -> HistoryEntry {
+        HistoryEntry {
+            id,
+            at,
+            state: state.to_string(),
+            amount_atoms,
+            fee_atoms,
+            prep_atoms,
+            confirmed_height,
+            next_action: next_action.to_string(),
+            note,
+            total_fee_atoms: fee_atoms,
+            prep_fee_atoms: 0,
+            merge_fee_atoms: 0,
+            bond_index: None,
+            bond_id: None,
+            bond_reference: None,
+            plan_digest: String::new(),
+            prep_payment_ids: Vec::new(),
+            merge_payment_ids: Vec::new(),
+        }
+    }
 }
 
 /// Archive of confirmed bond transactions (intent id -> txid/height) so a reconfirmation after a
@@ -419,7 +746,7 @@ pub struct ConfirmedTx {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
-enum J {
+pub(crate) enum J {
     Null,
     Bool(bool),
     Num(String),
@@ -429,39 +756,39 @@ enum J {
 }
 
 impl J {
-    fn u(v: u128) -> J {
+    pub(crate) fn u(v: u128) -> J {
         J::Num(v.to_string())
     }
-    fn ou(v: Option<u128>) -> J {
+    pub(crate) fn ou(v: Option<u128>) -> J {
         v.map(J::u).unwrap_or(J::Null)
     }
-    fn u64(v: u64) -> J {
+    pub(crate) fn u64(v: u64) -> J {
         J::Num(v.to_string())
     }
-    fn ou64(v: Option<u64>) -> J {
+    pub(crate) fn ou64(v: Option<u64>) -> J {
         v.map(J::u64).unwrap_or(J::Null)
     }
-    fn s(v: &str) -> J {
+    pub(crate) fn s(v: &str) -> J {
         J::Str(v.to_string())
     }
-    fn os(v: &Option<String>) -> J {
+    pub(crate) fn os(v: &Option<String>) -> J {
         v.as_deref().map(J::s).unwrap_or(J::Null)
     }
-    fn get(&self, key: &str) -> Option<&J> {
+    pub(crate) fn get(&self, key: &str) -> Option<&J> {
         if let J::Obj(v) = self {
             v.iter().rev().find(|(k, _)| k == key).map(|(_, x)| x)
         } else {
             None
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         if let J::Bool(b) = self {
             Some(*b)
         } else {
             None
         }
     }
-    fn as_u128(&self) -> Option<u128> {
+    pub(crate) fn as_u128(&self) -> Option<u128> {
         if let J::Num(raw) = self {
             if !raw.is_empty() && raw.bytes().all(|c| c.is_ascii_digit()) {
                 return raw.parse::<u128>().ok();
@@ -469,17 +796,17 @@ impl J {
         }
         None
     }
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         self.as_u128().and_then(|v| u64::try_from(v).ok())
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         if let J::Str(s) = self {
             Some(s.as_str())
         } else {
             None
         }
     }
-    fn as_arr(&self) -> Option<&[J]> {
+    pub(crate) fn as_arr(&self) -> Option<&[J]> {
         if let J::Arr(a) = self {
             Some(a.as_slice())
         } else {
@@ -516,10 +843,14 @@ impl J {
             }
         }
     }
-    fn dump(&self) -> String {
+    pub(crate) fn dump(&self) -> String {
         let mut o = String::new();
         self.write(&mut o);
         o
+    }
+    /// Build an object from owned pairs (helper for the new approval JSON views).
+    pub(crate) fn obj(v: Vec<(&str, J)>) -> J {
+        J::Obj(v.into_iter().map(|(k, x)| (k.to_string(), x)).collect())
     }
 }
 
@@ -549,7 +880,7 @@ struct JsonParser<'a> {
     depth: usize,
 }
 
-fn parse_json(s: &str) -> Result<J, String> {
+pub(crate) fn parse_json(s: &str) -> Result<J, String> {
     let mut p = JsonParser { b: s.as_bytes(), i: 0, depth: 0 };
     p.skip_ws();
     let v = p.value()?;
@@ -849,7 +1180,7 @@ impl<'a> JsonParser<'a> {
 const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
-fn fnv1a128_hex(bytes: &[u8]) -> String {
+pub(crate) fn fnv1a128_hex(bytes: &[u8]) -> String {
     let mut h = FNV1A_128_OFFSET;
     for &b in bytes {
         h ^= b as u128;
@@ -977,13 +1308,20 @@ fn find_prep_subset(notes: &[u128], need: u128) -> Option<(Vec<usize>, u128)> {
 fn prep_payment(notes: &[u128], need: u128) -> Option<SelfPayment> {
     let (idxs, sum) = find_prep_subset(notes, need)?;
     let input_atoms: Vec<u128> = idxs.iter().map(|&i| notes[i]).collect();
-    Some(SelfPayment { input_atoms, to_self_atoms: need, change_atoms: sum.checked_sub(need)? })
+    Some(SelfPayment::legacy(input_atoms, need, sum.checked_sub(need)?))
 }
 
 /// Committable plan for the given inputs (prep=None when no preparation is needed,
 /// Some(..) when a same-wallet preparation payment is planned). Returns None when the inputs
 /// cannot support a plan.
+///
+/// When `ins.approval` holds validated CLI plan terms, the plan is built from those terms
+/// (bond creation fee, preparing payment inputs/fee/floor/change, merges, total fee, remaining
+/// notes, plan digest and chain) so the intent stores and compares the FULL approved plan.
 fn plan_for(ins: &BondInputs) -> Option<BondPlan> {
+    if let Some(t) = &ins.approval {
+        return plan_from_approval(ins, t);
+    }
     let fee = ins.fee_atoms;
     let need = BOND_ATOMS.checked_add(fee)?;
     let rem = ins.free_spendable_atoms.checked_sub(need)?;
@@ -1023,6 +1361,11 @@ fn plan_for(ins: &BondInputs) -> Option<BondPlan> {
             prep: None,
             remaining_after_atoms: rem,
             notes_after,
+            total_fee_atoms: fee,
+            prep_required: false,
+            plan_digest: String::new(),
+            chain: String::new(),
+            approval: None,
         })
     } else {
         if !ins.preparation_permitted {
@@ -1052,8 +1395,51 @@ fn plan_for(ins: &BondInputs) -> Option<BondPlan> {
             prep: Some(prep),
             remaining_after_atoms: rem,
             notes_after,
+            total_fee_atoms: fee,
+            prep_required: true,
+            plan_digest: String::new(),
+            chain: String::new(),
+            approval: None,
         })
     }
+}
+
+/// Plan built from validated CLI plan terms (`ins.approval`). Every relation is re-checked
+/// here; any inconsistency yields None (not committable).
+fn plan_from_approval(ins: &BondInputs, t: &ApprovalTerms) -> Option<BondPlan> {
+    if !t.wellformed(ins) {
+        return None;
+    }
+    if !(ins.prepared_note == !t.prep_required && ins.preparation_permitted == t.prep_required) {
+        return None;
+    }
+    let prep = if t.prep_required {
+        Some(SelfPayment {
+            input_atoms: t.prep_input_atoms.clone(),
+            to_self_atoms: t.prep_to_self_atoms,
+            change_atoms: t.prep_change_atoms,
+            fee_atoms: t.prep_payment_fee_atoms,
+            fee_floor_atoms: t.prep_fee_floor_atoms,
+            merge_count: t.merge_count,
+            merge_fee_atoms: t.merge_fee_atoms,
+            merge_input_total_atoms: t.merge_input_total_atoms,
+            inputs_hash: t.prep_inputs_hash.clone(),
+        })
+    } else {
+        None
+    };
+    Some(BondPlan {
+        bond_atoms: BOND_ATOMS,
+        fee_atoms: t.bond_fee_atoms,
+        prep,
+        remaining_after_atoms: t.remaining_after_atoms,
+        notes_after: t.notes_after_atoms.clone(),
+        total_fee_atoms: t.total_fee_atoms,
+        prep_required: t.prep_required,
+        plan_digest: t.plan_digest.clone(),
+        chain: t.chain.clone(),
+        approval: Some(t.clone()),
+    })
 }
 
 /// Display-only placeholder plan for cases where no committable plan exists (e.g. preparation
@@ -1068,6 +1454,11 @@ fn display_plan(ins: &BondInputs) -> BondPlan {
         prep: None,
         remaining_after_atoms: rem,
         notes_after: notes,
+        total_fee_atoms: ins.fee_atoms,
+        prep_required: false,
+        plan_digest: String::new(),
+        chain: String::new(),
+        approval: None,
     }
 }
 
@@ -1138,6 +1529,61 @@ pub fn compute_input_digest(ins: &BondInputs, tip_hash: &str, term: &str, identi
     s.push_str(&tip_hash.len().to_string());
     s.push(':');
     s.push_str(tip_hash);
+    // Phase 3: when validated CLI plan terms are present, bind the FULL approval-relevant plan
+    // into the digest (any change to any of these fields changes the digest and the commit
+    // refuses with "inputs changed"). Legacy inputs (approval = None) hash exactly as before.
+    if let Some(t) = &ins.approval {
+        s.push_str(";approval=v1");
+        s.push_str(";chain=");
+        s.push_str(&t.chain.len().to_string());
+        s.push(':');
+        s.push_str(&t.chain);
+        s.push_str(&format!(
+            ";bond_fee={};send_fee={};prep_required={};prep_count={};prep_to_self={};prep_floor={};prep_fee={};prep_change={};merge_count={};merge_inputs={};merge_fee={};merge_floor={};merge_input_total={};total_fee={};remaining={};tip_height={};ref_height={};fee_limit={};plan_digest=",
+            t.bond_fee_atoms,
+            t.send_fee_atoms,
+            if t.prep_required { "1" } else { "0" },
+            t.prep_input_count,
+            t.prep_to_self_atoms,
+            t.prep_fee_floor_atoms,
+            t.prep_payment_fee_atoms,
+            t.prep_change_atoms,
+            t.merge_count,
+            t.merge_input_count,
+            t.merge_fee_atoms,
+            t.merge_fee_floor_atoms,
+            t.merge_input_total_atoms,
+            t.total_fee_atoms,
+            t.remaining_after_atoms,
+            t.tip_height,
+            t.reference_height.map(|h| h.to_string()).unwrap_or_else(|| "null".to_string()),
+            t.fee_limit_atoms
+        ));
+        s.push_str(&t.plan_digest.len().to_string());
+        s.push(':');
+        s.push_str(&t.plan_digest);
+        s.push_str(";prep_inputs_hash=");
+        s.push_str(&t.prep_inputs_hash.len().to_string());
+        s.push(':');
+        s.push_str(&t.prep_inputs_hash);
+        s.push_str(";prep_input_atoms=[");
+        for (i, n) in t.prep_input_atoms.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&n.to_string());
+        }
+        s.push(']');
+        s.push_str(";notes_after=[");
+        for (i, n) in t.notes_after_atoms.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&n.to_string());
+        }
+        s.push(']');
+        s.push_str(";has_approval=1");
+    }
     fnv1a128_hex(s.as_bytes())
 }
 
@@ -1219,6 +1665,8 @@ pub struct Engine {
     pub seen_manual_conflict: bool,
     /// Durable archive of confirmed bond transactions (reorg / reconfirmation safety).
     pub confirmed_txs: Vec<ConfirmedTx>,
+    /// Dismissed / provably-failed intents (late bonds are surfaced against them by reconcile).
+    pub dismissed: Vec<DismissedIntent>,
 }
 
 impl Default for Engine {
@@ -1236,6 +1684,7 @@ impl Engine {
             next_id: 1,
             seen_manual_conflict: false,
             confirmed_txs: Vec::new(),
+            dismissed: Vec::new(),
         }
     }
 
@@ -1288,6 +1737,11 @@ impl Engine {
                     return settle(base, AutoState::Pending, "unknown_outcome",
                         "The broadcast outcome of the previous 100 Z0 bond is unknown. No new bond can be created until it is reconciled.",
                         "Reconcile the previous bond transaction; no new bond or replacement will be created");
+                }
+                IntentState::PrepPaid => {
+                    return settle(base, AutoState::Pending, "prep_paid_bond_missing",
+                        "The same-wallet preparing payment was submitted but no 100 Z0 bond is recorded yet. No new bond or preparing payment is created automatically.",
+                        "Wait for the bond to confirm, reconcile against the bonds list, or dismiss with verified evidence");
                 }
                 _ => {}
             }
@@ -1360,7 +1814,28 @@ impl Engine {
         let max_fee = ins.max_fee_atoms;
         let mut e = base;
         let need = BOND_ATOMS.checked_add(fee);
-        let rem = need.and_then(|n| free.checked_sub(n));
+        let (rem, prep_required, prep_self, prep_possible) = if let Some(t) = &ins.approval {
+            // Phase 3: validated CLI plan terms. `fee` is the plan's TOTAL fee (bond fee +
+            // preparing payment fee + merge fees); remaining and preparation details come from
+            // the plan, not from a note-sum heuristic.
+            let wellformed = t.wellformed(ins);
+            let possible = if t.prep_required {
+                ins.preparation_permitted && ins.prepared_note == false && wellformed
+            } else {
+                ins.prepared_note && wellformed
+            };
+            (Some(t.remaining_after_atoms), t.prep_required, if t.prep_required { t.prep_to_self_atoms } else { 0 }, possible)
+        } else {
+            let rem = need.and_then(|n| free.checked_sub(n));
+            let prep_possible = if ins.prepared_note {
+                true
+            } else if ins.preparation_permitted {
+                need.and_then(|n| prep_payment(&ins.notes_atoms, n)).is_some()
+            } else {
+                false
+            };
+            (rem, !ins.prepared_note, if !ins.prepared_note { BOND_ATOMS.saturating_add(fee) } else { 0 }, prep_possible)
+        };
         let fee_exceeds_limit = fee > max_fee;
         let remainder_below_ten =
             fee > 0 && rem.map_or(true, |r| r < MIN_REMAINDER_AFTER_NONZERO_FEE_ATOMS);
@@ -1370,15 +1845,8 @@ impl Engine {
 
         // Note / preparation analysis. The bond is ALWAYS exactly 100 Z0; a fee is never absorbed
         // by changing the denomination.
-        e.prep_required = !ins.prepared_note;
-        e.prep_self_payment_atoms = if e.prep_required { BOND_ATOMS.saturating_add(fee) } else { 0 };
-        let prep_possible = if ins.prepared_note {
-            true
-        } else if ins.preparation_permitted {
-            need.and_then(|n| prep_payment(&ins.notes_atoms, n)).is_some()
-        } else {
-            false
-        };
+        e.prep_required = prep_required;
+        e.prep_self_payment_atoms = prep_self;
 
         let eff_authorised = ins.authorised && self.settings.authorised;
         let eff_term_approved = ins.term_approved && self.settings.term_approved;
@@ -1500,7 +1968,8 @@ impl Engine {
                     | IntentState::Submitting
                     | IntentState::Broadcast
                     | IntentState::Pending
-                    | IntentState::Unknown => {
+                    | IntentState::Unknown
+                    | IntentState::PrepPaid => {
                         return Err("cannot change wallet identity while a bond intent is in flight".to_string());
                     }
                     _ => {}
@@ -1551,6 +2020,9 @@ impl Engine {
                 }
                 IntentState::Broadcast | IntentState::Pending | IntentState::Unknown => {
                     p.next_action = "Automatic staking disabled; reconcile the existing broadcast only. No new bond will be created".to_string();
+                }
+                IntentState::PrepPaid => {
+                    p.next_action = "Automatic staking disabled; the preparing payment was submitted. Reconcile or dismiss with verified evidence; no new bond or preparation payment will be created automatically".to_string();
                 }
                 _ => {}
             },
@@ -1625,6 +2097,10 @@ impl Engine {
             failure: None,
             next_action: eval.next_action.clone(),
             tip_hash: tip_hash.to_string(),
+            run_id: String::new(),
+            outcome: None,
+            conflict: None,
+            prep_paid_at: 0,
         });
         Ok(self.evaluate(ins))
     }
@@ -1737,6 +2213,25 @@ impl Engine {
             Some(pl) => pl,
             None => return Err("bond not committable: plan unavailable".to_string()),
         };
+        // Phase 3: the full approved plan must equal the plan stored at prepare time (defence in
+        // depth beside the digest check: bond fee, preparing payment inputs/fee/floor/change,
+        // merges, total fee, remaining notes, plan digest and chain).
+        if refreshed.approval.is_some() {
+            let stored = &self.pending.as_ref().unwrap().plan;
+            if stored.approval.is_none() || stored != &plan {
+                return Err("inputs changed; fresh approval required".to_string());
+            }
+            // The owner-approved fee limit is a hard cap for validated plans: a plan whose total
+            // fee exceeds it is refused (owner_confirmed_fee never overrides the cap).
+            if let Some(t) = &refreshed.approval {
+                if t.total_fee_atoms > refreshed.max_fee_atoms || t.total_fee_atoms > t.fee_limit_atoms {
+                    return Err(format!(
+                        "fee cap exceeded: the plan's total fee is {} atoms, above the approved fee limit of {} atoms; raise the fee limit with fresh authentication and prepare again",
+                        t.total_fee_atoms, refreshed.max_fee_atoms
+                    ));
+                }
+            }
+        }
         if eval.disclosure_required && !owner_confirmed_fee {
             let text = fee_disclosure_text(&eval, refreshed);
             return Err(format!("fee disclosure not confirmed by owner: {}", text));
@@ -1750,15 +2245,27 @@ impl Engine {
         if plan.bond_atoms != BOND_ATOMS {
             return Err("bond denomination must be exactly 100 Z0".to_string());
         }
-        let need = BOND_ATOMS.checked_add(plan.fee_atoms).ok_or_else(|| "fee overflow".to_string())?;
-        let rem = refreshed
-            .free_spendable_atoms
-            .checked_sub(need)
-            .ok_or_else(|| "insufficient funds for bond plus fee".to_string())?;
+        // With validated plan terms the remainder is the plan's own predicted remaining notes
+        // (free notes after the run: notes_after sum), not free - bond - fee; the bond creation
+        // fee is the plan's `--fee`, not the total fee.
+        let (rem, fee_for_remainder) = match &refreshed.approval {
+            Some(t) => {
+                let _need = BOND_ATOMS.checked_add(t.bond_fee_atoms).ok_or_else(|| "fee overflow".to_string())?;
+                (t.remaining_after_atoms, plan.total_fee_atoms)
+            }
+            None => {
+                let need = BOND_ATOMS.checked_add(plan.fee_atoms).ok_or_else(|| "fee overflow".to_string())?;
+                let rem = refreshed
+                    .free_spendable_atoms
+                    .checked_sub(need)
+                    .ok_or_else(|| "insufficient funds for bond plus fee".to_string())?;
+                (rem, plan.fee_atoms)
+            }
+        };
         if rem != plan.remaining_after_atoms {
             return Err("plan remainder mismatch".to_string());
         }
-        if plan.remaining_after_atoms < MIN_REMAINDER_AFTER_NONZERO_FEE_ATOMS && plan.fee_atoms > 0 && !owner_confirmed_fee {
+        if plan.remaining_after_atoms < MIN_REMAINDER_AFTER_NONZERO_FEE_ATOMS && fee_for_remainder > 0 && !owner_confirmed_fee {
             return Err("fee leaves less than 10 Z0; owner confirmation of fee and remainder required".to_string());
         }
         let intent_id = self.pending.as_ref().unwrap().id;
@@ -1823,17 +2330,17 @@ impl Engine {
             self.settings.enabled = false;
             self.settings.background_permission = false;
             let _ = self.pending.take();
-            let entry = HistoryEntry {
-                id: intent_id,
-                at: now,
-                state: "stopped".to_string(),
-                amount_atoms: 0,
-                fee_atoms: fee,
-                prep_atoms: if had_prep { to_self } else { 0 },
-                confirmed_height: None,
-                next_action: "None".to_string(),
-                note: "Automatic staking stopped after the same-wallet preparation payment was confirmed; no bond was created.".to_string(),
-            };
+            let entry = HistoryEntry::new(
+                intent_id,
+                now,
+                "stopped",
+                0,
+                fee,
+                if had_prep { to_self } else { 0 },
+                None,
+                "None",
+                "Automatic staking stopped after the same-wallet preparation payment was confirmed; no bond was created.".to_string(),
+            );
             self.push_history(entry);
             return Ok(EngineEvent::StopAfterPrep { auto_disabled: true });
         }
@@ -1934,12 +2441,144 @@ impl Engine {
         }
     }
 
+    /// Record that the stake run reported a bond creation (accepted or answer lost/unconfirmed).
+    /// Allowed from Approved / Submitting / Broadcast / Pending / Unknown / PrepPaid; the intent
+    /// moves to Pending (confirmation is decided only by reconcile against the confirmed bonds
+    /// list). Never signs, never replaces: `broadcast_count` is set to exactly one.
+    pub fn record_bond_submitted(&mut self, intent_id: u64, mut record: OutcomeRecord, now: u64) -> Result<IntentState, String> {
+        record.recorded_at = now;
+        let p = self.pending.as_mut().ok_or_else(|| "no pending bond intent".to_string())?;
+        if p.id != intent_id {
+            return Err(format!("intent id {} does not match pending intent {}", intent_id, p.id));
+        }
+        match p.state {
+            IntentState::Proposed | IntentState::Confirmed | IntentState::Failed | IntentState::Cancelled | IntentState::Stopped => {
+                return Err(format!("cannot record a submitted bond from state {}", p.state.as_str()));
+            }
+            _ => {}
+        }
+        if record.bonds.is_empty() {
+            return Err("a submitted bond outcome must record the bond".to_string());
+        }
+        if record.conflict.is_none() {
+            record.conflict = p.conflict.clone();
+        }
+        if let Some(b) = record.bonds.first() {
+            if p.broadcast_txid.is_none() && !b.id.is_empty() {
+                p.broadcast_txid = Some(b.id.clone());
+            }
+        }
+        if p.broadcast_at.is_none() {
+            p.broadcast_at = Some(now);
+        }
+        p.broadcast_count = 1;
+        p.state = IntentState::Pending;
+        p.outcome = Some(record);
+        p.failure = None;
+        p.next_action = "Bond creation recorded; wait for the confirmed bonds list to show the new 100 Z0 bond (reconcile confirms; never create a replacement)".to_string();
+        Ok(p.state)
+    }
+
+    /// Record the "prep paid, bond missing" outcome: same-wallet preparing/merge payments were
+    /// submitted but no bond creation is recorded. Durable state PrepPaid. Never auto-creates
+    /// another bond or preparation payment; only a matching bond confirms it or verified
+    /// evidence dismisses it.
+    pub fn mark_prep_paid(&mut self, intent_id: u64, mut record: OutcomeRecord, now: u64) -> Result<IntentState, String> {
+        record.recorded_at = now;
+        let p = self.pending.as_mut().ok_or_else(|| "no pending bond intent".to_string())?;
+        if p.id != intent_id {
+            return Err(format!("intent id {} does not match pending intent {}", intent_id, p.id));
+        }
+        match p.state {
+            IntentState::Submitting | IntentState::Broadcast | IntentState::Pending | IntentState::Unknown | IntentState::PrepPaid => {}
+            other => return Err(format!("cannot record a paid preparation from state {}", other.as_str())),
+        }
+        if record.conflict.is_none() {
+            record.conflict = p.conflict.clone();
+        }
+        p.state = IntentState::PrepPaid;
+        if p.prep_paid_at == 0 {
+            p.prep_paid_at = now;
+        }
+        p.outcome = Some(record);
+        p.next_action = "The preparing payment was submitted but no bond is recorded: wait for the bond to confirm, reconcile against the bonds list, or dismiss with verified evidence. No new bond or preparation payment is created automatically".to_string();
+        Ok(p.state)
+    }
+
+    /// Record the outcome of a stake result that could not be classified, keep/put the intent
+    /// in Unknown, and keep the recorded payment/bond ids for disclosure and dismissal evidence.
+    pub fn mark_unknown_with_outcome(&mut self, intent_id: u64, mut record: OutcomeRecord, now: u64) -> Result<IntentState, String> {
+        record.recorded_at = now;
+        let p = self.pending.as_mut().ok_or_else(|| "no pending bond intent".to_string())?;
+        if p.id != intent_id {
+            return Err(format!("intent id {} does not match pending intent {}", intent_id, p.id));
+        }
+        match p.state {
+            IntentState::Approved | IntentState::Submitting | IntentState::Broadcast | IntentState::Pending | IntentState::Unknown => {
+                p.state = IntentState::Unknown;
+            }
+            other => return Err(format!("cannot mark unknown from state {}", other.as_str())),
+        }
+        if record.conflict.is_none() {
+            record.conflict = p.conflict.clone();
+        }
+        p.outcome = Some(record);
+        p.next_action = "Outcome unknown: reconcile against the confirmed bonds list or dismiss with verified evidence; no new bond or replacement will be created".to_string();
+        Ok(p.state)
+    }
+
+    /// Attach a node-observed conflict note to the pending intent (several new 100 Z0 bonds or a
+    /// result/cache index mismatch). Never confirms a bond by itself.
+    pub fn note_conflict(&mut self, intent_id: u64, conflict: &str, now: u64) -> bool {
+        let _ = now;
+        let Some(p) = self.pending.as_mut() else { return false };
+        if p.id != intent_id {
+            return false;
+        }
+        let c = conflict.trim().to_string();
+        if c.is_empty() || p.conflict.as_deref() == Some(c.as_str()) {
+            return false;
+        }
+        p.conflict = Some(c);
+        if let Some(o) = p.outcome.as_mut() {
+            o.conflict = p.conflict.clone();
+        }
+        p.next_action = "Manual review required: reconcile found a conflicting 100 Z0 bond set for this intent; no bond was confirmed automatically and no replacement will be created".to_string();
+        self.seen_manual_conflict = true;
+        true
+    }
+
+    /// Record prep payment finality learned from the public node RPC (`gettxstatus`).
+    pub fn mark_prep_finality(&mut self, intent_id: u64, final_: bool, height: Option<u64>, now: u64) -> bool {
+        let Some(p) = self.pending.as_mut() else { return false };
+        if p.id != intent_id {
+            return false;
+        }
+        let Some(o) = p.outcome.as_mut() else { return false };
+        // Only a change of finality/height (or the first positive check) is a state change;
+        // repeated checks at later times do not churn the persisted state.
+        let changed = o.prep_final != final_ || o.prep_final_height != height || (final_ && o.prep_checked_at == 0);
+        if !changed {
+            return false;
+        }
+        o.prep_final = final_;
+        o.prep_final_height = height;
+        o.prep_checked_at = now;
+        true
+    }
+
     /// Record on-chain confirmation. Only once per intent; idempotent afterwards. Clears the
     /// pending slot and appends exactly one Confirmed history entry (the only way a bond counts).
     pub fn mark_confirmed(&mut self, intent_id: u64, height: u64, now: u64) -> Result<(), String> {
-        if let Some(h) = self.history.iter().find(|h| h.id == intent_id && is_confirmed_state(&h.state)) {
+        self.mark_confirmed_bond(intent_id, height, None, now)
+    }
+
+    /// As [`Engine::mark_confirmed`], also recording the confirmed wallet bond index (from the
+    /// fresh cached bonds list) in the history entry. Allowed from Submitting / Pending /
+    /// Unknown / PrepPaid (and the legacy Broadcast / Approved states).
+    pub fn mark_confirmed_bond(&mut self, intent_id: u64, height: u64, bond_index: Option<u64>, now: u64) -> Result<(), String> {
+        if self.history.iter().any(|h| h.id == intent_id && is_confirmed_state(&h.state)) {
             // Already recorded once: a repeated confirmation is the same single bond.
-            let _ = h;
             return Ok(());
         }
         {
@@ -1958,17 +2597,18 @@ impl Engine {
                 | IntentState::Submitting
                 | IntentState::Broadcast
                 | IntentState::Pending
-                | IntentState::Unknown => {}
+                | IntentState::Unknown
+                | IntentState::PrepPaid => {}
                 other => {
                     return Err(format!("cannot confirm a bond from state {}", other.as_str()));
                 }
             }
         }
-        self.finalize_confirmed(intent_id, height, now);
+        self.finalize_confirmed(intent_id, height, bond_index, now);
         Ok(())
     }
 
-    fn finalize_confirmed(&mut self, intent_id: u64, height: u64, now: u64) -> bool {
+    fn finalize_confirmed(&mut self, intent_id: u64, height: u64, bond_index: Option<u64>, now: u64) -> bool {
         if let Some(h) = self.history.iter_mut().find(|h| h.id == intent_id && is_confirmed_state(&h.state)) {
             // Re-confirmation of the same single bond (e.g. after a reorg): update the height only.
             h.confirmed_height = Some(height);
@@ -1998,31 +2638,57 @@ impl Engine {
         }
         let prep_atoms = p.plan.prep.as_ref().map(|x| x.to_self_atoms).unwrap_or(0);
         let amount = p.plan.bond_atoms;
-        let fee = p.plan.fee_atoms;
-        let txid = p.broadcast_txid.clone();
-        let note = format!(
-            "Bond of {} Z0 confirmed at height {}{}.",
-            fmt_z0_atoms(amount),
-            height,
-            if prep_atoms > 0 {
-                format!(" (same-wallet preparation of {} Z0, fee {} Z0)", fmt_z0_atoms(prep_atoms), fmt_z0_atoms(fee))
-            } else if fee > 0 {
-                format!(" (fee {} Z0)", fmt_z0_atoms(fee))
-            } else {
-                String::new()
-            }
-        );
-        let entry = HistoryEntry {
-            id: intent_id,
-            at: now,
-            state: "confirmed".to_string(),
-            amount_atoms: amount,
-            fee_atoms: fee,
-            prep_atoms,
-            confirmed_height: Some(height),
-            next_action: "Rescan and re-evaluate automatic staking".to_string(),
-            note,
+        let total_fee = p.plan.total_fee_atoms;
+        let prep_fee = p.plan.approval.as_ref().map(|a| if a.prep_required { a.prep_payment_fee_atoms } else { 0 }).unwrap_or(0);
+        let merge_fee = p.plan.approval.as_ref().map(|a| a.merge_fee_atoms).unwrap_or(0);
+        let (prep_ids, merge_ids, rec_bond) = match &p.outcome {
+            Some(o) => (
+                o.prep_payments.iter().map(|x| x.id.clone()).collect::<Vec<_>>(),
+                o.merges.iter().map(|x| x.id.clone()).collect::<Vec<_>>(),
+                o.bonds.first().cloned(),
+            ),
+            None => (Vec::new(), Vec::new(), None),
         };
+        let idx = bond_index.or_else(|| rec_bond.as_ref().and_then(|b| b.index)).or_else(|| p.outcome.as_ref().and_then(|o| o.bonds.iter().find_map(|b| b.index)));
+        let bond_id = rec_bond.as_ref().map(|b| b.id.clone()).filter(|s| !s.is_empty());
+        let bond_ref = rec_bond.as_ref().map(|b| b.reference_height);
+        let extra = if prep_atoms > 0 || prep_fee > 0 || merge_fee > 0 || !prep_ids.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            if prep_atoms > 0 {
+                parts.push(format!("same-wallet preparation of {} Z0", fmt_z0_atoms(prep_atoms)));
+            }
+            if prep_fee > 0 {
+                parts.push(format!("preparation fee {} Z0", fmt_z0_atoms(prep_fee)));
+            }
+            if merge_fee > 0 {
+                parts.push(format!("merge fees {} Z0", fmt_z0_atoms(merge_fee)));
+            }
+            if !prep_ids.is_empty() {
+                parts.push(format!("preparing payment(s) {}", prep_ids.join(", ")));
+            }
+            if total_fee != prep_fee + merge_fee {
+                parts.push(format!("bond fee {} Z0", fmt_z0_atoms(p.plan.fee_atoms)));
+            }
+            parts.push(format!("total fee {} Z0", fmt_z0_atoms(total_fee)));
+            format!(" ({})", parts.join(", "))
+        } else if total_fee > 0 {
+            format!(" (fee {} Z0)", fmt_z0_atoms(total_fee))
+        } else {
+            String::new()
+        };
+        let note = format!("Bond of {} Z0 confirmed at height {}{}.", fmt_z0_atoms(amount), height, extra);
+        let txid = p.broadcast_txid.clone().or_else(|| bond_id.clone());
+        let plan_digest = p.plan.plan_digest.clone();
+        let mut entry = HistoryEntry::new(intent_id, now, "confirmed", amount, total_fee, prep_atoms, Some(height), "Rescan and re-evaluate automatic staking", note);
+        entry.total_fee_atoms = total_fee;
+        entry.prep_fee_atoms = prep_fee;
+        entry.merge_fee_atoms = merge_fee;
+        entry.bond_index = idx;
+        entry.bond_id = bond_id;
+        entry.bond_reference = bond_ref;
+        entry.plan_digest = plan_digest;
+        entry.prep_payment_ids = prep_ids;
+        entry.merge_payment_ids = merge_ids;
         self.push_history(entry);
         self.confirmed_txs.push(ConfirmedTx {
             intent_id,
@@ -2034,7 +2700,8 @@ impl Engine {
     }
 
     /// Record a failure. Clears the pending slot ONLY when the caller guarantees the transaction
-    /// was never broadcast; from Broadcast / Pending / Unknown it refuses and keeps the intent.
+    /// was never broadcast; from Broadcast / Pending / Unknown / PrepPaid it refuses and keeps
+    /// the intent.
     pub fn mark_failed(&mut self, intent_id: u64, reason: &str, now: u64) -> Result<(), String> {
         if self.history.iter().any(|h| h.id == intent_id && h.state.eq_ignore_ascii_case("failed")) {
             return Ok(());
@@ -2060,6 +2727,9 @@ impl Engine {
                         p.state.as_str()
                     ));
                 }
+                IntentState::PrepPaid => {
+                    return Err("cannot mark failed from state prep_paid: the preparing payment was submitted; reconcile or dismiss with verified evidence".to_string());
+                }
                 IntentState::Confirmed => return Err("intent already confirmed".to_string()),
                 _ => {}
             }
@@ -2074,20 +2744,165 @@ impl Engine {
             reason.trim().to_string()
         };
         let amount = p.plan.bond_atoms;
-        let fee = p.plan.fee_atoms;
-        let prep_atoms = p.plan.prep.as_ref().map(|x| x.to_self_atoms).unwrap_or(0);
-        let entry = HistoryEntry {
-            id: intent_id,
-            at: now,
-            state: "failed".to_string(),
-            amount_atoms: amount,
-            fee_atoms: fee,
-            prep_atoms,
-            confirmed_height: None,
-            next_action: "Review the failure and re-authenticate to propose a new bond".to_string(),
-            note: format!("Bond not created: {}", reason_txt),
+        // A failure means no bond was created and (for a validated plan) nothing was paid: the
+        // legacy note-based plans keep their historical disclosure fields.
+        let (fee, total_fee, prep_atoms) = if p.plan.approval.is_some() {
+            (0, 0, 0)
+        } else {
+            (p.plan.fee_atoms, p.plan.total_fee_atoms, p.plan.prep.as_ref().map(|x| x.to_self_atoms).unwrap_or(0))
         };
+        let plan_digest = p.plan.plan_digest.clone();
+        let mut entry = HistoryEntry::new(intent_id, now, "failed", amount, fee, prep_atoms, None, "Review the failure and re-authenticate to propose a new bond", format!("Bond not created: {}", reason_txt));
+        entry.total_fee_atoms = total_fee;
+        entry.plan_digest = plan_digest;
+        if let Some(o) = &p.outcome {
+            entry.prep_payment_ids = o.prep_payments.iter().map(|x| x.id.clone()).collect();
+            entry.merge_payment_ids = o.merges.iter().map(|x| x.id.clone()).collect();
+            entry.prep_fee_atoms = o.prep_payments.iter().map(|x| x.fee_atoms).fold(0u128, u128::saturating_add);
+            entry.merge_fee_atoms = o.merges.iter().map(|x| x.fee_atoms).fold(0u128, u128::saturating_add);
+        }
         self.push_history(entry);
+        Ok(())
+    }
+
+    /// Owner dismiss of an unresolved intent backed by VERIFIED evidence computed by the route:
+    ///   (i) the fresh cached bonds list (at >= approval, baseline known) shows ZERO new 100 Z0
+    ///       indices, AND (ii) either the stake result says submitted:false / no bond, or the
+    ///       unconfirmed creation deadline passed at the node tip with no matching bond.
+    /// Only allowed from Unknown or PrepPaid (never Submitting / Broadcast / Pending / Proposed /
+    /// Failed). Appends a durable "dismissed" or "failed" history entry disclosing the preparing
+    /// payment ids and fees, clears the pending slot, archives the intent so a late matching bond
+    /// is surfaced by reconcile (never double counted), and leaves automatic staking unchanged
+    /// unless `stop_after_prep` (stop-after-prep disables automatic staking).
+    pub fn dismiss(&mut self, intent_id: u64, evidence: DismissEvidence, now: u64) -> Result<String, String> {
+        let state = evidence.state.trim().to_ascii_lowercase();
+        if state != "dismissed" && state != "failed" {
+            return Err("dismiss evidence state must be dismissed or failed".to_string());
+        }
+        let p = match self.pending.as_ref() {
+            Some(p) if p.id == intent_id => p,
+            Some(p) => return Err(format!("intent id {} does not match pending intent {}", intent_id, p.id)),
+            None => return Err("no pending bond intent".to_string()),
+        };
+        match p.state {
+            IntentState::Unknown | IntentState::PrepPaid => {}
+            other => {
+                return Err(format!(
+                    "cannot dismiss an intent in state {}: only an unknown or prep_paid intention can be dismissed with verified evidence",
+                    other.as_str()
+                ));
+            }
+        }
+        if !evidence.baseline_known {
+            return Err("dismiss refused: the bonds baseline at approval is not known".to_string());
+        }
+        // Structural evidence checks: a "failed" (no money moved) dismissal must disclose no
+        // preparing/merge payments; a "dismissed" one must not claim a bond was created.
+        if state == "failed" {
+            if !evidence.prep_payment_ids.is_empty() || !evidence.merge_payment_ids.is_empty() || evidence.fees_paid_atoms != 0 || evidence.prep_fee_atoms != 0 || evidence.merge_fee_atoms != 0 || evidence.recorded_bond_index.is_some() {
+                return Err("dismiss refused: failing payments were recorded for this intent; only a dismissed entry may disclose them".to_string());
+            }
+        } else if evidence.prep_fee_atoms.saturating_add(evidence.merge_fee_atoms) != evidence.fees_paid_atoms {
+            return Err("dismiss refused: disclosed preparing/merge fees do not match the fees paid".to_string());
+        }
+        let p = self.pending.take().ok_or_else(|| "no pending bond intent".to_string())?;
+        let plan_total = p.plan.total_fee_atoms;
+        let plan_digest = p.plan.plan_digest.clone();
+        let prep_atoms = p.plan.prep.as_ref().map(|x| x.to_self_atoms).unwrap_or(0);
+        let note = if evidence.note.trim().is_empty() {
+            format!("Intent dismissed by the owner with verified evidence (state {}).", state)
+        } else {
+            format!("{} (state {}, fees paid {} Z0; same-wallet preparation funds return to this wallet minus burned fees)", evidence.note.trim(), state, fmt_z0_atoms(evidence.fees_paid_atoms))
+        };
+        let next_action = if evidence.stop_after_prep {
+            "Automatic staking stopped after the preparation; re-enable and re-authenticate to propose a new bond".to_string()
+        } else {
+            "Review history; re-authenticate to prepare a new bond if required".to_string()
+        };
+        let mut entry = HistoryEntry::new(intent_id, now, &state, 0, evidence.fees_paid_atoms, if evidence.prep_to_self_atoms > 0 { evidence.prep_to_self_atoms } else { prep_atoms }, None, &next_action, note);
+        entry.total_fee_atoms = evidence.fees_paid_atoms;
+        entry.prep_fee_atoms = evidence.prep_fee_atoms;
+        entry.merge_fee_atoms = evidence.merge_fee_atoms;
+        entry.bond_index = None;
+        entry.plan_digest = plan_digest;
+        entry.prep_payment_ids = evidence.prep_payment_ids.clone();
+        entry.merge_payment_ids = evidence.merge_payment_ids.clone();
+        // `amount_atoms` stays 0: a dismissed/failed entry never claims a bond was created.
+        let _ = plan_total;
+        self.push_history(entry);
+        self.dismissed.push(DismissedIntent {
+            intent_id,
+            at: now,
+            state: state.clone(),
+            baseline_known: evidence.baseline_known,
+            baseline_idx: evidence.baseline_idx.clone(),
+            recorded_bond_index: evidence.recorded_bond_index,
+            recorded_bond_commitment: evidence.recorded_bond_commitment.clone(),
+            recorded_bond_id: evidence.recorded_bond_id.clone(),
+            fee_atoms: evidence.fees_paid_atoms,
+            prep_fee_atoms: evidence.prep_fee_atoms,
+            prep_payment_ids: evidence.prep_payment_ids.clone(),
+            late_bond: None,
+        });
+        if evidence.stop_after_prep {
+            // Stop-after-prep: automatic staking is disabled (fail closed); no signature.
+            self.settings.enabled = false;
+            self.settings.authorised = false;
+            self.settings.term_approved = false;
+            self.settings.background_permission = false;
+        }
+        Ok(state)
+    }
+
+    /// Reconcile a dismissed/archived intent whose recorded bond index now appears in the fresh
+    /// cached bonds list: records the bond ONCE (confirmed history entry + archive) instead of
+    /// silently double counting it under a later intent.
+    pub fn archive_late_bond(&mut self, intent_id: u64, index: u64, height: Option<u64>, now: u64) -> Result<(), String> {
+        let pos = self.dismissed.iter().position(|d| d.intent_id == intent_id).ok_or_else(|| format!("no dismissed intent {}", intent_id))?;
+        if self.dismissed[pos].late_bond.is_some() {
+            return Err("the late bond of this dismissed intent was already surfaced".to_string());
+        }
+        if self.history.iter().any(|h| h.id == intent_id && is_confirmed_state(&h.state)) {
+            return Err("this intent already has a confirmed bond".to_string());
+        }
+        let d = self.dismissed[pos].clone();
+        let plan_digest = self.pending.as_ref().map(|p| p.plan.plan_digest.clone()).unwrap_or_default();
+        let _ = plan_digest;
+        let note = format!(
+            "Late bond #{} ({}) appeared after intent {} was dismissed as '{}'; recorded once for this intent (previously disclosed fees {} Z0). Review the bond list.",
+            index,
+            if height.is_some() { format!("height {}", height.unwrap_or(0)) } else { "height unknown".to_string() },
+            intent_id,
+            d.state,
+            fmt_z0_atoms(d.fee_atoms)
+        );
+        let mut entry = HistoryEntry::new(intent_id, now, "confirmed", BOND_ATOMS, d.fee_atoms, 0, height, "Rescan and re-evaluate automatic staking", note);
+        entry.total_fee_atoms = d.fee_atoms;
+        entry.prep_fee_atoms = d.prep_fee_atoms;
+        entry.bond_index = Some(index);
+        entry.bond_id = d.recorded_bond_id.clone();
+        entry.prep_payment_ids = d.prep_payment_ids.clone();
+        self.push_history(entry);
+        self.confirmed_txs.push(ConfirmedTx { intent_id, txid: d.recorded_bond_id.clone(), height, amount_atoms: BOND_ATOMS });
+        self.dismissed[pos].late_bond = Some(LateBond { index, height, matched: true, at: now });
+        Ok(())
+    }
+
+    /// Surface an unattributed new 100 Z0 bond that appeared after a dismissal whose result
+    /// recorded no bond index: a "late_bond" history entry (NOT counted as a confirmed bond).
+    pub fn archive_late_bond_unattributed(&mut self, intent_id: u64, index: u64, height: Option<u64>, now: u64) -> Result<(), String> {
+        let pos = self.dismissed.iter().position(|d| d.intent_id == intent_id).ok_or_else(|| format!("no dismissed intent {}", intent_id))?;
+        if self.dismissed[pos].late_bond.is_some() {
+            return Err("a late bond of this dismissed intent was already surfaced".to_string());
+        }
+        let d = self.dismissed[pos].clone();
+        let note = format!(
+            "A new 100 Z0 bond #{} appeared after intent {} was dismissed as '{}'; the intent recorded no bond index, so this bond was NOT attributed or counted. Review the bond list manually.",
+            index, intent_id, d.state
+        );
+        let entry = HistoryEntry::new(intent_id, now, "late_bond", 0, 0, 0, height, "Review the bond list manually", note);
+        self.push_history(entry);
+        self.dismissed[pos].late_bond = Some(LateBond { index, height, matched: false, at: now });
         Ok(())
     }
 
@@ -2120,6 +2935,9 @@ impl Engine {
                 IntentState::Stopped => {
                     return Err("intent was stopped before broadcast; nothing to reconcile".to_string());
                 }
+                IntentState::PrepPaid => {
+                    return Err("the preparing payment was submitted but no bond was broadcast; a matching bond confirms it and only verified evidence dismisses it".to_string());
+                }
                 IntentState::Confirmed => { /* fall through to the archive path */ }
                 _ => {
                     if let (Some(ft), Some(bt)) = (found.as_deref(), our_txid.as_deref()) {
@@ -2143,7 +2961,7 @@ impl Engine {
                                     p.broadcast_count = 1;
                                 }
                             }
-                            self.finalize_confirmed(intent_id, h, now);
+                            self.finalize_confirmed(intent_id, h, None, now);
                             return Ok(ReconcileOutcome::Confirmed);
                         }
                         (maybe_tx, _) => {
@@ -2338,6 +3156,12 @@ impl Engine {
             ("term".to_string(), J::s(&self.settings.term)),
             ("identity_bound".to_string(), J::Bool(!self.settings.identity.trim().is_empty())),
             ("seen_manual_conflict".to_string(), J::Bool(self.seen_manual_conflict)),
+            // ---- additive Phase 3 approval fields ----
+            ("prep_paid_bond_missing".to_string(), J::Bool(self.pending.as_ref().is_some_and(|p| p.state == IntentState::PrepPaid))),
+            ("pending_state".to_string(), J::s(self.pending.as_ref().map(|p| p.state.as_str()).unwrap_or("none"))),
+            ("dismissable".to_string(), J::Bool(self.pending.as_ref().is_some_and(|p| matches!(p.state, IntentState::Unknown | IntentState::PrepPaid)))),
+            ("conflict".to_string(), J::os(&self.pending.as_ref().and_then(|p| p.conflict.clone()))),
+            ("dismissed_count".to_string(), J::u64(self.dismissed.len() as u64)),
         ]);
         obj.dump()
     }
@@ -2379,6 +3203,10 @@ impl Engine {
             (
                 "confirmed_txs".to_string(),
                 J::Arr(self.confirmed_txs.iter().map(confirmed_tx_to_j).collect()),
+            ),
+            (
+                "dismissed".to_string(),
+                J::Arr(self.dismissed.iter().map(dismissed_to_j).collect()),
             ),
         ]);
         root.dump()
@@ -2479,20 +3307,28 @@ impl Engine {
                 }
             }
         }
+        let mut dismissed: Vec<DismissedIntent> = Vec::new();
+        if let Some(J::Arr(items)) = root.get("dismissed") {
+            for it in items {
+                if let Some(d) = parse_dismissed(it) {
+                    dismissed.push(d);
+                }
+            }
+        }
         if let Some(p) = extra_confirmed {
             let amount = if p.plan.bond_atoms == 0 { BOND_ATOMS } else { p.plan.bond_atoms };
             if !history.iter().any(|h| h.id == p.id && is_confirmed_state(&h.state)) {
-                history.push(HistoryEntry {
-                    id: p.id,
-                    at: p.confirmed_at.unwrap_or(0),
-                    state: "confirmed".to_string(),
-                    amount_atoms: amount,
-                    fee_atoms: p.plan.fee_atoms,
-                    prep_atoms: p.plan.prep.as_ref().map(|x| x.to_self_atoms).unwrap_or(0),
-                    confirmed_height: p.confirmed_height,
-                    next_action: "Rescan and re-evaluate automatic staking".to_string(),
-                    note: "Restored confirmed bond from the pending record.".to_string(),
-                });
+                history.push(HistoryEntry::new(
+                    p.id,
+                    p.confirmed_at.unwrap_or(0),
+                    "confirmed",
+                    amount,
+                    p.plan.total_fee_atoms,
+                    p.plan.prep.as_ref().map(|x| x.to_self_atoms).unwrap_or(0),
+                    p.confirmed_height,
+                    "Rescan and re-evaluate automatic staking",
+                    "Restored confirmed bond from the pending record.".to_string(),
+                ));
             }
             if !confirmed_txs.iter().any(|r| r.intent_id == p.id) {
                 confirmed_txs.push(ConfirmedTx {
@@ -2518,17 +3354,17 @@ impl Engine {
         let archive_snapshot = confirmed_txs.clone();
         for r in archive_snapshot.iter() {
             if !history.iter().any(|h| h.id == r.intent_id && is_confirmed_state(&h.state)) {
-                history.push(HistoryEntry {
-                    id: r.intent_id,
-                    at: 0,
-                    state: "confirmed".to_string(),
-                    amount_atoms: if r.amount_atoms == 0 { BOND_ATOMS } else { r.amount_atoms },
-                    fee_atoms: 0,
-                    prep_atoms: 0,
-                    confirmed_height: r.height,
-                    next_action: "Rescan and re-evaluate automatic staking".to_string(),
-                    note: "Restored confirmed bond from the transaction archive.".to_string(),
-                });
+                history.push(HistoryEntry::new(
+                    r.intent_id,
+                    0,
+                    "confirmed",
+                    if r.amount_atoms == 0 { BOND_ATOMS } else { r.amount_atoms },
+                    0,
+                    0,
+                    r.height,
+                    "Rescan and re-evaluate automatic staking",
+                    "Restored confirmed bond from the transaction archive.".to_string(),
+                ));
             }
         }
         // A confirmed intent id can never be active again.
@@ -2548,6 +3384,9 @@ impl Engine {
         for r in &confirmed_txs {
             max_id = max_id.max(r.intent_id);
         }
+        for d in &dismissed {
+            max_id = max_id.max(d.intent_id);
+        }
         if next_id <= max_id {
             next_id = max_id.saturating_add(1);
         }
@@ -2558,6 +3397,7 @@ impl Engine {
             next_id,
             seen_manual_conflict: root.get("seen_manual_conflict").and_then(J::as_bool).unwrap_or(false),
             confirmed_txs,
+            dismissed,
         })
     }
 }
@@ -2582,6 +3422,77 @@ fn settle(mut e: Eval, state: AutoState, reason: &str, message: &str, next_actio
 // JSON views of engine records
 // ---------------------------------------------------------------------------------------------
 
+fn approval_to_j(t: &ApprovalTerms) -> J {
+    let mut v: Vec<(String, J)> = vec![
+        ("chain".to_string(), J::s(&t.chain)),
+        ("bond_fee_atoms".to_string(), J::u(t.bond_fee_atoms)),
+        ("send_fee_atoms".to_string(), J::u(t.send_fee_atoms)),
+        ("prep_required".to_string(), J::Bool(t.prep_required)),
+        ("prep_input_count".to_string(), J::u64(t.prep_input_count as u64)),
+        ("prep_input_atoms".to_string(), J::Arr(t.prep_input_atoms.iter().map(|&x| J::u(x)).collect())),
+        ("prep_inputs_hash".to_string(), J::s(&t.prep_inputs_hash)),
+        ("prep_to_self_atoms".to_string(), J::u(t.prep_to_self_atoms)),
+        ("prep_fee_floor_atoms".to_string(), J::u(t.prep_fee_floor_atoms)),
+        ("prep_payment_fee_atoms".to_string(), J::u(t.prep_payment_fee_atoms)),
+        ("prep_change_atoms".to_string(), J::u(t.prep_change_atoms)),
+        ("merge_count".to_string(), J::u64(t.merge_count as u64)),
+        ("merge_input_count".to_string(), J::u64(t.merge_input_count as u64)),
+        ("merge_fee_atoms".to_string(), J::u(t.merge_fee_atoms)),
+        ("merge_fee_floor_atoms".to_string(), J::u(t.merge_fee_floor_atoms)),
+        ("merge_input_total_atoms".to_string(), J::u(t.merge_input_total_atoms)),
+        ("total_fee_atoms".to_string(), J::u(t.total_fee_atoms)),
+        ("notes_after_atoms".to_string(), J::Arr(t.notes_after_atoms.iter().map(|&x| J::u(x)).collect())),
+        ("remaining_after_atoms".to_string(), J::u(t.remaining_after_atoms)),
+        ("plan_digest".to_string(), J::s(&t.plan_digest)),
+        ("fee_limit_atoms".to_string(), J::u(t.fee_limit_atoms)),
+        ("tip_height".to_string(), J::u64(t.tip_height)),
+        ("reference_height".to_string(), J::ou64(t.reference_height)),
+    ];
+    let _ = &mut v;
+    J::Obj(v)
+}
+
+fn parse_approval(j: &J) -> Option<ApprovalTerms> {
+    if !matches!(j, J::Obj(_)) {
+        return None;
+    }
+    let req_u = |k: &str| j.get(k).and_then(J::as_u128);
+    let req_u64 = |k: &str| j.get(k).and_then(J::as_u64);
+    let input_atoms = match j.get("prep_input_atoms") {
+        Some(J::Arr(a)) => a.iter().map(J::as_u128).collect::<Option<Vec<u128>>>()?,
+        _ => return None,
+    };
+    let notes_after = match j.get("notes_after_atoms") {
+        Some(J::Arr(a)) => a.iter().map(J::as_u128).collect::<Option<Vec<u128>>>()?,
+        _ => return None,
+    };
+    Some(ApprovalTerms {
+        chain: j.get("chain").and_then(J::as_str).map(|s| s.to_string())?,
+        bond_fee_atoms: req_u("bond_fee_atoms")?,
+        send_fee_atoms: req_u("send_fee_atoms")?,
+        prep_required: j.get("prep_required").and_then(J::as_bool)?,
+        prep_input_count: req_u64("prep_input_count")? as usize,
+        prep_input_atoms: input_atoms,
+        prep_inputs_hash: j.get("prep_inputs_hash").and_then(J::as_str).map(|s| s.to_string())?,
+        prep_to_self_atoms: req_u("prep_to_self_atoms")?,
+        prep_fee_floor_atoms: req_u("prep_fee_floor_atoms")?,
+        prep_payment_fee_atoms: req_u("prep_payment_fee_atoms")?,
+        prep_change_atoms: req_u("prep_change_atoms")?,
+        merge_count: req_u64("merge_count")? as usize,
+        merge_input_count: req_u64("merge_input_count")? as usize,
+        merge_fee_atoms: req_u("merge_fee_atoms")?,
+        merge_fee_floor_atoms: req_u("merge_fee_floor_atoms")?,
+        merge_input_total_atoms: req_u("merge_input_total_atoms")?,
+        total_fee_atoms: req_u("total_fee_atoms")?,
+        notes_after_atoms: notes_after,
+        remaining_after_atoms: req_u("remaining_after_atoms")?,
+        plan_digest: j.get("plan_digest").and_then(J::as_str).map(|s| s.to_string())?,
+        fee_limit_atoms: req_u("fee_limit_atoms")?,
+        tip_height: req_u64("tip_height")?,
+        reference_height: if matches!(j.get("reference_height"), Some(J::Null) | None) { None } else { Some(req_u64("reference_height")?) },
+    })
+}
+
 fn plan_to_j(pl: &BondPlan) -> J {
     J::Obj(vec![
         ("bond_atoms".to_string(), J::u(pl.bond_atoms)),
@@ -2597,6 +3508,12 @@ fn plan_to_j(pl: &BondPlan) -> J {
                     ("to_self_atoms".to_string(), J::u(p.to_self_atoms)),
                     ("change_atoms".to_string(), J::u(p.change_atoms)),
                     ("destination".to_string(), J::s("same_wallet_only")),
+                    ("fee_atoms".to_string(), J::u(p.fee_atoms)),
+                    ("fee_floor_atoms".to_string(), J::u(p.fee_floor_atoms)),
+                    ("merge_count".to_string(), J::u64(p.merge_count as u64)),
+                    ("merge_fee_atoms".to_string(), J::u(p.merge_fee_atoms)),
+                    ("merge_input_total_atoms".to_string(), J::u(p.merge_input_total_atoms)),
+                    ("inputs_hash".to_string(), J::s(&p.inputs_hash)),
                 ]),
                 None => J::Null,
             },
@@ -2606,7 +3523,190 @@ fn plan_to_j(pl: &BondPlan) -> J {
             "notes_after".to_string(),
             J::Arr(pl.notes_after.iter().map(|&x| J::u(x)).collect()),
         ),
+        ("total_fee_atoms".to_string(), J::u(pl.total_fee_atoms)),
+        ("prep_required".to_string(), J::Bool(pl.prep_required)),
+        ("plan_digest".to_string(), J::s(&pl.plan_digest)),
+        ("chain".to_string(), J::s(&pl.chain)),
+        ("approval".to_string(), match &pl.approval {
+            Some(t) => approval_to_j(t),
+            None => J::Null,
+        }),
     ])
+}
+
+fn recorded_payment_to_j(p: &RecordedPayment) -> J {
+    J::obj(vec![
+        ("id", J::s(&p.id)),
+        ("kind", J::s(&p.kind)),
+        ("amount_atoms", J::u(p.amount_atoms)),
+        ("fee_atoms", J::u(p.fee_atoms)),
+        ("change_atoms", J::u(p.change_atoms)),
+        ("reference_height", J::u64(p.reference_height)),
+        ("valid_until_height", J::u64(p.valid_until_height)),
+        ("unconfirmed", J::Bool(p.unconfirmed)),
+    ])
+}
+
+fn recorded_bond_to_j(b: &RecordedBond) -> J {
+    J::obj(vec![
+        ("index", J::ou64(b.index)),
+        ("id", J::s(&b.id)),
+        ("commitment", J::s(&b.commitment)),
+        ("reference_height", J::u64(b.reference_height)),
+        ("amount_atoms", J::u(b.amount_atoms)),
+        ("fee_atoms", J::u(b.fee_atoms)),
+        ("unconfirmed", J::Bool(b.unconfirmed)),
+    ])
+}
+
+pub(crate) fn outcome_to_j(o: &OutcomeRecord) -> J {
+    J::obj(vec![
+        ("ok", J::Bool(o.ok)),
+        ("phase", J::s(&o.phase)),
+        ("submitted", J::Bool(o.submitted)),
+        ("complete", J::Bool(o.complete)),
+        ("error", J::os(&o.error)),
+        ("plan_digest", J::os(&o.plan_digest)),
+        ("fees_paid_atoms", J::u(o.fees_paid_atoms)),
+        ("bonds", J::Arr(o.bonds.iter().map(recorded_bond_to_j).collect())),
+        ("prep_payments", J::Arr(o.prep_payments.iter().map(recorded_payment_to_j).collect())),
+        ("merges", J::Arr(o.merges.iter().map(recorded_payment_to_j).collect())),
+        ("bond_deadline_height", J::ou64(o.bond_deadline_height)),
+        ("prep_final", J::Bool(o.prep_final)),
+        ("prep_final_height", J::ou64(o.prep_final_height)),
+        ("prep_checked_at", J::u64(o.prep_checked_at)),
+        ("recorded_at", J::u64(o.recorded_at)),
+        ("source", J::s(&o.source)),
+        ("conflict", J::os(&o.conflict)),
+    ])
+}
+
+fn parse_recorded_payment(j: &J) -> Option<RecordedPayment> {
+    Some(RecordedPayment {
+        id: j.get("id").and_then(J::as_str).map(|s| s.to_string())?,
+        kind: j.get("kind").and_then(J::as_str).unwrap_or("").to_string(),
+        amount_atoms: j.get("amount_atoms").and_then(J::as_u128)?,
+        fee_atoms: j.get("fee_atoms").and_then(J::as_u128)?,
+        change_atoms: j.get("change_atoms").and_then(J::as_u128).unwrap_or(0),
+        reference_height: j.get("reference_height").and_then(J::as_u64).unwrap_or(0),
+        valid_until_height: j.get("valid_until_height").and_then(J::as_u64).unwrap_or(0),
+        unconfirmed: j.get("unconfirmed").and_then(J::as_bool).unwrap_or(false),
+    })
+}
+
+fn parse_recorded_bond(j: &J) -> Option<RecordedBond> {
+    let index = match j.get("index") {
+        None | Some(J::Null) => None,
+        Some(v) => Some(v.as_u64()?),
+    };
+    Some(RecordedBond {
+        index,
+        id: j.get("id").and_then(J::as_str).unwrap_or("").to_string(),
+        commitment: j.get("commitment").and_then(J::as_str).unwrap_or("").to_string(),
+        reference_height: j.get("reference_height").and_then(J::as_u64).unwrap_or(0),
+        amount_atoms: j.get("amount_atoms").and_then(J::as_u128)?,
+        fee_atoms: j.get("fee_atoms").and_then(J::as_u128).unwrap_or(0),
+        unconfirmed: j.get("unconfirmed").and_then(J::as_bool).unwrap_or(false),
+    })
+}
+
+fn parse_outcome(j: &J) -> Option<OutcomeRecord> {
+    if !matches!(j, J::Obj(_)) {
+        return None;
+    }
+    let arr_pay = |k: &str| -> Option<Vec<RecordedPayment>> {
+        match j.get(k) {
+            Some(J::Arr(a)) => a.iter().map(parse_recorded_payment).collect(),
+            _ => Some(Vec::new()),
+        }
+    };
+    let arr_bond = |k: &str| -> Option<Vec<RecordedBond>> {
+        match j.get(k) {
+            Some(J::Arr(a)) => a.iter().map(parse_recorded_bond).collect(),
+            _ => Some(Vec::new()),
+        }
+    };
+    Some(OutcomeRecord {
+        ok: j.get("ok").and_then(J::as_bool)?,
+        phase: j.get("phase").and_then(J::as_str).unwrap_or("").to_string(),
+        submitted: j.get("submitted").and_then(J::as_bool).unwrap_or(false),
+        complete: j.get("complete").and_then(J::as_bool).unwrap_or(false),
+        error: j.get("error").and_then(J::as_str).map(|s| s.to_string()),
+        plan_digest: j.get("plan_digest").and_then(J::as_str).map(|s| s.to_string()),
+        fees_paid_atoms: j.get("fees_paid_atoms").and_then(J::as_u128).unwrap_or(0),
+        bonds: arr_bond("bonds")?,
+        prep_payments: arr_pay("prep_payments")?,
+        merges: arr_pay("merges")?,
+        bond_deadline_height: j.get("bond_deadline_height").and_then(J::as_u64),
+        prep_final: j.get("prep_final").and_then(J::as_bool).unwrap_or(false),
+        prep_final_height: j.get("prep_final_height").and_then(J::as_u64),
+        prep_checked_at: j.get("prep_checked_at").and_then(J::as_u64).unwrap_or(0),
+        recorded_at: j.get("recorded_at").and_then(J::as_u64).unwrap_or(0),
+        source: j.get("source").and_then(J::as_str).unwrap_or("").to_string(),
+        conflict: j.get("conflict").and_then(J::as_str).map(|s| s.to_string()),
+    })
+}
+
+fn dismissed_to_j(d: &DismissedIntent) -> J {
+    J::obj(vec![
+        ("intent_id", J::u64(d.intent_id)),
+        ("at", J::u64(d.at)),
+        ("state", J::s(&d.state)),
+        ("baseline_known", J::Bool(d.baseline_known)),
+        ("baseline_idx", J::Arr(d.baseline_idx.iter().map(|&x| J::u64(x)).collect())),
+        ("recorded_bond_index", J::ou64(d.recorded_bond_index)),
+        ("recorded_bond_commitment", J::os(&d.recorded_bond_commitment)),
+        ("recorded_bond_id", J::os(&d.recorded_bond_id)),
+        ("fee_atoms", J::u(d.fee_atoms)),
+        ("prep_fee_atoms", J::u(d.prep_fee_atoms)),
+        ("prep_payment_ids", J::Arr(d.prep_payment_ids.iter().map(|s| J::s(s)).collect())),
+        ("late_bond", match &d.late_bond {
+            Some(l) => J::obj(vec![
+                ("index", J::u64(l.index)),
+                ("height", J::ou64(l.height)),
+                ("matched", J::Bool(l.matched)),
+                ("at", J::u64(l.at)),
+            ]),
+            None => J::Null,
+        }),
+    ])
+}
+
+fn parse_dismissed(j: &J) -> Option<DismissedIntent> {
+    if !matches!(j, J::Obj(_)) {
+        return None;
+    }
+    let baseline_idx = match j.get("baseline_idx") {
+        Some(J::Arr(a)) => a.iter().map(J::as_u64).collect::<Option<Vec<u64>>>()?,
+        _ => Vec::new(),
+    };
+    let prep_payment_ids = match j.get("prep_payment_ids") {
+        Some(J::Arr(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        _ => Vec::new(),
+    };
+    let late_bond = match j.get("late_bond") {
+        Some(l @ J::Obj(_)) => Some(LateBond {
+            index: l.get("index").and_then(J::as_u64)?,
+            height: l.get("height").and_then(J::as_u64),
+            matched: l.get("matched").and_then(J::as_bool).unwrap_or(false),
+            at: l.get("at").and_then(J::as_u64).unwrap_or(0),
+        }),
+        _ => None,
+    };
+    Some(DismissedIntent {
+        intent_id: j.get("intent_id").and_then(J::as_u64)?,
+        at: j.get("at").and_then(J::as_u64).unwrap_or(0),
+        state: j.get("state").and_then(J::as_str).unwrap_or("dismissed").to_string(),
+        baseline_known: j.get("baseline_known").and_then(J::as_bool).unwrap_or(false),
+        baseline_idx,
+        recorded_bond_index: j.get("recorded_bond_index").and_then(J::as_u64),
+        recorded_bond_commitment: j.get("recorded_bond_commitment").and_then(J::as_str).map(|s| s.to_string()),
+        recorded_bond_id: j.get("recorded_bond_id").and_then(J::as_str).map(|s| s.to_string()),
+        fee_atoms: j.get("fee_atoms").and_then(J::as_u128).unwrap_or(0),
+        prep_fee_atoms: j.get("prep_fee_atoms").and_then(J::as_u128).unwrap_or(0),
+        prep_payment_ids,
+        late_bond,
+    })
 }
 
 fn intent_to_j(it: &Intent) -> J {
@@ -2633,6 +3733,13 @@ fn intent_to_j(it: &Intent) -> J {
             "prep_self_payment_atoms".to_string(),
             J::u(it.plan.prep.as_ref().map(|p| p.to_self_atoms).unwrap_or(0)),
         ),
+        ("run_id".to_string(), J::s(&it.run_id)),
+        ("outcome".to_string(), match &it.outcome {
+            Some(o) => outcome_to_j(o),
+            None => J::Null,
+        }),
+        ("conflict".to_string(), J::os(&it.conflict)),
+        ("prep_paid_at".to_string(), J::u64(it.prep_paid_at)),
     ])
 }
 
@@ -2647,6 +3754,15 @@ fn history_to_j(h: &HistoryEntry) -> J {
         ("confirmed_height".to_string(), J::ou64(h.confirmed_height)),
         ("next_action".to_string(), J::s(&h.next_action)),
         ("note".to_string(), J::s(&h.note)),
+        ("total_fee_atoms".to_string(), J::u(h.total_fee_atoms)),
+        ("prep_fee_atoms".to_string(), J::u(h.prep_fee_atoms)),
+        ("merge_fee_atoms".to_string(), J::u(h.merge_fee_atoms)),
+        ("bond_index".to_string(), J::ou64(h.bond_index)),
+        ("bond_id".to_string(), J::os(&h.bond_id)),
+        ("bond_reference".to_string(), J::ou64(h.bond_reference)),
+        ("plan_digest".to_string(), J::s(&h.plan_digest)),
+        ("prep_payment_ids".to_string(), J::Arr(h.prep_payment_ids.iter().map(|s| J::s(s)).collect())),
+        ("merge_payment_ids".to_string(), J::Arr(h.merge_payment_ids.iter().map(|s| J::s(s)).collect())),
     ])
 }
 
@@ -2673,6 +3789,12 @@ fn parse_plan(j: &J) -> BondPlan {
                 input_atoms,
                 to_self_atoms: pj.get("to_self_atoms").and_then(J::as_u128).unwrap_or(0),
                 change_atoms: pj.get("change_atoms").and_then(J::as_u128).unwrap_or(0),
+                fee_atoms: pj.get("fee_atoms").and_then(J::as_u128).unwrap_or(0),
+                fee_floor_atoms: pj.get("fee_floor_atoms").and_then(J::as_u128).unwrap_or(0),
+                merge_count: pj.get("merge_count").and_then(J::as_u64).unwrap_or(0) as usize,
+                merge_fee_atoms: pj.get("merge_fee_atoms").and_then(J::as_u128).unwrap_or(0),
+                merge_input_total_atoms: pj.get("merge_input_total_atoms").and_then(J::as_u128).unwrap_or(0),
+                inputs_hash: pj.get("inputs_hash").and_then(J::as_str).unwrap_or("").to_string(),
             })
         }
         _ => None,
@@ -2683,7 +3805,14 @@ fn parse_plan(j: &J) -> BondPlan {
         .and_then(J::as_arr)
         .map(|a| a.iter().filter_map(J::as_u128).collect())
         .unwrap_or_default();
-    BondPlan { bond_atoms, fee_atoms, prep, remaining_after_atoms, notes_after }
+    let total_fee_atoms = j.get("total_fee_atoms").and_then(J::as_u128).unwrap_or(fee_atoms);
+    let prep_required = j.get("prep_required").and_then(J::as_bool).unwrap_or(prep.is_some());
+    let plan_digest = j.get("plan_digest").and_then(J::as_str).unwrap_or("").to_string();
+    let chain = j.get("chain").and_then(J::as_str).unwrap_or("").to_string();
+    // A legacy plan (no `approval` object) loads with approval = None: it can be displayed and
+    // reconciled, but a route requiring validated plan terms can never commit it.
+    let approval = j.get("approval").and_then(parse_approval);
+    BondPlan { bond_atoms, fee_atoms, prep, remaining_after_atoms, notes_after, total_fee_atoms, prep_required, plan_digest, chain, approval }
 }
 
 fn parse_intent(j: &J) -> Result<Intent, String> {
@@ -2704,6 +3833,11 @@ fn parse_intent(j: &J) -> Result<Intent, String> {
             prep: None,
             remaining_after_atoms: 0,
             notes_after: Vec::new(),
+            total_fee_atoms: 0,
+            prep_required: false,
+            plan_digest: String::new(),
+            chain: String::new(),
+            approval: None,
         },
     };
     let approved_at = j.get("approved_at").and_then(J::as_u64);
@@ -2722,6 +3856,10 @@ fn parse_intent(j: &J) -> Result<Intent, String> {
     let failure = j.get("failure").and_then(J::as_str).map(|s| s.to_string());
     let next_action = j.get("next_action").and_then(J::as_str).unwrap_or("").to_string();
     let tip_hash = j.get("tip_hash").and_then(J::as_str).unwrap_or("").to_string();
+    let run_id = j.get("run_id").and_then(J::as_str).unwrap_or("").to_string();
+    let outcome = j.get("outcome").and_then(parse_outcome);
+    let conflict = j.get("conflict").and_then(J::as_str).map(|s| s.to_string());
+    let prep_paid_at = j.get("prep_paid_at").and_then(J::as_u64).unwrap_or(0);
     Ok(Intent {
         id,
         created_at,
@@ -2739,20 +3877,40 @@ fn parse_intent(j: &J) -> Result<Intent, String> {
         failure,
         next_action,
         tip_hash,
+        run_id,
+        outcome,
+        conflict,
+        prep_paid_at,
     })
 }
 
 fn parse_history_entry(j: &J) -> HistoryEntry {
+    let fee_atoms = j.get("fee_atoms").and_then(J::as_u128).unwrap_or(0);
+    let str_list = |k: &str| -> Vec<String> {
+        match j.get(k) {
+            Some(J::Arr(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+            _ => Vec::new(),
+        }
+    };
     HistoryEntry {
         id: j.get("id").and_then(J::as_u64).unwrap_or(0),
         at: j.get("at").and_then(J::as_u64).unwrap_or(0),
         state: j.get("state").and_then(J::as_str).unwrap_or("").to_string(),
         amount_atoms: j.get("amount_atoms").and_then(J::as_u128).unwrap_or(0),
-        fee_atoms: j.get("fee_atoms").and_then(J::as_u128).unwrap_or(0),
+        fee_atoms,
         prep_atoms: j.get("prep_atoms").and_then(J::as_u128).unwrap_or(0),
         confirmed_height: j.get("confirmed_height").and_then(J::as_u64),
         next_action: j.get("next_action").and_then(J::as_str).unwrap_or("").to_string(),
         note: j.get("note").and_then(J::as_str).unwrap_or("").to_string(),
+        total_fee_atoms: j.get("total_fee_atoms").and_then(J::as_u128).unwrap_or(fee_atoms),
+        prep_fee_atoms: j.get("prep_fee_atoms").and_then(J::as_u128).unwrap_or(0),
+        merge_fee_atoms: j.get("merge_fee_atoms").and_then(J::as_u128).unwrap_or(0),
+        bond_index: j.get("bond_index").and_then(J::as_u64),
+        bond_id: j.get("bond_id").and_then(J::as_str).map(|s| s.to_string()),
+        bond_reference: j.get("bond_reference").and_then(J::as_u64),
+        plan_digest: j.get("plan_digest").and_then(J::as_str).unwrap_or("").to_string(),
+        prep_payment_ids: str_list("prep_payment_ids"),
+        merge_payment_ids: str_list("merge_payment_ids"),
     }
 }
 
@@ -5063,5 +6221,764 @@ mod tests {
         assert_eq!(e.evaluate(&with_att).state, AutoState::Approval);
         let without_att = BondInputs { attestations: false, ..base(atoms("110")) };
         assert_eq!(e.evaluate(&without_att).state, AutoState::Approval);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Phase 3: validated plan approval terms, full-plan digest/equality, PrepPaid/dismiss/late
+    // ---------------------------------------------------------------------------------------
+
+    const T_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const T_DIGEST2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const T_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Validated plan terms with a same-wallet preparing payment: two inputs 80 + 50 Z0, floor
+    /// 500 000 for 2 inputs, to-self 100 Z0, change 29.995 Z0, total fee 0.005 Z0, remaining
+    /// 29.995 Z0.
+    fn t_prep_terms() -> ApprovalTerms {
+        ApprovalTerms {
+            chain: "z0-main".to_string(),
+            bond_fee_atoms: 0,
+            send_fee_atoms: 0,
+            prep_required: true,
+            prep_input_count: 2,
+            prep_input_atoms: vec![atoms("80"), atoms("50")],
+            prep_inputs_hash: T_HASH.to_string(),
+            prep_to_self_atoms: atoms("100"),
+            prep_fee_floor_atoms: 500_000,
+            prep_payment_fee_atoms: 500_000,
+            prep_change_atoms: atoms("29.995"),
+            merge_count: 0,
+            merge_input_count: 0,
+            merge_fee_atoms: 0,
+            merge_fee_floor_atoms: 0,
+            merge_input_total_atoms: 0,
+            total_fee_atoms: 500_000,
+            notes_after_atoms: vec![atoms("29.995")],
+            remaining_after_atoms: atoms("29.995"),
+            plan_digest: T_DIGEST.to_string(),
+            fee_limit_atoms: atoms("0.01"),
+            tip_height: 500,
+            reference_height: Some(500),
+        }
+    }
+
+    /// Validated exact-note plan terms (no preparing payment, zero fee).
+    fn t_exact_terms() -> ApprovalTerms {
+        ApprovalTerms {
+            chain: "z0-main".to_string(),
+            bond_fee_atoms: 0,
+            send_fee_atoms: 0,
+            prep_required: false,
+            prep_input_count: 1,
+            prep_input_atoms: vec![atoms("100")],
+            prep_inputs_hash: T_HASH.to_string(),
+            prep_to_self_atoms: atoms("100"),
+            prep_fee_floor_atoms: 0,
+            prep_payment_fee_atoms: 0,
+            prep_change_atoms: 0,
+            merge_count: 0,
+            merge_input_count: 0,
+            merge_fee_atoms: 0,
+            merge_fee_floor_atoms: 0,
+            merge_input_total_atoms: 0,
+            total_fee_atoms: 0,
+            notes_after_atoms: vec![atoms("10")],
+            remaining_after_atoms: atoms("10"),
+            plan_digest: T_DIGEST.to_string(),
+            fee_limit_atoms: 0,
+            tip_height: 500,
+            reference_height: Some(500),
+        }
+    }
+
+    fn t_ins(terms: &ApprovalTerms, free: u128, max_fee: u128) -> BondInputs {
+        let mut ins = base(free);
+        ins.max_fee_atoms = max_fee;
+        ins.fee_atoms = terms.total_fee_atoms;
+        ins.prepared_note = !terms.prep_required;
+        ins.preparation_permitted = terms.prep_required;
+        ins.approval = Some(terms.clone());
+        ins
+    }
+
+    #[test]
+    fn test_approval_terms_wellformed_plan_and_digest_cover_full_plan() {
+        let e = enabled_engine();
+        let t = t_prep_terms();
+        let ins = t_ins(&t, atoms("130"), atoms("0.01"));
+        assert!(t.wellformed(&ins));
+        assert_eq!(e.evaluate(&ins).state, AutoState::Approval);
+        let ev = e.evaluate(&ins);
+        assert!(ev.eligible, "{ev:?}");
+        assert!(ev.prep_required);
+        assert_eq!(ev.total_fee_atoms, 500_000);
+        assert_eq!(ev.prep_self_payment_atoms, atoms("100"));
+        assert_eq!(ev.remaining_after_atoms, Some(atoms("29.995")));
+        assert!(!ev.fee_exceeds_limit && !ev.remainder_below_ten && !ev.disclosure_required);
+        let pl = plan_for(&ins).expect("approval plan");
+        assert_eq!(pl.bond_atoms, BOND_ATOMS);
+        assert_eq!(pl.fee_atoms, 0);
+        assert_eq!(pl.total_fee_atoms, 500_000);
+        assert!(pl.prep_required);
+        assert_eq!(pl.plan_digest, T_DIGEST);
+        assert_eq!(pl.chain, "z0-main");
+        assert_eq!(pl.approval.as_ref(), Some(&t));
+        let prep = pl.prep.as_ref().unwrap();
+        assert_eq!(prep.input_atoms, vec![atoms("80"), atoms("50")]);
+        assert_eq!(prep.to_self_atoms, atoms("100"));
+        assert_eq!(prep.change_atoms, atoms("29.995"));
+        assert_eq!(prep.fee_atoms, 500_000);
+        assert_eq!(prep.fee_floor_atoms, 500_000);
+        assert_eq!(prep.inputs_hash, T_HASH);
+        assert_eq!(pl.notes_after, vec![atoms("29.995")]);
+
+        // Exact-note approval terms: no preparation, zero fee, no disclosure.
+        let te = t_exact_terms();
+        let inse = t_ins(&te, atoms("110"), 0);
+        assert!(te.wellformed(&inse));
+        let eve = e.evaluate(&inse);
+        assert!(eve.eligible && !eve.prep_required);
+        assert_eq!(eve.total_fee_atoms, 0);
+        let ple = plan_for(&inse).unwrap();
+        assert!(ple.prep.is_none() && !ple.prep_required);
+        assert_eq!(ple.total_fee_atoms, 0);
+        assert_eq!(ple.notes_after, vec![atoms("10")]);
+
+        // The digest covers the full approval-relevant plan: every single mutation changes it.
+        let d0 = compute_input_digest(&ins, "tip-500", "open", "fp-1");
+        let mut d_base = t.chain.clone();
+        d_base.push_str(&compute_input_digest(&t_ins(&te, atoms("130"), atoms("0.01")), "tip-500", "open", "fp-1"));
+        assert_ne!(d0, compute_input_digest(&ins, "tip-501", "open", "fp-1"), "tip hash");
+        assert_ne!(d0, compute_input_digest(&ins, "tip-500", "30", "fp-1"), "term");
+        assert_ne!(d0, compute_input_digest(&ins, "tip-500", "open", "fp-2"), "identity");
+        let mut legacy = ins.clone();
+        legacy.approval = None;
+        assert_ne!(d0, compute_input_digest(&legacy, "tip-500", "open", "fp-1"), "legacy vs approval");
+        let mut ins_fee = ins.clone();
+        ins_fee.fee_atoms += 1;
+        assert_ne!(d0, compute_input_digest(&ins_fee, "tip-500", "open", "fp-1"), "ins.fee_atoms");
+        let mut ins_max = ins.clone();
+        ins_max.max_fee_atoms += 1;
+        assert_ne!(d0, compute_input_digest(&ins_max, "tip-500", "open", "fp-1"), "max fee");
+        let mut ins_free = ins.clone();
+        ins_free.free_spendable_atoms += 1;
+        assert_ne!(d0, compute_input_digest(&ins_free, "tip-500", "open", "fp-1"), "free spendable");
+        type Mut = (&'static str, fn(&mut ApprovalTerms));
+        let muts: Vec<Mut> = vec![
+            ("chain", |t| t.chain = "z0-test".into()),
+            ("bond fee", |t| t.bond_fee_atoms = 1),
+            ("send fee", |t| t.send_fee_atoms = 1),
+            ("prep required", |t| t.prep_required = !t.prep_required),
+            ("prep input count", |t| t.prep_input_count = 3),
+            ("prep input atoms", |t| t.prep_input_atoms[0] += 1),
+            ("prep inputs hash", |t| t.prep_inputs_hash = "b".repeat(32)),
+            ("to self", |t| t.prep_to_self_atoms += 1),
+            ("fee floor", |t| t.prep_fee_floor_atoms += 1),
+            ("payment fee", |t| t.prep_payment_fee_atoms += 1),
+            ("change", |t| t.prep_change_atoms += 1),
+            ("merge count", |t| t.merge_count = 1),
+            ("merge input count", |t| t.merge_input_count = 2),
+            ("merge fee", |t| t.merge_fee_atoms += 1),
+            ("merge floor", |t| t.merge_fee_floor_atoms += 1),
+            ("merge input total", |t| t.merge_input_total_atoms += 1),
+            ("total fee", |t| t.total_fee_atoms += 1),
+            ("notes after", |t| t.notes_after_atoms = vec![atoms("29.994")]),
+            ("remaining", |t| t.remaining_after_atoms += 1),
+            ("plan digest", |t| t.plan_digest = T_DIGEST2.into()),
+            ("fee limit", |t| t.fee_limit_atoms += 1),
+            ("tip height", |t| t.tip_height += 1),
+            ("reference height", |t| t.reference_height = Some(501)),
+            ("reference none", |t| t.reference_height = None),
+        ];
+        for (name, f) in muts {
+            let mut t2 = t.clone();
+            f(&mut t2);
+            let mut ins2 = ins.clone();
+            ins2.approval = Some(t2.clone());
+            let d2 = compute_input_digest(&ins2, "tip-500", "open", "fp-1");
+            assert_ne!(d0, d2, "digest must change when {name} changes");
+            let pl2 = plan_for(&ins2);
+            assert!(pl2.map_or(true, |p| p != pl), "plan equality must change when {name} changes");
+        }
+        // Wellformedness refusals.
+        let mut bad = t.clone();
+        bad.prep_change_atoms += 1;
+        assert!(!bad.wellformed(&ins));
+        let mut bad = t.clone();
+        bad.prep_fee_floor_atoms += 1;
+        assert!(!bad.wellformed(&ins));
+        let mut bad = t.clone();
+        bad.merge_count = 1;
+        bad.merge_fee_atoms = 1;
+        assert!(!bad.wellformed(&ins));
+        let mut bad = t.clone();
+        bad.total_fee_atoms += 1;
+        assert!(!bad.wellformed(&ins));
+        let mut bad = t.clone();
+        bad.notes_after_atoms = vec![atoms("10"), atoms("20")];
+        assert!(!bad.wellformed(&ins));
+        let mut bad = t.clone();
+        bad.plan_digest = "xyz".into();
+        assert!(!bad.wellformed(&ins));
+        let mut bad = te.clone();
+        bad.prep_change_atoms = 1;
+        assert!(!bad.wellformed(&inse));
+        let mut bad = te.clone();
+        bad.prep_input_atoms = vec![atoms("99")];
+        assert!(!bad.wellformed(&inse));
+    }
+
+    #[test]
+    fn test_approval_prepare_commit_disclosure_cap_and_round_trip() {
+        // Exact-note approval: zero fee, no owner fee confirmation needed.
+        let te = t_exact_terms();
+        let inse = t_ins(&te, atoms("110"), 0);
+        let mut e = enabled_engine();
+        e.queue_proposal(&inse, 10, "tip-500").unwrap();
+        let pv = e.prepare_approval(&inse, true, 11).unwrap();
+        assert!(pv.approval_required && !pv.preview_changed && !pv.fee_disclosure);
+        assert_eq!(pv.plan.approval.as_ref(), Some(&te));
+        let c = e.commit_approval(&inse, true, false, 12).unwrap();
+        assert_eq!(c.intent_id, 1);
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::Submitting);
+        let json = e.to_json();
+        let l = Engine::load(&json).unwrap();
+        assert_eq!(l.to_json(), json, "approval plan must round-trip byte-for-byte");
+        assert_eq!(l.pending.as_ref().unwrap().plan.approval.as_ref(), Some(&te));
+        assert_eq!(l.pending_action().unwrap().plan, c.plan);
+        l.status_json(&inse);
+
+        // Preparing-payment approval: full plan stored, owner fee confirmation enforced.
+        let t = t_prep_terms();
+        let ins = t_ins(&t, atoms("130"), atoms("0.01"));
+        let mut e = enabled_engine();
+        e.queue_proposal(&ins, 10, "tip-500").unwrap();
+        let pv = e.prepare_approval(&ins, true, 11).unwrap();
+        assert!(pv.approval_required);
+        assert!(!pv.preview_changed, "queued and prepared with the same validated plan terms");
+        assert_eq!(pv.plan.prep.as_ref().unwrap().to_self_atoms, atoms("100"));
+        assert_eq!(pv.plan.total_fee_atoms, 500_000);
+        let c = e.commit_approval(&ins, true, false, 12).unwrap();
+        assert_eq!(c.plan.total_fee_atoms, 500_000);
+        assert_eq!(c.plan.fee_atoms, 0);
+        assert_eq!(c.plan.approval.as_ref(), Some(&t));
+        let json = e.to_json();
+        let l = Engine::load(&json).unwrap();
+        assert_eq!(l.to_json(), json);
+        assert_eq!(l.pending.as_ref().unwrap().plan, c.plan);
+        // Confirming the prep-paid approval records the full fee breakdown and prep ids later.
+        let mut l2 = Engine::load(&json).unwrap();
+        let rec = OutcomeRecord {
+            ok: true,
+            phase: "done".into(),
+            submitted: true,
+            complete: true,
+            fees_paid_atoms: 500_000,
+            bonds: vec![RecordedBond { index: Some(2), id: "b0nd".into(), commitment: "ab".repeat(32), reference_height: 510, amount_atoms: BOND_ATOMS, fee_atoms: 0, unconfirmed: false }],
+            prep_payments: vec![RecordedPayment { id: "prep0001".into(), kind: "stake_preparation".into(), amount_atoms: atoms("100"), fee_atoms: 500_000, change_atoms: atoms("29.995"), reference_height: 500, valid_until_height: 741, unconfirmed: false }],
+            plan_digest: Some(T_DIGEST.into()),
+            ..Default::default()
+        };
+        l2.record_bond_submitted(1, rec, 13).unwrap();
+        l2.mark_confirmed_bond(1, 900, Some(2), 14).unwrap();
+        let h = &l2.history[l2.history.len() - 1];
+        assert_eq!(h.state, "confirmed");
+        assert_eq!(h.amount_atoms, BOND_ATOMS);
+        assert_eq!(h.fee_atoms, 500_000);
+        assert_eq!(h.total_fee_atoms, 500_000);
+        assert_eq!(h.prep_fee_atoms, 500_000);
+        assert_eq!(h.merge_fee_atoms, 0);
+        assert_eq!(h.prep_atoms, atoms("100"));
+        assert_eq!(h.bond_index, Some(2));
+        assert_eq!(h.bond_id.as_deref(), Some("b0nd"));
+        assert_eq!(h.bond_reference, Some(510));
+        assert_eq!(h.plan_digest, T_DIGEST);
+        assert_eq!(h.prep_payment_ids, vec!["prep0001".to_string()]);
+        assert!(h.note.contains("total fee 0.005 Z0"), "{}", h.note);
+        let hj = l2.to_json();
+        assert_eq!(Engine::load(&hj).unwrap().to_json(), hj);
+
+        // Remainder below 10 Z0 with a fee -> disclosure required; commit needs owner_confirmed_fee.
+        let mut tr = t.clone();
+        tr.remaining_after_atoms = atoms("9.996");
+        tr.notes_after_atoms = vec![atoms("9.996")];
+        let insr = t_ins(&tr, atoms("110.001"), atoms("0.01"));
+        let mut e2 = enabled_engine();
+        let ev = e2.evaluate(&insr);
+        assert!(ev.disclosure_required && ev.remainder_below_ten && ev.eligible, "{ev:?}");
+        e2.queue_proposal(&insr, 10, "tip-500").unwrap();
+        let pv = e2.prepare_approval(&insr, true, 11).unwrap();
+        assert!(pv.fee_disclosure && !pv.disclosure_text.is_empty());
+        let err = e2.commit_approval(&insr, true, false, 12).unwrap_err();
+        assert!(err.contains("fee disclosure not confirmed by owner"), "{err}");
+        assert_eq!(e2.pending.as_ref().unwrap().state, IntentState::Proposed);
+        assert!(e2.commit_approval(&insr, true, true, 13).is_ok());
+
+        // A plan whose total fee exceeds the owner-approved limit is refused (hard cap; owner
+        // confirmation never overrides it) and the proposal is NOT cancelled.
+        let ins_cap = t_ins(&t, atoms("130"), 400_000);
+        let mut e3 = enabled_engine();
+        let ev = e3.evaluate(&ins_cap);
+        assert!(ev.fee_exceeds_limit);
+        e3.queue_proposal(&ins_cap, 10, "tip-500").unwrap();
+        e3.prepare_approval(&ins_cap, true, 11).unwrap();
+        let err = e3.commit_approval(&ins_cap, true, true, 12).unwrap_err();
+        assert!(err.contains("fee cap exceeded") && err.contains("400000"), "{err}");
+        assert_eq!(e3.pending.as_ref().unwrap().state, IntentState::Proposed);
+
+        // Inconsistent approval terms are not committable.
+        let mut badt = t.clone();
+        badt.prep_change_atoms += 1;
+        let ins_bad = t_ins(&badt, atoms("130"), atoms("0.01"));
+        assert!(!badt.wellformed(&ins_bad));
+        let ev = enabled_engine().evaluate(&ins_bad);
+        assert_eq!(ev.state, AutoState::Approval);
+        assert!(!ev.eligible);
+        assert!(plan_for(&ins_bad).is_none());
+    }
+
+    fn t_commit_err(e: &mut Engine, ins: &BondInputs, now: u64) -> String {
+        e.commit_approval(ins, true, false, now).unwrap_err()
+    }
+
+    #[test]
+    fn test_approval_commit_refuses_any_full_plan_change() {
+        let t = t_prep_terms();
+        let ins = t_ins(&t, atoms("130"), atoms("0.01"));
+        let setup = || {
+            let mut e = enabled_engine();
+            e.queue_proposal(&ins, 10, "tip-500").unwrap();
+            e.prepare_approval(&ins, true, 11).unwrap();
+            e
+        };
+        // Each well-formed mutation of the approval terms must refuse as "inputs changed".
+        type InsMut = (&'static str, fn(&mut BondInputs));
+        let muts: Vec<InsMut> = vec![
+            ("notes after / remaining", |i| {
+                let tt = i.approval.as_mut().unwrap();
+                tt.notes_after_atoms = vec![atoms("20")];
+                tt.remaining_after_atoms = atoms("20");
+            }),
+            ("chain", |i| i.approval.as_mut().unwrap().chain = "z0-test".into()),
+            ("prep input order", |i| i.approval.as_mut().unwrap().prep_input_atoms = vec![atoms("50"), atoms("80")]),
+            ("prep input atoms", |i| {
+                let tt = i.approval.as_mut().unwrap();
+                tt.prep_input_atoms = vec![atoms("79"), atoms("51")];
+            }),
+            ("send fee / payment fee / total / change", |i| {
+                let tt = i.approval.as_mut().unwrap();
+                tt.send_fee_atoms = 100_000;
+                tt.prep_payment_fee_atoms = 600_000;
+                tt.total_fee_atoms = 600_000;
+                tt.prep_change_atoms = atoms("29.994");
+                i.fee_atoms = 600_000;
+            }),
+            ("fee limit + max fee", |i| {
+                let tt = i.approval.as_mut().unwrap();
+                tt.fee_limit_atoms = atoms("0.02");
+                i.max_fee_atoms = atoms("0.02");
+            }),
+            ("tip height", |i| {
+                let tt = i.approval.as_mut().unwrap();
+                tt.tip_height = 501;
+                tt.reference_height = Some(501);
+            }),
+            ("plan digest", |i| i.approval.as_mut().unwrap().plan_digest = T_DIGEST2.into()),
+            ("free spendable", |i| i.free_spendable_atoms += 1),
+            ("max fee", |i| i.max_fee_atoms = atoms("0.02")),
+            ("prep required false", |i| {
+                let tt = i.approval.as_mut().unwrap();
+                tt.prep_required = false;
+                tt.prep_payment_fee_atoms = 0;
+                tt.prep_fee_floor_atoms = 0;
+                tt.prep_change_atoms = 0;
+                tt.total_fee_atoms = 0;
+                tt.prep_input_count = 1;
+                tt.prep_input_atoms = vec![atoms("100")];
+                i.fee_atoms = 0;
+                i.prepared_note = true;
+                i.preparation_permitted = false;
+            }),
+        ];
+        for (name, f) in muts {
+            let mut e = setup();
+            let mut ins2 = ins.clone();
+            f(&mut ins2);
+            let err = t_commit_err(&mut e, &ins2, 12);
+            assert!(err.contains("inputs changed"), "{name}: expected inputs changed, got: {err}");
+        }
+        // A moved chain tip hash after prepare refuses (engine.refresh_tip_hash simulates the
+        // route updating the tip before commit_approval).
+        let mut e = setup();
+        assert!(e.refresh_tip_hash("tip-501"));
+        let err = t_commit_err(&mut e, &ins, 12);
+        assert!(err.contains("inputs changed"), "{err}");
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::Proposed);
+        // Identity or term change after prepare refuses.
+        let mut e = setup();
+        e.settings.identity = "fp-someone-else".into();
+        assert!(t_commit_err(&mut e, &ins, 12).contains("inputs changed"));
+        let mut e = setup();
+        e.settings.term = "30".into();
+        assert!(t_commit_err(&mut e, &ins, 12).contains("inputs changed"));
+        // A legacy Proposed proposal (queued with note-based inputs, no approval terms) cannot
+        // be committed with validated approval terms without a fresh prepare.
+        let te = t_exact_terms();
+        let inse = t_ins(&te, atoms("110"), 0);
+        let mut e = enabled_engine();
+        e.queue_proposal(&base(atoms("110")), 10, "tip-500").unwrap();
+        let err = t_commit_err(&mut e, &inse, 12);
+        assert!(err.contains("inputs changed"), "{err}");
+        // And a legacy prepared digest never matches validated terms either.
+        let mut e = enabled_engine();
+        let leg = base(atoms("110"));
+        e.queue_proposal(&leg, 10, "tip-500").unwrap();
+        e.prepare_approval(&leg, true, 11).unwrap();
+        assert!(t_commit_err(&mut e, &inse, 12).contains("inputs changed"));
+        // The unchanged approval commits fine (control).
+        let mut e = setup();
+        assert!(e.commit_approval(&ins, true, false, 12).is_ok());
+    }
+
+    #[test]
+    fn test_prep_paid_bond_submitted_and_unknown_outcome_transitions() {
+        let t = t_prep_terms();
+        let ins = t_ins(&t, atoms("130"), atoms("0.01"));
+        let prep_record = |id: &str| RecordedPayment { id: id.into(), kind: "stake_preparation".into(), amount_atoms: atoms("100"), fee_atoms: 500_000, change_atoms: atoms("29.995"), reference_height: 500, valid_until_height: 741, unconfirmed: false };
+        let sub = || {
+            let mut e = enabled_engine();
+            e.queue_proposal(&ins, 10, "tip-500").unwrap();
+            e.prepare_approval(&ins, true, 11).unwrap();
+            e.commit_approval(&ins, true, false, 12).unwrap();
+            e
+        };
+
+        // ---- Bond submitted: Submitting -> Pending, no replacement, confirm once ----
+        let mut e = sub();
+        let rec = OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 500_000, bonds: vec![RecordedBond { index: Some(4), id: "b0nd4".into(), commitment: "cd".repeat(32), reference_height: 510, amount_atoms: BOND_ATOMS, fee_atoms: 0, unconfirmed: false }], prep_payments: vec![prep_record("prep1")], plan_digest: Some(T_DIGEST.into()), source: "watcher".into(), ..Default::default() };
+        assert_eq!(e.record_bond_submitted(1, rec, 13).unwrap(), IntentState::Pending);
+        {
+            let p = e.pending.as_ref().unwrap();
+            assert_eq!(p.broadcast_count, 1);
+            assert_eq!(p.broadcast_txid.as_deref(), Some("b0nd4"));
+            assert_eq!(p.outcome.as_ref().unwrap().bonds[0].index, Some(4));
+        }
+        let ev = e.evaluate(&ins);
+        assert_eq!(ev.state, AutoState::Pending);
+        assert_eq!(ev.reason, "pending");
+        assert!(e.commit_approval(&ins, true, false, 14).is_err(), "approval is never counted twice");
+        assert!(e.queue_proposal(&ins, 14, "tip-500").unwrap().state == AutoState::Pending);
+        assert_eq!(e.pending.as_ref().unwrap().id, 1, "no second proposal");
+        assert!(e.mark_broadcast(1, "b0nd-other", 14).is_err(), "no replacement");
+        assert!(e.mark_failed(1, "x", 14).unwrap_err().contains("reconcile"));
+        e.mark_confirmed_bond(1, 900, Some(4), 15).unwrap();
+        assert!(e.pending.is_none());
+        assert_eq!(e.confirmed_count(), 1);
+        assert_eq!(e.history.len(), 1);
+        let h = &e.history[0];
+        assert_eq!(h.state, "confirmed");
+        assert_eq!(h.fee_atoms, 500_000);
+        assert_eq!(h.prep_fee_atoms, 500_000);
+        assert_eq!(h.bond_index, Some(4));
+        assert_eq!(h.bond_reference, Some(510));
+        assert_eq!(h.prep_payment_ids, vec!["prep1".to_string()]);
+        // Re-confirmation is idempotent and never counts twice.
+        e.mark_confirmed_bond(1, 905, Some(4), 16).unwrap();
+        assert_eq!(e.confirmed_count(), 1);
+        assert_eq!(e.history.len(), 1);
+        assert_eq!(e.history[0].confirmed_height, Some(900));
+
+        // ---- Prep paid, bond missing: Submitting -> PrepPaid; blocks new proposals; confirm later ----
+        let mut e = sub();
+        let prep_only = OutcomeRecord { ok: false, phase: "partial".into(), submitted: false, complete: true, error: Some("node stalled".into()), fees_paid_atoms: 500_000, prep_payments: vec![prep_record("prep2")], plan_digest: Some(T_DIGEST.into()), source: "watcher".into(), ..Default::default() };
+        assert_eq!(e.mark_prep_paid(1, prep_only.clone(), 13).unwrap(), IntentState::PrepPaid);
+        let ev = e.evaluate(&ins);
+        assert_eq!(ev.state, AutoState::Pending);
+        assert_eq!(ev.reason, "prep_paid_bond_missing");
+        assert!(!ev.eligible);
+        assert!(e.queue_proposal(&ins, 14, "tip-500").unwrap().state == AutoState::Pending);
+        assert_eq!(e.pending.as_ref().unwrap().id, 1);
+        assert!(e.commit_approval(&ins, true, false, 14).is_err());
+        assert!(e.mark_broadcast(1, "tx", 14).is_err(), "PrepPaid never signs a bond");
+        assert!(e.mark_failed(1, "x", 14).unwrap_err().contains("prep_paid"));
+        assert!(e.reconcile(1, None, None, 14).unwrap_err().contains("preparing payment"));
+        assert!(e.record_bond_submitted(1, OutcomeRecord { bonds: vec![], ..Default::default() }, 14).is_err());
+        // disable keeps PrepPaid for reconciliation and blocks new proposals.
+        e.disable(15).unwrap();
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::PrepPaid);
+        let mut e2 = sub();
+        e2.mark_prep_paid(1, prep_only.clone(), 13).unwrap();
+        // enable() refuses an identity change while a paid preparation is in flight.
+        assert!(e2.enable("fp-other-identity", "open", 0, true, 14).unwrap_err().contains("in flight"));
+        // A matching bond confirms PrepPaid (with the prep ids/fees recorded).
+        e2.mark_confirmed_bond(1, 901, Some(5), 16).unwrap();
+        assert!(e2.pending.is_none());
+        assert_eq!(e2.confirmed_count(), 1);
+        assert_eq!(e2.history[0].prep_payment_ids, vec!["prep2".to_string()]);
+        assert_eq!(e2.history[0].fee_atoms, 500_000);
+        // status_json surfaces PrepPaid and its additive fields.
+        let mut e3 = sub();
+        e3.mark_prep_paid(1, prep_only.clone(), 13).unwrap();
+        let st = status(&e3, &ins);
+        assert_eq!(jget(&st, "auto_state"), &J::s("pending"));
+        assert_eq!(jget(&st, "reason"), &J::s("prep_paid_bond_missing"));
+        assert_eq!(jget(&st, "prep_paid_bond_missing"), &J::Bool(true));
+        assert_eq!(jget(&st, "dismissable"), &J::Bool(true));
+        assert_eq!(jget(&st, "pending_state"), &J::s("prep_paid"));
+        let pend = jget(&st, "pending");
+        assert_eq!(jget(pend, "state"), &J::s("prep_paid"));
+        assert!(jget(pend, "outcome").get("prep_payments").is_some());
+        // Round trip of PrepPaid + outcome.
+        let j = e3.to_json();
+        let l = Engine::load(&j).unwrap();
+        assert_eq!(l.to_json(), j);
+        assert_eq!(l.pending.as_ref().unwrap().state, IntentState::PrepPaid);
+        assert_eq!(l.pending.as_ref().unwrap().outcome.as_ref().unwrap().prep_payments[0].id, "prep2");
+
+        // ---- Unknown with recorded outcome; transitions out of Unknown ----
+        let mut e4 = sub();
+        assert_eq!(e4.mark_unknown_with_outcome(1, prep_only.clone(), 13).unwrap(), IntentState::Unknown);
+        assert_eq!(e4.evaluate(&ins).reason, "unknown_outcome");
+        assert!(e4.pending.as_ref().unwrap().outcome.is_some());
+        assert_eq!(e4.mark_prep_paid(1, prep_only.clone(), 14).unwrap(), IntentState::PrepPaid);
+        let mut e5 = sub();
+        e5.mark_unknown_with_outcome(1, prep_only, 13).unwrap();
+        let rec_b = OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, bonds: vec![RecordedBond { index: Some(4), id: "b0nd4".into(), commitment: "cd".repeat(32), reference_height: 510, amount_atoms: BOND_ATOMS, fee_atoms: 0, unconfirmed: false }], ..Default::default() };
+        assert_eq!(e5.record_bond_submitted(1, rec_b, 14).unwrap(), IntentState::Pending);
+        // mark_prep_paid is refused from Proposed.
+        let mut e6 = enabled_engine();
+        e6.queue_proposal(&ins, 10, "tip-500").unwrap();
+        assert!(e6.mark_prep_paid(1, OutcomeRecord::default(), 11).is_err());
+        // record_bond_submitted requires at least one bond.
+        let mut e7 = sub();
+        assert!(e7.record_bond_submitted(1, OutcomeRecord::default(), 13).is_err());
+        // mark_unknown from PrepPaid is refused (PrepPaid is sticky until confirm/dismiss).
+        let mut e8 = sub();
+        e8.mark_prep_paid(1, OutcomeRecord::default(), 13).unwrap();
+        assert!(e8.mark_unknown(1, 14).is_err());
+        // note_conflict surfaces a manual conflict but never confirms.
+        assert!(e8.note_conflict(1, "2 new bonds", 15));
+        assert!(!e8.note_conflict(1, "2 new bonds", 16));
+        assert_eq!(e8.pending.as_ref().unwrap().conflict.as_deref(), Some("2 new bonds"));
+        assert!(e8.seen_manual_conflict);
+        assert_eq!(e8.evaluate(&ins).state, AutoState::Pending);
+    }
+
+    fn t_dismiss_ev(state: &str, prep_ids: &[&str], prep_fee: u128, fees: u128, rec_idx: Option<u64>) -> DismissEvidence {
+        DismissEvidence {
+            state: state.into(),
+            note: "test evidence".into(),
+            prep_payment_ids: prep_ids.iter().map(|s| s.to_string()).collect(),
+            merge_payment_ids: Vec::new(),
+            prep_fee_atoms: prep_fee,
+            merge_fee_atoms: 0,
+            prep_to_self_atoms: if prep_ids.is_empty() { 0 } else { atoms("100") },
+            fees_paid_atoms: fees,
+            recorded_bond_index: rec_idx,
+            recorded_bond_commitment: None,
+            recorded_bond_id: None,
+            baseline_known: true,
+            baseline_idx: vec![],
+            stop_after_prep: false,
+        }
+    }
+
+    #[test]
+    fn test_dismiss_rules_history_late_bonds_and_round_trip() {
+        let t = t_prep_terms();
+        let ins = t_ins(&t, atoms("130"), atoms("0.01"));
+        let sub = || {
+            let mut e = enabled_engine();
+            e.queue_proposal(&ins, 10, "tip-500").unwrap();
+            e.prepare_approval(&ins, true, 11).unwrap();
+            e.commit_approval(&ins, true, false, 12).unwrap();
+            e
+        };
+        // Dismiss is refused in every state except Unknown / PrepPaid.
+        let mut e_prop = enabled_engine();
+        e_prop.queue_proposal(&ins, 10, "tip-500").unwrap();
+        assert!(e_prop.dismiss(1, t_dismiss_ev("dismissed", &["prep1"], 500_000, 500_000, None), 11).unwrap_err().contains("cannot dismiss"));
+        let mut e_sub = sub();
+        assert!(e_sub.dismiss(1, t_dismiss_ev("failed", &[], 0, 0, None), 13).unwrap_err().contains("cannot dismiss"));
+        let mut e_pend = sub();
+        e_pend.record_bond_submitted(1, OutcomeRecord { ok: true, submitted: true, complete: true, bonds: vec![RecordedBond { index: Some(1), id: "b".into(), commitment: "ab".repeat(32), reference_height: 505, amount_atoms: BOND_ATOMS, fee_atoms: 0, unconfirmed: false }], ..Default::default() }, 13).unwrap();
+        assert!(e_pend.dismiss(1, t_dismiss_ev("dismissed", &[], 0, 0, Some(1)), 14).unwrap_err().contains("cannot dismiss"));
+        let mut e_bc = sub();
+        e_bc.mark_broadcast(1, "tx-1", 13).unwrap();
+        assert!(e_bc.dismiss(1, t_dismiss_ev("dismissed", &[], 0, 0, None), 14).unwrap_err().contains("cannot dismiss"));
+        // Evidence structural checks on an Unknown intent.
+        let mut e = sub();
+        e.mark_unknown_with_outcome(1, OutcomeRecord { ok: false, phase: "partial".into(), complete: true, fees_paid_atoms: 500_000, prep_payments: vec![RecordedPayment { id: "prep1".into(), kind: "stake_preparation".into(), amount_atoms: atoms("100"), fee_atoms: 500_000, change_atoms: atoms("29.995"), reference_height: 500, valid_until_height: 741, unconfirmed: false }], ..Default::default() }, 13).unwrap();
+        assert!(e.dismiss(1, t_dismiss_ev("bogus", &["prep1"], 500_000, 500_000, None), 14).unwrap_err().contains("dismiss evidence state"));
+        assert!(e.dismiss(1, t_dismiss_ev("failed", &["prep1"], 500_000, 500_000, None), 14).unwrap_err().contains("failing payments"));
+        assert!(e.dismiss(1, t_dismiss_ev("dismissed", &["prep1"], 500_000, 0, None), 14).unwrap_err().contains("do not match"));
+        let mut ev = t_dismiss_ev("dismissed", &["prep1"], 500_000, 500_000, None);
+        ev.baseline_known = false;
+        assert!(e.dismiss(1, ev, 14).unwrap_err().contains("baseline"));
+        assert!(e.dismiss(2, t_dismiss_ev("dismissed", &["prep1"], 500_000, 500_000, None), 14).unwrap_err().contains("does not match"));
+        // Valid dismissal: history discloses the prep ids/fees, pending cleared, auto unchanged.
+        let mut ev = t_dismiss_ev("dismissed", &["prep1"], 500_000, 500_000, Some(9));
+        ev.merge_payment_ids = vec!["merge1".into()];
+        ev.merge_fee_atoms = 0;
+        ev.recorded_bond_commitment = Some("ab".repeat(32));
+        e.dismiss(1, ev.clone(), 15).unwrap();
+        assert!(e.pending.is_none());
+        assert!(e.settings.enabled && e.settings.authorised, "dismiss leaves auto settings unchanged");
+        let h = e.history.last().unwrap();
+        assert_eq!(h.state, "dismissed");
+        assert_eq!(h.amount_atoms, 0, "a dismissed entry never claims a bond");
+        assert_eq!(h.fee_atoms, 500_000);
+        assert_eq!(h.total_fee_atoms, 500_000);
+        assert_eq!(h.prep_fee_atoms, 500_000);
+        assert_eq!(h.prep_payment_ids, vec!["prep1".to_string()]);
+        assert_eq!(h.merge_payment_ids, vec!["merge1".to_string()]);
+        assert_eq!(h.plan_digest, T_DIGEST);
+        assert!(h.note.contains("fees paid 0.005 Z0"), "{}", h.note);
+        assert_eq!(e.confirmed_count(), 0);
+        assert_eq!(e.dismissed.len(), 1);
+        assert_eq!(e.dismissed[0].recorded_bond_index, Some(9));
+        assert_eq!(e.dismissed[0].baseline_idx, Vec::<u64>::new());
+        // The engine now allows a new proposal (auto still enabled).
+        assert_eq!(e.evaluate(&ins).state, AutoState::Approval);
+        // Dismissing again (nothing pending) is refused.
+        assert!(e.dismiss(1, ev.clone(), 16).unwrap_err().contains("no pending"));
+        // Round trip with the dismissed archive.
+        let j = e.to_json();
+        let mut l = Engine::load(&j).unwrap();
+        assert_eq!(l.to_json(), j);
+        assert_eq!(l.dismissed.len(), 1);
+        assert_eq!(l.dismissed[0].late_bond, None);
+        // A late matching bond is archived once for the dismissed intent (never double counted).
+        l.archive_late_bond(1, 9, Some(950), 20).unwrap();
+        assert_eq!(l.confirmed_count(), 1);
+        assert_eq!(l.history.last().unwrap().state, "confirmed");
+        assert_eq!(l.history.last().unwrap().bond_index, Some(9));
+        assert_eq!(l.history.last().unwrap().fee_atoms, 500_000);
+        assert_eq!(l.dismissed[0].late_bond.as_ref().unwrap().index, 9);
+        assert!(l.archive_late_bond(1, 9, Some(950), 21).is_err());
+        assert_eq!(l.confirmed_count(), 1);
+        let j2 = l.to_json();
+        let l2 = Engine::load(&j2).unwrap();
+        assert_eq!(l2.to_json(), j2);
+        assert_eq!(l2.dismissed[0].late_bond.as_ref().unwrap().index, 9);
+        assert_eq!(l2.confirmed_count(), 1);
+        // Unattributed late bond: surfaced as "late_bond" but NOT counted as confirmed.
+        let mut e2 = sub();
+        e2.mark_unknown_with_outcome(1, OutcomeRecord { ok: false, phase: "partial".into(), complete: true, prep_payments: vec![RecordedPayment { id: "prep1".into(), kind: "stake_preparation".into(), amount_atoms: atoms("100"), fee_atoms: 500_000, change_atoms: 0, reference_height: 500, valid_until_height: 0, unconfirmed: false }], fees_paid_atoms: 500_000, ..Default::default() }, 13).unwrap();
+        e2.dismiss(1, t_dismiss_ev("dismissed", &["prep1"], 500_000, 500_000, None), 14).unwrap();
+        e2.archive_late_bond_unattributed(1, 8, Some(960), 20).unwrap();
+        assert_eq!(e2.confirmed_count(), 0);
+        assert_eq!(e2.history.last().unwrap().state, "late_bond");
+        assert_eq!(e2.history.last().unwrap().amount_atoms, 0);
+        assert!(e2.archive_late_bond_unattributed(1, 8, Some(960), 21).is_err());
+        assert!(e2.archive_late_bond(1, 8, Some(960), 21).is_err());
+        assert!(e2.archive_late_bond(99, 8, Some(960), 21).is_err());
+        // "failed" dismissal: only allowed when no payment/fee/bond was recorded; stops auto when asked.
+        let mut e3 = sub();
+        e3.mark_unknown_with_outcome(1, OutcomeRecord { ok: false, phase: "error_before_submit".into(), complete: true, ..Default::default() }, 13).unwrap();
+        let mut evf = t_dismiss_ev("failed", &[], 0, 0, None);
+        evf.stop_after_prep = true;
+        e3.dismiss(1, evf, 14).unwrap();
+        assert!(!e3.settings.enabled && !e3.settings.authorised && !e3.settings.term_approved, "stop-after-prep disables auto");
+        assert_eq!(e3.history.last().unwrap().state, "failed");
+        assert_eq!(e3.history.last().unwrap().amount_atoms, 0);
+        assert_eq!(e3.dismissed[0].state, "failed");
+        let mut evp = t_dismiss_ev("dismissed", &["prep1"], 500_000, 500_000, None);
+        evp.stop_after_prep = true;
+        let mut e4 = sub();
+        e4.mark_prep_paid(1, OutcomeRecord { ok: false, phase: "partial".into(), complete: true, fees_paid_atoms: 500_000, prep_payments: vec![RecordedPayment { id: "prep1".into(), kind: "stake_preparation".into(), amount_atoms: atoms("100"), fee_atoms: 500_000, change_atoms: 0, reference_height: 500, valid_until_height: 0, unconfirmed: false }], ..Default::default() }, 13).unwrap();
+        e4.dismiss(1, evp, 14).unwrap();
+        assert!(!e4.settings.enabled && !e4.settings.authorised);
+        assert_eq!(e4.history.last().unwrap().state, "dismissed");
+        // Prepaid finality marker persistence.
+        let mut e5 = sub();
+        e5.mark_prep_paid(1, OutcomeRecord { prep_payments: vec![RecordedPayment { id: "prep1".into(), kind: "stake_preparation".into(), amount_atoms: atoms("100"), fee_atoms: 500_000, change_atoms: 0, reference_height: 500, valid_until_height: 0, unconfirmed: false }], ..Default::default() }, 13).unwrap();
+        assert!(e5.mark_prep_finality(1, true, Some(530), 20));
+        assert!(!e5.mark_prep_finality(1, true, Some(530), 21), "a repeated finality check at a later time is not a state change");
+        assert!(e5.pending.as_ref().unwrap().outcome.as_ref().unwrap().prep_final);
+        assert_eq!(e5.pending.as_ref().unwrap().outcome.as_ref().unwrap().prep_final_height, Some(530));
+        let j = e5.to_json();
+        assert_eq!(Engine::load(&j).unwrap().to_json(), j);
+    }
+
+    #[test]
+    fn test_legacy_state_load_and_outcome_records_persist() {
+        // Legacy Submitting state (b77570f style, no approval terms / outcome) loads and still
+        // fails closed: it cannot be approved again and can move to Unknown.
+        let legacy_sub = r#"{"settings":{"enabled":true,"authorised":true,"identity":"fp-x","term_approved":true,"term":"open","max_fee_atoms":0},"pending":{"id":1,"state":"submitting","created_at":1,"approved_at":100,"input_digest":"abc","tip_hash":"height:5","plan":{"bond_atoms":10000000000,"fee_atoms":0,"prep":null,"remaining_after_atoms":1000000000,"notes_after":[]}},"next_id":2}"#;
+        let mut e = Engine::load(legacy_sub).unwrap();
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::Submitting);
+        assert!(e.pending.as_ref().unwrap().plan.approval.is_none());
+        assert!(e.pending.as_ref().unwrap().outcome.is_none());
+        assert!(e.dismissed.is_empty());
+        let te = t_exact_terms();
+        let inse = t_ins(&te, atoms("110"), 0);
+        assert!(e.commit_approval(&inse, true, false, 101).unwrap_err().contains("proposal already approved"));
+        e.mark_unknown(1, 300).unwrap();
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::Unknown);
+        // Re-saving the legacy state is additive (new keys have safe defaults).
+        let j = e.to_json();
+        let l = Engine::load(&j).unwrap();
+        assert_eq!(l.to_json(), j);
+
+        // Legacy Proposed: cannot commit validated terms; a fresh legacy prepare keeps legacy
+        // semantics (no approval terms in the stored plan).
+        let legacy_prop = r#"{"settings":{"enabled":true,"authorised":true,"identity":"fp-x","term_approved":true,"term":"open","max_fee_atoms":0},"pending":{"id":1,"state":"proposed","created_at":1,"input_digest":"abc","tip_hash":"tip-1","plan":{"bond_atoms":10000000000,"fee_atoms":0,"prep":null,"remaining_after_atoms":1000000000,"notes_after":[]}},"next_id":2}"#;
+        let mut e = Engine::load(legacy_prop).unwrap();
+        assert!(e.commit_approval(&inse, true, false, 101).is_err());
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::Proposed);
+        let leg = base(atoms("110"));
+        let pv = e.prepare_approval(&leg, true, 102).unwrap();
+        assert!(pv.plan.approval.is_none());
+        assert!(e.commit_approval(&leg, true, false, 103).is_ok());
+        let p = e.pending.as_ref().unwrap();
+        assert!(p.plan.approval.is_none());
+        assert_eq!(p.plan.total_fee_atoms, 0);
+
+        // PrepPaid state string round trip ("prep_paid" and the alias "prep_paid_bond_missing").
+        assert_eq!(IntentState::parse("prep_paid"), Some(IntentState::PrepPaid));
+        assert_eq!(IntentState::parse("prep_paid_bond_missing"), Some(IntentState::PrepPaid));
+        assert_eq!(IntentState::PrepPaid.as_str(), "prep_paid");
+        let legacy_prep = r#"{"settings":{"enabled":true,"authorised":true,"identity":"fp-x","term_approved":true,"term":"open","max_fee_atoms":0},"pending":{"id":3,"state":"prep_paid","created_at":1,"approved_at":100,"plan":{"bond_atoms":10000000000,"fee_atoms":0,"prep":null,"remaining_after_atoms":0,"notes_after":[]}},"next_id":4}"#;
+        let e = Engine::load(legacy_prep).unwrap();
+        assert_eq!(e.pending.as_ref().unwrap().state, IntentState::PrepPaid);
+        assert_eq!(e.evaluate(&base(atoms("110"))).reason, "prep_paid_bond_missing");
+        let j = e.to_json();
+        assert_eq!(Engine::load(&j).unwrap().to_json(), j);
+
+        // Outcome record with conflict + unknown source round-trips exactly.
+        let mut e = enabled_engine();
+        let ins = base(atoms("110"));
+        e.queue_proposal(&ins, 10, "tip").unwrap();
+        e.prepare_approval(&ins, true, 11).unwrap();
+        let id = e.commit_approval(&ins, true, false, 12).unwrap().intent_id;
+        let rec = OutcomeRecord {
+            ok: false,
+            phase: "partial".into(),
+            submitted: true,
+            complete: true,
+            error: Some("later error".into()),
+            plan_digest: None,
+            fees_paid_atoms: 0,
+            bonds: vec![RecordedBond { index: Some(0), id: "b0".into(), commitment: "ab".repeat(32), reference_height: 20, amount_atoms: BOND_ATOMS, fee_atoms: 0, unconfirmed: true }],
+            prep_payments: vec![],
+            merges: vec![RecordedPayment { id: "m1".into(), kind: "consolidation".into(), amount_atoms: 1, fee_atoms: 0, change_atoms: 0, reference_height: 1, valid_until_height: 2, unconfirmed: false }],
+            bond_deadline_height: Some(261),
+            prep_final: false,
+            prep_final_height: None,
+            prep_checked_at: 0,
+            recorded_at: 33,
+            source: "watcher".into(),
+            conflict: Some("conflict note".into()),
+        };
+        e.record_bond_submitted(id, rec, 33).unwrap();
+        let j = e.to_json();
+        let l = Engine::load(&j).unwrap();
+        assert_eq!(l.to_json(), j);
+        let o = l.pending.as_ref().unwrap().outcome.as_ref().unwrap();
+        assert_eq!(o.bond_deadline_height, Some(261));
+        assert_eq!(o.bonds[0].unconfirmed, true);
+        assert_eq!(o.merges[0].id, "m1");
+        assert_eq!(o.conflict.as_deref(), Some("conflict note"));
     }
 }

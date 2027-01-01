@@ -1762,8 +1762,24 @@ function refreshPermSoon() {
     rerenderLive(["access"]);
   }, 300);
 }
+/* v3.2.0 Phase 2: the notification permission may have changed in Android settings while the
+   app was in the background. Besides the access panel permission status, re-read
+   /api/alerts/status so the Settings -> Alerts blocked banner (#alertsBlocked) reflects the
+   permission the NodeService poller reports, and re-render the Alerts sub-tab when it is open. */
+function refreshAlertsStatusSoon() {
+  setTimeout(async () => {
+    try {
+      const al = await softGet("/api/alerts/status");
+      if (al && typeof al === "object") {
+        S.alerts = al;
+        if (S.tab === "settings" && (S.sub.settings || "wallet") === "alerts") renderView(true);
+      }
+    } catch (e) {}
+  }, 400);
+}
 window.z0PermRefresh = function () {
   refreshPermSoon();
+  refreshAlertsStatusSoon();
 };
 /* WP2 C4 (F098): text for an update report whose versions could not be compared
    (update_available === null). Strips the updater's "could not compare versions: " prefix so the
@@ -10060,6 +10076,15 @@ function alertsStatus() {
     permission: a.permission != null ? String(a.permission) : "",
     system_blocked: a.system_blocked === true,
     history: Array.isArray(a.history) ? a.history : [],
+    // v3.2.0 Phase 2 additions (all optional; an older backend or fixture without them renders
+    // as before: no categories object means every category is on, counters default to null/0).
+    categories: a.categories && typeof a.categories === "object" && !Array.isArray(a.categories) ? a.categories : {},
+    acked_seq: snapNum(a.acked_seq),
+    outbox_seq: snapNum(a.outbox_seq),
+    pending: snapNum(a.pending),
+    last_event_at: snapNum(a.last_event_at),
+    baseline_pending: a.baseline_pending === true,
+    monitor_state: a.monitor_state != null ? String(a.monitor_state) : "",
   });
 }
 /* Fetch the optional v3.2.0 status objects once per status refresh. Missing endpoints fall back
@@ -10381,11 +10406,55 @@ function watchSyncBannerHtml(ws, w) {
 }
 
 /* ---- Automatic staking (approval path: nothing is ever signed while spending is locked) ---- */
-const AUTO_STATE_LABELS = { off: "Off", waiting: "Waiting", paused: "Paused", approval: "Approval required", pending: "Pending", confirmed: "Confirmed", failed: "Failed" };
+const AUTO_STATE_LABELS = {
+  off: "Off",
+  waiting: "Waiting",
+  paused: "Paused",
+  approval: "Approval required",
+  pending: "Pending",
+  confirmed: "Confirmed",
+  failed: "Failed",
+  // Phase 3 additive sub-states (never reported by older backends/fixtures). The #asState chip
+  // keeps the coarse engine prefix (Pending) so state-name readers stay compatible; the
+  // #asUnresolved block carries the precise sub-state label and the recovery actions. A manual
+  // conflict maps to the existing "paused" key (warn tone) with its own #asUnresolved label.
+  prep_paid: "Pending — prep paid, bond missing",
+  unknown: "Pending — outcome unknown",
+  dismissed: "Dismissed",
+  late_bond: "Late bond",
+};
+/* Precise state labels for the #asUnresolved recovery block (Phase 3 only). */
+const AUTO_UNRESOLVED_LABELS = {
+  conflict: "Manual conflict — review",
+  prep_paid: "Prep paid — bond missing",
+  unknown: "Outcome unknown — reconcile",
+  submitting: "Submitting — awaiting broadcast",
+  broadcast: "Broadcasting — awaiting confirmation",
+  pending: "Pending confirmation",
+  confirmed: "Confirmed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  stopped: "Stopped",
+};
+const AUTO_UNRESOLVED_ACTION_KEYS = ["submitting", "broadcast", "pending", "unknown", "prep_paid", "conflict"];
 function autoStateKey(a) {
   a = a || autoStatus();
   const raw = String(a.auto_state || "").toLowerCase().trim();
-  if (AUTO_STATE_LABELS[raw]) return raw;
+  const pend = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  const pstate = String((pend && pend.state) || a.pending_state || "").toLowerCase().trim();
+  const phase = String(a.approval_phase || (ap && ap.phase) || "").toLowerCase().trim();
+  const conflictText = !!((pend && pend.conflict != null && pend.conflict !== "") || (ap && ap.conflict != null && ap.conflict !== "") || (typeof a.conflict === "string" && a.conflict.trim() !== "") || (ap && String(ap.reason || "").toLowerCase() === "manual_conflict"));
+  const inFlight = pstate === "pending" || pstate === "unknown" || pstate === "prep_paid" || phase === "pending" || phase === "unknown" || phase === "prep_paid_bond_missing" || phase === "broadcast" || phase === "submitting";
+  // Phase 3 additive sub-states (only when the backend reports a pending intent / approval phase).
+  // A manual conflict is surfaced as a paused/warn state (the #asUnresolved block shows the
+  // precise "Manual conflict — review" label and the conflict text).
+  if (conflictText && inFlight) return "paused";
+  if (phase === "prep_paid_bond_missing" || pstate === "prep_paid" || (ap && ap.prep_paid_bond_missing === true) || a.prep_paid_bond_missing === true) return "prep_paid";
+  if (pstate === "unknown" || phase === "unknown") return "unknown";
+  if (AUTO_STATE_LABELS[raw] && raw !== "pending") return raw;
+  // Submitting / approved / broadcast / pending all stay "pending" (in flight, awaiting an outcome).
+  if (inFlight || raw === "pending") return "pending";
   const lab = String(a.state_label || "").toLowerCase().trim();
   for (const k in AUTO_STATE_LABELS) if (AUTO_STATE_LABELS[k].toLowerCase() === lab) return k;
   if (a.auto !== true) return "off";
@@ -10397,7 +10466,7 @@ function autoStateLabel(a) {
   return AUTO_STATE_LABELS[autoStateKey(a)] || "Off";
 }
 function autoStateTone(k) {
-  return k === "confirmed" ? "ok" : k === "failed" ? "bad" : k === "approval" || k === "paused" ? "warn" : k === "pending" || k === "waiting" ? "blue" : "neutral";
+  return k === "confirmed" ? "ok" : k === "failed" ? "bad" : k === "approval" || k === "paused" || k === "conflict" || k === "prep_paid" || k === "unknown" ? "warn" : k === "pending" || k === "waiting" ? "blue" : "neutral";
 }
 /* A queued proposal awaits approval when the pending intent is still Proposed (or carries no
    sub-state). An already approved/broadcast/confirmed pending intent is NOT awaiting approval. */
@@ -10408,44 +10477,225 @@ function autoPendingAwaitingApproval(a) {
 }
 function autoNeedsApproval(a) {
   a = a || autoStatus();
+  const pend = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  const pstate = String((pend && pend.state) || a.pending_state || "").toLowerCase().trim();
+  const phase = String(a.approval_phase || (ap && ap.phase) || "").toLowerCase().trim();
+  // Phase 3: ONLY a Proposed proposal awaits the owner's approval. An in-flight, unresolved or
+  // decided intent (submitting/broadcast/pending/unknown/prep_paid/conflict/confirmed/failed/...)
+  // never shows the approval banner or the review/confirm controls.
+  if (pstate && pstate !== "proposed" && pstate !== "none") return false;
+  if (phase && phase !== "proposed" && phase !== "none") return false;
+  if (a.prep_paid_bond_missing === true) return false;
+  const k = autoStateKey(a);
+  if (k === "unknown" || k === "prep_paid" || k === "conflict") return false;
   if (a.approval_required === true) return true;
-  if (autoStateKey(a) === "approval") return true;
+  if (k === "approval") return true;
   return autoPendingAwaitingApproval(a);
 }
 function autoNum(v) {
   return v == null || v === "" || !isFinite(Number(v)) ? null : Number(v);
 }
-/* Plan/preview values: a prepare response plan wins, then a queued pending proposal, then the
-   autostake status fields. Tolerates the alternative field names the backend may use. */
+/* Plan/preview values: a prepare response (full object with the top-level Phase 3 fields) and its
+   plan win, then the preview plan, then a queued pending proposal (intent.plan + plan.approval
+   terms), then the additive approval evidence object and finally the autostake status fields.
+   Tolerates the alternative field names the backend may use. Every Phase 3 field defaults to
+   null/false when the backend/fixture does not report it, so legacy previews and statuses render
+   exactly as before. */
 function autoPlanView(previewPlan, extra) {
   const a = autoStatus();
-  const p = previewPlan && typeof previewPlan === "object" ? previewPlan : a.pending && typeof a.pending === "object" ? a.pending : a;
   const ex = extra && typeof extra === "object" ? extra : {};
-  // Also look inside a nested plan (a pending intent carries its BondPlan under .plan).
+  const res = ex.res && typeof ex.res === "object" && !Array.isArray(ex.res) ? ex.res : null;
+  const p = previewPlan && typeof previewPlan === "object" ? previewPlan : a.pending && typeof a.pending === "object" ? a.pending : a;
+  // Ordered sources; nested .plan and .plan.approval objects are included (a pending intent
+  // carries its BondPlan under .plan and the full approval terms under .plan.approval).
+  const srcs = [];
+  const add = (o) => {
+    if (o && typeof o === "object" && !Array.isArray(o) && srcs.indexOf(o) < 0) srcs.push(o);
+  };
+  const addWithPlan = (o) => {
+    add(o);
+    if (o && typeof o === "object" && !Array.isArray(o) && o.plan && typeof o.plan === "object" && !Array.isArray(o.plan)) {
+      add(o.plan);
+      if (o.plan.approval && typeof o.plan.approval === "object" && !Array.isArray(o.plan.approval)) add(o.plan.approval);
+    }
+  };
+  addWithPlan(res);
+  addWithPlan(previewPlan);
+  addWithPlan(a.pending);
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  // The status always carries an `approval` object; the no-pending one has intent_id null, state
+  // "none" and zeroed fee fields, so it is only searched when it holds real evidence.
+  if (ap && (ap.intent_id != null || (ap.state != null && String(ap.state) !== "" && String(ap.state).toLowerCase() !== "none") || (ap.phase != null && String(ap.phase) !== "" && String(ap.phase).toLowerCase() !== "none") || ap.result_present === true || ap.prep_paid_bond_missing === true)) add(ap);
+  add(a);
   const pick = (keys) => {
-    for (const src of [p, a]) {
-      if (!src || typeof src !== "object") continue;
-      const objs = src.plan && typeof src.plan === "object" ? [src, src.plan] : [src];
-      for (const o of objs) {
-        for (const k of keys) {
-          if (o[k] != null && o[k] !== "") return o[k];
-        }
+    for (const o of srcs) {
+      for (const k of keys) {
+        if (o[k] != null && o[k] !== "") return o[k];
       }
     }
     return null;
   };
-  const bondAtoms = autoNum(pick(["bond_atoms", "bond_amount_atoms", "amount_atoms", "bond"]));
-  const feeAtoms = autoNum(pick(["fee_atoms", "estimated_fee_atoms", "fee"]));
-  const maxFeeAtoms = autoNum(pick(["max_fee_atoms", "fee_limit_atoms"]));
-  const remainingAfterAtoms = autoNum(pick(["remaining_after_atoms", "remaining_atoms", "after_atoms"]));
+  const pickNum = (keys) => autoNum(pick(keys));
+  const pickArr = (keys) => {
+    for (const o of srcs) {
+      for (const k of keys) {
+        if (Array.isArray(o[k])) return o[k];
+      }
+    }
+    return null;
+  };
+  const pickStr = (keys) => {
+    const v = pick(keys);
+    return v == null ? null : String(v);
+  };
+  const pickBool = (keys) => {
+    for (const o of srcs) {
+      for (const k of keys) {
+        if (typeof o[k] === "boolean") return o[k];
+      }
+    }
+    return null;
+  };
+  const bondAtoms = pickNum(["bond_atoms", "bond_amount_atoms", "amount_atoms", "bond"]);
+  const feeAtoms = pickNum(["fee_atoms", "estimated_fee_atoms", "fee"]);
+  const maxFeeAtoms = pickNum(["max_fee_atoms", "fee_limit_atoms"]);
+  const remainingAfterAtoms = pickNum(["remaining_after_atoms", "remaining_atoms", "after_atoms"]);
   const prepRaw = pick(["prep_required", "preparation_required", "needs_preparation", "requires_preparation"]);
   // A prepare plan carries the preparation itself as plan.prep ({input_atoms,to_self_atoms,...}).
-  const prepObj = (p && p.prep && typeof p.prep === "object") || (p && p.plan && typeof p.plan === "object" && p.plan.prep && typeof p.plan.prep === "object") || (a.pending && a.pending.plan && typeof a.pending.plan === "object" && a.pending.plan.prep && typeof a.pending.plan.prep === "object");
+  let prepObj = null;
+  for (const o of srcs) {
+    if (o.prep && typeof o.prep === "object" && !Array.isArray(o.prep)) {
+      prepObj = o.prep;
+      break;
+    }
+  }
   const prepRequired = prepRaw === true || prepRaw === "true" || !!prepObj;
   const exDisc = ex.disclosure_text != null ? String(ex.disclosure_text) : "";
-  const disclosure = exDisc || String(extra && extra.fee_disclosure === true && previewPlan && previewPlan.disclosure_text ? previewPlan.disclosure_text : (p && p.disclosure_text) || (a.pending && a.pending.disclosure_text) || a.disclosure_text || "");
+  const disclosure = exDisc || String(extra && extra.fee_disclosure === true && previewPlan && previewPlan.disclosure_text ? previewPlan.disclosure_text : (res && res.disclosure_text) || (p && p.disclosure_text) || (a.pending && a.pending.disclosure_text) || a.disclosure_text || "");
   const feeDisclosure = ex.fee_disclosure === true || disclosure !== "";
-  return { bondAtoms, feeAtoms, maxFeeAtoms, remainingAfterAtoms, prepRequired, disclosure, feeDisclosure };
+  // ---- Phase 3 additive plan fields (exact atoms; null when the backend does not report them) ----
+  const bondFeeAtoms = pickNum(["bond_fee_atoms"]);
+  const sendFeeAtoms = pickNum(["send_fee_atoms"]);
+  const prepFeeRaw = pickNum(["prep_fee_atoms", "prep_payment_fee_atoms"]);
+  const prepFeeAtoms = prepFeeRaw != null ? prepFeeRaw : prepObj ? autoNum(prepObj.fee_atoms) : null;
+  const mergeFeeRaw = pickNum(["merge_fee_atoms"]);
+  const mergeFeeAtoms = mergeFeeRaw != null ? mergeFeeRaw : prepObj ? autoNum(prepObj.merge_fee_atoms) : null;
+  const totalFeeRaw = pickNum(["total_fee_atoms"]);
+  const totalFeeAtoms = totalFeeRaw != null ? totalFeeRaw : feeAtoms;
+  const feeLimitRaw = pickNum(["fee_limit_atoms", "max_total_fee_atoms"]);
+  const feeLimitAtoms = feeLimitRaw != null ? feeLimitRaw : maxFeeAtoms;
+  const maxTotalRaw = pickNum(["max_total_fee_atoms"]);
+  const maxTotalFeeAtoms = maxTotalRaw != null ? maxTotalRaw : feeLimitAtoms;
+  const prepInputsRaw = pickArr(["prep_inputs"]);
+  const prepInputs = prepInputsRaw ? prepInputsRaw.filter((it) => it && typeof it === "object" && !Array.isArray(it)) : null;
+  const atomList = (arr) => (Array.isArray(arr) ? arr.map((x) => autoNum(x)).filter((x) => x != null) : null);
+  const prepInputAtomsRaw = pickArr(["prep_input_atoms"]);
+  const prepInputAtoms = prepInputAtomsRaw ? atomList(prepInputAtomsRaw) : prepObj && Array.isArray(prepObj.input_atoms) ? atomList(prepObj.input_atoms) : null;
+  const prepInputCountRaw = pickNum(["prep_input_count"]);
+  const prepInputCount = prepInputCountRaw != null ? prepInputCountRaw : prepInputs && prepInputs.length ? prepInputs.length : prepInputAtoms && prepInputAtoms.length ? prepInputAtoms.length : null;
+  const prepInputTotalRaw = pickNum(["prep_input_total_atoms"]);
+  let prepInputTotalAtoms = prepInputTotalRaw;
+  if (prepInputTotalAtoms == null && prepInputs && prepInputs.length) {
+    let s = 0;
+    let all = true;
+    for (const it of prepInputs) {
+      const n = autoNum(it.amount_atoms);
+      if (n == null) {
+        all = false;
+        break;
+      }
+      s += n;
+    }
+    if (all) prepInputTotalAtoms = s;
+  }
+  if (prepInputTotalAtoms == null && prepInputAtoms && prepInputAtoms.length) prepInputTotalAtoms = prepInputAtoms.reduce((s, n) => s + n, 0);
+  // prep_to_self_atoms (prepare/approval terms) wins; then the plan's own prep.to_self_atoms (so a
+  // preview plan is never shadowed by a stale status estimate); then the status estimate.
+  const prepToSelfExplicit = pickNum(["prep_to_self_atoms"]);
+  const prepToSelfPlan = prepObj ? autoNum(prepObj.to_self_atoms) : null;
+  const prepToSelfAtoms = prepToSelfExplicit != null ? prepToSelfExplicit : prepToSelfPlan != null ? prepToSelfPlan : pickNum(["prep_self_payment_atoms"]);
+  const prepPaymentFeeRaw = pickNum(["prep_payment_fee_atoms"]);
+  const prepPaymentFeeAtoms = prepPaymentFeeRaw != null ? prepPaymentFeeRaw : prepFeeAtoms;
+  const prepFeeFloorRaw = pickNum(["prep_fee_floor_atoms"]);
+  const prepFeeFloorAtoms = prepFeeFloorRaw != null ? prepFeeFloorRaw : prepObj ? autoNum(prepObj.fee_floor_atoms) : null;
+  const prepChangeRaw = pickNum(["prep_change_atoms"]);
+  const prepChangeAtoms = prepChangeRaw != null ? prepChangeRaw : prepObj ? autoNum(prepObj.change_atoms) : null;
+  const prepDestRaw = pickStr(["prep_destination"]);
+  const prepDestination = prepDestRaw != null ? prepDestRaw : prepObj && prepObj.destination != null ? String(prepObj.destination) : null;
+  const mergeCountRaw = pickNum(["merge_count"]);
+  const mergeCount = mergeCountRaw != null ? mergeCountRaw : prepObj ? autoNum(prepObj.merge_count) : null;
+  const mergeInputCount = pickNum(["merge_input_count"]);
+  const mergeFeeFloorAtoms = pickNum(["merge_fee_floor_atoms"]);
+  const mergeInputTotalRaw = pickNum(["merge_input_total_atoms"]);
+  const mergeInputTotalAtoms = mergeInputTotalRaw != null ? mergeInputTotalRaw : prepObj ? autoNum(prepObj.merge_input_total_atoms) : null;
+  const feeFloorBaseAtoms = pickNum(["fee_floor_base_atoms"]);
+  const feeFloorPerItemAtoms = pickNum(["fee_floor_per_item_atoms"]);
+  const notesAfterAtoms = pickArr(["notes_after_atoms", "notes_after"]);
+  const runId = pickStr(["run_id"]);
+  const planDigest = pickStr(["plan_digest"]);
+  const ownerConfirmedFeeRequired = pickBool(["owner_confirmed_fee_required"]);
+  const preparationAllowed = pickBool(["preparation_allowed", "allow_preparation_acknowledged"]);
+  return {
+    bondAtoms, feeAtoms, maxFeeAtoms, remainingAfterAtoms, prepRequired, disclosure, feeDisclosure,
+    bondFeeAtoms, sendFeeAtoms, prepFeeAtoms, mergeFeeAtoms, totalFeeAtoms, feeLimitAtoms, maxTotalFeeAtoms,
+    prepInputCount, prepInputs, prepInputAtoms, prepInputTotalAtoms, prepToSelfAtoms, prepPaymentFeeAtoms,
+    prepFeeFloorAtoms, prepChangeAtoms, prepDestination,
+    mergeCount, mergeInputCount, mergeFeeFloorAtoms, mergeInputTotalAtoms,
+    feeFloorBaseAtoms, feeFloorPerItemAtoms, notesAfterAtoms, runId, planDigest,
+    ownerConfirmedFeeRequired, preparationAllowed,
+  };
+}
+/* Normalised fee view of a plan/preview: Phase 3 fields with legacy fallbacks (bond fee = fee when
+   the backend only reports fee_atoms; total fee = fee when total_fee_atoms is absent). */
+function autoFeeView(pv) {
+  const v = pv && typeof pv === "object" ? pv : {};
+  const bondFee = v.bondFeeAtoms != null ? v.bondFeeAtoms : v.feeAtoms;
+  const prepFee = v.prepFeeAtoms != null ? v.prepFeeAtoms : v.prepPaymentFeeAtoms != null ? v.prepPaymentFeeAtoms : null;
+  const mergeCount = v.mergeCount != null ? v.mergeCount : 0;
+  const mergeFee = v.mergeFeeAtoms != null ? v.mergeFeeAtoms : null;
+  const mergeShown = Number(mergeCount) > 0 || (mergeFee != null && Number(mergeFee) > 0);
+  const totalFee = v.totalFeeAtoms != null ? v.totalFeeAtoms : v.feeAtoms != null ? v.feeAtoms : null;
+  const feeLimit = v.feeLimitAtoms != null ? v.feeLimitAtoms : v.maxFeeAtoms != null ? v.maxFeeAtoms : null;
+  const maxTotalFee = v.maxTotalFeeAtoms != null ? v.maxTotalFeeAtoms : feeLimit;
+  const prepShown = v.prepRequired === true || (prepFee != null && Number(prepFee) > 0);
+  const prepFeeShown = prepFee != null ? prepFee : v.prepRequired === true ? 0 : null;
+  const overLimit = totalFee != null && feeLimit != null && Number(totalFee) > Number(feeLimit);
+  const hasBreakdown = v.bondFeeAtoms != null || (prepFee != null && Number(prepFee) > 0) || (mergeFee != null && Number(mergeFee) > 0) || (v.totalFeeAtoms != null && v.feeAtoms != null && v.totalFeeAtoms !== v.feeAtoms);
+  return {
+    bondFee, prepFee, prepFeeShown, prepShown, mergeCount, mergeFee, mergeShown, totalFee, feeLimit, maxTotalFee, overLimit, hasBreakdown,
+    prepToSelf: v.prepToSelfAtoms != null ? v.prepToSelfAtoms : null,
+    prepChange: v.prepChangeAtoms != null ? v.prepChangeAtoms : null,
+    prepFloor: v.prepFeeFloorAtoms != null ? v.prepFeeFloorAtoms : null,
+    prepDestination: v.prepDestination != null ? String(v.prepDestination) : "",
+    mergeFloor: v.mergeFeeFloorAtoms != null ? v.mergeFeeFloorAtoms : null,
+    mergeInputTotal: v.mergeInputTotalAtoms != null ? v.mergeInputTotalAtoms : null,
+  };
+}
+/* Inputs count / total / change summary of a same-wallet preparation (null-safe). */
+function autoPrepSummary(pv) {
+  const v = pv && typeof pv === "object" ? pv : {};
+  const inputs = Array.isArray(v.prepInputs) && v.prepInputs.length ? v.prepInputs.filter((it) => it && typeof it === "object" && !Array.isArray(it)) : null;
+  const atoms = Array.isArray(v.prepInputAtoms) && v.prepInputAtoms.length ? v.prepInputAtoms.map((x) => autoNum(x)).filter((x) => x != null) : null;
+  let count = v.prepInputCount != null ? v.prepInputCount : null;
+  if (count == null && inputs && inputs.length) count = inputs.length;
+  if (count == null && atoms && atoms.length) count = atoms.length;
+  let total = v.prepInputTotalAtoms != null ? v.prepInputTotalAtoms : null;
+  if (total == null && inputs && inputs.length) {
+    let s = 0;
+    let all = true;
+    for (const it of inputs) {
+      const n = autoNum(it.amount_atoms);
+      if (n == null) {
+        all = false;
+        break;
+      }
+      s += n;
+    }
+    if (all) total = s;
+  }
+  if (total == null && atoms && atoms.length) total = atoms.reduce((s, n) => s + n, 0);
+  return { count, total, inputs, atoms };
 }
 function planReasonText(plan) {
   const s = plan && typeof plan === "object" ? plan : {};
@@ -10480,18 +10730,213 @@ function autoHistoryHtml(a) {
       const stLab = AUTO_STATE_LABELS[stRaw.toLowerCase()] || (stRaw ? stRaw.replace(/_/g, " ") : "—");
       const amtTxt = amt != null ? fmtAtomsZ0(amt) : "—";
       const feeTxt = fee != null ? fmtAtomsZ0(fee) : "—";
+      // Phase 3 additive history fields (absent on legacy entries): bond index/id/reference,
+      // total/prep/merge fees and preparing/merge payment ids. Every value is escaped.
+      const extra = [];
+      if (e.bond_index != null) extra.push("bond #" + esc(fmtN(e.bond_index)));
+      if (e.bond_id != null && String(e.bond_id) !== "") extra.push("bond id " + esc(String(e.bond_id)));
+      if (e.bond_reference != null) extra.push("reference height " + esc(fmtN(e.bond_reference)));
+      const totalFeeN = autoNum(e.total_fee_atoms);
+      const feeN = autoNum(fee);
+      const prepFeeN = autoNum(e.prep_fee_atoms);
+      const mergeFeeN = autoNum(e.merge_fee_atoms);
+      if (totalFeeN != null && (feeN == null || totalFeeN !== feeN || (prepFeeN != null && prepFeeN > 0) || (mergeFeeN != null && mergeFeeN > 0))) extra.push("total fee " + esc(fmtAtomsZ0(e.total_fee_atoms)));
+      if (prepFeeN != null && prepFeeN > 0) extra.push("preparation fee " + esc(fmtAtomsZ0(e.prep_fee_atoms)));
+      if (mergeFeeN != null && mergeFeeN > 0) extra.push("merge fees " + esc(fmtAtomsZ0(e.merge_fee_atoms)));
+      const pid = Array.isArray(e.prep_payment_ids) ? e.prep_payment_ids.filter((x) => x != null && String(x) !== "") : [];
+      if (pid.length) extra.push("prep payments " + esc(pid.map((x) => String(x)).join(", ")));
+      const mid = Array.isArray(e.merge_payment_ids) ? e.merge_payment_ids.filter((x) => x != null && String(x) !== "") : [];
+      if (mid.length) extra.push("merge payments " + esc(mid.map((x) => String(x)).join(", ")));
+      const noteTxt = e.note != null && String(e.note) !== "" ? String(e.note) : "";
       return `<div class="as-hist-row" data-as-history-index="${i}" data-as-history-state="${esc(stRaw)}">
         <span class="as-hist-ic">${icon("layers", "sm")}</span>
         <div class="as-hist-main">
           <div class="as-hist-t">Bond ${esc(amtTxt)} · fee ${esc(feeTxt)} · state ${esc(stRaw || "—")}${height != null ? " · confirmation height " + esc(fmtN(height)) : ""}</div>
           <div class="note">${esc(stLab)}${next ? " · Next action: " + esc(String(next)) : ""}</div>
+          ${extra.length ? `<div class="note as-hist-extra" style="overflow-wrap:anywhere">${extra.join(" · ")}</div>` : ""}
+          ${noteTxt ? `<div class="note as-hist-note" style="overflow-wrap:anywhere">${esc(noteTxt)}</div>` : ""}
         </div>
       </div>`;
     })
     .join("");
 }
+/* Phase 3 recovery view: derive the approval evidence object and the top-level flags from the
+   status (tolerant of older backends/fixtures where none of these fields exist). */
+function autoUnresolvedInfo(a) {
+  a = a || autoStatus();
+  const ap = a.approval && typeof a.approval === "object" && !Array.isArray(a.approval) ? a.approval : null;
+  const pend = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const out = pend && pend.outcome && typeof pend.outcome === "object" ? pend.outcome : null;
+  const pstate = String((pend && pend.state) || a.pending_state || "").toLowerCase().trim();
+  const phase = String(a.approval_phase || (ap && ap.phase) || "").toLowerCase().trim();
+  const apState = String((ap && ap.state) || "").toLowerCase().trim();
+  const state = pstate || apState;
+  const conflictText = String((ap && ap.conflict) || (pend && pend.conflict) || (out && out.conflict) || (typeof a.conflict === "string" ? a.conflict : "") || "").trim();
+  const manualConflict = conflictText !== "" || (ap && String(ap.reason || "").toLowerCase() === "manual_conflict");
+  const conflictable = state === "pending" || state === "unknown" || state === "prep_paid" || phase === "pending" || phase === "unknown" || phase === "prep_paid_bond_missing" || String(a.auto_state || "").toLowerCase() === "pending";
+  const prepPaid = phase === "prep_paid_bond_missing" || state === "prep_paid" || (ap && ap.prep_paid_bond_missing === true) || a.prep_paid_bond_missing === true;
+  const unknown = state === "unknown" || phase === "unknown";
+  let key = "";
+  if (manualConflict && conflictable) key = "conflict";
+  else if (prepPaid) key = "prep_paid";
+  else if (unknown) key = "unknown";
+  else if (state === "approved" || state === "submitting" || phase === "submitting") key = "submitting";
+  else if (state === "broadcast" || phase === "broadcast") key = "broadcast";
+  else if (state === "pending" || phase === "pending") key = "pending";
+  else if (state === "confirmed" || phase === "confirmed") key = "confirmed";
+  else if (state === "failed" || phase === "failed") key = "failed";
+  else if (state === "cancelled" || phase === "cancelled") key = "cancelled";
+  else if (state === "stopped" || phase === "stopped") key = "stopped";
+  const resultPresent = !!((ap && ap.result_present === true) || (out && typeof out.phase === "string" && out.phase !== ""));
+  // Only show the recovery block when something is unresolved or a result/evidence exists; a
+  // Proposed proposal awaiting approval (or an empty/off status) never shows it.
+  const show = key !== "" && !!(
+    (state && state !== "none" && state !== "proposed") ||
+    (phase && phase !== "none" && phase !== "proposed") ||
+    prepPaid || unknown || manualConflict || resultPresent ||
+    (ap && (ap.can_reconcile === true || ap.can_dismiss === true))
+  );
+  const canDismiss = a.can_dismiss === true || (ap && ap.can_dismiss === true);
+  const canReconcile = a.can_reconcile === true || (ap && ap.can_reconcile === true) || (ap && Array.isArray(ap.allowed_actions) && ap.allowed_actions.indexOf("reconcile") >= 0);
+  const intentId = pend && pend.id != null ? pend.id : ap && ap.intent_id != null ? ap.intent_id : null;
+  const dismissReason = String((ap && ap.dismiss_reason) || "").trim() || (!canDismiss ? "verified evidence that no bond was created is missing" : "");
+  return {
+    show, key, label: AUTO_UNRESOLVED_LABELS[key] || "",
+    state, phase, intentId, conflictText, manualConflict, prepPaid, unknown, resultPresent,
+    canDismiss, canReconcile, dismissReason,
+    busy: S.autoBusy === true,
+    showActions: AUTO_UNRESOLVED_ACTION_KEYS.indexOf(key) >= 0 || canReconcile || canDismiss,
+    ap, pend, out,
+  };
+}
+/* #asUnresolved recovery block: evidence for an unresolved / in-flight / result-bearing intent,
+   with Reconcile (#asReconcileBtn) and Dismiss proposal (#asDismissBtn, disabled unless the
+   server reports can_dismiss) actions. Never rendered for a Proposed proposal. Every dynamic
+   value is escaped. */
+function autoUnresolvedHtml(a) {
+  a = a || autoStatus();
+  const info = autoUnresolvedInfo(a);
+  if (!info.show) return "";
+  const ap = info.ap || {};
+  const pend = info.pend || {};
+  const out = info.out || {};
+  const pv = autoPlanView(null, null);
+  const rows = [];
+  // ---- intent identity ----
+  const runId = ap.run_id != null && String(ap.run_id) !== "" ? String(ap.run_id) : pend.run_id != null && String(pend.run_id) !== "" ? String(pend.run_id) : "";
+  const digest = ap.plan_digest != null && String(ap.plan_digest) !== "" ? String(ap.plan_digest) : pend.plan && pend.plan.plan_digest ? String(pend.plan.plan_digest) : pend.plan && pend.plan.approval && pend.plan.approval.plan_digest ? String(pend.plan.approval.plan_digest) : "";
+  if (info.intentId != null) rows.push(krow("Intent", `<span id="asUnresolvedIntent" class="mono tiny">#${esc(String(info.intentId))}${runId ? " · run " + esc(shortHash(runId, 10)) : ""}${digest ? " · plan " + esc(shortHash(digest, 8)) : ""}</span>`));
+  const reasonCode = String(ap.reason || a.reason || "").trim();
+  if (reasonCode && reasonCode.toLowerCase() !== info.key) rows.push(krow("Reason", `<span id="asUnresolvedReason" class="mono tiny">${esc(reasonCode)}</span>`));
+  // ---- bond ids / index / reference / commitment ----
+  const bondObjs = Array.isArray(out.bonds) ? out.bonds.filter((b) => b && typeof b === "object") : [];
+  const b0 = bondObjs.length ? bondObjs[0] : null;
+  const bondIds = Array.isArray(ap.bond_ids) && ap.bond_ids.length ? ap.bond_ids.map((x) => String(x)).filter((x) => x !== "") : bondObjs.map((b) => (b.id != null ? String(b.id) : "")).filter((x) => x !== "");
+  const bondIndex = ap.bond_index != null ? ap.bond_index : b0 && b0.index != null ? b0.index : null;
+  const bondRef = ap.bond_reference_height != null ? ap.bond_reference_height : b0 && b0.reference_height != null ? b0.reference_height : null;
+  const bondCommit = ap.bond_commitment != null && ap.bond_commitment !== "" ? String(ap.bond_commitment) : b0 && b0.commitment ? String(b0.commitment) : "";
+  if (bondIds.length) rows.push(krow("Bond id" + (bondIds.length === 1 ? "" : "s"), `<span id="asUnresolvedBondIds" class="mono tiny">${esc(bondIds.join(", "))}</span>`));
+  if (bondIndex != null) rows.push(krow("Bond index", `<span id="asUnresolvedBondIndex">#${esc(String(bondIndex))}</span>`));
+  if (bondRef != null) rows.push(krow("Bond reference height", `<span id="asUnresolvedBondRef">${esc(fmtN(bondRef))}</span>`));
+  if (bondCommit) rows.push(krow("Bond commitment", `<span id="asUnresolvedBondCommitment" class="mono tiny">${esc(bondCommit)}</span>`));
+  if (pend.broadcast_txid != null && String(pend.broadcast_txid) !== "") rows.push(krow("Broadcast txid", `<span class="mono tiny">${esc(String(pend.broadcast_txid))}</span>`));
+  if ((b0 && b0.unconfirmed === true) || ap.bond_unconfirmed === true) rows.push(krow("Unconfirmed bond", `<span id="asUnresolvedBondUnconfirmed">The bond creation is unconfirmed (awaiting inclusion or expiry).</span>`));
+  // ---- preparing / merge payments ----
+  const payHtml = (list, id) => {
+    const items = list.map((p, idx) => {
+      if (!p || typeof p !== "object") return `<span class="mono tiny">${esc(String(p == null ? "" : p))}</span>`;
+      const bits = [];
+      if (p.kind != null && String(p.kind) !== "") bits.push(String(p.kind));
+      if (p.id != null && String(p.id) !== "") bits.push(String(p.id));
+      if (p.amount_atoms != null) bits.push("amount " + fmtAtomsZ0(p.amount_atoms));
+      if (p.fee_atoms != null) bits.push("fee " + fmtAtomsZ0(p.fee_atoms));
+      if (p.change_atoms != null) bits.push("change " + fmtAtomsZ0(p.change_atoms));
+      if (p.reference_height != null) bits.push("ref height " + fmtN(p.reference_height));
+      if (p.unconfirmed === true) bits.push("unconfirmed");
+      return `<span class="mono tiny" data-as-payment="${idx}">${esc(bits.join(" · "))}</span>`;
+    });
+    return `<span id="${id}">${items.join("<br>")}</span>`;
+  };
+  const prepPays = Array.isArray(ap.prep_payments) && ap.prep_payments.length ? ap.prep_payments : Array.isArray(out.prep_payments) ? out.prep_payments : [];
+  const mergePays = Array.isArray(ap.merges) && ap.merges.length ? ap.merges : Array.isArray(out.merges) ? out.merges : [];
+  const prepIds = prepPays.length ? prepPays.map((p) => (p && p.id != null ? String(p.id) : "")).filter((s) => s !== "") : Array.isArray(ap.prep_payment_ids) ? ap.prep_payment_ids.map((x) => String(x)).filter((s) => s !== "") : [];
+  const mergeIds = mergePays.length ? mergePays.map((p) => (p && p.id != null ? String(p.id) : "")).filter((s) => s !== "") : Array.isArray(ap.merge_payment_ids) ? ap.merge_payment_ids.map((x) => String(x)).filter((s) => s !== "") : [];
+  if (prepPays.length) rows.push(krow("Preparing payment" + (prepPays.length === 1 ? "" : "s"), payHtml(prepPays, "asUnresolvedPrepPayments")));
+  else if (prepIds.length) rows.push(krow("Preparing payment id" + (prepIds.length === 1 ? "" : "s"), `<span id="asUnresolvedPrepPayments" class="mono tiny">${esc(prepIds.join(", "))}</span>`));
+  if (mergePays.length) rows.push(krow("Merge payment" + (mergePays.length === 1 ? "" : "s"), payHtml(mergePays, "asUnresolvedMergePayments")));
+  else if (mergeIds.length) rows.push(krow("Merge payment id" + (mergeIds.length === 1 ? "" : "s"), `<span id="asUnresolvedMergePayments" class="mono tiny">${esc(mergeIds.join(", "))}</span>`));
+  // ---- fees ----
+  const prepFee = autoNum(ap.prep_fee_atoms);
+  const mergeFee = autoNum(ap.merge_fee_atoms);
+  // Fees paid: the recorded outcome, the pending outcome or the result file (the highest known
+  // value wins so an early zeroed outcome never hides the fees the result file discloses).
+  const feeCandidates = [ap.fees_paid_atoms, out.fees_paid_atoms, ap.result_fees_paid_atoms].map((x) => autoNum(x)).filter((x) => x != null);
+  const feesPaid = feeCandidates.length ? Math.max.apply(null, feeCandidates) : null;
+  const planTotal = pv.totalFeeAtoms;
+  const prepToSelfN = autoNum(ap.prep_to_self_atoms);
+  const hasPendingPlan = !!(pend && pend.plan && typeof pend.plan === "object");
+  if (prepFee != null && (prepFee > 0 || prepPays.length || prepIds.length)) rows.push(krow("Preparation fees paid", `<span id="asUnresolvedPrepFee">${esc(fmtAtomsZ0(prepFee))}</span>`));
+  if (mergeFee != null && (mergeFee > 0 || mergePays.length || mergeIds.length)) rows.push(krow("Merge fees paid", `<span id="asUnresolvedMergeFee">${esc(fmtAtomsZ0(mergeFee))}</span>`));
+  if (hasPendingPlan && planTotal != null) rows.push(krow("Total fee (approved plan)", `<span id="asUnresolvedPlanTotalFee">${esc(fmtAtomsZ0(planTotal))}</span>`));
+  if (feesPaid != null && (feesPaid > 0 || prepPays.length || mergePays.length || ap.result_fees_paid_atoms != null || out.fees_paid_atoms != null)) rows.push(krow("Fees paid", `<span id="asUnresolvedFeesPaid">${esc(fmtAtomsZ0(feesPaid))}</span>`));
+  if (prepToSelfN != null && prepToSelfN > 0) rows.push(krow("Preparation returned to this wallet", `<span id="asUnresolvedPrepToSelf">${esc(fmtAtomsZ0(prepToSelfN))} (same-wallet funds return minus the burned fees)</span>`));
+  // ---- stake result recorded for this intent ----
+  const resPresent = ap.result_present === true || !!(out && typeof out.phase === "string" && out.phase !== "");
+  const resPhase = ap.result_phase != null ? String(ap.result_phase) : out && out.phase != null ? String(out.phase) : "";
+  const resError = ap.result_error != null && String(ap.result_error) !== "" ? String(ap.result_error) : out && out.error != null && String(out.error) !== "" ? String(out.error) : "";
+  const resSubmitted = typeof ap.result_submitted === "boolean" ? ap.result_submitted : out && typeof out.submitted === "boolean" ? out.submitted : null;
+  const resComplete = typeof ap.result_complete === "boolean" ? ap.result_complete : out && typeof out.complete === "boolean" ? out.complete : null;
+  const resOk = typeof ap.result_ok === "boolean" ? ap.result_ok : out && typeof out.ok === "boolean" ? out.ok : null;
+  if (resPresent) {
+    const bits = [];
+    if (resPhase) bits.push("phase " + resPhase);
+    if (resSubmitted != null) bits.push("submitted " + (resSubmitted ? "yes" : "no"));
+    if (resComplete != null) bits.push("complete " + (resComplete ? "yes" : "no"));
+    if (resOk != null) bits.push("ok " + (resOk ? "yes" : "no"));
+    if (ap.result_present === true && ap.result_valid === false) bits.push("unreadable result");
+    rows.push(krow("Stake result", `<span id="asUnresolvedResult">${esc(bits.length ? bits.join(" · ") : "present")}</span>`));
+  }
+  if (resError) rows.push(krow("Result error", `<span id="asUnresolvedResultError">${esc(resError)}</span>`));
+  if (ap.result_present === true && ap.result_valid === true && ap.result_plan_digest_matches === false) rows.push(krow("Plan digest", `<span id="asUnresolvedDigestMismatch">The stake result plan digest does not match the approved plan — review before dismissing.</span>`));
+  // ---- creation deadline / node tip / payment window ----
+  const deadline = ap.bond_deadline_height != null ? ap.bond_deadline_height : out.bond_deadline_height != null ? out.bond_deadline_height : null;
+  const tip = ap.node_tip_height != null ? ap.node_tip_height : null;
+  const deadlinePassed = typeof ap.deadline_passed === "boolean" ? ap.deadline_passed : deadline != null && tip != null ? Number(tip) > Number(deadline) : false;
+  if (deadline != null) rows.push(krow("Bond creation deadline", `<span id="asUnresolvedDeadline">height ${esc(fmtN(deadline))} · ${deadlinePassed ? "passed (node tip is past the deadline)" : "not passed yet"}</span>`));
+  if (tip != null) rows.push(krow("Node tip height", `<span id="asUnresolvedNodeTip">${esc(fmtN(tip))}</span>`));
+  if (ap.node_payment_window != null) rows.push(krow("Payment window", `<span id="asUnresolvedPaymentWindow">${esc(fmtN(ap.node_payment_window))} blocks</span>`));
+  // ---- cached bonds list / baseline ----
+  if (ap.cache_fresh != null || ap.baseline_known != null || Array.isArray(ap.cache_idx_100) || Array.isArray(ap.new_bond_indices)) {
+    const cbits = [];
+    cbits.push(ap.cache_fresh === true ? "fresh (scanned after approval" + (ap.cache_at != null ? " at " + fmtDateTime(ap.cache_at) : "") + ")" : "missing or older than the approval");
+    cbits.push(ap.baseline_known === true ? "baseline 100 Z0 bond indices [" + (Array.isArray(ap.baseline_idx) ? ap.baseline_idx.join(", ") : "") + "]" : "baseline unknown");
+    if (Array.isArray(ap.cache_idx_100)) cbits.push("cached 100 Z0 indices [" + ap.cache_idx_100.join(", ") + "]");
+    if (Array.isArray(ap.new_bond_indices)) cbits.push("new indices " + (ap.new_bond_indices.length ? "[" + ap.new_bond_indices.join(", ") + "]" : "none"));
+    rows.push(krow("Cached bonds list", `<span id="asUnresolvedCache">${esc(cbits.join(" · "))}</span>`));
+  }
+  // ---- conflict text ----
+  if (info.conflictText) rows.push(krow("Conflict", `<span id="asUnresolvedConflict">${esc(info.conflictText)}</span>`));
+  else if (info.manualConflict) rows.push(krow("Conflict", `<span id="asUnresolvedConflict">Manual conflict flagged — review the bond list before any dismissal.</span>`));
+  // ---- actions ----
+  const actionsHtml = info.showActions
+    ? `<div class="rowf mt12">
+        <button type="button" class="btn btn-soft btn-sm" id="asReconcileBtn" onclick="reconcileAutoStake()" ${info.busy ? "disabled" : ""}>${icon("refresh")}Reconcile</button>
+        <button type="button" class="btn btn-danger btn-sm" id="asDismissBtn" onclick="dismissAutoStake()" ${info.canDismiss && !info.busy ? "" : "disabled"}>${icon("x")}Dismiss proposal</button>
+      </div>
+      ${!info.canDismiss ? `<div class="note mt8" id="asDismissReason">Dismiss disabled: ${esc(info.dismissReason || "verified evidence that no bond was created is missing")}</div>` : ""}
+      <div class="note mt8">Reconcile only checks the cached bonds list and the wallet state — it never broadcasts and never creates a replacement bond. Dismiss is offered only with verified evidence that no bond was created: preparing/merge payment funds return to this wallet minus the burned fees, and a bond that appears later is surfaced as a late bond (never counted twice).</div>`
+    : "";
+  const tone = info.key === "confirmed" ? "ok" : info.key === "failed" ? "bad" : info.key === "unknown" || info.key === "prep_paid" || info.key === "conflict" ? "warn" : "blue";
+  return `<div class="as-pending" id="asUnresolved" data-as-unresolved-state="${esc(info.key)}" role="status">
+    <div class="rowf"><span class="chip ${tone}" id="asUnresolvedState">${icon("alert", "sm")}${esc(info.label || info.key)}</span><span class="sp"></span>${info.intentId != null ? `<b class="tiny">Intent #${esc(String(info.intentId))}</b>` : ""}</div>
+    ${rows.length ? `<div class="rows tight mt8">${rows.join("")}</div>` : ""}
+    ${actionsHtml}
+  </div>`;
+}
 /* Staking view card #asCard: auto switch reflection, state label, reason, next action, confirmed
-   count, fee info, pending proposal block, review button and history. */
+   count, fee info, unresolved recovery block (#asUnresolved), pending proposal block, review
+   button and history. Phase 3 fee/plan rows are additive: without the new fields the card is
+   byte-for-byte the previous layout. */
 function autoStakeCardHtml() {
   const a = autoStatus();
   const k = autoStateKey(a);
@@ -10500,12 +10945,34 @@ function autoStakeCardHtml() {
   const needs = autoNeedsApproval(a);
   const pending = a.pending && typeof a.pending === "object" ? a.pending : null;
   const pv = autoPlanView(null, null);
+  const fv = autoFeeView(pv);
+  const ps = autoPrepSummary(pv);
   const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
   const thresholdAtoms = a.threshold_atoms != null && isFinite(Number(a.threshold_atoms)) ? Number(a.threshold_atoms) : 11000000000;
   const conf = autoConfirmedCount(a);
   const reason = String(a.message || a.reason || "").trim() || "—";
   const next = String(a.next_action || "").trim() || "—";
-  const feeInfo = "Fee: " + fmtAtomsZ0(pv.feeAtoms) + " · Fee limit: " + fmtAtomsZ0(pv.maxFeeAtoms) + " · Bond size: " + fmtAtomsZ0(bondAtoms) + " · Trigger threshold: " + fmtAtomsZ0(thresholdAtoms);
+  let feeInfo = "Fee: " + fmtAtomsZ0(pv.feeAtoms) + " · Fee limit: " + fmtAtomsZ0(pv.maxFeeAtoms) + " · Bond size: " + fmtAtomsZ0(bondAtoms) + " · Trigger threshold: " + fmtAtomsZ0(thresholdAtoms);
+  // Phase 3 additive fee breakdown (only when the backend reports the new plan fields).
+  if (fv.hasBreakdown) {
+    feeInfo += " · Bond fee: " + fmtAtomsZ0(fv.bondFee);
+    if (fv.prepShown) feeInfo += " · Preparation fee: " + fmtAtomsZ0(fv.prepFeeShown != null ? fv.prepFeeShown : 0) + (fv.prepFloor != null && fv.prepFloor > 0 ? " (chain fee floor " + fmtAtomsZ0(fv.prepFloor) + ")" : "");
+    if (fv.mergeShown) feeInfo += " · Merge fees: " + fmtAtomsZ0(fv.mergeFee != null ? fv.mergeFee : 0);
+    feeInfo += " · Total fee: " + fmtAtomsZ0(fv.totalFee);
+  }
+  const extraRows = [];
+  if (pending || needs) {
+    if (pv.bondFeeAtoms != null) extraRows.push(krow("Bond fee", `<span id="asPendingBondFee">${esc(fmtAtomsZ0(pv.bondFeeAtoms))}</span>`));
+    if (pv.prepFeeAtoms != null && (pv.prepRequired || pv.prepFeeAtoms > 0)) extraRows.push(krow("Preparation fee", `<span id="asPendingPrepFee">${esc(fmtAtomsZ0(pv.prepFeeAtoms))}</span>` + (pv.prepFeeFloorAtoms != null && pv.prepFeeFloorAtoms > 0 ? " (includes chain fee floor " + esc(fmtAtomsZ0(pv.prepFeeFloorAtoms)) + ")" : "")));
+    if (fv.mergeShown) extraRows.push(krow("Merge fees", `<span id="asPendingMergeFee">${esc(fmtAtomsZ0(pv.mergeFeeAtoms != null ? pv.mergeFeeAtoms : 0))}</span>` + (pv.mergeCount != null && pv.mergeCount > 0 ? " (" + esc(String(pv.mergeCount)) + " merge" + (Number(pv.mergeCount) === 1 ? "" : "s") + (pv.mergeInputTotalAtoms != null ? ", inputs " + esc(fmtAtomsZ0(pv.mergeInputTotalAtoms)) : "") + ")" : "")));
+    if (pv.totalFeeAtoms != null && pv.feeAtoms != null && pv.totalFeeAtoms !== pv.feeAtoms) extraRows.push(krow("TOTAL fee", `<b id="asPendingTotalFee">${esc(fmtAtomsZ0(pv.totalFeeAtoms))}</b>`));
+    if (pv.prepRequired) {
+      if (ps.count != null) extraRows.push(krow("Preparing inputs", `<span id="asPendingPrepInputs">${esc(String(ps.count) + " input note" + (Number(ps.count) === 1 ? "" : "s") + (ps.total != null ? " totalling " + fmtAtomsZ0(ps.total) : ""))}</span>`));
+      if (pv.prepToSelfAtoms != null) extraRows.push(krow("To-self payment", `<span id="asPendingPrepToSelf">${esc(fmtAtomsZ0(pv.prepToSelfAtoms))} to this wallet only</span>`));
+      if (pv.prepChangeAtoms != null) extraRows.push(krow("Preparation change", `<span id="asPendingPrepChange">${esc(fmtAtomsZ0(pv.prepChangeAtoms))}</span>`));
+    }
+  }
+  const overNote = (pending || needs) && fv.overLimit ? `<div class="banner warn mt8" id="asPendingFeeOver" role="status">${icon("alert")}<div class="bn-body">The total fee of <b>${esc(fmtAtomsZ0(fv.totalFee))}</b> exceeds the fee limit of <b>${esc(fmtAtomsZ0(fv.feeLimit))}</b>. A validated Phase 3 plan above the fee limit is refused by the backend — raise the fee limit in Settings → Staking automation and prepare again.</div></div>` : "";
   const pendingHtml = pending || needs
     ? `<div class="as-pending" id="asPending">
         <div class="don-label">Pending bond proposal</div>
@@ -10515,12 +10982,13 @@ function autoStakeCardHtml() {
           ${krow("Fee", esc(fmtAtomsZ0(pv.feeAtoms)))}
           ${krow("Total fee limit", esc(fmtAtomsZ0(pv.maxFeeAtoms)))}
           ${krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms)))}
-          ${krow("Preparation", pv.prepRequired ? "Same-wallet preparation required (moves " + esc(fmtAtomsZ0(bondAtoms)) + " into one note for this wallet only — no external payment)" : "Not required")}
-        </div>
+          ${krow("Preparation", pv.prepRequired ? "Same-wallet preparation required (moves " + esc(fmtAtomsZ0(bondAtoms)) + " into one note for this wallet only — no external payment)" : "Not required")}${extraRows.length ? "\n          " + extraRows.join("") : ""}
+        </div>${overNote ? "\n        " + overNote : ""}
         ${pv.disclosure ? `<div class="note mt8">${esc(pv.disclosure)}</div>` : ""}
         <div class="note mt8">Nothing is signed while spending is locked. A fresh authentication is required for each bond.</div>
       </div>`
     : "";
+  const unresolvedHtml = autoUnresolvedHtml(a);
   return `<div class="card mt16" id="asCard">
     <div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Automatic Staking</h2><span class="sp"></span><span class="chip ${autoStateTone(k)}" id="asState">${esc(label)}</span><span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span><span class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</span></div>
     <div class="lrow wrap">
@@ -10538,7 +11006,7 @@ function autoStakeCardHtml() {
       ${krow("Fees", `<span id="asFeeInfo">${esc(feeInfo)}</span>`)}
     </div>
     ${needs ? `<div class="banner warn mt12" id="asApprovalBanner">${icon("alert")}<div class="bn-body"><b>Approval required</b> — a bond proposal is waiting. Nothing is signed while spending is locked; approve it with fresh authentication. <button type="button" class="btn btn-primary btn-sm" id="asReviewBtn" onclick="openAutoStakeModal()">${icon("layers")}Review bond proposal</button></div></div>` : ""}
-    ${pendingHtml}
+    ${unresolvedHtml ? unresolvedHtml + "\n    " : ""}${pendingHtml}
     <div class="mt12"><div class="don-label">Automatic bond history</div><div id="asHistory" class="as-hist">${autoHistoryHtml(a)}</div></div>
     <div class="note mt8">Background signing is not available: while spending is locked every bond needs your approval with fresh authentication. Disabling automatic staking stops new signatures immediately. The wallet relocks after each bond. Fails closed on restore, recovery or identity change; never makes ordinary sends.</div>
   </div>`;
@@ -10583,40 +11051,82 @@ function autoStakeSettingsCardHtml() {
 }
 function autoModalState() {
   if (!S.autoModal || typeof S.autoModal !== "object") {
-    S.autoModal = { preview: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false };
+    S.autoModal = { preview: null, previewRes: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false, runId: "", planDigest: "", totalFeeAtoms: null, prepRequired: false };
   }
   return S.autoModal;
 }
 /* Bond approval modal #asApprovalModal (opened from Staking #asReviewBtn and Settings
    #asReviewBtnSettings). Nothing is signed while spending is locked: fresh authentication
    refreshes the preview (POST /api/autostake/approve/prepare) and the owner must then press
-   Confirm & create bond (confirm dialog, then POST /api/autostake/approve/commit). */
+   Confirm & create bond (confirm dialog, then POST /api/autostake/approve/commit). Phase 3 adds
+   the accurate same-wallet preparation fee preview (bond fee, preparation fee incl. chain fee
+   floor, merge fees, TOTAL fee, fee limit, remaining after, inputs/to-self/change), and hides
+   Confirm whenever the status reports an unresolved/in-flight intent (never for Proposed). */
 function renderAutoStakeModal() {
   const m = autoModalState();
-  const pv = autoPlanView(m.preview, { disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const pv = autoPlanView(m.preview, { res: m.previewRes, disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const fv = autoFeeView(pv);
+  const ps = autoPrepSummary(pv);
   const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
   const hasPreview = !!m.preview;
   const ineligibleReason = hasPreview ? planIneligibleReason(m.preview) : "";
   const stNow = autoStatus();
+  const unresNow = autoUnresolvedInfo(stNow);
+  const unresolvedNow = unresNow.show && !autoPendingAwaitingApproval(stNow);
   const stWhy = String(stNow.message || stNow.reason || "").trim();
   const notApprovalReason = hasPreview && m.approvalRequired !== true ? planReasonText(m.preview) || stWhy || "No bond approval is required right now." : "";
-  const reasonText = ineligibleReason || notApprovalReason;
-  const confirmShown = hasPreview && m.approvalRequired === true;
+  const unresReason = hasPreview && m.approvalRequired === true && unresolvedNow ? "This bond intent is unresolved (" + (unresNow.label || unresNow.key) + ") — it cannot be approved again. Reconcile or dismiss it from the Staking card." : "";
+  const reasonText = ineligibleReason || notApprovalReason || unresReason;
+  const confirmShown = hasPreview && m.approvalRequired === true && !unresolvedNow;
   const confirmDisabled = !confirmShown || !!ineligibleReason || m.loading === true;
   const changedWarn = m.previewChanged || m.changed ? `<div class="banner warn mt8" id="asPreviewChanged" role="status">${icon("alert")}<div class="bn-body">Inputs or fees changed — review the refreshed preview and confirm again</div></div>` : "";
   const errHtml = m.error ? `<div class="banner bad mt8" id="asModalErr" role="alert">${icon("alert")}<div class="bn-body">${esc(m.error)}</div></div>` : "";
   const reasonHtml = reasonText ? `<div class="banner warn mt8" id="asPlanReason" role="status">${icon("info")}<div class="bn-body">${esc(reasonText)}</div></div>` : "";
+  // Phase 3 fee rows (additive): bond fee (#asPlanFee kept), prep fee, merge fees, TOTAL fee.
+  const prepFeeRows = [];
+  if (fv.prepShown) prepFeeRows.push(krow("Preparation fee" + (fv.prepFloor != null && Number(fv.prepFloor) > 0 ? " (incl. chain fee floor " + esc(fmtAtomsZ0(fv.prepFloor)) + ")" : ""), `<span id="asPlanPrepFee">${esc(fmtAtomsZ0(fv.prepFeeShown != null ? fv.prepFeeShown : 0))}</span>`));
+  if (fv.mergeShown) prepFeeRows.push(krow("Merge fees" + (Number(fv.mergeCount) > 0 ? " (" + esc(String(fv.mergeCount)) + " merge" + (Number(fv.mergeCount) === 1 ? "" : "s") + (fv.mergeInputTotal != null ? ", inputs " + esc(fmtAtomsZ0(fv.mergeInputTotal)) : "") + (fv.mergeFloor != null && Number(fv.mergeFloor) > 0 ? ", chain fee floor " + esc(fmtAtomsZ0(fv.mergeFloor)) : "") + ")" : ""), `<span id="asPlanMergeFee">${esc(fmtAtomsZ0(fv.mergeFee != null ? fv.mergeFee : 0))}</span>`));
+  const overBanner = fv.overLimit ? `<div class="banner warn mt8" id="asPlanFeeExceeded" role="status">${icon("alert")}<div class="bn-body"><b>Total fee exceeds the fee limit.</b> The total fee of ${esc(fmtAtomsZ0(fv.totalFee))} is above the fee limit of ${esc(fmtAtomsZ0(fv.feeLimit))}. A validated Phase 3 plan above the fee limit is refused by the backend — raise the fee limit in Settings → Staking automation and prepare again. An older disclosure-only engine requires explicit confirmation of the disclosed fee.</div></div>` : "";
+  const prepDetailRows = [];
+  let prepInputsLine = "";
+  if (pv.prepRequired) {
+    if (ps.count != null) prepDetailRows.push(krow("Preparing inputs", `<span id="asPlanPrepCount">${esc(String(ps.count) + " input note" + (Number(ps.count) === 1 ? "" : "s"))}${ps.total != null ? " totalling " + esc(fmtAtomsZ0(ps.total)) : ""}</span>`));
+    if (pv.prepToSelfAtoms != null) prepDetailRows.push(krow("To-self payment", `<span id="asPlanPrepToSelf">${esc(fmtAtomsZ0(pv.prepToSelfAtoms))} to this wallet only</span>`));
+    if (pv.prepChangeAtoms != null) prepDetailRows.push(krow("Change returned to this wallet", `<span id="asPlanPrepChange">${esc(fmtAtomsZ0(pv.prepChangeAtoms))}</span>`));
+    if (pv.prepFeeFloorAtoms != null) prepDetailRows.push(krow("Chain fee floor (preparation)", `<span id="asPlanPrepFloor">${esc(fmtAtomsZ0(pv.prepFeeFloorAtoms))} (included in the preparation fee)</span>`));
+    prepDetailRows.push(krow("Destination", `<span id="asPlanPrepDest">${esc(String(pv.prepDestination || "same_wallet_only") === "same_wallet_only" ? "This wallet only — no external payment" : String(pv.prepDestination))}</span>`));
+    const ins = ps.inputs;
+    const atoms = ps.atoms;
+    if (ins && ins.length) {
+      const parts = ins.map((it) => {
+        const amtTxt = it.amount_atoms != null ? fmtAtomsZ0(it.amount_atoms) : "—";
+        const hTxt = it.height != null ? " at height " + fmtN(it.height) : "";
+        const cTxt = it.commitment != null && String(it.commitment) !== "" ? " (" + shortHash(String(it.commitment), 8) + ")" : "";
+        return esc(amtTxt + hTxt + cTxt);
+      });
+      prepInputsLine = `<div class="note mt8" id="asPlanPrepInputs">Input notes: ${parts.join(", ")}</div>`;
+    } else if (atoms && atoms.length) {
+      prepInputsLine = `<div class="note mt8" id="asPlanPrepInputs">Input notes: ${esc(atoms.map((x) => fmtAtomsZ0(x)).join(", "))}</div>`;
+    }
+  }
+  const prepBanner = pv.prepRequired ? `<div class="banner info mt8" id="asPlanPrep">${icon("info")}<div class="bn-body">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.${prepDetailRows.length ? `<div class="rows tight mt8">${prepDetailRows.join("")}</div>` : ""}${prepInputsLine}</div></div>` : "";
+  const mergeNote = fv.mergeShown ? `<div class="note mt8" id="asPlanMergeNote">Consolidation: ${esc(String(fv.mergeCount || 0))} merge payment${Number(fv.mergeCount) === 1 ? "" : "s"}${fv.mergeInputTotal != null ? ", total inputs " + esc(fmtAtomsZ0(fv.mergeInputTotal)) : ""}${fv.mergeFloor != null && Number(fv.mergeFloor) > 0 ? ", chain fee floor " + esc(fmtAtomsZ0(fv.mergeFloor)) : ""}.</div>` : "";
   const html = `<div id="asApprovalModal">
     ${modalHead("Approve automatic bond proposal", "layers", "One automatic bond of exactly " + esc(fmtAtomsZ0(bondAtoms)) + " owned by this wallet. Nothing is signed while spending is locked.")}
     <div class="modal-body">
       <div class="rows tight">
         ${krow("Bond amount", `<b id="asPlanBond">${esc(fmtAtomsZ0(bondAtoms))}</b>`)}
         ${krow("Owner", `<span id="asPlanOwner">This wallet</span>`)}
-        ${krow("Fee", `<span id="asPlanFee">${esc(fmtAtomsZ0(pv.feeAtoms))}</span>`)}
+        ${krow("Bond fee", `<span id="asPlanFee">${esc(fmtAtomsZ0(fv.bondFee))}</span>`)}
+        ${prepFeeRows.join("")}
+        ${krow("TOTAL fee", `<b id="asPlanTotalFee" style="font-size:14.5px;font-weight:750">${esc(fmtAtomsZ0(fv.totalFee))}</b>`)}
+        ${krow("Fee limit", `<span id="asPlanFeeLimit">${esc(fmtAtomsZ0(fv.feeLimit))}</span>`)}
         ${krow("Total fee limit", `<span id="asPlanMaxFee">${esc(fmtAtomsZ0(pv.maxFeeAtoms))}</span>`)}
         ${krow("Remaining spendable after", `<span id="asPlanRemaining">${esc(fmtAtomsZ0(pv.remainingAfterAtoms))}</span>`)}
       </div>
-      ${pv.prepRequired ? `<div class="banner info mt8" id="asPlanPrep">${icon("info")}<div class="bn-body">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.</div></div>` : ""}
+      ${overBanner}
+      ${prepBanner}
+      ${mergeNote}
       ${pv.disclosure ? `<div class="banner warn mt8" id="asPlanDisclosure" role="status">${icon("alert")}<div class="bn-body">${esc(pv.disclosure)}</div></div>` : ""}
       ${changedWarn}
       ${reasonHtml}
@@ -10636,7 +11146,7 @@ function renderAutoStakeModal() {
   overlayOnClose = null;
 }
 function openAutoStakeModal() {
-  S.autoModal = { preview: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false };
+  S.autoModal = { preview: null, previewRes: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false, runId: "", planDigest: "", totalFeeAtoms: null, prepRequired: false };
   const mine = S.autoModal;
   renderAutoStakeModal();
   // Quietly refresh the status so the plan shown before approval is current; never clobber an
@@ -10670,7 +11180,9 @@ async function asPrepareRequest(mayReauth) {
   renderAutoStakeModal();
   let res = null;
   try {
-    res = await postJ("/api/autostake/approve/prepare", {});
+    // allow_preparation is an informational acknowledgement only: the server plans a same-wallet
+    // preparation from the validated plan when one is required. Fees, caps and paths are never sent.
+    res = await postJ("/api/autostake/approve/prepare", { allow_preparation: true });
   } catch (e) {
     const msg = String((e && e.message) || "");
     if (/reauth required/i.test(msg) && mayReauth) {
@@ -10684,7 +11196,11 @@ async function asPrepareRequest(mayReauth) {
     }
     m.loading = false;
     m.preview = null;
+    m.previewRes = null;
     m.approvalRequired = false;
+    m.runId = "";
+    m.planDigest = "";
+    m.totalFeeAtoms = null;
     m.error = (e && e.code === "http_404") || /Unexpected response|\(404\)|not found/i.test(msg) ? "Not available in this preview" : msg || "Could not prepare the bond preview";
     renderAutoStakeModal();
     return;
@@ -10693,12 +11209,14 @@ async function asPrepareRequest(mayReauth) {
   const plan = res && res.plan && typeof res.plan === "object" ? res.plan : res && res.preview && typeof res.preview === "object" ? res.preview : null;
   if (!plan) {
     m.preview = null;
+    m.previewRes = null;
     m.approvalRequired = false;
     m.error = "The bond preview response did not include a plan.";
     renderAutoStakeModal();
     return;
   }
   m.preview = plan;
+  m.previewRes = res && typeof res === "object" && !Array.isArray(res) ? res : null;
   m.intentId = res && res.intent_id != null ? res.intent_id : null;
   m.previewChanged = !!(res && res.preview_changed === true);
   m.changed = false;
@@ -10708,6 +11226,13 @@ async function asPrepareRequest(mayReauth) {
   m.feeDisclosure = !!(res && res.fee_disclosure === true) || m.disclosureText !== "";
   const hasAR = !!(res && Object.prototype.hasOwnProperty.call(res, "approval_required") && res.approval_required != null);
   m.approvalRequired = hasAR ? res.approval_required === true : !planIneligibleReason(plan);
+  // Phase 3: keep run_id, plan digest and total fee for the commit payload and confirm dialog
+  // (additive; empty/null when an older backend does not report them).
+  const pv = autoPlanView(plan, { res: m.previewRes, disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  m.runId = (res && res.run_id != null ? String(res.run_id) : "") || (pv.runId != null ? String(pv.runId) : "");
+  m.planDigest = pv.planDigest != null ? String(pv.planDigest) : "";
+  m.totalFeeAtoms = pv.totalFeeAtoms != null ? pv.totalFeeAtoms : null;
+  m.prepRequired = pv.prepRequired === true;
   m.error = "";
   // Refresh the status first so a not-approvable preview can show the backend's refreshed reason.
   try {
@@ -10718,17 +11243,41 @@ async function asPrepareRequest(mayReauth) {
 async function asConfirmBondCommit() {
   const m = autoModalState();
   if (m.loading || !m.preview || m.approvalRequired !== true || planIneligibleReason(m.preview)) return;
-  const pv = autoPlanView(m.preview, { disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  // Never confirm an unresolved / in-flight intent (only a Proposed proposal can be confirmed).
+  const stNow = autoStatus();
+  if (autoUnresolvedInfo(stNow).show && !autoPendingAwaitingApproval(stNow)) {
+    renderAutoStakeModal();
+    return;
+  }
+  const pv = autoPlanView(m.preview, { res: m.previewRes, disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const fv = autoFeeView(pv);
+  const ps = autoPrepSummary(pv);
   const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  // Confirmation dialog: the full fee disclosure the owner confirms (bond fee, preparation fee
+  // incl. chain floor, merge fees, TOTAL fee, fee limit, max total fee cap, remaining after and
+  // the same-wallet preparation inputs/change).
+  const confirmRows = [];
+  confirmRows.push(krow("Bond amount", esc(fmtAtomsZ0(bondAtoms))));
+  confirmRows.push(krow("Bond fee", esc(fmtAtomsZ0(fv.bondFee))));
+  if (fv.prepShown) confirmRows.push(krow("Preparation fee" + (fv.prepFloor != null && Number(fv.prepFloor) > 0 ? " (incl. chain fee floor " + esc(fmtAtomsZ0(fv.prepFloor)) + ")" : ""), esc(fmtAtomsZ0(fv.prepFeeShown != null ? fv.prepFeeShown : 0))));
+  if (fv.mergeShown) confirmRows.push(krow("Merge fees" + (Number(fv.mergeCount) > 0 ? " (" + esc(String(fv.mergeCount)) + " merge" + (Number(fv.mergeCount) === 1 ? "" : "s") + (fv.mergeInputTotal != null ? ", inputs " + esc(fmtAtomsZ0(fv.mergeInputTotal)) : "") + (fv.mergeFloor != null && Number(fv.mergeFloor) > 0 ? ", chain fee floor " + esc(fmtAtomsZ0(fv.mergeFloor)) : "") + ")" : ""), esc(fmtAtomsZ0(fv.mergeFee != null ? fv.mergeFee : 0))));
+  confirmRows.push(krow("TOTAL fee", `<b>${esc(fmtAtomsZ0(fv.totalFee))}</b>`));
+  confirmRows.push(krow("Fee limit", esc(fmtAtomsZ0(fv.feeLimit))));
+  confirmRows.push(krow("Max total fee cap", esc(fmtAtomsZ0(fv.maxTotalFee))));
+  confirmRows.push(krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms))));
+  if (fv.prepShown) {
+    if (ps.count != null) confirmRows.push(krow("Preparing inputs", esc(String(ps.count) + " input note" + (Number(ps.count) === 1 ? "" : "s") + (ps.total != null ? " totalling " + fmtAtomsZ0(ps.total) : ""))));
+    if (fv.prepToSelf != null) confirmRows.push(krow("To-self payment", esc(fmtAtomsZ0(fv.prepToSelf)) + " to this wallet only"));
+    if (fv.prepChange != null) confirmRows.push(krow("Change to this wallet", esc(fmtAtomsZ0(fv.prepChange))));
+  }
+  const overNote = fv.overLimit ? `<p class="note mt8" id="cfFeeOver"><b>Total fee exceeds the fee limit</b> — the total fee of ${esc(fmtAtomsZ0(fv.totalFee))} is above the fee limit of ${esc(fmtAtomsZ0(fv.feeLimit))}. Confirm only if you accept the disclosed fee; a validated Phase 3 plan above the fee limit is refused by the backend.</p>` : "";
   const body = `<p>Create one automatic bond of <b>${esc(fmtAtomsZ0(bondAtoms))}</b> owned by this wallet?</p>
     <div class="rows tight">
-      ${krow("Bond amount", esc(fmtAtomsZ0(bondAtoms)))}
-      ${krow("Fee", esc(fmtAtomsZ0(pv.feeAtoms)))}
-      ${krow("Total fee limit", esc(fmtAtomsZ0(pv.maxFeeAtoms)))}
-      ${krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms)))}
+      ${confirmRows.join("")}
     </div>
-    ${pv.prepRequired ? `<p class="note mt8">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.</p>` : ""}
+    ${pv.prepRequired ? `<p class="note mt8">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.${ps.total != null ? " Inputs totalling " + esc(fmtAtomsZ0(ps.total)) + " are spent; the to-self payment and any change return to this wallet." : ""}</p>` : ""}
     ${pv.disclosure ? `<p class="note mt8">${esc(pv.disclosure)}</p>` : ""}
+    ${overNote}
     <p class="note mt8">Funds leave spendable balance and are locked in the bond(s); unbonding exits 7 epochs after the request epoch. The wallet relocks after the bond is created.</p>`;
   const ok = await confirmDlg({ title: "Confirm automatic bond", icon: "layers", danger: true, confirmText: "Confirm & create bond", cancelText: "Cancel", body });
   if (!ok) {
@@ -10738,7 +11287,14 @@ async function asConfirmBondCommit() {
   m.loading = true;
   m.error = "";
   renderAutoStakeModal();
-  const payload = m.feeDisclosure ? { owner_confirmed_fee: true } : {};
+  // Payload: only run_id (when the backend prepared one), the informational allow_preparation
+  // acknowledgement and the owner's fee confirmation. Fees, send_fee, max_fee_atoms and paths are
+  // never sent (the server rejects them).
+  const wantsFeeConfirm = (pv.totalFeeAtoms != null && Number(pv.totalFeeAtoms) > 0) || m.feeDisclosure === true || String(m.disclosureText || "").trim() !== "" || pv.feeDisclosure === true || pv.ownerConfirmedFeeRequired === true;
+  const runId = m.runId || (pv.runId != null ? pv.runId : "");
+  const payload = { allow_preparation: true };
+  if (runId) payload.run_id = String(runId);
+  if (wantsFeeConfirm) payload.owner_confirmed_fee = true;
   let res = null;
   try {
     res = await postJ("/api/autostake/approve/commit", payload);
@@ -10748,6 +11304,7 @@ async function asConfirmBondCommit() {
     if (/reauth required/i.test(msg)) {
       // Fresh window expired: authenticate again and retry PREPARE only (never auto-commit).
       m.preview = null;
+      m.previewRes = null;
       m.approvalRequired = false;
       m.previewChanged = false;
       renderAutoStakeModal();
@@ -10759,6 +11316,7 @@ async function asConfirmBondCommit() {
     if (/changed|no longer eligible|proposal cancelled/i.test(msg)) {
       // Inputs or fees changed on the backend: a new fresh approval is required; never auto-commit.
       m.preview = null;
+      m.previewRes = null;
       m.approvalRequired = false;
       m.previewChanged = true;
       m.changed = true;
@@ -10776,13 +11334,29 @@ async function asConfirmBondCommit() {
   }
   m.loading = false;
   m.preview = null;
+  m.previewRes = null;
   m.approvalRequired = false;
   m.previewChanged = false;
   m.changed = false;
   m.intentId = res && res.intent_id != null ? res.intent_id : m.intentId;
+  // Phase 3 commit response states: submitting (normal), pending, prep_paid, unknown (and, for
+  // an older/legacy engine, its own resolved state). Keep the intent id and the submitted
+  // summary; never auto-retry the bond.
+  const cstate = String((res && res.state) || "").toLowerCase().trim();
+  const cphase = String((res && (res.approval_phase || res.pending_state)) || "").toLowerCase().trim();
   S.autoPendingUntil = Date.now() + 120000;
+  S.autoIntentId = m.intentId;
+  S.autoCommit = { intentId: m.intentId, runId: runId ? String(runId) : "", planDigest: pv.planDigest != null ? String(pv.planDigest) : "", totalFeeAtoms: pv.totalFeeAtoms != null ? pv.totalFeeAtoms : null, state: cstate, at: Date.now() };
   closeOverlay(true);
-  toast("Automatic bond submitted — pending confirmation", "ok", 3600);
+  if (cstate === "prep_paid" || cstate === "prep_paid_bond_missing" || cphase === "prep_paid_bond_missing") {
+    toast("Preparing payment submitted — no bond recorded yet: reconcile or review the unresolved intent", "bad", 5200);
+  } else if (cstate === "unknown" || cphase === "unknown") {
+    toast("Bond submission outcome unknown — reconcile before any retry; no replacement bond will be created", "bad", 5200);
+  } else if (cstate === "failed") {
+    toast("Automatic bond failed — no bond was created", "bad", 5200);
+  } else {
+    toast("Automatic bond submitted — pending confirmation", "ok", 3600);
+  }
   try {
     await refreshStatus(true);
   } catch (e) {}
@@ -10797,11 +11371,20 @@ function stopAutoPoll() {
     autoPollTimer = null;
   }
 }
-/* After a confirmed commit, poll /api/autostake/status until the state leaves Pending (confirmed,
-   failed, waiting, off or paused) or the timeout passes, updating the Staking card meanwhile. */
+/* Phase 3 poll stop states: resolved (confirmed / failed / waiting / off / paused) or unresolved
+   (unknown / prep_paid / conflict — surfaced immediately with the #asUnresolved recovery block). */
+function autoPollStopKey(k) {
+  return k === "confirmed" || k === "failed" || k === "waiting" || k === "off" || k === "paused" || k === "unknown" || k === "prep_paid" || k === "conflict";
+}
+/* After a commit, poll /api/autostake/status until the submitted intent resolves (confirmed,
+   failed, waiting, off or paused), becomes unresolved (unknown / prep_paid / conflict) or the
+   timeout passes, updating the Staking card meanwhile. A fresh Proposal queued after the bond
+   resolved also stops the poll. Each tick refreshes the aux status (and re-renders the card so
+   #asUnresolved appears immediately); never retries or re-signs anything. */
 function startAutoPoll() {
   stopAutoPoll();
   const t0 = Date.now();
+  let surfaced = false;
   autoPollTimer = setInterval(async () => {
     if (document.hidden) return;
     try {
@@ -10810,8 +11393,21 @@ function startAutoPoll() {
     try {
       renderView(false);
     } catch (e) {}
-    const k = autoStateKey(autoStatus());
-    if (k === "confirmed" || k === "failed" || k === "waiting" || k === "off" || k === "paused") {
+    const a = autoStatus();
+    const k = autoStateKey(a);
+    const uk = autoUnresolvedInfo(a).key;
+    const ps = String((a.pending && a.pending.state) || a.pending_state || "").toLowerCase().trim();
+    const freshProposal = k === "approval" && (ps === "" || ps === "none" || ps === "proposed");
+    const unresolvedNow = uk === "unknown" || uk === "prep_paid" || uk === "conflict";
+    if (unresolvedNow && !surfaced) {
+      surfaced = true;
+      try {
+        if (uk === "prep_paid") toast("Preparing payment submitted — bond missing: reconcile or dismiss the unresolved intent", "bad", 5200);
+        else if (uk === "unknown") toast("Automatic bond outcome unknown — reconcile the intent before any retry", "bad", 5200);
+        else toast("Manual conflict on the automatic bond intent — review the bond list and reconcile", "bad", 5200);
+      } catch (e) {}
+    }
+    if (autoPollStopKey(k) || uk === "conflict" || freshProposal) {
       stopAutoPoll();
       try {
         await refreshStatus(true);
@@ -10823,6 +11419,169 @@ function startAutoPoll() {
       } catch (e) {}
     }
   }, 1500);
+}
+/* Phase 3 recovery: reconcile an unresolved intent against the cached bonds list and wallet
+   state (POST /api/autostake/reconcile). Read-only: never broadcasts, never creates a replacement
+   bond. Refreshes the aux status + view and toasts the outcome. */
+async function reconcileAutoStake() {
+  if (S.autoBusy === true) return null;
+  S.autoBusy = true;
+  try {
+    renderView(false);
+  } catch (e) {}
+  let res = null;
+  let err = null;
+  try {
+    res = await postJ("/api/autostake/reconcile", {});
+  } catch (e) {
+    err = e;
+  }
+  S.autoBusy = false;
+  if (err) {
+    toastApiErr(err, "Could not reconcile the automatic bond intent");
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    try {
+      renderView(true);
+    } catch (e3) {}
+    return null;
+  }
+  try {
+    await refreshAuxStatus();
+  } catch (e) {}
+  // The production reconcile route returns the reconciled status itself; if the follow-up status
+  // GET could not reach the endpoint (fallback object without Phase 3 fields), use that status.
+  const a2 = autoStatus();
+  const refreshedLooksReal = !!S.auto && (S.auto.approval !== undefined || S.auto.pending_state !== undefined || S.auto.fee_atoms !== undefined);
+  if (!refreshedLooksReal && res && typeof res === "object" && res.auto_state != null && res.pending !== undefined && a2.pending == null && res.pending != null) {
+    S.auto = res;
+  }
+  const a3 = autoStatus();
+  const info2 = autoUnresolvedInfo(a3);
+  const outcome = res && res.outcome != null ? String(res.outcome).toLowerCase().trim() : "";
+  let msg = "Reconcile finished";
+  let kind = "info";
+  if (info2.conflictText || info2.key === "conflict") {
+    msg = "Manual conflict flagged — review the bond list before dismissing; nothing was confirmed automatically";
+    kind = "bad";
+  } else if (info2.key === "prep_paid") {
+    msg = "Preparing payment paid, bond still missing — review the evidence; dismiss only when verified";
+    kind = "bad";
+  } else if (info2.key === "unknown") {
+    msg = "Outcome still unknown — reconcile again when the node has the bond list; no replacement bond will be created";
+    kind = "bad";
+  } else if (outcome === "confirmed" || info2.key === "confirmed") {
+    msg = "Bond confirmed — reconciled and counted once";
+    kind = "ok";
+  } else if (outcome === "failed" || info2.key === "failed") {
+    msg = "Intent resolved as failed — no bond was created";
+    kind = "ok";
+  } else if (outcome === "pending" || info2.key === "pending" || info2.key === "broadcast" || info2.key === "submitting") {
+    msg = "Still awaiting confirmation — reconcile again later; no replacement bond will be created";
+    kind = "info";
+  } else if (outcome === "nothing_pending" || !info2.show) {
+    msg = "Nothing pending to reconcile";
+    kind = "info";
+  }
+  toast(msg, kind, kind === "bad" ? 5200 : 3600);
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      renderView(true);
+    } catch (e2) {}
+  }
+  return res;
+}
+/* Phase 3 recovery: dismiss an unresolved (unknown / prep_paid) intent ONLY with verified
+   evidence that no bond was created (POST /api/autostake/dismiss). Never automatic, never a bond
+   retry: requires the owner's explicit danger confirmation dialog AND fresh authentication
+   before the server-side evidence check. */
+async function dismissAutoStake() {
+  if (S.autoBusy === true) return null;
+  const a = autoStatus();
+  const info = autoUnresolvedInfo(a);
+  if (!info.show) return null;
+  if (!info.canDismiss) {
+    toast("Dismiss unavailable: " + (info.dismissReason || "verified evidence that no bond was created is missing"), "bad", 5200);
+    return null;
+  }
+  const intentId = info.intentId;
+  if (intentId == null) {
+    toast("Dismiss unavailable — no pending intent id reported", "bad", 4200);
+    return null;
+  }
+  const ap = info.ap || {};
+  const prepFee = autoNum(ap.prep_fee_atoms);
+  const mergeFee = autoNum(ap.merge_fee_atoms);
+  const feesPaid = autoNum(ap.fees_paid_atoms != null ? ap.fees_paid_atoms : ap.result_fees_paid_atoms);
+  const prepToSelf = autoNum(ap.prep_to_self_atoms);
+  const dismissRows = [];
+  dismissRows.push(krow("Intent", `<b>#${esc(String(intentId))}</b>`));
+  dismissRows.push(krow("Evidence status", esc(info.label || info.key)));
+  if (feesPaid != null) dismissRows.push(krow("Fees already paid (burned)", esc(fmtAtomsZ0(feesPaid))));
+  if (prepFee != null && prepFee > 0) dismissRows.push(krow("Preparation fee (part of the fees paid)", esc(fmtAtomsZ0(prepFee))));
+  if (mergeFee != null && mergeFee > 0) dismissRows.push(krow("Merge fees (part of the fees paid)", esc(fmtAtomsZ0(mergeFee))));
+  if (prepToSelf != null && prepToSelf > 0) dismissRows.push(krow("Returned to this wallet", esc(fmtAtomsZ0(prepToSelf)) + " (same-wallet funds return minus the burned fees)"));
+  const body = `<p>Dismiss the unresolved automatic bond intent <b>#${esc(String(intentId))}</b>?</p>
+    <div class="rows tight">${dismissRows.join("")}</div>
+    <p class="note mt8"><b>Only dismiss when no bond can exist.</b> The server re-checks the fresh cached bonds list (no new 100 Z0 bond) and the stake result or a passed creation deadline before it accepts the dismissal; if that evidence is missing it refuses and the intent stays unresolved.</p>
+    <p class="note mt8">Money already paid: ${feesPaid != null && feesPaid > 0 ? "fees of " + esc(fmtAtomsZ0(feesPaid)) + " were burned and are not recoverable" : "no fees were paid"}. Same-wallet preparing/merge payment funds are returned to this wallet minus those fees. Dismissal never creates a replacement bond and never re-signs; if a bond for this intent appears later it is surfaced as a late bond and counted once.</p>`;
+  const ok = await confirmDlg({ title: "Dismiss unresolved bond intent", icon: "alert", danger: true, confirmText: "Dismiss proposal", cancelText: "Cancel", body });
+  if (!ok) {
+    renderView(false);
+    return null;
+  }
+  let authed = false;
+  try {
+    authed = await reauth("Dismiss the unresolved automatic bond intent? Confirm your wallet passphrase. This does not create a bond.");
+  } catch (e) {
+    authed = false;
+  }
+  if (!authed) {
+    toast("Dismissal cancelled — fresh authentication not given", "info");
+    renderView(false);
+    return null;
+  }
+  S.autoBusy = true;
+  try {
+    renderView(false);
+  } catch (e) {}
+  let res = null;
+  try {
+    res = await postJ("/api/autostake/dismiss", { intent_id: intentId, confirm: true });
+  } catch (e) {
+    S.autoBusy = false;
+    toastApiErr(e, "Could not dismiss the unresolved bond intent");
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    try {
+      await refreshStatus(true);
+    } catch (e3) {
+      try {
+        renderView(true);
+      } catch (e4) {}
+    }
+    return null;
+  }
+  S.autoBusy = false;
+  const dstate = res && res.dismissed_state != null ? String(res.dismissed_state).toLowerCase() : "";
+  if (dstate === "failed") toast("Intent dismissed — recorded as failed; no bond was created and no money moved", "ok", 4200);
+  else if (dstate === "dismissed") toast("Proposal dismissed — fees already paid stay burned; no replacement bond will be created", "ok", 4200);
+  else toast("Proposal dismissed", "ok", 3600);
+  try {
+    await refreshAuxStatus();
+  } catch (e) {}
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      renderView(true);
+    } catch (e2) {}
+  }
+  return res;
 }
 function toggleAutoStake() {
   const a = autoStatus();
@@ -10939,8 +11698,215 @@ function watchFallbackFromForm() {
 function toggleWatch() {
   return setWatch(!(watchStatus().watch === true));
 }
+/* v3.2.0 Phase 1: fresh authentication for the live-balance enrolment in the Android app.
+   /api/auth/fresh needs the spending session unlocked, so when it is locked this helper asks
+   for the wallet passphrase (or the existing device-lock unseal flow) and unlocks it for this
+   gesture only: it resolves { ok:true, unlockedHere:true } and the caller locks again when the
+   enrolment is finished. Cancelling sends nothing ({ ok:false }). */
+function watchFreshAuth(reason) {
+  return new Promise((resolve) => {
+    let done = false;
+    let unlockedHere = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      S.reauthPending = false;
+      overlayOnClose = null;
+      closeOverlay(true);
+      resolve({ ok: !!ok, unlockedHere: !!unlockedHere });
+    };
+    const canDev = nativeHas("unsealPassphrase") && nativeSealed();
+    openOverlay(
+      `${modalHead("Confirm it's you", "shield", esc(reason || "Enter your wallet passphrase again to continue."))}
+       <div class="modal-body">
+         <div class="field"><label for="reauthPass">Wallet passphrase</label><input id="reauthPass" class="input" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')window.__reauthGo()"></div>
+         <div class="note" id="reauthErr" style="color:var(--red);min-height:18px;margin-top:8px"></div>
+         <div class="note">${icon("info", "sm")} The spending session is locked: this unlocks it for the enrolment only and locks it again right afterwards. A confirmation lasts 2 minutes and is never stored in plaintext.</div>
+       </div>
+       <div class="modal-foot">${canDev ? `<button class="btn btn-soft" onclick="window.__reauthDev()">${icon("shield-plain")}Use device lock</button>` : ""}<span class="sp"></span><button class="btn btn-ghost" onclick="window.__reauthDone(false)">Cancel</button><button class="btn btn-primary" id="reauthGo" onclick="window.__reauthGo()">${icon("check")}Confirm</button></div>`,
+      "narrow"
+    );
+    overlayOnClose = () => finish(false);
+    window.__reauthDone = finish;
+    const unlockGo = async (pass) => {
+      try {
+        await postJ("/api/wallet/unlock", { passphrase: pass });
+        unlockedHere = true;
+        S.forms["wu.pass"] = "";
+        S.freshUntil = Date.now() / 1000 + 120;
+        finish(true);
+      } catch (e) {
+        S.reauthPending = false;
+        const btn = $("reauthGo");
+        if (btn) btn.disabled = false;
+        const el = $("reauthErr");
+        if (el) el.textContent = e.message;
+      }
+    };
+    window.__reauthGo = async () => {
+      const inp = $("reauthPass");
+      const pass = inp ? inp.value : "";
+      if (!pass) {
+        $("reauthErr").textContent = "Enter the wallet passphrase.";
+        return;
+      }
+      const btn = $("reauthGo");
+      if (btn) btn.disabled = true;
+      await unlockGo(pass);
+    };
+    window.__reauthDev = () => {
+      if (!canDev) return;
+      S.reauthPending = true;
+      try {
+        Z0Native.unsealPassphrase();
+      } catch (e) {
+        S.reauthPending = false;
+      }
+    };
+    window.__reauthWithPass = async (pass) => {
+      const btn = $("reauthGo");
+      if (btn) btn.disabled = true;
+      await unlockGo(pass || "");
+    };
+  });
+}
+/* Call the synchronous Z0Native.watchEnrol bridge method and parse its JSON reply. Never throws. */
+async function watchEnrolBridge(secs) {
+  let raw = null;
+  try {
+    raw = await Promise.resolve(Z0Native.watchEnrol(String(secs)));
+  } catch (e) {
+    raw = null;
+  }
+  let j = null;
+  if (typeof raw === "string" && raw) {
+    try {
+      j = JSON.parse(raw);
+    } catch (e) {}
+  } else if (raw && typeof raw === "object") j = raw;
+  return j && typeof j === "object" ? j : { ok: false, code: "enroll_failed", error: "The app did not answer the enrolment request." };
+}
+/* Native enrolment: confirm (unlocking first when spending is locked), run Z0Native.watchEnrol,
+   retry once after a reauth_required answer, and relock when this gesture unlocked the session.
+   The watch-wallet passphrase is generated, sent and sealed inside the app; the page never sees it. */
+async function watchNativeEnrol(secs) {
+  let unlockedHere = false;
+  const ws = walletState();
+  if (ws.unlocked === true) {
+    const ok = await reauth("Enable live balances while locked? Confirm your wallet passphrase. Read-only monitoring uses the official full view key and never gets spending keys.");
+    if (!ok) {
+      toast("Live balances not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return false;
+    }
+  } else {
+    const a = await watchFreshAuth("Enable live balances while locked? Enter your wallet passphrase to confirm. Read-only monitoring uses the official full view key and never gets spending keys.");
+    if (!a.ok) {
+      toast("Live balances not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return false;
+    }
+    unlockedHere = !!a.unlockedHere;
+    if (unlockedHere) {
+      try {
+        await refreshStatus(true);
+      } catch (e) {}
+    }
+  }
+  let res = null;
+  try {
+    try {
+      res = await watchEnrolBridge(secs);
+      if (res && res.code === "reauth_required") {
+        // The 120 s fresh window expired between the confirmation and the enrolment: confirm once more.
+        let again = { ok: false, unlockedHere: false };
+        if (walletState().unlocked === true) again = { ok: await reauth("Confirm your wallet passphrase again to finish enabling live balances."), unlockedHere: false };
+        else again = await watchFreshAuth("Confirm your wallet passphrase again to finish enabling live balances.");
+        if (!again.ok) {
+          toast("Live balances not enabled — confirmation cancelled", "info");
+          res = { ok: false, code: "cancelled" };
+        } else {
+          if (again.unlockedHere) {
+            unlockedHere = true;
+            try {
+              await refreshStatus(true);
+            } catch (e) {}
+          }
+          res = await watchEnrolBridge(secs);
+        }
+      }
+    } catch (e) {
+      res = { ok: false, code: "enroll_failed", error: String((e && e.message) || "Live-balance enrolment failed") };
+    }
+    if (res && res.ok) {
+      // Populate the separately verified bond cache WHILE the enrolment session is still
+      // unlocked (review fix: the relock below used to run first, so this background refresh hit
+      // a locked wallet and left a red "wallet is locked" banner in Staking). Best effort: never
+      // surfaces a banner error for this background refresh.
+      if (walletState().unlocked === true && walletState().mode === "full") {
+        const hadBondsErr = S.bondsErr || "";
+        try {
+          await ensureBonds(true);
+        } catch (e) {}
+        // A background refresh after enrolment must never leave a red banner; a manual Refresh
+        // later reports real errors as usual.
+        if (S.bondsErr && S.bondsErr !== hadBondsErr) S.bondsErr = hadBondsErr;
+      }
+    }
+  } finally {
+    if (unlockedHere) {
+      // This gesture unlocked the spending session only for the enrolment: lock it again.
+      try {
+        await postJ("/api/wallet/lock", {});
+        S.extra = {};
+        S.walletAt = 0;
+      } catch (e) {}
+    }
+  }
+  if (res && res.ok) {
+    delete S.forms["watch.fallback"];
+    toast("Live balances while locked enabled", "ok");
+    return true;
+  }
+  const code = res && res.code ? String(res.code) : "";
+  if (code === "cancelled") return false;
+  if (code === "reauth_required") toast("Confirmation expired — tap the switch again to enable live balances", "bad", 3600);
+  else if (code === "invalid_fallback") toast("Fallback interval must be between 30 and 600 seconds", "bad");
+  else toastApiErr({ message: (res && res.error) || "Could not enable live balances" }, "Could not enable live balances");
+  return false;
+}
+/* Native revoke: the app disables monitoring, wipes the sealed watch material and stops the
+   watch-only scanner. Falls back to the dashboard route when the bridge reports a partial result. */
+async function watchNativeRevoke() {
+  let raw = null;
+  try {
+    raw = await Promise.resolve(Z0Native.watchRevoke());
+  } catch (e) {
+    raw = null;
+  }
+  let j = null;
+  if (typeof raw === "string" && raw) {
+    try {
+      j = JSON.parse(raw);
+    } catch (e) {}
+  } else if (raw && typeof raw === "object") j = raw;
+  if (j && j.ok) {
+    toast("Live balances while locked disabled — monitor access removed", "ok");
+    return true;
+  }
+  try {
+    await postJ("/api/watch/disable", {});
+    toast("Live balances while locked disabled — monitor access removed", "ok");
+    return true;
+  } catch (e) {
+    toastApiErr(e, (j && j.error) || "Could not disable live balances");
+    return false;
+  }
+}
 /* Enabling (and changing the interval while enabled) requires the fresh-auth flow; cancelling
-   sends nothing and leaves the switch unchanged. Disabling removes access immediately. */
+   sends nothing and leaves the switch unchanged. Disabling removes access immediately. In the
+   Android app the enable/revoke go through Z0Native.watchEnrol/watchRevoke (the view material is
+   enrolled and sealed on the device); in a normal browser the existing dashboard routes are used. */
 async function setWatch(on) {
   on = !!on;
   const cur = watchStatus().watch === true;
@@ -10951,25 +11917,33 @@ async function setWatch(on) {
       toast("Fallback interval must be between 30 and 600 seconds", "bad");
       return;
     }
-    const ok = await reauth("Enable live balances while locked? Confirm your wallet passphrase. Read-only monitoring uses the official full view key and never gets spending keys.");
-    if (!ok) {
-      toast("Live balances not enabled — confirmation cancelled", "info");
-      renderView(true);
-      return;
-    }
-    try {
-      await withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Enable live balances while locked");
-      delete S.forms["watch.fallback"];
-      toast("Live balances while locked enabled", "ok");
-    } catch (e) {
-      toastApiErr(e, "Could not enable live balances");
+    if (nativeHas("watchEnrol")) {
+      await watchNativeEnrol(secs);
+    } else {
+      const ok = await reauth("Enable live balances while locked? Confirm your wallet passphrase. Read-only monitoring uses the official full view key and never gets spending keys.");
+      if (!ok) {
+        toast("Live balances not enabled — confirmation cancelled", "info");
+        renderView(true);
+        return;
+      }
+      try {
+        await withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Enable live balances while locked");
+        delete S.forms["watch.fallback"];
+        toast("Live balances while locked enabled", "ok");
+      } catch (e) {
+        toastApiErr(e, "Could not enable live balances");
+      }
     }
   } else {
-    try {
-      await postJ("/api/watch/disable", {});
-      toast("Live balances while locked disabled — monitor access removed", "ok");
-    } catch (e) {
-      toastApiErr(e, "Could not disable live balances");
+    if (nativeHas("watchRevoke")) {
+      await watchNativeRevoke();
+    } else {
+      try {
+        await postJ("/api/watch/disable", {});
+        toast("Live balances while locked disabled — monitor access removed", "ok");
+      } catch (e) {
+        toastApiErr(e, "Could not disable live balances");
+      }
     }
   }
   try {
@@ -11011,12 +11985,106 @@ async function saveWatchFallback() {
     renderView(true);
   }
 }
+/* Honest read-only scanner status from the live-balance status object: "ready" only when the
+   scanner has produced a full-view snapshot (live/catching-up); "not ready" when enabled but no
+   snapshot exists yet (view_level unreadable/unavailable or no heights). Never fabricates one. */
+function watchScannerStatusNow() {
+  const w = watchStatus();
+  if (w.watch !== true) return { tone: "neutral", ready: false, text: "Off — the read-only scanner is not running" };
+  if (!S.connected) return { tone: "warn", ready: false, text: "Scanner status unavailable — connection to the dashboard lost" };
+  const lvl = String(w.view_level || "").toLowerCase();
+  const state = String(w.balance_state || "").toLowerCase();
+  const ind = String(w.indicator || "").toLowerCase();
+  const sc = snapNum(w.scan_height);
+  const nh = snapNum(w.node_height);
+  const hasSnap = lvl === "full" && state !== "unavailable" && sc != null && sc > 0 && nh != null && nh > 0;
+  if (!hasSnap) {
+    // snapshot_missing (additive status field): no snapshot file exists yet (normal while the
+    // first full scan runs) vs an existing snapshot that is unreadable/corrupt (revoke advice).
+    const why = w.snapshot_missing === true ? "no full-view snapshot yet" : lvl === "unreadable" ? "view data is unreadable" : lvl === "incoming" ? "incoming-only view is not exact" : "no full-view snapshot yet";
+    return { tone: "bad", ready: false, text: "Scanner not ready — " + why };
+  }
+  if (state === "live" && (ind === "green" || ind === "")) return { tone: "ok", ready: true, text: "Scanner ready — live full-view snapshot at height " + fmtN(sc) };
+  if (state === "stale") return { tone: "warn", ready: true, text: "Scanner ready — catching up or stale snapshot (scan " + fmtN(sc) + " of node " + fmtN(nh) + ")" };
+  return { tone: "warn", ready: true, text: "Scanner ready — " + snapStateLabel(state) + " snapshot (scan " + fmtN(sc) + " of node " + fmtN(nh) + ")" };
+}
+/* Live snapshot extras shown while monitoring is enabled: bonds / staking rewards from the
+   separately verified bond cache (with honest provenance; unavailable is never shown as zero),
+   unclaimed reward-account diagnostics, and the recent incoming transaction history. Every
+   dynamic value is escaped; amounts are exact integer atoms. */
+function watchLiveSectionHtml() {
+  const w = watchStatus();
+  if (w.watch !== true) return "";
+  if (!S.connected) {
+    return `<div class="note mt8" id="watchLiveUnavailable">Live snapshot details are unavailable while the connection to the dashboard is lost.</div>`;
+  }
+  const live = String(w.balance_state || "").toLowerCase() === "live";
+  const bs = String(w.bonds_source || "");
+  const known = live && w.bonds_known !== false && bs !== "unknown" && bs !== "unavailable" && snapAtoms(w.bonded_atoms) != null;
+  const unavail = "Unavailable";
+  const bondedTxt = known ? fmtAtomsZ0(w.bonded_atoms) : live ? unavail : "—";
+  const bondCountTxt = known && snapAtoms(w.bond_count) != null ? fmtN(snapNum(w.bond_count)) : live ? unavail : "—";
+  const stakingTxt = known && snapAtoms(w.staking_rewards_atoms) != null ? fmtAtomsZ0(w.staking_rewards_atoms) : live ? unavail : "—";
+  let cacheTxt;
+  if (!live) cacheTxt = "Shown only for a Live snapshot";
+  else if (known) cacheTxt = bs === "verified_cache" || bs === "" ? "Verified bond cache (run/wallet.bonds.json)" : bs;
+  else cacheTxt = "Unavailable — verified bond cache absent or stale; unlock and refresh bonds in Staking";
+  const cacheBits = [];
+  const ca = snapNum(w.bond_cache_at);
+  const ch = snapNum(w.bond_cache_height);
+  if (live && known && ca != null && ca > 0) cacheBits.push("updated " + fmtAgo(ca));
+  if (live && known && ch != null && ch > 0) cacheBits.push("cache height " + fmtN(ch));
+  const cacheFull = cacheTxt + (cacheBits.length ? " · " + cacheBits.join(" · ") : "");
+  const rw = w.rewards && typeof w.rewards === "object" ? w.rewards : null;
+  let rwTxt;
+  if (!live) rwTxt = "Shown only for a Live snapshot";
+  else if (!rw) rwTxt = "Unavailable — not reported by the scanner";
+  else if (rw.supported === false) rwTxt = "Not supported on this network";
+  else if (rw.registered === false) rwTxt = "Reward account not registered";
+  else rwTxt = "Claimable " + fmtAtomsZ0(rw.claimable_atoms) + " of " + fmtAtomsZ0(rw.total_atoms) + " unclaimed (diagnostics only — never part of the balance)";
+  const trs = Array.isArray(w.transfers) ? w.transfers : [];
+  let histHtml;
+  if (!live) {
+    histHtml = `<div class="note mt8" id="watchHistoryEmpty">Recent transaction history is shown only for a Live snapshot.</div>`;
+  } else if (!trs.length) {
+    histHtml = `<div class="note mt8" id="watchHistoryEmpty">No incoming transactions in the live snapshot.</div>`;
+  } else {
+    const rows = trs
+      .slice(0, 100)
+      .map((t) => {
+        const side = String((t && (t.type || t.direction)) || "").toLowerCase() === "out" ? "Sent" : "Received";
+        const kind = String((t && t.kind) || "unknown");
+        const amt = fmtAtomsZ0(t && t.amount_atoms);
+        const h = t && t.height != null && snapNum(t.height) != null ? fmtN(snapNum(t.height)) : "—";
+        const conf = t && t.confirmations != null && snapNum(t.confirmations) != null ? fmtN(snapNum(t.confirmations)) : "—";
+        const flags = [];
+        if (t && t.final === true) flags.push("final");
+        if (t && t.spent === true) flags.push("spent");
+        else flags.push("unspent");
+        return `<tr><td>${esc(side)}</td><td>${esc(kind)}</td><td class="num">${esc(amt)}</td><td class="num">${esc(h)}</td><td class="num">${esc(conf)}</td><td>${esc(flags.join(" · "))}</td></tr>`;
+      })
+      .join("");
+    histHtml = `<div class="table-wrap mt8" id="watchHistoryList"><table class="tbl" aria-label="Recent incoming transactions from the live snapshot"><thead><tr><th>Direction</th><th>Kind</th><th class="num">Amount</th><th class="num">Height</th><th class="num">Confirmations</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  return `<div id="watchLiveData" class="mt12">
+    <div class="rows tight">
+      ${krow("Bonded (verified bond cache)", `<span id="watchBondedValue">${esc(bondedTxt)}</span>`)}
+      ${krow("Bonds", `<span id="watchBondCountValue">${esc(bondCountTxt)}</span>`)}
+      ${krow("Staking rewards (claimed)", `<span id="watchStakingValue">${esc(stakingTxt)}</span>`)}
+      ${krow("Bond cache source", `<span id="watchBondSource">${esc(cacheFull)}</span>`)}
+      ${krow("Unclaimed reward account", `<span id="watchRewardsText">${esc(rwTxt)}</span>`)}
+    </div>
+    <div class="note mt8" id="watchHistoryNote">Recent incoming transactions from the read-only live snapshot (exact amounts; no addresses are included).</div>
+    <div id="watchHistory">${histHtml}</div>
+  </div>`;
+}
 function liveBalancesCardHtml() {
   const w = watchStatus();
   const on = w.watch === true;
   const fb = w.fallback_seconds != null && isFinite(Number(w.fallback_seconds)) ? Math.round(Number(w.fallback_seconds)) : 60;
   const fbVal = formOr("watch.fallback", String(fb));
   const snap = balanceSnapshot();
+  const scn = watchScannerStatusNow();
   const stLine = on ? snap.stateLabel + " · " + snap.indicatorText + (snap.statusText ? " — " + snap.statusText : "") : "Off — balances come from the unlocked wallet session only (cached snapshot while locked).";
   return `<div class="card mt16" id="liveBalancesCard">
     <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Live balances while locked</h2><span class="sp"></span><span class="chip ${snap.tone}" id="watchStateChip">${esc(snap.stateLabel)}</span></div>
@@ -11027,10 +12095,12 @@ function liveBalancesCardHtml() {
     </div>
     <div class="rows tight mt12">
       ${krow("Status", `<span id="watchStateText">${esc(stLine)}</span>`)}
+      ${krow("Read-only scanner", `<span id="watchScannerState" class="chip ${scn.tone}">${esc(scn.text)}</span>`)}
       ${krow("Fallback scan interval (seconds)", `<div class="rowf as-inline"><input id="setWatchFallback" class="input as-num" type="number" min="30" max="600" step="1" inputmode="numeric" aria-label="Fallback scan interval in seconds" value="${esc(fbVal)}" oninput="S.forms['watch.fallback']=this.value"><button type="button" class="btn btn-soft btn-sm" id="setWatchFallbackSave" onclick="saveWatchFallback()">${icon("check")}Save interval</button></div>`)}
     </div>
+    ${watchLiveSectionHtml()}
     ${on ? `<div class="rowf mt12"><button type="button" class="btn btn-ghost" id="watchRevoke" onclick="setWatch(false)">${icon("trash")}Revoke live-balance access</button></div>` : ""}
-    <div class="note mt8" id="watchHelp">Uses the official full view key capability, read-only: no spending keys are created or used, no spending RPC is called and there is no public RPC fallback. The view material is sealed with the device Keystore and kept out of exports, logs and notifications; opting out removes access. Live (green) only with a healthy synced node and a fresh canonical full-view scan; yellow means catching up or cached; red means failed or disconnected. The same snapshot is shown consistently on Overview, Wallet, Staking and Rewards, and the eye stays closed while spending is locked.</div>
+    <div class="note mt8" id="watchHelp">Uses the official full view key capability, read-only: no spending keys are created or used, no spending RPC is called and there is no public RPC fallback. In the Android app enabling generates a separate watch-only wallet passphrase in the app, seals it with the device Keystore (run/watch.sealed, never exported, logged or notified) and runs an isolated watch-only z0-wallet-rpc (127.0.0.1:9941) that writes the snapshot; the page never sees the passphrase or the view key. Opting out stops that scanner and wipes the sealed material. Live (green) only with a healthy synced node and a fresh canonical full-view scan; yellow means catching up or cached; red means failed or disconnected. Bonds and staking rewards come from the separately verified bond cache and are shown as unavailable (never zero) when it is missing or stale. The same snapshot is shown consistently on Overview, Wallet, Staking and Rewards, and the eye stays closed while spending is locked.</div>
   </div>`;
 }
 
@@ -11042,14 +12112,38 @@ const ALERT_KIND_TITLES = {
   bond_confirmed: "Bond created",
   bond_failed: "Automatic bond failed",
   monitor_failed: "Balance monitoring interrupted",
+  mining_reward: "Mining reward received",
+  staking_reward: "Staking reward received",
+  autostake_proposal: "Automatic staking proposal ready",
+  monitor_recovered: "Balance monitoring restored",
   mining_reward_matured: "Mining reward matured",
   staking_reward_matured: "Staking reward matured",
   bondconfirmed: "Bond created",
   bondfailed: "Automatic bond failed",
   monitorfailed: "Balance monitoring interrupted",
+  miningreward: "Mining reward received",
+  stakingreward: "Staking reward received",
+  autostakeproposal: "Automatic staking proposal ready",
+  monitorrecovered: "Balance monitoring restored",
   miningrewardmatured: "Mining reward matured",
   stakingrewardmatured: "Staking reward matured",
 };
+/* v3.2.0 Phase 2: the ten individual Wallet Notification categories (canonical alert kinds,
+   the keys of POST /api/alerts/settings {"categories":{"<kind>":bool}}), grouped for display.
+   Labels are the user-facing names; the sub line explains each event in plain words. */
+const ALERT_CATEGORY_ROWS = [
+  { k: "deposit", grp: "Payments", label: "Incoming payments", sub: "New deposits to your wallet" },
+  { k: "mining_reward", grp: "Rewards", label: "Mining rewards", sub: "New mining rewards received" },
+  { k: "mining_mature", grp: "Rewards", label: "Matured mining rewards", sub: "Mining rewards that became spendable" },
+  { k: "staking_reward", grp: "Rewards", label: "Staking rewards", sub: "New staking rewards received" },
+  { k: "staking_mature", grp: "Rewards", label: "Matured staking rewards", sub: "Staking rewards that became spendable" },
+  { k: "autostake_proposal", grp: "Automatic staking", label: "Automatic staking proposals", sub: "A 100 Z0 bond proposal is waiting for your approval" },
+  { k: "bond_confirmed", grp: "Automatic staking", label: "Successful bond creation", sub: "An automatic bond was confirmed" },
+  { k: "bond_failed", grp: "Automatic staking", label: "Failed staking attempts", sub: "An automatic bond attempt failed" },
+  { k: "monitor_failed", grp: "Monitoring", label: "Monitoring interruptions", sub: "Balance monitoring stopped or is failing" },
+  { k: "monitor_recovered", grp: "Monitoring", label: "Monitoring recovery", sub: "Balance monitoring is live again" },
+];
+const ALERT_CATEGORY_GROUPS = ["Payments", "Rewards", "Automatic staking", "Monitoring"];
 function alertEntryTitle(e) {
   if (typeof e === "string") return e;
   if (!e || typeof e !== "object") return "Wallet alert";
@@ -11077,29 +12171,89 @@ function alertsHistoryDedup(list) {
   });
   return out;
 }
-/* Wallet notifications card: #setAlerts switch, #alertsBlocked when system notifications are
-   denied, deduplicated #alertsHistory and the private-by-default note. The switch deliberately
-   does not use the legacy .switch class so the existing three dashboard alert toggles above stay
-   the only .switch controls on this page. */
+/* Per-category switch rows: one .aswitch per canonical alert kind (ids alertCat_<kind>), grouped
+   Payments / Rewards / Automatic staking / Monitoring. Only the master switch and these rows use
+   the .aswitch class; the three legacy dashboard toast toggles above keep .switch, so the
+   selftest's .switch count (3) and switch order on Settings -> Alerts stay unchanged. Effective
+   state = master on AND category not explicitly false (an absent categories object means all
+   categories on, which is what an older backend / fixture returns). */
+function alertCategoryRowsHtml(on, cats) {
+  const c = cats && typeof cats === "object" ? cats : {};
+  let out = "";
+  ALERT_CATEGORY_GROUPS.forEach((grp) => {
+    const rows = ALERT_CATEGORY_ROWS.filter((r) => r.grp === grp);
+    if (!rows.length) return;
+    out += `<div class="don-label mt12">${esc(grp)}</div><div class="list">`;
+    out += rows
+      .map((r) => {
+        const eff = on && c[r.k] !== false;
+        return `<div class="lrow wrap" data-alert-cat="${esc(r.k)}">
+      <div class="lr-ic neutral">${icon("bell")}</div>
+      <div class="lr-main"><div class="lr-t">${esc(r.label)}</div><div class="lr-s">${esc(r.sub)}</div></div>
+      <div class="lr-right"><button type="button" class="aswitch ${eff ? "on" : ""}" id="alertCat_${esc(r.k)}" role="switch" aria-checked="${eff}" aria-label="${esc(r.label)}" onclick="toggleAlertCategory('${esc(r.k)}')" ${on ? "" : "disabled"}></button></div>
+    </div>`;
+      })
+      .join("");
+    out += `</div>`;
+  });
+  return out;
+}
+function alertCategoryLabel(kind) {
+  const r = ALERT_CATEGORY_ROWS.find((x) => x.k === kind);
+  return r ? r.label : String(kind || "");
+}
+/* Blocked-banner actions: use the app bridge when present (requestNotifications asks Android 13+
+   for POST_NOTIFICATIONS; openSecuritySettings opens the Android settings screen); a browser
+   without the bridge gets an explanatory toast instead of a silent no-op. */
+function alertsAllowNotifications() {
+  if (nativeHas("requestNotifications")) {
+    try {
+      Z0Native.requestNotifications();
+      return;
+    } catch (e) {}
+  }
+  toast("Notification permission is requested inside the Android app", "info");
+}
+function alertsOpenAndroidSettings() {
+  if (nativeHas("openSecuritySettings")) {
+    try {
+      Z0Native.openSecuritySettings();
+      return;
+    } catch (e) {}
+  }
+  toast("Notification settings are in Android system settings on the device", "info");
+}
+/* Wallet notifications card: #setAlerts master switch, #alertsBlocked when system notifications
+   are denied (with Allow / Android settings buttons), the ten per-category switches, the
+   lock-screen privacy note, deduplicated #alertsHistory and the private-by-default note. None of
+   these switches use the legacy .switch class so the existing three dashboard alert toggles
+   above stay the only .switch controls on this page. */
 function walletAlertsCardHtml() {
   const al = alertsStatus();
   const on = al.notifications === true;
   const blocked = al.permission === "denied" || al.system_blocked === true;
   const hist = alertsHistoryDedup(al.history);
+  const cats = al.categories && typeof al.categories === "object" ? al.categories : {};
+  const onCount = ALERT_CATEGORY_ROWS.filter((r) => cats[r.k] !== false).length;
   const rows = hist.length
     ? hist
         .map((h) => `<div class="lrow"><div class="lr-ic neutral">${icon("bell")}</div><div class="lr-main"><div class="lr-t">${esc(h.title)}</div><div class="lr-s">${h.time != null ? esc(fmtDateTime(h.time)) : "time not reported"}</div></div></div>`)
         .join("")
-    : `<div class="empty">${icon("bell")}<b>No wallet alerts yet</b><span>Deposits, matured rewards, automatic bond results and monitor failures appear here.</span></div>`;
+    : `<div class="empty">${icon("bell")}<b>No wallet alerts yet</b><span>Deposits, mining and staking rewards, automatic staking proposals and bond results, and monitoring interruptions appear here.</span></div>`;
+  const privNote = "Amounts, addresses and identifiers are hidden on the Android lock screen by default. A locked screen shows only generic text (\"Z0 wallet activity\" and a kind-only sentence); the kind and the amount appear only while the device is unlocked. Notifications never include private keys, view keys, passphrases or transaction secrets.";
   return `<div class="card mt16" id="alertsCard">
     <div class="card-h"><div class="card-ic violet">${icon("bell")}</div><h2>Wallet Notifications</h2><span class="sp"></span>${blocked ? "" : `<span class="chip ${on ? "ok" : "neutral"}" id="alertsStateChip">${on ? "On" : "Off"}</span>`}</div>
     <div class="lrow wrap">
       <div class="lr-ic neutral">${icon("bell")}</div>
-      <div class="lr-main"><div class="lr-t">Wallet notifications</div><div class="lr-s">Deposits, matured mining/staking rewards, automatic bond confirmed/failed and monitor failures. Off by default.</div></div>
+      <div class="lr-main"><div class="lr-t">Wallet notifications</div><div class="lr-s">Private Android notifications for incoming payments, mining and staking rewards, automatic staking proposals and bond results, and monitoring interruptions or recovery. Off by default.</div></div>
       <div class="lr-right"><button type="button" class="aswitch ${on ? "on" : ""}" id="setAlerts" role="switch" aria-checked="${on}" aria-label="Wallet notifications" onclick="toggleWalletAlerts()"></button></div>
     </div>
-    ${blocked ? `<div class="banner warn mt12" id="alertsBlocked" role="status">${icon("alert")}<div class="bn-body">System notifications are blocked — alerts stay in the in-app history.</div></div>` : ""}
-    <div class="note mt8">Amounts, addresses and identifiers are hidden on the Android lock screen by default. Notifications never include private keys, view keys, passphrases or transaction secrets.</div>
+    ${blocked ? `<div class="banner warn mt12" id="alertsBlocked" role="status">${icon("alert")}<div class="bn-body"><div>System notifications are blocked — alerts stay in the in-app history.</div><div class="rowf mt8"><button type="button" class="btn btn-soft btn-sm" id="alertsAllowBtn" onclick="alertsAllowNotifications()">Allow notifications</button><button type="button" class="btn btn-ghost btn-sm" id="alertsSettingsBtn" onclick="alertsOpenAndroidSettings()">Android settings</button></div></div></div>` : ""}
+    <div class="mt12" id="alertsCategories"><div class="don-label">Notify me about${on ? " (" + onCount + " of " + ALERT_CATEGORY_ROWS.length + " on)" : ""}</div>
+      ${on ? `<div class="note">Choose which wallet events raise an Android notification. Turning a category off stops its notifications only — the event still appears in the in-app history below, and notifications already skipped are never delivered later.</div>` : `<div class="note">Turn on Wallet notifications above to choose categories. Every category starts on; the switches below take effect once notifications are enabled.</div>`}
+      ${alertCategoryRowsHtml(on, cats)}
+    </div>
+    <div class="note mt8" id="alertsPrivacyNote">${esc(privNote)}</div>
     <div class="mt12"><div class="don-label">In-app alert history${hist.length ? " (" + hist.length + ")" : ""}</div><div id="alertsHistory" class="list">${rows}</div></div>
   </div>`;
 }
@@ -11133,6 +12287,37 @@ async function setWalletAlerts(on) {
     } catch (e) {
       toastApiErr(e, "Could not disable wallet notifications");
     }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+/* v3.2.0 Phase 2: flip one notification category. The server stores it through
+   POST /api/alerts/settings {"categories":{"<kind>":bool}} (no fresh-auth window needed; the
+   withFresh wrapper still re-prompts and retries once if the dashboard ever answers
+   "reauth required"). The switch is inert while the master switch is off: it only shows a hint
+   then. A failure re-renders from the unchanged server state so the switch never lies. */
+async function toggleAlertCategory(kind) {
+  const k = String(kind || "");
+  const row = ALERT_CATEGORY_ROWS.find((r) => r.k === k);
+  if (!row) return;
+  const al = alertsStatus();
+  if (al.notifications !== true) {
+    toast("Turn on wallet notifications first", "info");
+    return;
+  }
+  const cats = al.categories && typeof al.categories === "object" ? al.categories : {};
+  const want = cats[k] === false; // currently off -> turn on; otherwise turn off
+  try {
+    await withFresh(() => postJ("/api/alerts/settings", { categories: { [k]: want } }), "Change wallet notification categories");
+    toast((want ? "Notifications on: " : "Notifications off: ") + row.label, "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not update wallet notification categories");
   }
   try {
     await refreshStatus(true);
@@ -11463,6 +12648,13 @@ function boot() {
     fmtAtomsZ0,
     openAutoStakeModal,
     refreshAuxStatus,
+    // v3.2.0 Phase 3: unresolved-intent recovery helpers (reconcile / dismiss with verified evidence).
+    reconcileAutoStake,
+    dismissAutoStake,
+    autoStateKey,
+    autoUnresolvedInfo,
+    // v3.2.0 Phase 1: read-only live-balance scanner status / extras helpers.
+    watchScannerStatusNow,
     get watchStatus() {
       return watchStatus();
     },

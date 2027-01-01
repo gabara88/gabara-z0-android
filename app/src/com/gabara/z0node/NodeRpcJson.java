@@ -30,9 +30,18 @@ final class NodeRpcJson {
 
     /** Parse one JSON text. Returns Map / List / String / Long / Double / Boolean / null. */
     static Object parse(String text) {
+        return parseWith(text, MAX_CHARS, MAX_DEPTH, MAX_VALUES);
+    }
+
+    /**
+     * v3.2.0 Phase 1: the same strict parser with explicit bounds, used by {@link WatchRpcJson}
+     * for the larger watch-only wallet RPC replies (get_transfers histories). The default
+     * {@link #parse} keeps the original 1 MiB / depth 32 / 200,000 values bounds unchanged.
+     */
+    static Object parseWith(String text, int maxChars, int maxDepth, int maxValues) {
         if (text == null) throw new IllegalArgumentException("null JSON text");
-        if (text.length() > MAX_CHARS) throw new IllegalArgumentException("JSON text too large");
-        Parser p = new Parser(text);
+        if (text.length() > maxChars) throw new IllegalArgumentException("JSON text too large");
+        Parser p = new Parser(text, maxDepth, maxValues);
         p.ws();
         Object v = p.value(0);
         p.ws();
@@ -66,6 +75,11 @@ final class NodeRpcJson {
         public long height = -1;
         public Integer peersCount;
         public Integer peersOutbound;
+        /**
+         * v3.2.0 Phase 1: top-level result.tip (the node tip block id, 128 lowercase hex chars).
+         * "" when missing or not a valid 128-hex block id (never a guessed or partial hash).
+         */
+        public String tip = "";
 
         public boolean ok() {
             return height >= 0;
@@ -86,6 +100,11 @@ final class NodeRpcJson {
             Map<?, ?> pm = (Map<?, ?>) peers;
             info.peersCount = toInt(integral(pm.get("count")));
             info.peersOutbound = toInt(integral(pm.get("outbound")));
+        }
+        Object tip = r.get("tip");
+        if (tip instanceof String) {
+            String t = ((String) tip).trim();
+            if (WatchPolicy.isValidHash(t)) info.tip = t;
         }
         return info;
     }
@@ -165,11 +184,15 @@ final class NodeRpcJson {
 
     private static final class Parser {
         final String s;
+        final int maxDepth;
+        final int maxValues;
         final int n;
         int i = 0;
         int values = 0;
 
-        Parser(String s) {
+        Parser(String s, int maxDepth, int maxValues) {
+            this.maxDepth = maxDepth;
+            this.maxValues = maxValues;
             this.s = s;
             this.n = s.length();
         }
@@ -184,7 +207,7 @@ final class NodeRpcJson {
 
         void count() {
             values++;
-            if (values > MAX_VALUES) throw new IllegalArgumentException("JSON value limit exceeded");
+            if (values > maxValues) throw new IllegalArgumentException("JSON value limit exceeded");
         }
 
         Object value(int depth) {
@@ -217,7 +240,7 @@ final class NodeRpcJson {
         }
 
         Map<String, Object> object(int depth) {
-            if (depth + 1 > MAX_DEPTH) throw new IllegalArgumentException("JSON nesting too deep");
+            if (depth + 1 > maxDepth) throw new IllegalArgumentException("JSON nesting too deep");
             i++; // {
             LinkedHashMap<String, Object> m = new LinkedHashMap<String, Object>();
             ws();
@@ -246,7 +269,7 @@ final class NodeRpcJson {
         }
 
         List<Object> array(int depth) {
-            if (depth + 1 > MAX_DEPTH) throw new IllegalArgumentException("JSON nesting too deep");
+            if (depth + 1 > maxDepth) throw new IllegalArgumentException("JSON nesting too deep");
             i++; // [
             ArrayList<Object> a = new ArrayList<Object>();
             ws();

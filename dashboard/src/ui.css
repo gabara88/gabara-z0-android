@@ -1019,3 +1019,19 @@ body.reduce-anim *,body.reduce-anim *::before,body.reduce-anim *::after{animatio
   .aswitch::after{width:22px;height:22px}
   .aswitch.on::after{transform:translateX(18px)}
 }
+/* v3.2.0 Phase 2: wallet notification categories + blocked banner actions. Every colour comes
+   from the theme tokens (--surface-*, --line, --fg-2, --mut, --tint-*, --emerald, --violet) so
+   Original Dark/Light, Eclipse, Nineveh and Kyoto restyle the block automatically. */
+#alertsCategories .list{border:1px solid var(--line);border-radius:var(--r-md);background:var(--surface-2);padding:0 10px;margin-top:6px}
+#alertsCategories .don-label{padding:0 2px}
+#alertsCategories .lrow{padding:10px 4px}
+#alertsCategories .lrow .lr-ic{width:32px;height:32px;border-radius:10px;background:var(--tint-violet);color:var(--violet)}
+#alertsCategories .lrow .lr-s{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.4}
+#alertsBlocked .bn-body>div:first-child{font-weight:600;color:var(--fg)}
+#alertsBlocked .rowf{gap:8px;flex-wrap:wrap}
+#alertsBlocked .btn-sm{min-height:40px}
+#alertsPrivacyNote{border-left:3px solid var(--line-strong);padding-left:10px}
+.aswitch[disabled]{opacity:.45;cursor:not-allowed}
+.aswitch[disabled]::before{content:none}
+.aswitch:focus-visible{outline:2px solid var(--emerald);outline-offset:3px}
+@media (prefers-reduced-motion:reduce){.aswitch,.aswitch::after{transition:none}}

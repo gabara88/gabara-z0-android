@@ -46,9 +46,12 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * The app's main screen: the dashboard, directly inside Gabara Z0 Node (no external browser).
@@ -107,6 +110,12 @@ public class DashboardActivity extends Activity {
     private static final int REQ_RECOVERY_CRED = 112;
     /** Intent extra: the native Node screen asks this activity to reload its WebView page. */
     public static final String EXTRA_RELOAD = "z0_reload";
+    /**
+     * v3.2.0 Phase 2 intent extra: a wallet-alert notification tap (WalletAlerts.post's
+     * PendingIntent) asks the dashboard to open Settings -> Alerts. Applied only while unlocked
+     * (the app lock overlay still applies first; never a lock bypass).
+     */
+    public static final String EXTRA_OPEN_ALERTS = "z0_open_alerts";
     private static final int BG = 0xFF070B14;
     private static final int FG = 0xFFE9EFFC;
     private static final int FG2 = 0xFFBCC9E0;
@@ -163,6 +172,11 @@ public class DashboardActivity extends Activity {
     private String recoveryResultJson = null;
     /** Upper bound for recoverVoteJournal() waiting on the Keyguard result + the recovery worker. */
     private static final long RECOVERY_WAIT_SECS = 240L;
+    // v3.2.0 Phase 1 live balances: single-flight guard for watchEnrol() (the watch-wallet
+    // passphrase itself is generated inside the call, sent only in the loopback POST body,
+    // sealed in ViewVault and zeroized; it is never logged, returned or sent to the page).
+    private final Object watchEnrollLock = new Object();
+    private volatile boolean watchEnrollInFlight = false;
     private String pendingScanField = null;
     private String pendingBackupPass = null;
     private String pendingSealPass = null;
@@ -173,6 +187,10 @@ public class DashboardActivity extends Activity {
     // WP2 C2 review (G8): a reload owed to the dashboard once it is unlocked and foreground again
     // (the migration finished or the page failed while the activity was locked/backgrounded).
     private boolean pendingReload = false;
+    // v3.2.0 Phase 2: a wallet-alert notification tap asked for Settings -> Alerts. Kept until
+    // the WebView page is loaded AND the dashboard is unlocked, then applied once (openTab JS or
+    // the #/settings/alerts hash route). Never applied while locked.
+    private boolean pendingAlertsRoute = false;
     // WP2 C2 fix round 2: the last loopback page URL seen (with its #/<tab>/<sub> route), so
     // retries and reloadWebNow keep the route instead of dropping to the origin when a reload
     // fails (dashboard still starting after "Stop all services").
@@ -243,6 +261,15 @@ public class DashboardActivity extends Activity {
         } catch (Throwable ignored) {
         }
 
+        // v3.2.0 Phase 2: a cold start from a wallet-alert notification carries EXTRA_OPEN_ALERTS.
+        // The route is remembered and applied only after the page is loaded and unlocked.
+        try {
+            if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_OPEN_ALERTS, false)) {
+                getIntent().removeExtra(EXTRA_OPEN_ALERTS);
+                pendingAlertsRoute = true;
+            }
+        } catch (Throwable ignored) {
+        }
         // Opening the app starts the node service (foreground activity -> allowed on every Android).
         try {
             Intent svc = new Intent(this, NodeService.class);
@@ -439,6 +466,10 @@ public class DashboardActivity extends Activity {
                 // A reloaded page has no sensitive overlay on screen: drop the sensitive state.
                 sensitiveScreen = false;
                 applySecureFlag();
+                // v3.2.0 Phase 2: a successful loopback load applies a pending wallet-alert
+                // notification route (Settings -> Alerts); skipped on Chromium's error page
+                // (the retry's onPageFinished applies it once the dashboard really loaded).
+                if (!webLoadFailed && isLoopback(url)) applyPendingAlertsRoute();
             }
 
             // On a cold start the app can ask for the page a moment before the dashboard
@@ -708,6 +739,14 @@ public class DashboardActivity extends Activity {
         // WP2 C2 review (G8): after unlocking, hide a stale migration/unreachable panel and
         // reload the dashboard if the migration finished (or the page failed) while locked.
         recheckMigrationOnResume();
+        // v3.2.0 Phase 2: refresh the permission / wallet-alert banner once the dashboard is
+        // visible again (the notification permission may have changed while locked).
+        if (web != null) {
+            try {
+                web.evaluateJavascript("window.z0PermRefresh&&window.z0PermRefresh()", null);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void requestUnlock() {
@@ -736,6 +775,14 @@ public class DashboardActivity extends Activity {
         // WP2 C2 (F027): a launcher tap on the already-running task restarts a stopped/dead
         // service (idempotent) before any reload.
         maybeStartServiceOnOpen();
+        // v3.2.0 Phase 2: a wallet-alert notification tap opens Settings -> Alerts. While locked
+        // the flag is kept and applied on unlock (hideLock -> recheckMigrationOnResume) or after
+        // the next page load (onPageFinished); the app lock is never bypassed.
+        if (intent != null && intent.getBooleanExtra(EXTRA_OPEN_ALERTS, false)) {
+            intent.removeExtra(EXTRA_OPEN_ALERTS);
+            pendingAlertsRoute = true;
+            applyPendingAlertsRoute();
+        }
         if (intent != null && intent.getBooleanExtra(EXTRA_RELOAD, false) && web != null && !locked) {
             // WP2 C2 review (G8): "Reload control panel" is a browser-style refresh: reload the
             // current page so its #/<tab>/<sub> route is kept (fall back to the origin only
@@ -851,6 +898,29 @@ public class DashboardActivity extends Activity {
         if (wasPanel) hideMigrationPanel();
         if (pendingReload || wasPanel || webLoadFailed || unreachableShown) {
             reloadWebNow();
+            // The reloaded page's onPageFinished applies a pending wallet-alert route; applying
+            // it now would target the page that is being replaced.
+            return;
+        }
+        // v3.2.0 Phase 2: no reload in flight — open Settings -> Alerts for a pending
+        // wallet-alert notification tap.
+        applyPendingAlertsRoute();
+    }
+
+    /**
+     * v3.2.0 Phase 2: apply a wallet-alert notification tap's route (Settings -> Alerts) once
+     * the WebView page is loaded and the dashboard is unlocked. Uses the page's own
+     * openTab('settings','alerts') when present and falls back to the #/settings/alerts hash
+     * route (handled by parseHash in dashboard/src/ui.js). Never runs while locked or before the
+     * WebView exists: the flag stays pending and is retried from hideLock()/onPageFinished().
+     */
+    private void applyPendingAlertsRoute() {
+        if (!pendingAlertsRoute || locked || destroyed || web == null) return;
+        pendingAlertsRoute = false;
+        try {
+            web.evaluateJavascript("(function(){try{if(typeof openTab==='function'){openTab('settings','alerts');}else{location.hash='#/settings/alerts';}}catch(e){location.hash='#/settings/alerts';}})()", null);
+        } catch (Throwable t) {
+            pendingAlertsRoute = true; // retried on the next page load / unlock
         }
     }
 
@@ -1121,6 +1191,12 @@ public class DashboardActivity extends Activity {
         // WP2 C2 (F027/F032): opening the app restarts a user-stopped or dead service and
         // retries the dashboard page once it is back (before the web == null early return).
         maybeStartServiceOnOpen();
+        // v3.2.0 Phase 2: wake the wallet-alert poller so a permission change made in Android
+        // settings (or a pending delivery) is reported / posted right away.
+        try {
+            NodeService.alertsWake();
+        } catch (Throwable ignored) {
+        }
         if (web == null) return;
         // Pick up a token replaced from another client (regenerate / restored backup): the
         // WebView cookie is refreshed from the app-private file, never from a URL.
@@ -1783,6 +1859,195 @@ public class DashboardActivity extends Activity {
             return resp;
         }
 
+        /**
+         * v3.2.0 Phase 1: enrol the read-only live-balance scanner. Runs on the WebView's
+         * JavaBridge thread (synchronous String return, single-flight). Generates the NEW
+         * watch-only wallet's passphrase in Java (32 SecureRandom bytes, 64 lowercase hex; never
+         * the signing wallet's passphrase), POSTs {"passphrase","fallback_seconds"} to
+         * /api/watch/enroll (cookie + X-Z0-CSRF; the response never contains the passphrase),
+         * seals {"v":1,"kind":"watch-wallet-passphrase","pass","identity","fingerprint"} into
+         * run/watch.sealed with ViewVault, POSTs /api/watch/enable, then wakes the WatchMonitor.
+         * The passphrase never reaches the page, a log, a callback or the return value; buffers
+         * are zeroized. Any failure after sealing wipes the seal and best-effort disables
+         * watching. Returns the non-secret result JSON and also reports it through
+         * z0NativeCb("watchEnrol", ok, json).
+         */
+        @JavascriptInterface
+        public String watchEnrol(String fallbackSeconds) {
+            int fallback = parseWatchFallback(fallbackSeconds);
+            if (fallback < 0) return watchEnrolDone(watchErrorJson("invalid_fallback", "Fallback interval must be between 30 and 600 seconds."));
+            final String token = readToken();
+            if (token.isEmpty()) {
+                return watchEnrolDone(watchErrorJson("dashboard_unavailable", "The local dashboard is not reachable yet — wait a moment and try again."));
+            }
+            synchronized (watchEnrollLock) {
+                if (watchEnrollInFlight) return watchEnrolDone(watchErrorJson("enroll_running", "Live-balance enrolment is already in progress."));
+                watchEnrollInFlight = true; // set before the first request so a second tap is ignored
+            }
+            byte[] rnd = new byte[32];
+            byte[] passHex = null;
+            byte[] reqBody = null;
+            byte[] payload = null;
+            boolean sealed = false;
+            boolean enrollHeld = false;
+            try {
+                // Hold the watch monitor for the whole enrol -> seal -> enable sequence: without
+                // this its ~1 s decision loop can see the freshly created watch wallet while
+                // run/watch.json is still disabled and wipe it (review fix).
+                NodeService.watchBeginEnroll();
+                enrollHeld = true;
+                new SecureRandom().nextBytes(rnd);
+                passHex = hexAscii(rnd);
+                Arrays.fill(rnd, (byte) 0);
+                // Request body built directly from bytes: no extra String copies of the passphrase.
+                byte[] pre = "{\"passphrase\":\"".getBytes(StandardCharsets.US_ASCII);
+                byte[] post = ("\",\"fallback_seconds\":" + fallback + "}").getBytes(StandardCharsets.US_ASCII);
+                reqBody = new byte[pre.length + passHex.length + post.length];
+                System.arraycopy(pre, 0, reqBody, 0, pre.length);
+                System.arraycopy(passHex, 0, reqBody, pre.length, passHex.length);
+                System.arraycopy(post, 0, reqBody, pre.length + passHex.length, post.length);
+                String resp = dashPostBytes("/api/watch/enroll", reqBody, token, 2000, 180000);
+                Arrays.fill(reqBody, (byte) 0);
+                reqBody = null;
+                if (resp == null) {
+                    return watchEnrolDone(watchErrorJson("dashboard_unavailable", "The local dashboard did not answer the enrolment request. Nothing was changed."));
+                }
+                String rerr = watchJsonError(resp);
+                if (rerr != null) {
+                    if (rerr.toLowerCase(Locale.US).contains("reauth required")) {
+                        return watchEnrolDone(watchErrorJson("reauth_required", "Confirm your wallet passphrase again and retry."));
+                    }
+                    return watchEnrolDone(watchErrorJson("enroll_failed", watchPublicReason(rerr, "Live-balance enrolment was refused.")));
+                }
+                Object parsed = NodeRpcJson.parse(resp);
+                Map<?, ?> r = parsed instanceof Map ? (Map<?, ?>) parsed : null;
+                if (r == null || !Boolean.TRUE.equals(r.get("ok"))) {
+                    return watchEnrolDone(watchErrorJson("enroll_failed", "The enrolment reply was not understood."));
+                }
+                Object idO = r.get("identity");
+                String identity = idO instanceof String ? (String) idO : "";
+                Object vlO = r.get("view_level");
+                String viewLevel = vlO instanceof String ? (String) vlO : "";
+                Object fpO = r.get("wallet_fingerprint");
+                String fp = sanitizeWatchFingerprint(fpO instanceof String ? (String) fpO : "");
+                if (!WatchPolicy.validIdentity(identity) || !"full".equals(viewLevel)) {
+                    watchCleanupAfterFailure(token);
+                    return watchEnrolDone(watchErrorJson("enroll_failed", "Live-balance enrolment returned incomplete scanner material."));
+                }
+                // Seal {"v":1,"kind":"watch-wallet-passphrase","pass":"<64 hex>","identity":"…","fingerprint":"…"}.
+                ByteArrayOutputStream pb = new ByteArrayOutputStream();
+                pb.write("{\"v\":1,\"kind\":\"watch-wallet-passphrase\",\"pass\":\"".getBytes(StandardCharsets.US_ASCII));
+                pb.write(passHex);
+                pb.write(("\",\"identity\":\"" + identity + "\",\"fingerprint\":\"" + fp + "\"}").getBytes(StandardCharsets.US_ASCII));
+                payload = pb.toByteArray();
+                Arrays.fill(passHex, (byte) 0);
+                passHex = null;
+                try {
+                    ViewVault.seal(DashboardActivity.this, payload);
+                    sealed = true;
+                } catch (Throwable t) {
+                    watchCleanupAfterFailure(token);
+                    return watchEnrolDone(watchErrorJson("enroll_failed", "Could not seal the watch-wallet passphrase in the device Keystore."));
+                } finally {
+                    Arrays.fill(payload, (byte) 0);
+                    payload = null;
+                }
+                // Enable monitoring (fresh window must still be open; watch_enrol is idempotent).
+                String en = dashPost("/api/watch/enable", "{\"fallback_seconds\":" + fallback + "}", token, 2000, 30000);
+                if (en == null) {
+                    watchCleanupAfterFailure(token);
+                    return watchEnrolDone(watchErrorJson("dashboard_unavailable", "The local dashboard did not answer the enable request. The enrolment was rolled back."));
+                }
+                String eerr = watchJsonError(en);
+                if (eerr != null) {
+                    watchCleanupAfterFailure(token);
+                    if (eerr.toLowerCase(Locale.US).contains("reauth required")) {
+                        return watchEnrolDone(watchErrorJson("reauth_required", "Confirm your wallet passphrase again and retry."));
+                    }
+                    return watchEnrolDone(watchErrorJson("enroll_failed", watchPublicReason(eerr, "Live balances could not be enabled.")));
+                }
+                Object pe = NodeRpcJson.parse(en);
+                if (!(pe instanceof Map) || !Boolean.TRUE.equals(((Map<?, ?>) pe).get("ok"))) {
+                    watchCleanupAfterFailure(token);
+                    return watchEnrolDone(watchErrorJson("enroll_failed", "The enable reply was not understood. The enrolment was rolled back."));
+                }
+                try {
+                    NodeService.watchWake();
+                } catch (Throwable ignored) {
+                }
+                String out = "{\"ok\":true,\"watch\":true,\"scanner_ready\":true,\"fallback_seconds\":" + fallback
+                        + ",\"wallet_fingerprint\":\"" + fp + "\"}";
+                return watchEnrolDone(out);
+            } catch (Throwable t) {
+                if (sealed) watchCleanupAfterFailure(token);
+                return watchEnrolDone(watchErrorJson("enroll_failed", "Live-balance enrolment failed in the app."));
+            } finally {
+                Arrays.fill(rnd, (byte) 0);
+                if (passHex != null) Arrays.fill(passHex, (byte) 0);
+                if (reqBody != null) Arrays.fill(reqBody, (byte) 0);
+                if (payload != null) Arrays.fill(payload, (byte) 0);
+                if (enrollHeld) {
+                    try {
+                        NodeService.watchEndEnroll();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                watchEnrollInFlight = false;
+            }
+        }
+
+        /**
+         * v3.2.0 Phase 1: revoke live balances. POSTs /api/watch/disable (always allowed by the
+         * dashboard), wipes the sealed watch-wallet passphrase (ViewVault.wipe + Keystore alias),
+         * tells the WatchMonitor to stop the watch-only rpc and delete its material, then wakes
+         * it so the status settles. The local wipe always happens, even when the dashboard is
+         * unreachable. Returns {"ok":true,"watch":false,"scanner_ready":false} on success.
+         */
+        @JavascriptInterface
+        public String watchRevoke() {
+            synchronized (watchEnrollLock) {
+                if (watchEnrollInFlight) return watchErrorJson("busy", "A live-balance enrolment is in progress — try again in a moment.");
+            }
+            String token = readToken();
+            boolean dashOk = false;
+            String dashErr = null;
+            if (token.isEmpty()) {
+                dashErr = "The local dashboard is not reachable yet.";
+            } else {
+                String resp = dashPost("/api/watch/disable", "{}", token, 2000, 15000);
+                if (resp == null) {
+                    dashErr = "The local dashboard did not answer the revoke request.";
+                } else {
+                    String e = watchJsonError(resp);
+                    if (e != null) dashErr = watchPublicReason(e, "The dashboard refused the revoke request.");
+                    else dashOk = true;
+                }
+            }
+            // Local revocation always runs: the seal and every watch-only artefact are removed
+            // from this device even if the loopback dashboard is down.
+            try {
+                ViewVault.wipe(DashboardActivity.this);
+            } catch (Throwable ignored) {
+            }
+            try {
+                NodeService.watchWipe();
+            } catch (Throwable ignored) {
+            }
+            wipeWatchMaterialFiles();
+            try {
+                NodeService.watchWake();
+            } catch (Throwable ignored) {
+            }
+            String out;
+            if (dashOk) {
+                out = "{\"ok\":true,\"watch\":false,\"scanner_ready\":false}";
+            } else {
+                out = watchErrorJson("revoke_partial", (dashErr == null ? "The local dashboard did not answer." : dashErr) + " The sealed watch material on this device was wiped.");
+            }
+            cb("watchRevoke", dashOk, out);
+            return out;
+        }
+
         /** Copy a one-time sensitive output with EXTRA_IS_SENSITIVE and a 45 s auto-clear. */
         @JavascriptInterface
         public void copySensitive(final String text, final String label) {
@@ -2254,6 +2519,175 @@ public class DashboardActivity extends Activity {
             }
         }
         return null;
+    }
+
+    /**
+     * v3.2.0 Phase 1: POST an authenticated JSON request whose body is already serialized bytes
+     * (the live-balance enrolment body carries the watch-wallet passphrase: no extra String or
+     * char[] copies). Same cookie + per-process X-Z0-CSRF handling and single 403 retry as
+     * dashPost; the bytes, token and CSRF value are never logged or returned.
+     */
+    private static String dashPostBytes(String path, byte[] payload, String token, int connectMs, int readMs) {
+        byte[] body = payload == null ? "{}".getBytes(StandardCharsets.UTF_8) : payload;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String csrf = VoteJournalRecovery.csrfTokenFromHtml(dashGet("/", token, 2000, 15000));
+            if (csrf.isEmpty()) return null;
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(ORIGIN + path).openConnection();
+                c.setConnectTimeout(connectMs);
+                c.setReadTimeout(readMs);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setRequestProperty("Cookie", "z0dash=" + token);
+                c.setRequestProperty("X-Z0-CSRF", csrf);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("Accept", "application/json");
+                c.setRequestProperty("User-Agent", "gabara-z0-node");
+                c.setFixedLengthStreamingMode(body.length);
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(body);
+                    os.flush();
+                }
+                int code = c.getResponseCode();
+                if (code == 403 && attempt == 0) continue; // CSRF token rotated by a dashboard restart: retry once
+                if (code / 100 != 2) return null;
+                return readHttpText(c, 4 * 1024 * 1024);
+            } catch (Throwable t) {
+                return null;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        return null;
+    }
+
+    /** Fallback seconds for watchEnrol: absent/"" -> default 60; digits 30..600; else -1. */
+    private static int parseWatchFallback(String raw) {
+        String t = raw == null ? "" : raw.trim();
+        if (t.isEmpty()) return 60;
+        if (t.length() > 4) return -1;
+        for (int i = 0; i < t.length(); i++) {
+            char ch = t.charAt(i);
+            if (ch < '0' || ch > '9') return -1;
+        }
+        int n = Integer.parseInt(t);
+        return n >= 30 && n <= 600 ? n : -1;
+    }
+
+    /** Local non-secret error JSON for the watch bridge methods. */
+    private static String watchErrorJson(String code, String msg) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("ok", false);
+            o.put("code", code == null ? "error" : code);
+            if (msg != null && !msg.isEmpty()) o.put("error", msg);
+        } catch (Throwable ignored) {
+        }
+        return o.toString();
+    }
+
+    /** Report a watchEnrol result through z0NativeCb("watchEnrol", ok, json) and return it. */
+    private String watchEnrolDone(String out) {
+        boolean ok = false;
+        try {
+            Object p = NodeRpcJson.parse(out);
+            if (p instanceof Map) ok = Boolean.TRUE.equals(((Map<?, ?>) p).get("ok"));
+        } catch (Throwable ignored) {
+        }
+        cb("watchEnrol", ok, out);
+        return out;
+    }
+
+    /** Top-level {"error":"…"} text of a dashboard reply, or null when there is none. */
+    private static String watchJsonError(String body) {
+        try {
+            Object p = NodeRpcJson.parse(body);
+            if (!(p instanceof Map)) return "unexpected reply";
+            Object e = ((Map<?, ?>) p).get("error");
+            if (e instanceof String && !((String) e).trim().isEmpty()) return ((String) e).trim();
+            return null;
+        } catch (Throwable t) {
+            return "unexpected reply";
+        }
+    }
+
+    /** Short user-facing reason for a dashboard refusal (whitespace collapsed, capped, no path). */
+    private static String watchPublicReason(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String s = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
+        if (s.isEmpty()) return fallback;
+        if (s.length() > 160) s = s.substring(0, 160) + "…";
+        return s;
+    }
+
+    /** Wallet fingerprint token from the enrolment reply: [A-Za-z0-9._:-], max 64 chars. */
+    private static String sanitizeWatchFingerprint(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length() && sb.length() < 64; i++) {
+            char ch = raw.charAt(i);
+            boolean ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == ':' || ch == '-';
+            if (ok) sb.append(ch);
+        }
+        return sb.toString();
+    }
+
+    /** 32 random bytes as 64 lowercase hex ASCII bytes (the watch-wallet passphrase form). */
+    private static byte[] hexAscii(byte[] b) {
+        final byte[] digits = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+        byte[] out = new byte[b.length * 2];
+        for (int i = 0; i < b.length; i++) {
+            int v = b[i] & 0xff;
+            out[i * 2] = digits[v >>> 4];
+            out[i * 2 + 1] = digits[v & 0x0f];
+        }
+        return out;
+    }
+
+    /**
+     * Roll back a failed enrolment after the watch-only material was created: wipe the sealed
+     * secret and best-effort POST /api/watch/disable (always allowed) so nothing stays enabled.
+     */
+    private void watchCleanupAfterFailure(String token) {
+        try {
+            ViewVault.wipe(DashboardActivity.this);
+        } catch (Throwable ignored) {
+        }
+        if (token != null && !token.isEmpty()) {
+            try {
+                dashPost("/api/watch/disable", "{}", token, 2000, 10000);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Delete the watch-only scanner artefacts (never run/watch.json or the signing wallet):
+     * data/watch/z0-wallet.json + tmp files, run/watch-rpc-token, run/watch.scan.json,
+     * run/watch.snapshot.json and stale run/secrets/watchrpc-* temp files. Used by watchRevoke
+     * so revocation takes effect even when NodeService is not running.
+     */
+    private void wipeWatchMaterialFiles() {
+        try {
+            File run = new File(new File(getFilesDir(), "z0"), "run");
+            File dataWatch = new File(new File(getFilesDir(), "z0"), "data/watch");
+            File[] wf = dataWatch.listFiles();
+            if (wf != null) {
+                for (File f : wf) {
+                    if (f.getName().equals("z0-wallet.json") || f.getName().contains(".tmp")) f.delete();
+                }
+            }
+            String[] runNames = {"watch-rpc-token", "watch.scan.json", "watch.scan.json.tmp", "watch.snapshot.json", "watch.snapshot.json.tmp"};
+            for (String n : runNames) new File(run, n).delete();
+            File[] sf = new File(run, "secrets").listFiles();
+            if (sf != null) {
+                for (File f : sf) {
+                    if (f.getName().startsWith("watchrpc-")) f.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**

@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod alerts;
 #[allow(dead_code)]
 mod autobond;
+#[allow(dead_code)]
+mod autostake_plan;
 mod forecast;
 mod insights;
 mod sha256;
@@ -793,13 +795,34 @@ const ACC_AUTOSTAKE_FILE: &str = "run/autostake.json";
 const ACC_AUTOSTAKE_PREP_FILE: &str = "run/autostake.prepared.json";
 const ACC_AUTOSTAKE_BONDS_BEFORE_FILE: &str = "run/autostake.bonds_before.json";
 const ACC_AUTOSTAKE_JOB_FILE: &str = "run/autostake.job.json";
+/// Server-fixed plan/result files of the Phase 3 approval flow (native patch 11). The exact
+/// names are also allowlisted in wallet.rs (`STAKE_PLAN_BASENAMES`/`STAKE_RESULT_BASENAMES`);
+/// no request can choose another path.
+const ACC_AUTOSTAKE_PLAN_FILE: &str = "run/autostake.plan.json";
+const ACC_AUTOSTAKE_COMMIT_PLAN_FILE: &str = "run/autostake.commit.plan.json";
+const ACC_AUTOSTAKE_RESULT_FILE: &str = "run/autostake.result.json";
+const ACC_AUTOSTAKE_PLAN_NAME: &str = "autostake.plan.json";
+const ACC_AUTOSTAKE_COMMIT_PLAN_NAME: &str = "autostake.commit.plan.json";
+const ACC_AUTOSTAKE_RESULT_NAME: &str = "autostake.result.json";
+/// Version of the prepared-preview sidecar written by the Phase 3 prepare route. An older
+/// sidecar (no version / no plan digest) fails closed and requires a fresh prepare.
+const ACC_PREPARED_VERSION: u64 = 2;
 const ACC_WATCH_FILE: &str = "run/watch.json";
 const ACC_WATCH_SNAPSHOT_FILE: &str = "run/watch.snapshot.json";
 const ACC_WATCH_SEALED_FILE: &str = "run/watch.sealed";
 const ACC_WATCH_MATERIAL_FILE: &str = "data/watch/z0-wallet.json";
+/// Bound on the scanner snapshot file read: a valid snapshot is a few KiB (ledger + optional
+/// history). Anything larger is treated as absent (Unavailable / Red), never parsed.
+const ACC_WATCH_MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of optional transaction-history entries exposed from a snapshot.
+const ACC_WATCH_MAX_TRANSFERS: usize = 100;
+/// Bounds of the sanitized string tokens accepted from the optional snapshot history.
+const ACC_WATCH_KIND_MAX_CHARS: usize = 32;
+const ACC_WATCH_DIRECTION_MAX_CHARS: usize = 16;
 const ACC_ALERTS_FILE: &str = "run/alerts.json";
-/// Upper bound of the fee limit the owner may approve for automatic staking (10 Z0).
-const ACC_MAX_FEE_ATOMS: u128 = 10 * autobond::UNIT_ATOMS;
+/// Upper bound of the fee limit the owner may approve for automatic staking (10 Z0). Sourced
+/// from the single wallet.rs constant that also bounds the CLI `--max-fee-atoms` forwarding.
+const ACC_MAX_FEE_ATOMS: u128 = wallet::STAKE_MAX_FEE_CAP_ATOMS as u128;
 /// Bound for the approve/prepare stake dry-run preview before the route gives up.
 const ACC_DRY_RUN_TIMEOUT_SECS: u64 = 90;
 /// Bound for the background wait on the real stake job. On expiry the durable intent is left
@@ -1013,15 +1036,38 @@ fn acc_short_identity(id: &str) -> String {
 
 // ---- node / wallet facts for the automatic-staking inputs -----------------------------------
 
+#[derive(Clone, Debug)]
 struct AccNodeInfo {
     online: bool,
     height: u64,
     tip_hash: String,
+    /// `getinfo.network` when the node reported one (chain name check of the stake plan).
+    network: Option<String>,
+    /// `getinfo.payment_window` when reported (bond creation deadline; 0 = unknown).
+    payment_window: u64,
+}
+
+// Test-only per-thread node info override (lets the route tests exercise the online/fresh
+// approval path without a running z0d; never compiled into the dashboard binary).
+#[cfg(test)]
+thread_local! {
+    static ACC_TEST_NODE: std::cell::RefCell<Option<AccNodeInfo>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn acc_test_set_node(node: Option<AccNodeInfo>) {
+    ACC_TEST_NODE.with(|c| *c.borrow_mut() = node);
 }
 
 /// Node RPC state for the autostake inputs: `online` = getinfo answered; `tip_hash` is the
 /// node's reported tip id (getinfo.tip), or the height string when the node reports no hash.
 fn acc_node_info(root: &Path) -> AccNodeInfo {
+    #[cfg(test)]
+    {
+        if let Some(n) = ACC_TEST_NODE.with(|c| c.borrow().clone()) {
+            return n;
+        }
+    }
     match node_getinfo_for_route(root) {
         Some(i) => {
             let height = i.get("height").and_then(|v| v.f()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64).unwrap_or(0);
@@ -1031,10 +1077,69 @@ fn acc_node_info(root: &Path) -> AccNodeInfo {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("height:{height}"));
-            AccNodeInfo { online: true, height, tip_hash: tip }
+            let network = i.get("network").and_then(|v| v.s()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.len() <= 24);
+            let payment_window = acc_j_u64(i.get("payment_window")).unwrap_or(0);
+            AccNodeInfo { online: true, height, tip_hash: tip, network, payment_window }
         }
-        None => AccNodeInfo { online: false, height: 0, tip_hash: "height:0".to_string() },
+        None => AccNodeInfo { online: false, height: 0, tip_hash: "height:0".to_string(), network: None, payment_window: 0 },
     }
+}
+
+/// Generic read-only local node RPC with JSON params (`gettxstatus`, `getstakepool`). Loopback
+/// with the node bearer token from `data/rpc-token` (never logged). `params_json` must be a
+/// fixed server-built JSON object; ids passed in it are validated by the callers (hex/alnum).
+/// Returns the `result` member re-serialised as exact-integer JSON text, or None when the node
+/// is unavailable or answers an error.
+#[allow(dead_code)]
+fn node_rpc_call(root: &Path, method: &str, params_json: &str) -> Option<String> {
+    let tok = read_token(root);
+    if tok.is_empty() {
+        return None;
+    }
+    let addr = "127.0.0.1:9930".parse().ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let body = format!("{{\"method\":\"{method}\",\"params\":{params_json}}}");
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:9930\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).ok()?;
+    let txt = String::from_utf8_lossy(&resp);
+    let (head, rest) = txt.split_once("\r\n\r\n")?;
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(rest)? } else { rest.to_string() };
+    let j = autobond::parse_json(body.trim()).ok()?;
+    if let Some(e) = j.get("error") {
+        if !matches!(e, autobond::J::Null) {
+            return None;
+        }
+    }
+    j.get("result").map(|r| r.dump())
+}
+
+/// Public `gettxstatus {id}` answer for a preparing/merge payment id (validated token only).
+fn acc_gettxstatus(root: &Path, id: &str) -> Option<autostake_plan::TxStatus> {
+    if !autostake_plan::valid_payment_id(id) {
+        return None;
+    }
+    let raw = node_rpc_call(root, "gettxstatus", &format!("{{\"id\":\"{id}\"}}"))?;
+    let res = autobond::parse_json(&raw).ok()?;
+    autostake_plan::parse_tx_status(&res)
+}
+
+/// Own-node `getstakepool` check for an unconfirmed bond stake id (not in the public RPC
+/// whitelist; best-effort: None when the RPC is unavailable or the answer does not parse).
+fn acc_stakepool_has_id(root: &Path, id: &str) -> Option<bool> {
+    if id.is_empty() || id.len() > 160 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let raw = node_rpc_call(root, "getstakepool", "{}")?;
+    let res = autobond::parse_json(&raw).ok()?;
+    let entries = res.get("entries")?.as_arr()?;
+    Some(entries.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(id)))
 }
 
 /// Conservative node sync verdict: getinfo answered with a height, no fresh manager.state
@@ -1143,6 +1248,12 @@ fn acc_parse_bond_rows(out: &str) -> AccBondList {
             let unit = toks.next().unwrap_or("");
             let kind = toks.next().unwrap_or("");
             if unit != "Z0" || (kind != "open" && kind != "term") {
+                continue;
+            }
+            // A locally recorded creation the node has not registered yet prints status
+            // 'submitted'; it is not a bond on chain and must never confirm/dismiss an intent
+            // (review fix). Only node-registered rows count.
+            if toks.clone().any(|w| w.eq_ignore_ascii_case("submitted")) {
                 continue;
             }
             let amt_clean = amt_tok.replace(',', "");
@@ -1262,48 +1373,994 @@ fn acc_submitting_job_owned(wallet: &Arc<wallet::WalletMon>, root: &Path) -> boo
     wallet.job(job_id).is_ok()
 }
 
-/// Sidecar of the exact inputs recorded by approve/prepare for the queued intent, so commit can
-/// rebuild the same digest: {"intent_id":N,"prepared_note":bool,"preparation_permitted":bool,
-/// "fee_atoms":0,"max_fee_atoms":M,"notes_atoms":[],"at":T}. Contains no secrets.
+// ---- automatic staking Phase 3: prepared sidecar, approval evidence, result apply, reconcile --
+
+/// Prepared-preview sidecar (`run/autostake.prepared.json`, 0600 atomic) recorded by
+/// approve/prepare for the queued intent. It holds EVERY approval-relevant field of the
+/// validated CLI plan (patch 11 plan JSON) so commit can re-plan read-only and compare the full
+/// plan, not merely the bond fee:
+///   version (2), intent_id, run_id (`intent:nonce`), prepared_at, bond_fee_atoms,
+///   send_fee_atoms, max_total_fee_atoms (owner limit), total_fee_atoms, prep_required,
+///   prep_fee_atoms, prep_fee_floor_atoms, prep_to_self_atoms, prep_change_atoms,
+///   prep_input_count, prep_input_total_atoms, prep_input_atoms, prep_inputs_hash,
+///   prep_commitments (hex|null), merge_count, merge_input_count, merge_fee_atoms,
+///   merge_fee_floor_atoms, merge_input_total_atoms, merge_input_counts, merge_fees,
+///   merge_floors, fee_floor_base_atoms, fee_floor_per_item_atoms, remaining_after_atoms,
+///   notes_after_atoms, plan_digest, chain, wallet_identity, plan_node_height, plan_tip_height,
+///   plan_reference_height, plan_path/result_path (server-fixed), plan_sha256, result_sha256,
+///   committed_at, commit_plan_sha256. Contains no passphrase, key or note opening.
+/// An older sidecar (no version/plan_digest) fails closed and requires a fresh prepare.
+#[derive(Clone, Debug)]
 struct AccPrepared {
+    version: u64,
+    intent_id: u64,
+    run_id: String,
+    at: u64,
     prepared_note: bool,
     preparation_permitted: bool,
     fee_atoms: u128,
+    max_fee_atoms: u128,
     notes_atoms: Vec<u128>,
+    terms: autobond::ApprovalTerms,
+    prep_commitments: Vec<Option<String>>,
+    merge_input_counts: Vec<u64>,
+    merge_fees: Vec<u128>,
+    merge_floors: Vec<u128>,
+    fee_floor_base_atoms: u64,
+    fee_floor_per_item_atoms: u64,
+    plan_node_height: u64,
+    plan_tip_height: u64,
+    plan_reference_height: Option<u64>,
+    wallet_identity: String,
+    plan_path: String,
+    result_path: String,
+    plan_sha256: String,
+    result_sha256: String,
+    committed_at: u64,
+    commit_plan_sha256: String,
 }
 
+fn acc_opt_strs_aj(v: &[Option<String>]) -> AJ {
+    AJ::Arr(v.iter().map(|o| o.as_ref().map(|s| AJ::Str(s.clone())).unwrap_or(AJ::Null)).collect())
+}
+
+fn acc_prepared_json(p: &AccPrepared) -> String {
+    let t = &p.terms;
+    AJ::obj(vec![
+        ("version", AJ::U(p.version as u128)),
+        ("intent_id", AJ::U(p.intent_id as u128)),
+        ("run_id", AJ::Str(p.run_id.clone())),
+        ("at", AJ::U(p.at as u128)),
+        ("prepared_at", AJ::U(p.at as u128)),
+        ("prepared_note", AJ::Bool(p.prepared_note)),
+        ("preparation_permitted", AJ::Bool(p.preparation_permitted)),
+        ("fee_atoms", AJ::U(p.fee_atoms)),
+        ("max_fee_atoms", AJ::U(p.max_fee_atoms)),
+        ("notes_atoms", AJ::Arr(p.notes_atoms.iter().map(|&x| AJ::U(x)).collect())),
+        ("bond_fee_atoms", AJ::U(t.bond_fee_atoms)),
+        ("send_fee_atoms", AJ::U(t.send_fee_atoms)),
+        ("max_total_fee_atoms", AJ::U(t.fee_limit_atoms)),
+        ("total_fee_atoms", AJ::U(t.total_fee_atoms)),
+        ("prep_required", AJ::Bool(t.prep_required)),
+        ("prep_fee_atoms", AJ::U(t.prep_payment_fee_atoms)),
+        ("prep_fee_floor_atoms", AJ::U(t.prep_fee_floor_atoms)),
+        ("prep_to_self_atoms", AJ::U(t.prep_to_self_atoms)),
+        ("prep_change_atoms", AJ::U(t.prep_change_atoms)),
+        ("prep_input_count", AJ::U(t.prep_input_count as u128)),
+        ("prep_input_total_atoms", AJ::U(t.prep_input_atoms.iter().fold(0u128, |s, &x| s.saturating_add(x)))),
+        ("prep_input_atoms", AJ::Arr(t.prep_input_atoms.iter().map(|&x| AJ::U(x)).collect())),
+        ("prep_inputs_hash", AJ::Str(t.prep_inputs_hash.clone())),
+        ("prep_commitments", acc_opt_strs_aj(&p.prep_commitments)),
+        ("merge_count", AJ::U(t.merge_count as u128)),
+        ("merge_input_count", AJ::U(t.merge_input_count as u128)),
+        ("merge_fee_atoms", AJ::U(t.merge_fee_atoms)),
+        ("merge_fee_floor_atoms", AJ::U(t.merge_fee_floor_atoms)),
+        ("merge_input_total_atoms", AJ::U(t.merge_input_total_atoms)),
+        ("merge_input_counts", AJ::Arr(p.merge_input_counts.iter().map(|&x| AJ::U(x as u128)).collect())),
+        ("merge_fees", AJ::Arr(p.merge_fees.iter().map(|&x| AJ::U(x)).collect())),
+        ("merge_floors", AJ::Arr(p.merge_floors.iter().map(|&x| AJ::U(x)).collect())),
+        ("fee_floor_base_atoms", AJ::U(p.fee_floor_base_atoms as u128)),
+        ("fee_floor_per_item_atoms", AJ::U(p.fee_floor_per_item_atoms as u128)),
+        ("remaining_after_atoms", AJ::U(t.remaining_after_atoms)),
+        ("notes_after_atoms", AJ::Arr(t.notes_after_atoms.iter().map(|&x| AJ::U(x)).collect())),
+        ("plan_digest", AJ::Str(t.plan_digest.clone())),
+        ("chain", AJ::Str(t.chain.clone())),
+        ("wallet_identity", AJ::Str(p.wallet_identity.clone())),
+        ("plan_node_height", AJ::U(p.plan_node_height as u128)),
+        ("plan_tip_height", AJ::U(p.plan_tip_height as u128)),
+        ("plan_reference_height", AJ::opt_u64(p.plan_reference_height)),
+        ("plan_path", AJ::Str(p.plan_path.clone())),
+        ("result_path", AJ::Str(p.result_path.clone())),
+        ("plan_sha256", AJ::Str(p.plan_sha256.clone())),
+        ("result_sha256", AJ::Str(p.result_sha256.clone())),
+        ("committed_at", AJ::U(p.committed_at as u128)),
+        ("commit_plan_sha256", AJ::Str(p.commit_plan_sha256.clone())),
+    ])
+    .to_json()
+}
+
+fn acc_save_prepared(root: &Path, p: &AccPrepared) -> Result<(), String> {
+    acc_write_atomic(root, ACC_AUTOSTAKE_PREP_FILE, &acc_prepared_json(p))
+}
+
+fn acc_prepared_atoms(j: &J, k: &str) -> Option<u128> {
+    acc_j_atoms(j.get(k))
+}
+
+fn acc_prepared_u64(j: &J, k: &str) -> Option<u64> {
+    acc_j_u64(j.get(k))
+}
+
+/// Load the prepared-preview sidecar for `intent_id`. Fail closed (None) on any missing or
+/// malformed field, on a version other than 2, on an intent mismatch or on inconsistent terms:
+/// an old-format sidecar therefore requires a fresh prepare.
 fn acc_load_prepared(root: &Path, intent_id: u64) -> Option<AccPrepared> {
     let raw = fs::read_to_string(root.join(ACC_AUTOSTAKE_PREP_FILE)).ok()?;
     let j = parse_json(&raw).ok()?;
-    if acc_j_u64(j.get("intent_id"))? != intent_id {
+    if acc_prepared_u64(&j, "version")? != ACC_PREPARED_VERSION {
         return None;
     }
-    let notes = match j.get("notes_atoms") {
-        Some(J::Arr(a)) => a.iter().map(|v| acc_j_atoms(Some(v))).collect::<Option<Vec<u128>>>()?,
-        _ => Vec::new(),
+    if acc_prepared_u64(&j, "intent_id")? != intent_id {
+        return None;
+    }
+    let atoms_arr = |k: &str| -> Option<Vec<u128>> {
+        match j.get(k) {
+            Some(J::Arr(a)) => a.iter().map(|v| acc_j_atoms(Some(v))).collect(),
+            _ => None,
+        }
     };
-    Some(AccPrepared {
-        prepared_note: j.get("prepared_note").and_then(|v| v.b()).unwrap_or(false),
-        preparation_permitted: j.get("preparation_permitted").and_then(|v| v.b()).unwrap_or(false),
-        fee_atoms: acc_j_atoms(j.get("fee_atoms")).unwrap_or(0),
-        notes_atoms: notes,
+    let u64_arr = |k: &str| -> Option<Vec<u64>> {
+        match j.get(k) {
+            Some(J::Arr(a)) => a.iter().map(|v| acc_j_u64(Some(v))).collect(),
+            _ => None,
+        }
+    };
+    let prep_commitments = match j.get("prep_commitments") {
+        Some(J::Arr(a)) => a.iter().map(|v| match v { J::Null => Some(None), J::Str(s) if s.len() <= 128 && s.bytes().all(|c| c.is_ascii_hexdigit()) => Some(Some(s.clone())), _ => None }).collect::<Option<Vec<Option<String>>>>()?,
+        _ => return None,
+    };
+    let terms = autobond::ApprovalTerms {
+        chain: j.get("chain").and_then(|v| v.s()).map(|s| s.to_string())?,
+        bond_fee_atoms: acc_prepared_atoms(&j, "bond_fee_atoms")?,
+        send_fee_atoms: acc_prepared_atoms(&j, "send_fee_atoms")?,
+        prep_required: j.get("prep_required").and_then(|v| v.b())?,
+        prep_input_count: acc_prepared_u64(&j, "prep_input_count")? as usize,
+        prep_input_atoms: atoms_arr("prep_input_atoms")?,
+        prep_inputs_hash: j.get("prep_inputs_hash").and_then(|v| v.s()).map(|s| s.to_string())?,
+        prep_to_self_atoms: acc_prepared_atoms(&j, "prep_to_self_atoms")?,
+        prep_fee_floor_atoms: acc_prepared_atoms(&j, "prep_fee_floor_atoms")?,
+        prep_payment_fee_atoms: acc_prepared_atoms(&j, "prep_fee_atoms")?,
+        prep_change_atoms: acc_prepared_atoms(&j, "prep_change_atoms")?,
+        merge_count: acc_prepared_u64(&j, "merge_count")? as usize,
+        merge_input_count: acc_prepared_u64(&j, "merge_input_count")? as usize,
+        merge_fee_atoms: acc_prepared_atoms(&j, "merge_fee_atoms")?,
+        merge_fee_floor_atoms: acc_prepared_atoms(&j, "merge_fee_floor_atoms")?,
+        merge_input_total_atoms: acc_prepared_atoms(&j, "merge_input_total_atoms")?,
+        total_fee_atoms: acc_prepared_atoms(&j, "total_fee_atoms")?,
+        notes_after_atoms: atoms_arr("notes_after_atoms")?,
+        remaining_after_atoms: acc_prepared_atoms(&j, "remaining_after_atoms")?,
+        plan_digest: j.get("plan_digest").and_then(|v| v.s()).map(|s| s.to_string())?,
+        fee_limit_atoms: acc_prepared_atoms(&j, "max_total_fee_atoms")?,
+        tip_height: acc_prepared_u64(&j, "plan_tip_height")?,
+        reference_height: match j.get("plan_reference_height") {
+            None | Some(J::Null) => None,
+            Some(v) => Some(acc_j_u64(Some(v))?),
+        },
+    };
+    let prep_note = j.get("prepared_note").and_then(|v| v.b())?;
+    let prep_perm = j.get("preparation_permitted").and_then(|v| v.b())?;
+    let fee_atoms = acc_prepared_atoms(&j, "fee_atoms")?;
+    let max_fee_atoms = acc_prepared_atoms(&j, "max_fee_atoms")?;
+    if prep_note != !terms.prep_required || prep_perm != terms.prep_required || fee_atoms != terms.bond_fee_atoms || max_fee_atoms != terms.fee_limit_atoms {
+        return None;
+    }
+    let mut probe = autobond::BondInputs::default();
+    probe.fee_atoms = terms.total_fee_atoms;
+    probe.max_fee_atoms = terms.fee_limit_atoms;
+    probe.prepared_note = prep_note;
+    probe.preparation_permitted = prep_perm;
+    probe.approval = Some(terms.clone());
+    if !terms.wellformed(&probe) || terms.plan_digest.len() != 64 || terms.fee_limit_atoms > ACC_MAX_FEE_ATOMS {
+        return None;
+    }
+    let p = AccPrepared {
+        version: ACC_PREPARED_VERSION,
+        intent_id,
+        run_id: j.get("run_id").and_then(|v| v.s()).map(|s| s.to_string())?,
+        at: acc_prepared_u64(&j, "prepared_at")?,
+        prepared_note: prep_note,
+        preparation_permitted: prep_perm,
+        fee_atoms,
+        max_fee_atoms,
+        notes_atoms: atoms_arr("notes_atoms")?,
+        terms: terms.clone(),
+        prep_commitments,
+        merge_input_counts: u64_arr("merge_input_counts")?,
+        merge_fees: atoms_arr("merge_fees")?,
+        merge_floors: atoms_arr("merge_floors")?,
+        fee_floor_base_atoms: acc_prepared_u64(&j, "fee_floor_base_atoms")?,
+        fee_floor_per_item_atoms: acc_prepared_u64(&j, "fee_floor_per_item_atoms")?,
+        plan_node_height: acc_prepared_u64(&j, "plan_node_height")?,
+        plan_tip_height: acc_prepared_u64(&j, "plan_tip_height")?,
+        plan_reference_height: match j.get("plan_reference_height") {
+            None | Some(J::Null) => None,
+            Some(v) => Some(acc_j_u64(Some(v))?),
+        },
+        wallet_identity: j.get("wallet_identity").and_then(|v| v.s()).map(|s| s.to_string())?,
+        plan_path: j.get("plan_path").and_then(|v| v.s()).map(|s| s.to_string())?,
+        result_path: j.get("result_path").and_then(|v| v.s()).map(|s| s.to_string())?,
+        plan_sha256: j.get("plan_sha256").and_then(|v| v.s()).map(|s| s.to_string())?,
+        result_sha256: j.get("result_sha256").and_then(|v| v.s()).map(|s| s.to_string())?,
+        committed_at: acc_prepared_u64(&j, "committed_at")?,
+        commit_plan_sha256: j.get("commit_plan_sha256").and_then(|v| v.s()).map(|s| s.to_string())?,
+    };
+    if p.run_id.trim().is_empty() || p.wallet_identity.trim().is_empty() || p.plan_path != ACC_AUTOSTAKE_PLAN_FILE || p.result_path != ACC_AUTOSTAKE_RESULT_FILE {
+        return None;
+    }
+    if p.prep_commitments.len() != terms.prep_input_count || p.merge_input_counts.len() != terms.merge_count || p.merge_fees.len() != terms.merge_count || p.merge_floors.len() != terms.merge_count {
+        return None;
+    }
+    Some(p)
+}
+
+/// SHA-256 hex of a file's bytes ("absent" when the file does not exist).
+fn acc_sha256_file(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(b) => sha256::sha256_hex(&b),
+        Err(_) => "absent".to_string(),
+    }
+}
+
+/// Fingerprint of the wallet's own files (wallet, staking keystore, anti-double-sign journal):
+/// a read-only preview must leave every one of them byte-identical.
+/// Holds the wallet's preview fingerprint window open for the lifetime of the guard.
+struct AccPreviewHold(Arc<wallet::WalletMon>);
+impl Drop for AccPreviewHold {
+    fn drop(&mut self) {
+        self.0.preview_fingerprint_end();
+    }
+}
+
+fn acc_wallet_state_fingerprint(root: &Path) -> String {
+    let mut s = String::new();
+    for (label, rel) in [("wallet", "data/wallet/z0-wallet.json"), ("keystore", "data/wallet/z0-wallet.staking"), ("journal", "data/wallet/z0-wallet.stakesign")] {
+        s.push_str(label);
+        s.push('=');
+        s.push_str(&acc_sha256_file(&root.join(rel)));
+        s.push(';');
+    }
+    sha256::sha256_hex(s.as_bytes())
+}
+
+/// The parts of the pending intent the approval evidence / status view needs (a snapshot taken
+/// under ACC_LOCK so node RPC lookups run outside the lock).
+#[derive(Clone, Debug)]
+struct AccPendingSnap {
+    id: u64,
+    state: autobond::IntentState,
+    approved_at: u64,
+    plan_digest: String,
+    run_id: String,
+    approval: Option<autobond::ApprovalTerms>,
+    outcome: Option<autobond::OutcomeRecord>,
+    conflict: Option<String>,
+}
+
+fn acc_pending_snap(engine: &autobond::Engine) -> Option<AccPendingSnap> {
+    let p = engine.pending.as_ref()?;
+    let plan_digest = if !p.plan.plan_digest.is_empty() { p.plan.plan_digest.clone() } else { p.outcome.as_ref().and_then(|o| o.plan_digest.clone()).unwrap_or_else(|| p.plan.approval.as_ref().map(|a| a.plan_digest.clone()).unwrap_or_default()) };
+    Some(AccPendingSnap {
+        id: p.id,
+        state: p.state,
+        approved_at: p.approved_at.unwrap_or(0),
+        plan_digest,
+        run_id: p.run_id.clone(),
+        approval: p.plan.approval.clone(),
+        outcome: p.outcome.clone(),
+        conflict: p.conflict.clone(),
     })
 }
 
-/// Reconcile an unresolved automatic-bond intent against the cached bonds list. Never
-/// broadcasts, never creates a replacement and never marks a bond confirmed from a job exit
-/// alone: confirmation needs the cache to be fetched at/after the approval time AND to show
-/// MORE exact 100 Z0 bonds than the baseline recorded when the stake job started.
-/// Returns true when the engine state changed. `allow_submitting_resolution`: a leftover
-/// Submitting intent with no running wallet job (e.g. after a dashboard restart) is moved to
-/// Unknown so it blocks new proposals until reconciled; while the job is running it is left.
-fn acc_reconcile_engine(root: &Path, engine: &mut autobond::Engine, now: u64, allow_submitting_resolution: bool) -> bool {
-    let Some(p) = engine.pending.as_ref() else {
+/// Evidence for the unresolved-intent status fields and the dismiss route. Computed
+/// route-side from the fresh cached bonds list, the durable outcome, the on-disk result JSON,
+/// the node tip / payment window and the recorded preparing-payment ids. Never signs, never
+/// broadcasts and never marks a bond confirmed.
+#[derive(Clone, Debug)]
+struct AccApprovalEvidence {
+    intent_id: Option<u64>,
+    state: Option<autobond::IntentState>,
+    phase: String,
+    reason: String,
+    approved_at: u64,
+    plan_digest: Option<String>,
+    run_id: String,
+    conflict: Option<String>,
+    prep_paid_bond_missing: bool,
+    cache_at: Option<u64>,
+    cache_fresh: bool,
+    baseline_known: bool,
+    baseline_idx: Vec<u64>,
+    cache_idx_100: Vec<u64>,
+    new_idx_100: Vec<u64>,
+    zero_new_bonds: bool,
+    result_present: bool,
+    result_valid: bool,
+    result_ok: Option<bool>,
+    result_phase: Option<String>,
+    result_complete: Option<bool>,
+    result_submitted: Option<bool>,
+    result_error: Option<String>,
+    result_plan_digest: Option<String>,
+    result_digest_matches: bool,
+    result_fees_paid_atoms: Option<u64>,
+    prep_payment_ids: Vec<String>,
+    merge_payment_ids: Vec<String>,
+    prep_payments: Vec<autobond::RecordedPayment>,
+    merges: Vec<autobond::RecordedPayment>,
+    prep_fee_atoms: u128,
+    merge_fee_atoms: u128,
+    fees_paid_atoms: u128,
+    prep_to_self_atoms: u128,
+    bond_ids: Vec<String>,
+    bond_index: Option<u64>,
+    bond_commitment: Option<String>,
+    bond_reference_height: Option<u64>,
+    bond_unconfirmed: bool,
+    bond_deadline_height: Option<u64>,
+    node_tip_height: Option<u64>,
+    node_payment_window: Option<u64>,
+    deadline_passed: bool,
+    prep_statuses: Vec<(String, Option<autostake_plan::TxStatus>)>,
+    prep_final: bool,
+    prep_final_height: Option<u64>,
+    can_reconcile: bool,
+    can_dismiss: bool,
+    dismiss_state: Option<String>,
+    dismiss_reason: Option<String>,
+}
+
+fn acc_approval_evidence(
+    root: &Path,
+    snap: &AccPendingSnap,
+    node: &AccNodeInfo,
+    wallet_busy: bool,
+    tx_lookup: &dyn Fn(&str) -> Option<autostake_plan::TxStatus>,
+    stakepool_lookup: &dyn Fn(&str) -> Option<bool>,
+) -> AccApprovalEvidence {
+    let plan_digest = if snap.plan_digest.is_empty() { None } else { Some(snap.plan_digest.clone()) };
+    let mut prep_payment_ids: Vec<String> = Vec::new();
+    let mut merge_payment_ids: Vec<String> = Vec::new();
+    let mut prep_payments: Vec<autobond::RecordedPayment> = Vec::new();
+    let mut merges: Vec<autobond::RecordedPayment> = Vec::new();
+    let mut prep_fee_atoms: u128 = 0;
+    let mut merge_fee_atoms: u128 = 0;
+    let mut fees_paid_atoms: u128 = 0;
+    let mut bond_ids: Vec<String> = Vec::new();
+    let mut bond_index: Option<u64> = None;
+    let mut bond_commitment: Option<String> = None;
+    let mut bond_reference_height: Option<u64> = None;
+    let mut bond_unconfirmed = false;
+    let mut bond_deadline_height: Option<u64> = None;
+    let mut prep_final = false;
+    let mut prep_final_height: Option<u64> = None;
+    if let Some(o) = &snap.outcome {
+        prep_payments = o.prep_payments.clone();
+        merges = o.merges.clone();
+        prep_payment_ids = o.prep_payments.iter().map(|p| p.id.clone()).collect();
+        merge_payment_ids = o.merges.iter().map(|p| p.id.clone()).collect();
+        prep_fee_atoms = o.prep_payments.iter().map(|p| p.fee_atoms).fold(0u128, u128::saturating_add);
+        merge_fee_atoms = o.merges.iter().map(|p| p.fee_atoms).fold(0u128, u128::saturating_add);
+        fees_paid_atoms = o.fees_paid_atoms;
+        bond_ids = o.bonds.iter().map(|b| b.id.clone()).filter(|s| !s.is_empty()).collect();
+        bond_index = o.bonds.first().and_then(|b| b.index);
+        bond_commitment = o.bonds.first().map(|b| b.commitment.clone()).filter(|s| !s.is_empty());
+        bond_reference_height = o.bonds.first().map(|b| b.reference_height);
+        bond_unconfirmed = o.bonds.iter().any(|b| b.unconfirmed);
+        bond_deadline_height = o.bond_deadline_height;
+        prep_final = o.prep_final;
+        prep_final_height = o.prep_final_height;
+    }
+    let prep_to_self_atoms = snap.approval.as_ref().map(|a| if a.prep_required { a.prep_to_self_atoms } else { 0 }).unwrap_or(0);
+    // Fresh cached bonds list (run/wallet.bonds.json) vs the baseline recorded at commit.
+    let mut cache_at = None;
+    let mut cache_fresh = false;
+    let mut baseline_known = false;
+    let mut baseline_idx: Vec<u64> = Vec::new();
+    let mut cache_idx_100: Vec<u64> = Vec::new();
+    let mut new_idx_100: Vec<u64> = Vec::new();
+    if let Some((at, out)) = acc_bonds_cache_parse(root) {
+        cache_at = Some(at);
+        let list = acc_parse_bond_rows(&out);
+        cache_idx_100 = list.idx_100.clone();
+        cache_fresh = snap.approved_at > 0 && at >= snap.approved_at;
+        if let Some((true, before)) = acc_load_bonds_before(root, snap.id) {
+            baseline_known = true;
+            baseline_idx = before.clone();
+            new_idx_100 = list.idx_100.iter().copied().filter(|ix| !before.contains(ix)).collect();
+        }
+    }
+    let zero_new_bonds = cache_fresh && baseline_known && new_idx_100.is_empty();
+    // Result JSON file on disk (authoritative record of the last real run).
+    let mut result_present = false;
+    let mut result_valid = false;
+    let mut result_ok = None;
+    let mut result_phase = None;
+    let mut result_complete = None;
+    let mut result_submitted = None;
+    let mut result_error = None;
+    let mut result_plan_digest = None;
+    let mut result_fees_paid_atoms = None;
+    let mut clean_no_bond = false;
+    let mut clean_refusal = false;
+    if snap.state == autobond::IntentState::Proposed {
+        // A fresh proposal has no run of its own yet: an older/dry-run result file on disk is
+        // not attributed to it (it is deleted under ACC_LOCK when the commit starts the run).
+    } else if let Ok(raw) = fs::read_to_string(root.join(ACC_AUTOSTAKE_RESULT_FILE)) {
+        result_present = true;
+        if let Ok(res) = autostake_plan::parse_result(&raw) {
+            result_valid = true;
+            result_ok = Some(res.ok);
+            result_phase = Some(res.phase.clone());
+            result_complete = Some(res.complete);
+            result_submitted = Some(res.submitted);
+            result_error = res.error.clone().map(|e| acc_tail_chars(&e, 200));
+            result_plan_digest = res.plan_digest.clone();
+            result_fees_paid_atoms = Some(res.fees_paid_atoms);
+            clean_no_bond = !res.dry_run && res.phase != "dry_run" && res.complete && !res.submitted && res.bonds.is_empty();
+            clean_refusal = !res.dry_run && res.complete && res.phase == "error_before_submit" && !res.submitted && res.bonds.is_empty() && res.prep_payments.is_empty() && res.merges.is_empty() && res.fees_paid_atoms == 0;
+            if snap.outcome.is_none() {
+                // The outcome was not recorded (e.g. legacy intent): disclose what the result says.
+                let pay = |p: &autostake_plan::ResultPayment| autobond::RecordedPayment { id: p.id.clone(), kind: p.kind.clone(), amount_atoms: p.amount_atoms as u128, fee_atoms: p.fee_atoms as u128, change_atoms: p.change_atoms as u128, reference_height: p.reference_height, valid_until_height: p.valid_until_height, unconfirmed: p.unconfirmed };
+                prep_payments = res.prep_payments.iter().map(pay).collect();
+                merges = res.merges.iter().map(pay).collect();
+                prep_payment_ids = res.prep_payments.iter().map(|p| p.id.clone()).collect();
+                merge_payment_ids = res.merges.iter().map(|p| p.id.clone()).collect();
+                prep_fee_atoms = res.prep_payments.iter().map(|p| p.fee_atoms as u128).fold(0u128, u128::saturating_add);
+                merge_fee_atoms = res.merges.iter().map(|p| p.fee_atoms as u128).fold(0u128, u128::saturating_add);
+                fees_paid_atoms = res.fees_paid_atoms as u128;
+                bond_ids = res.bonds.iter().map(|b| b.id.clone()).filter(|s| !s.is_empty()).collect();
+                bond_index = res.bonds.first().map(|b| b.index as u64);
+                bond_commitment = res.bonds.first().map(|b| b.commitment.clone());
+                bond_reference_height = res.bonds.first().map(|b| b.reference_height);
+                bond_unconfirmed = res.bonds.iter().any(|b| b.unconfirmed);
+                if bond_unconfirmed && node.payment_window > 0 {
+                    if let Some(b) = res.bonds.iter().find(|b| b.unconfirmed) {
+                        bond_deadline_height = autostake_plan::creation_deadline(b.reference_height, node.payment_window);
+                    }
+                }
+            }
+        }
+    }
+    let result_digest_matches = matches!((&plan_digest, &result_plan_digest), (Some(a), Some(b)) if a == b);
+    let node_tip_height = if node.online && node.height > 0 { Some(node.height) } else { None };
+    let node_payment_window = if node.payment_window > 0 { Some(node.payment_window) } else { None };
+    if bond_deadline_height.is_none() && bond_unconfirmed {
+        let refh = bond_reference_height.or_else(|| snap.outcome.as_ref().and_then(|o| o.bonds.iter().find(|b| b.unconfirmed).map(|b| b.reference_height)));
+        if let (Some(r), Some(w)) = (refh, node_payment_window) {
+            bond_deadline_height = autostake_plan::creation_deadline(r, w);
+        }
+    }
+    let deadline_passed = bond_deadline_height.map_or(false, |d| autostake_plan::deadline_passed(d, node_tip_height));
+    // Payment finality via the public node RPC (read-only, outside ACC_LOCK). Once the durable
+    // outcome already records finality, no further RPC lookup is made.
+    let all_ids: Vec<String> = prep_payment_ids.iter().chain(merge_payment_ids.iter()).cloned().collect();
+    let mut prep_statuses: Vec<(String, Option<autostake_plan::TxStatus>)> = Vec::new();
+    for id in &all_ids {
+        if prep_final {
+            prep_statuses.push((id.clone(), Some(autostake_plan::TxStatus { found: true, in_mempool: false, height: prep_final_height, final_: true, kind: "payment".into() })));
+        } else {
+            prep_statuses.push((id.clone(), tx_lookup(id)));
+        }
+    }
+    let statuses: Vec<autostake_plan::TxStatus> = prep_statuses.iter().filter_map(|(_, s)| s.clone()).collect();
+    if !statuses.is_empty() && statuses.len() == all_ids.len() {
+        let (fin, h) = autostake_plan::prep_finality(&statuses);
+        if fin {
+            prep_final = true;
+            if prep_final_height.is_none() {
+                prep_final_height = h;
+            }
+        }
+    }
+    // ---- dismiss evidence ----
+    let dismissable_state = matches!(snap.state, autobond::IntentState::Unknown | autobond::IntentState::PrepPaid);
+    let evidence_no_bond = result_valid && clean_no_bond;
+    let evidence_clean_refusal = result_valid && clean_refusal;
+    let evidence_outcome = snap.outcome.as_ref().map_or(false, |o| o.complete && !o.submitted && o.bonds.is_empty());
+    // A write-through result (complete=false) written after a preparing/merge payment and before
+    // the bond is the final result when the CLI dies in between: it has no bond and no deadline
+    // of its own. It becomes dismissable once every recorded preparation/merge payment's
+    // validity window (or reference_height + payment_window) is past the node tip and the fresh
+    // cache shows zero new 100 Z0 bonds (review fix: otherwise PrepPaid wedged forever).
+    let incomplete_no_bond = snap.outcome.as_ref().map_or(false, |o| !o.complete && !o.submitted && o.bonds.is_empty() && o.phase != "timeout" && o.phase != "result_missing_or_malformed")
+        || (result_valid && result_complete == Some(false) && result_submitted == Some(false) && result_phase.as_deref() != Some("in_progress_done") && result_digest_matches && result_phase.as_deref() == Some("in_progress"));
+    let mut prep_deadline: Option<u64> = None;
+    let mut consider_prep_deadline = |refh: u64, valid: u64| {
+        let cand = if valid > 0 { Some(valid) } else if refh > 0 && node_payment_window.is_some() { autostake_plan::creation_deadline(refh, node_payment_window.unwrap_or(0)) } else { None };
+        if let Some(d) = cand {
+            prep_deadline = Some(prep_deadline.map_or(d, |cur| cur.max(d)));
+        }
+    };
+    if let Some(o) = snap.outcome.as_ref() {
+        for p in o.prep_payments.iter().chain(o.merges.iter()) {
+            consider_prep_deadline(p.reference_height, p.valid_until_height);
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(root.join(ACC_AUTOSTAKE_RESULT_FILE)) {
+        if let Ok(res) = autostake_plan::parse_result(&raw) {
+            for p in res.prep_payments.iter().chain(res.merges.iter()) {
+                consider_prep_deadline(p.reference_height, p.valid_until_height);
+            }
+        }
+    }
+    let incomplete_deadline_passed = incomplete_no_bond && zero_new_bonds && prep_deadline.map_or(false, |d| autostake_plan::deadline_passed(d, node_tip_height));
+    let stakepool_conflict = bond_unconfirmed && deadline_passed && zero_new_bonds && bond_ids.iter().any(|id| stakepool_lookup(id) == Some(true));
+    let evidence_deadline = bond_unconfirmed && deadline_passed && zero_new_bonds && !stakepool_conflict;
+    let any_payments = !prep_payment_ids.is_empty() || !merge_payment_ids.is_empty() || fees_paid_atoms > 0;
+    let mut can_dismiss = false;
+    let mut dismiss_state: Option<String> = None;
+    let dismiss_reason: Option<String>;
+    if dismissable_state {
+        if wallet_busy {
+            dismiss_reason = Some("a wallet job is still running; wait for it to finish before dismissing".to_string());
+        } else if !cache_fresh {
+            dismiss_reason = Some("the cached bonds list is missing or older than the approval; refresh the bonds list (reconcile) and try again".to_string());
+        } else if !baseline_known {
+            dismiss_reason = Some("the bonds baseline recorded at approval is unknown; no bond creation can be ruled out".to_string());
+        } else if !zero_new_bonds {
+            dismiss_reason = Some(format!("the fresh cached bonds list shows {} new 100 Z0 bond(s) (indices {:?}); reconcile instead of dismissing", new_idx_100.len(), new_idx_100));
+        } else if stakepool_conflict {
+            dismiss_reason = Some("the unconfirmed bond creation is still in the node's stake pool; wait for it to expire or be mined".to_string());
+        } else if evidence_clean_refusal && !any_payments && !bond_unconfirmed {
+            can_dismiss = true;
+            dismiss_state = Some("failed".to_string());
+            dismiss_reason = Some("the stake result is a clean refusal before submission (error_before_submit, no payments or bonds); no money moved".to_string());
+        } else if evidence_no_bond || evidence_outcome || incomplete_deadline_passed {
+            can_dismiss = true;
+            dismiss_state = Some(if any_payments || bond_unconfirmed { "dismissed".to_string() } else { "failed".to_string() });
+            dismiss_reason = Some(if incomplete_deadline_passed && !(evidence_no_bond || evidence_outcome) {
+                format!("the write-through result recorded no bond; the preparation payment validity window passed the node tip (deadline height {}) and no new 100 Z0 bond exists", prep_deadline.unwrap_or(0))
+            } else if any_payments || bond_unconfirmed {
+                "the stake result recorded no bond; preparing/merge payments (funds returned to this wallet minus burned fees) are disclosed".to_string()
+            } else {
+                "the stake result recorded no bond and no payment; no money moved".to_string()
+            });
+        } else if evidence_deadline {
+            can_dismiss = true;
+            dismiss_state = Some("dismissed".to_string());
+            dismiss_reason = Some(format!("the unconfirmed bond creation deadline (height {}) is past the node tip and no new 100 Z0 bond exists", bond_deadline_height.unwrap_or(0)));
+        } else {
+            dismiss_reason = Some("no verified evidence that no bond was created: the result does not say submitted:false and no creation deadline has passed".to_string());
+        }
+    } else {
+        dismiss_reason = Some(format!("an intent in state {} cannot be dismissed (only unknown or prep_paid with verified evidence)", snap.state.as_str()));
+    }
+    let prep_paid_bond_missing = snap.state == autobond::IntentState::PrepPaid;
+    let phase = match snap.state {
+        autobond::IntentState::Proposed => "proposed",
+        autobond::IntentState::Approved | autobond::IntentState::Submitting => "submitting",
+        autobond::IntentState::Broadcast => "broadcast",
+        autobond::IntentState::Pending => "pending",
+        autobond::IntentState::Unknown => "unknown",
+        autobond::IntentState::PrepPaid => "prep_paid_bond_missing",
+        autobond::IntentState::Confirmed => "confirmed",
+        autobond::IntentState::Failed => "failed",
+        autobond::IntentState::Cancelled => "cancelled",
+        autobond::IntentState::Stopped => "stopped",
+    }
+    .to_string();
+    let reason = if snap.conflict.is_some() && matches!(snap.state, autobond::IntentState::Pending | autobond::IntentState::Unknown | autobond::IntentState::PrepPaid) {
+        "manual_conflict".to_string()
+    } else if matches!(snap.state, autobond::IntentState::Pending) && bond_unconfirmed && deadline_passed && zero_new_bonds {
+        "bond_creation_window_passed".to_string()
+    } else {
+        phase.clone()
+    };
+    let can_reconcile = matches!(
+        snap.state,
+        autobond::IntentState::Submitting | autobond::IntentState::Broadcast | autobond::IntentState::Pending | autobond::IntentState::Unknown | autobond::IntentState::PrepPaid
+    );
+    AccApprovalEvidence {
+        intent_id: Some(snap.id),
+        state: Some(snap.state),
+        phase,
+        reason,
+        approved_at: snap.approved_at,
+        plan_digest,
+        run_id: snap.run_id.clone(),
+        conflict: snap.conflict.clone(),
+        prep_paid_bond_missing,
+        cache_at,
+        cache_fresh,
+        baseline_known,
+        baseline_idx,
+        cache_idx_100,
+        new_idx_100,
+        zero_new_bonds,
+        result_present,
+        result_valid,
+        result_ok,
+        result_phase,
+        result_complete,
+        result_submitted,
+        result_error,
+        result_plan_digest,
+        result_digest_matches,
+        result_fees_paid_atoms,
+        prep_payment_ids,
+        merge_payment_ids,
+        prep_payments,
+        merges,
+        prep_fee_atoms,
+        merge_fee_atoms,
+        fees_paid_atoms,
+        prep_to_self_atoms,
+        bond_ids,
+        bond_index,
+        bond_commitment,
+        bond_reference_height,
+        bond_unconfirmed,
+        bond_deadline_height,
+        node_tip_height,
+        node_payment_window,
+        deadline_passed,
+        prep_statuses,
+        prep_final,
+        prep_final_height,
+        can_reconcile,
+        can_dismiss,
+        dismiss_state,
+        dismiss_reason,
+    }
+}
+
+fn acc_str_arr_aj(v: &[String]) -> AJ {
+    AJ::Arr(v.iter().map(|s| AJ::Str(s.clone())).collect())
+}
+
+fn acc_recorded_payment_aj(p: &autobond::RecordedPayment) -> AJ {
+    AJ::obj(vec![
+        ("id", AJ::Str(p.id.clone())),
+        ("kind", AJ::Str(p.kind.clone())),
+        ("amount_atoms", AJ::U(p.amount_atoms)),
+        ("fee_atoms", AJ::U(p.fee_atoms)),
+        ("change_atoms", AJ::U(p.change_atoms)),
+        ("reference_height", AJ::U(p.reference_height as u128)),
+        ("valid_until_height", AJ::U(p.valid_until_height as u128)),
+        ("unconfirmed", AJ::Bool(p.unconfirmed)),
+    ])
+}
+
+/// The additive `approval` object of GET /api/autostake/status (and dismiss responses): result
+/// state, preparing/merge payment ids and fees, bond ids/index/commitment, the creation
+/// deadline, `can_reconcile`, `can_dismiss`, the dismiss state/reason and the phase/reason.
+fn acc_approval_aj(ev: &AccApprovalEvidence) -> AJ {
+    let prep_status = AJ::Arr(
+        ev.prep_statuses
+            .iter()
+            .map(|(id, st)| {
+                AJ::obj(vec![
+                    ("id", AJ::Str(id.clone())),
+                    ("found", AJ::Bool(st.as_ref().map_or(false, |s| s.found))),
+                    ("final", AJ::Bool(st.as_ref().map_or(false, |s| s.final_))),
+                    ("in_mempool", AJ::Bool(st.as_ref().map_or(false, |s| s.in_mempool))),
+                    ("height", AJ::opt_u64(st.as_ref().and_then(|s| s.height))),
+                ])
+            })
+            .collect(),
+    );
+    let mut allowed: Vec<&str> = Vec::new();
+    if ev.can_reconcile {
+        allowed.push("reconcile");
+    }
+    if ev.can_dismiss {
+        allowed.push("dismiss");
+    }
+    if ev.phase == "proposed" {
+        allowed.push("approve");
+        allowed.push("cancel");
+    }
+    AJ::obj(vec![
+        ("intent_id", AJ::opt_u64(ev.intent_id)),
+        ("state", AJ::Str(ev.state.map(|s| s.as_str().to_string()).unwrap_or_default())),
+        ("phase", AJ::Str(ev.phase.clone())),
+        ("reason", AJ::Str(ev.reason.clone())),
+        ("status", AJ::Str(if ev.prep_paid_bond_missing { "prep_paid_bond_missing".to_string() } else { ev.reason.clone() })),
+        ("plan_digest", AJ::opt_str(&ev.plan_digest)),
+        ("run_id", AJ::Str(ev.run_id.clone())),
+        ("approved_at", if ev.approved_at > 0 { AJ::U(ev.approved_at as u128) } else { AJ::Null }),
+        ("conflict", AJ::opt_str(&ev.conflict)),
+        ("prep_paid_bond_missing", AJ::Bool(ev.prep_paid_bond_missing)),
+        ("result_present", AJ::Bool(ev.result_present)),
+        ("result_valid", AJ::Bool(ev.result_valid)),
+        ("result_ok", match ev.result_ok { Some(b) => AJ::Bool(b), None => AJ::Null }),
+        ("result_phase", AJ::opt_str(&ev.result_phase)),
+        ("result_complete", match ev.result_complete { Some(b) => AJ::Bool(b), None => AJ::Null }),
+        ("result_submitted", match ev.result_submitted { Some(b) => AJ::Bool(b), None => AJ::Null }),
+        ("result_plan_digest", AJ::opt_str(&ev.result_plan_digest)),
+        ("result_plan_digest_matches", AJ::Bool(ev.result_digest_matches)),
+        ("result_error", AJ::opt_str(&ev.result_error)),
+        ("result_fees_paid_atoms", AJ::opt_u64(ev.result_fees_paid_atoms)),
+        ("prep_payment_ids", acc_str_arr_aj(&ev.prep_payment_ids)),
+        ("merge_payment_ids", acc_str_arr_aj(&ev.merge_payment_ids)),
+        ("prep_payments", AJ::Arr(ev.prep_payments.iter().map(acc_recorded_payment_aj).collect())),
+        ("merges", AJ::Arr(ev.merges.iter().map(acc_recorded_payment_aj).collect())),
+        ("prep_fee_atoms", AJ::U(ev.prep_fee_atoms)),
+        ("merge_fee_atoms", AJ::U(ev.merge_fee_atoms)),
+        ("fees_paid_atoms", AJ::U(ev.fees_paid_atoms)),
+        ("prep_to_self_atoms", AJ::U(ev.prep_to_self_atoms)),
+        ("prep_final", AJ::Bool(ev.prep_final)),
+        ("prep_final_height", AJ::opt_u64(ev.prep_final_height)),
+        ("prep_status", prep_status),
+        ("bond_ids", acc_str_arr_aj(&ev.bond_ids)),
+        ("bond_index", AJ::opt_u64(ev.bond_index)),
+        ("bond_commitment", AJ::opt_str(&ev.bond_commitment)),
+        ("bond_reference_height", AJ::opt_u64(ev.bond_reference_height)),
+        ("bond_unconfirmed", AJ::Bool(ev.bond_unconfirmed)),
+        ("bond_deadline_height", AJ::opt_u64(ev.bond_deadline_height)),
+        ("node_tip_height", AJ::opt_u64(ev.node_tip_height)),
+        ("node_payment_window", AJ::opt_u64(ev.node_payment_window)),
+        ("deadline_passed", AJ::Bool(ev.deadline_passed)),
+        ("cache_at", AJ::opt_u64(ev.cache_at)),
+        ("cache_fresh", AJ::Bool(ev.cache_fresh)),
+        ("baseline_known", AJ::Bool(ev.baseline_known)),
+        ("baseline_idx", AJ::Arr(ev.baseline_idx.iter().map(|&x| AJ::U(x as u128)).collect())),
+        ("cache_idx_100", AJ::Arr(ev.cache_idx_100.iter().map(|&x| AJ::U(x as u128)).collect())),
+        ("new_bond_indices", AJ::Arr(ev.new_idx_100.iter().map(|&x| AJ::U(x as u128)).collect())),
+        ("zero_new_bonds", AJ::Bool(ev.zero_new_bonds)),
+        ("can_reconcile", AJ::Bool(ev.can_reconcile)),
+        ("can_dismiss", AJ::Bool(ev.can_dismiss)),
+        ("dismiss_state", AJ::opt_str(&ev.dismiss_state)),
+        ("dismiss_reason", AJ::opt_str(&ev.dismiss_reason)),
+        ("allowed_actions", AJ::Arr(allowed.into_iter().map(|s| AJ::Str(s.to_string())).collect())),
+    ])
+}
+
+fn acc_no_pending_approval_aj() -> AJ {
+    AJ::obj(vec![
+        ("intent_id", AJ::Null),
+        ("state", AJ::Str("none".to_string())),
+        ("phase", AJ::Str("none".to_string())),
+        ("reason", AJ::Str("no_pending_intent".to_string())),
+        ("status", AJ::Str("none".to_string())),
+        ("plan_digest", AJ::Null),
+        ("run_id", AJ::Str(String::new())),
+        ("approved_at", AJ::Null),
+        ("conflict", AJ::Null),
+        ("prep_paid_bond_missing", AJ::Bool(false)),
+        ("result_present", AJ::Bool(false)),
+        ("result_valid", AJ::Bool(false)),
+        ("result_ok", AJ::Null),
+        ("result_phase", AJ::Null),
+        ("result_complete", AJ::Null),
+        ("result_submitted", AJ::Null),
+        ("result_plan_digest", AJ::Null),
+        ("result_plan_digest_matches", AJ::Bool(false)),
+        ("result_error", AJ::Null),
+        ("result_fees_paid_atoms", AJ::Null),
+        ("prep_payment_ids", AJ::Arr(vec![])),
+        ("merge_payment_ids", AJ::Arr(vec![])),
+        ("prep_payments", AJ::Arr(vec![])),
+        ("merges", AJ::Arr(vec![])),
+        ("prep_fee_atoms", AJ::U(0)),
+        ("merge_fee_atoms", AJ::U(0)),
+        ("fees_paid_atoms", AJ::U(0)),
+        ("prep_to_self_atoms", AJ::U(0)),
+        ("prep_final", AJ::Bool(false)),
+        ("prep_final_height", AJ::Null),
+        ("prep_status", AJ::Arr(vec![])),
+        ("bond_ids", AJ::Arr(vec![])),
+        ("bond_index", AJ::Null),
+        ("bond_commitment", AJ::Null),
+        ("bond_reference_height", AJ::Null),
+        ("bond_unconfirmed", AJ::Bool(false)),
+        ("bond_deadline_height", AJ::Null),
+        ("node_tip_height", AJ::Null),
+        ("node_payment_window", AJ::Null),
+        ("deadline_passed", AJ::Bool(false)),
+        ("cache_at", AJ::Null),
+        ("cache_fresh", AJ::Bool(false)),
+        ("baseline_known", AJ::Bool(false)),
+        ("baseline_idx", AJ::Arr(vec![])),
+        ("cache_idx_100", AJ::Arr(vec![])),
+        ("new_bond_indices", AJ::Arr(vec![])),
+        ("zero_new_bonds", AJ::Bool(false)),
+        ("can_reconcile", AJ::Bool(false)),
+        ("can_dismiss", AJ::Bool(false)),
+        ("dismiss_state", AJ::Null),
+        ("dismiss_reason", AJ::Null),
+        ("allowed_actions", AJ::Arr(vec![])),
+    ])
+}
+
+fn acc_stake_request(plan_name: &str, result_name: Option<&str>, max_fee_atoms: u128, dry_run: bool) -> Result<J, String> {
+    let mut args: Vec<(String, AJ)> = vec![
+        ("amount".to_string(), AJ::Str("100".to_string())),
+        ("max_bonds".to_string(), AJ::Str("1".to_string())),
+        ("fee".to_string(), AJ::Str("0".to_string())),
+        ("send_fee".to_string(), AJ::Str("0".to_string())),
+        ("max_fee_atoms".to_string(), AJ::Str(max_fee_atoms.to_string())),
+        ("plan_json".to_string(), AJ::Str(plan_name.to_string())),
+    ];
+    if let Some(r) = result_name {
+        args.push(("result_json".to_string(), AJ::Str(r.to_string())));
+    }
+    if dry_run {
+        args.push(("dry_run".to_string(), AJ::Bool(true)));
+    }
+    let s = AJ::obj(vec![("cmd", AJ::Str("stake".to_string())), ("args", AJ::Obj(args))]).to_json();
+    parse_json(&s).map_err(|e| e.to_string())
+}
+
+/// Apply a stake result (or its absence / timeout) to the durable intent. Used by the commit
+/// watcher, and by reconcile for crash recovery. stdout/stderr tokens are never consulted.
+/// Returns the applied classification tag: "pending" (bond submitted), "prep_paid",
+/// "failed" (provably no money moved) or "unknown".
+#[allow(clippy::too_many_arguments)]
+fn acc_apply_result_outcome(root: &Path, intent_id: u64, result_raw: Option<&str>, timed_out: bool, node_tip: Option<u64>, payment_window: u64, now: u64, source: &str) -> String {
+    let _ = node_tip;
+    let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut engine = acc_load_engine(root);
+    let Some(p) = engine.pending.as_ref().filter(|p| p.id == intent_id) else {
+        return "nostate".to_string();
+    };
+    let approved_digest = if !p.plan.plan_digest.is_empty() { p.plan.plan_digest.clone() } else { p.plan.approval.as_ref().map(|a| a.plan_digest.clone()).unwrap_or_default() };
+    let total_fee = p.plan.approval.as_ref().map(|a| a.total_fee_atoms as u64).unwrap_or(0);
+    let fee_limit = p.plan.approval.as_ref().map(|a| a.fee_limit_atoms as u64).unwrap_or(0);
+    let current_state = p.state;
+    // The real run writes run/autostake.commit.plan.json before signing; when that plan exists
+    // and its digest differs from the approved plan the outcome is Unknown (never Failed).
+    let commit_plan_conflict: Option<String> = fs::read_to_string(root.join(ACC_AUTOSTAKE_COMMIT_PLAN_FILE))
+        .ok()
+        .and_then(|raw| autostake_plan::parse_plan(&raw).ok())
+        .and_then(|pl| if !approved_digest.is_empty() && pl.plan_digest != approved_digest { Some(format!("the real run planned digest {} which does not match the approved plan", pl.plan_digest)) } else { None });
+    let tag: &str;
+    if timed_out {
+        let rec = autobond::OutcomeRecord {
+            ok: false,
+            phase: "timeout".to_string(),
+            complete: false,
+            error: Some("the stake job did not finish before the wait limit; outcome unknown (never re-signed)".to_string()),
+            plan_digest: if approved_digest.is_empty() { None } else { Some(approved_digest.clone()) },
+            recorded_at: now,
+            source: source.to_string(),
+            ..Default::default()
+        };
+        let _ = engine.mark_unknown_with_outcome(intent_id, rec, now);
+        tag = "unknown";
+    } else {
+        match result_raw.and_then(|raw| autostake_plan::parse_result(raw).ok()) {
+            Some(res) => {
+                let exp = autostake_plan::ResultExpectations { plan_digest: &approved_digest, approved_total_fee_atoms: total_fee, fee_limit_atoms: std::cmp::max(total_fee, fee_limit) };
+                let class = match &commit_plan_conflict {
+                    Some(reason) => autostake_plan::OutcomeClass::Unknown { reason: reason.clone() },
+                    None => autostake_plan::classify_result(&res, &exp),
+                };
+                let rec = autostake_plan::outcome_record(&res, payment_window, now, source);
+                match class {
+                    autostake_plan::OutcomeClass::BondSubmitted { .. } => {
+                        let _ = engine.record_bond_submitted(intent_id, rec, now);
+                        tag = "pending";
+                    }
+                    autostake_plan::OutcomeClass::PrepPaid { .. } => {
+                        let _ = engine.mark_prep_paid(intent_id, rec, now);
+                        tag = "prep_paid";
+                    }
+                    autostake_plan::OutcomeClass::FailedNoMoney => {
+                        let why = res.error.clone().map(|e| acc_tail_chars(&e, 200)).unwrap_or_else(|| "the stake command finished without submitting a bond or payment".to_string());
+                        let _ = engine.mark_failed(intent_id, &format!("stake command failed before broadcast: {}", why), now);
+                        tag = "failed";
+                    }
+                    autostake_plan::OutcomeClass::Unknown { reason } => {
+                        let mut rec2 = rec;
+                        // Keep the parsed ids/fees for disclosure; the reason is recorded in the
+                        // outcome's phase marker (never as a node conflict).
+                        rec2.source = format!("{}:unknown", source);
+                        if let Some(e) = rec2.error.as_mut() {
+                            let extra = format!(" [{}]", acc_tail_chars(&reason, 160));
+                            e.push_str(&extra);
+                        } else {
+                            rec2.error = Some(acc_tail_chars(&reason, 200));
+                        }
+                        let _ = engine.mark_unknown_with_outcome(intent_id, rec2, now);
+                        tag = "unknown";
+                    }
+                }
+            }
+            None => {
+                let msg = match result_raw {
+                    None => "the stake result file is missing",
+                    Some(_) => "the stake result file is not a valid result document",
+                };
+                let rec = autobond::OutcomeRecord {
+                    ok: false,
+                    phase: "result_missing_or_malformed".to_string(),
+                    complete: false,
+                    error: Some(msg.to_string()),
+                    plan_digest: if approved_digest.is_empty() { None } else { Some(approved_digest.clone()) },
+                    recorded_at: now,
+                    source: source.to_string(),
+                    ..Default::default()
+                };
+                // From Unknown the state stays Unknown; from Submitting/Approved it becomes Unknown.
+                if matches!(current_state, autobond::IntentState::Submitting | autobond::IntentState::Approved | autobond::IntentState::Broadcast | autobond::IntentState::Pending | autobond::IntentState::Unknown) {
+                    let _ = engine.mark_unknown_with_outcome(intent_id, rec, now);
+                }
+                tag = "unknown";
+            }
+        }
+    }
+    let _ = acc_persist_engine(root, &engine);
+    let _ = fs::remove_file(root.join(ACC_AUTOSTAKE_JOB_FILE));
+    tag.to_string()
+}
+
+/// Reconcile late bonds of dismissed intents against the fresh cached bonds list: a recorded
+/// bond index that appears is archived once for that intent; a single unattributed new 100 Z0
+/// bond after a dismissal with no recorded bond is surfaced as "late_bond" (not counted).
+fn acc_reconcile_dismissed_late(root: &Path, engine: &mut autobond::Engine, now: u64) -> bool {
+    if engine.dismissed.is_empty() {
         return false;
+    }
+    let Some((at, out)) = acc_bonds_cache_parse(root) else { return false };
+    let list = acc_parse_bond_rows(&out);
+    let mut changed = false;
+    let snapshot = engine.dismissed.clone();
+    for d in snapshot {
+        if d.late_bond.is_some() || !d.baseline_known || at < d.at {
+            continue;
+        }
+        let new_idx: Vec<u64> = list.idx_100.iter().copied().filter(|ix| !d.baseline_idx.contains(ix)).collect();
+        if new_idx.is_empty() {
+            continue;
+        }
+        if let Some(rec) = d.recorded_bond_index {
+            if new_idx.contains(&rec) && engine.archive_late_bond(d.intent_id, rec, list.height, now).is_ok() {
+                changed = true;
+            }
+            continue;
+        }
+        if new_idx.len() == 1 && engine.archive_late_bond_unattributed(d.intent_id, new_idx[0], list.height, now).is_ok() {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Reconcile an unresolved automatic-bond intent against the cached bonds list and (Phase 3)
+/// the stake result JSON / preparing payment finality / creation deadline. Never broadcasts,
+/// never creates a replacement and never marks a bond confirmed from a job exit alone:
+/// confirmation needs the cache to be fetched at/after the approval time, a known baseline and
+/// EXACTLY ONE new 100 Z0 bond index, which must match the bond index recorded in the result
+/// when one was recorded. Returns true when the engine state changed.
+/// `allow_submitting_resolution`: a leftover Submitting intent with no running wallet job (e.g.
+/// after a dashboard restart) is moved to Unknown (or resolved from the result file) so it
+/// blocks new proposals until reconciled; while the job is running it is left.
+fn acc_reconcile_engine(root: &Path, engine: &mut autobond::Engine, now: u64, allow_submitting_resolution: bool) -> bool {
+    let node = acc_node_info(root);
+    let tx = |id: &str| acc_gettxstatus(root, id);
+    acc_reconcile_engine_with(root, engine, now, allow_submitting_resolution, &node, &tx)
+}
+
+fn acc_reconcile_engine_with(
+    root: &Path,
+    engine: &mut autobond::Engine,
+    now: u64,
+    allow_submitting_resolution: bool,
+    node: &AccNodeInfo,
+    tx_lookup: &dyn Fn(&str) -> Option<autostake_plan::TxStatus>,
+) -> bool {
+    let Some(p) = engine.pending.as_ref() else {
+        return acc_reconcile_dismissed_late(root, engine, now);
     };
     let id = p.id;
     let state = p.state;
     let approved_at = p.approved_at.unwrap_or(0);
+    let plan_digest = if !p.plan.plan_digest.is_empty() { p.plan.plan_digest.clone() } else { p.plan.approval.as_ref().map(|a| a.plan_digest.clone()).unwrap_or_default() };
+    let recorded_bond_index: Option<u64> = p.outcome.as_ref().and_then(|o| o.bonds.first().and_then(|b| b.index));
+    let outcome_snapshot = p.outcome.clone();
+    let total_fee = p.plan.approval.as_ref().map(|a| a.total_fee_atoms as u64).unwrap_or(0);
+    let fee_limit = p.plan.approval.as_ref().map(|a| a.fee_limit_atoms as u64).unwrap_or(0);
     // A freshly approved Submitting intent (within 120 s of approval) is never resolved to
     // Unknown by a status/reconcile poll: it covers the crash window between persisting the
     // durable intent and writing the starting job marker. After the grace window a Submitting
@@ -1311,11 +2368,63 @@ fn acc_reconcile_engine(root: &Path, engine: &mut autobond::Engine, now: u64, al
     let submitting_fresh_grace = state == autobond::IntentState::Submitting && approved_at > 0 && now.saturating_sub(approved_at) <= 120;
     let actionable = matches!(
         state,
-        autobond::IntentState::Broadcast | autobond::IntentState::Pending | autobond::IntentState::Unknown
+        autobond::IntentState::Broadcast | autobond::IntentState::Pending | autobond::IntentState::Unknown | autobond::IntentState::PrepPaid
     ) || (state == autobond::IntentState::Submitting && allow_submitting_resolution && !submitting_fresh_grace);
     if !actionable {
-        return false;
+        return acc_reconcile_dismissed_late(root, engine, now);
     }
+    let mut changed = false;
+    let mut zero_new_bonds = false;
+    // ---- 0. crash recovery: apply the stake result file for Submitting / Unknown intents ----
+    // (When no outcome was recorded yet, the result is applied first so a later confirmation
+    //  can match the bond index it recorded; confirmation itself is decided by the cache only.
+    //  A real-run plan in run/autostake.commit.plan.json whose digest differs from the approved
+    //  plan makes the result unusable: the outcome stays/becomes Unknown, never Failed.)
+    let commit_plan_conflict: Option<String> = fs::read_to_string(root.join(ACC_AUTOSTAKE_COMMIT_PLAN_FILE))
+        .ok()
+        .and_then(|raw| autostake_plan::parse_plan(&raw).ok())
+        .and_then(|pl| if !plan_digest.is_empty() && pl.plan_digest != plan_digest { Some(format!("the real run planned digest {} which does not match the approved plan", pl.plan_digest)) } else { None });
+    // A Submitting/Unknown intent whose recorded outcome carries no usable result (never
+    // recorded, a timeout, a missing/malformed result or an unknown classification) re-reads the
+    // durable result file: e.g. a job that finished after the watcher timed out is recovered.
+    let outcome_undecided = match &outcome_snapshot {
+        None => true,
+        Some(o) => o.phase == "timeout" || o.phase == "result_missing_or_malformed" || o.source.ends_with(":unknown"),
+    };
+    if commit_plan_conflict.is_none() && matches!(state, autobond::IntentState::Submitting | autobond::IntentState::Unknown) && outcome_undecided {
+        if let Ok(raw) = fs::read_to_string(root.join(ACC_AUTOSTAKE_RESULT_FILE)) {
+            if let Ok(res) = autostake_plan::parse_result(&raw) {
+                let exp = autostake_plan::ResultExpectations { plan_digest: &plan_digest, approved_total_fee_atoms: total_fee, fee_limit_atoms: std::cmp::max(total_fee, fee_limit) };
+                let class = autostake_plan::classify_result(&res, &exp);
+                let rec = autostake_plan::outcome_record(&res, node.payment_window, now, "reconcile");
+                match class {
+                    autostake_plan::OutcomeClass::BondSubmitted { .. } => {
+                        if engine.record_bond_submitted(id, rec, now).is_ok() {
+                            changed = true;
+                        }
+                    }
+                    autostake_plan::OutcomeClass::PrepPaid { .. } => {
+                        if engine.mark_prep_paid(id, rec, now).is_ok() {
+                            changed = true;
+                        }
+                    }
+                    autostake_plan::OutcomeClass::FailedNoMoney if state == autobond::IntentState::Submitting => {
+                        let why = res.error.clone().map(|e| acc_tail_chars(&e, 200)).unwrap_or_else(|| "the stake command finished without submitting a bond or payment".to_string());
+                        if engine.mark_failed(id, &format!("stake command failed before broadcast: {}", why), now).is_ok() {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if changed {
+                    // State changed from the result (Pending / PrepPaid / Failed). Confirmation
+                    // itself is only decided by the cached bonds list on a later reconcile pass.
+                    return true;
+                }
+            }
+        }
+    }
+    // ---- 1. confirmation (and conflict detection) against the fresh cached bonds list ----
     if approved_at > 0 {
         if let Some((at, out)) = acc_bonds_cache_parse(root) {
             if at >= approved_at {
@@ -1324,20 +2433,107 @@ fn acc_reconcile_engine(root: &Path, engine: &mut autobond::Engine, now: u64, al
                     // Exactly one new 100 Z0 bond index vs the baseline (never a bare count:
                     // two new bonds are ambiguous and never attributed).
                     let new_idx: Vec<u64> = list.idx_100.iter().copied().filter(|ix| !before.contains(ix)).collect();
-                    if new_idx.len() == 1 {
-                        if engine.mark_confirmed(id, list.height.unwrap_or(0), now).is_ok() {
+                    zero_new_bonds = new_idx.is_empty();
+                    if new_idx.len() == 1 && (recorded_bond_index.is_none() || recorded_bond_index == Some(new_idx[0])) {
+                        if engine.mark_confirmed_bond(id, list.height.unwrap_or(0), Some(new_idx[0]), now).is_ok() {
                             return true;
+                        }
+                    } else if !new_idx.is_empty() {
+                        let conflict = if new_idx.len() > 1 {
+                            format!("reconcile found {} new 100 Z0 bonds (indices {:?}); ambiguous, no bond confirmed automatically, manual review required", new_idx.len(), new_idx)
+                        } else {
+                            format!("reconcile found new 100 Z0 bond index {} but the result recorded bond index {}; no bond confirmed, manual review required", new_idx[0], recorded_bond_index.map(|x| x.to_string()).unwrap_or_else(|| "none".to_string()))
+                        };
+                        if engine.note_conflict(id, &conflict, now) {
+                            changed = true;
                         }
                     }
                 }
             }
         }
     }
-    match state {
-        autobond::IntentState::Broadcast => engine.reconcile(id, None, None, now).is_ok(),
-        autobond::IntentState::Submitting if allow_submitting_resolution && !submitting_fresh_grace => engine.mark_unknown(id, now).is_ok(),
-        _ => false,
+    // ---- 2. preparing/merge payment finality + creation deadline (PrepPaid / Pending / Unknown) ----
+    if let Some(p) = engine.pending.as_ref() {
+        if p.id == id {
+            let cur = p.state;
+            let o = p.outcome.clone();
+            let ids: Vec<String> = o.as_ref().map(|x| x.prep_payments.iter().chain(x.merges.iter()).map(|q| q.id.clone()).collect()).unwrap_or_default();
+            let already_final = o.as_ref().map_or(false, |x| x.prep_final);
+            if !ids.is_empty() && !already_final && matches!(cur, autobond::IntentState::Unknown | autobond::IntentState::PrepPaid | autobond::IntentState::Pending) {
+                let statuses: Vec<autostake_plan::TxStatus> = ids.iter().filter_map(|i| tx_lookup(i)).collect();
+                if statuses.len() == ids.len() {
+                    let (fin, h) = autostake_plan::prep_finality(&statuses);
+                    if fin && engine.mark_prep_finality(id, true, h, now) {
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(o) = &o {
+                let has_payments = !o.prep_payments.is_empty() || !o.merges.is_empty();
+                // A deadline computed while the node was offline was None: derive it now from
+                // the recorded unconfirmed creation reference and the node payment window
+                // (review fix: otherwise such an intent stayed Pending forever).
+                let deadline_opt = o.bond_deadline_height.or_else(|| {
+                    if node.payment_window > 0 {
+                        o.bonds.iter().find(|b| b.unconfirmed).and_then(|b| autostake_plan::creation_deadline(b.reference_height, node.payment_window))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(deadline) = deadline_opt {
+                    let tip = if node.online && node.height > 0 { Some(node.height) } else { None };
+                    if auto_deadline_passed_for_reconcile(deadline, tip) && zero_new_bonds {
+                        if cur == autobond::IntentState::Pending && has_payments {
+                            let mut rec = o.clone();
+                            rec.source = "reconcile".to_string();
+                            rec.conflict = None;
+                            rec.bond_deadline_height = Some(deadline);
+                            if engine.mark_prep_paid(id, rec, now).is_ok() {
+                                changed = true;
+                            }
+                        } else if cur == autobond::IntentState::Pending && !has_payments {
+                            let mut rec = o.clone();
+                            rec.error = Some(format!("the unconfirmed bond creation deadline (height {}) passed without a new 100 Z0 bond", deadline));
+                            rec.source = "reconcile".to_string();
+                            rec.bond_deadline_height = Some(deadline);
+                            if engine.mark_unknown_with_outcome(id, rec, now).is_ok() {
+                                changed = true;
+                            }
+                        } else if cur == autobond::IntentState::Unknown && has_payments {
+                            // The preparing payment was submitted and the creation window closed
+                            // with no bond: surface "prep_paid_bond_missing".
+                            let mut rec = o.clone();
+                            rec.source = "reconcile".to_string();
+                            if engine.mark_prep_paid(id, rec, now).is_ok() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    // ---- 4. state-specific transitions (never a replacement, never a failure from Unknown) ----
+    let cur = engine.pending.as_ref().filter(|p| p.id == id).map(|p| p.state);
+    match cur {
+        Some(autobond::IntentState::Broadcast) => {
+            if engine.reconcile(id, None, None, now).is_ok() {
+                changed = true;
+            }
+        }
+        Some(autobond::IntentState::Submitting) if allow_submitting_resolution && !submitting_fresh_grace => {
+            if engine.mark_unknown(id, now).is_ok() {
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    changed || acc_reconcile_dismissed_late(root, engine, now)
+}
+
+/// `deadline_passed` wrapper used by reconcile (kept separate so the helper is easy to test).
+fn auto_deadline_passed_for_reconcile(deadline: u64, tip: Option<u64>) -> bool {
+    autostake_plan::deadline_passed(deadline, tip)
 }
 
 // ---- live balances: watch snapshot interface, settings and status ---------------------------
@@ -1377,13 +2573,26 @@ fn acc_watch_scanner_ready(root: &Path) -> bool {
 ///     "pending_change_atoms": 0, "pending_out_atoms": 0, "deposits_atoms": 0,
 ///     "mining_rewards_atoms": 0, "staking_rewards_atoms": 0,
 ///     "mining_rewards_immature_atoms": 0, "staking_rewards_immature_atoms": 0, "note_count": 0
-///   }
+///   },
+///   // ---- additive v3.2.0 Phase 1 optional fields (all ignored when absent) ----
+///   "bonds_known": true,                // false = bond cache absent/stale: bonded/bond_count/
+///                                       // staking_rewards (and the total) are withheld
+///   "bond_cache_at": 1700000000,        // unix seconds of the verified bond cache (0 = unknown)
+///   "bond_cache_height": 123,           // node height the bond cache was read at (0 = unknown)
+///   "rewards": { "supported": true, "registered": true,
+///                "claimable_atoms": 0, "total_atoms": 0 },   // unclaimed reward-account credits
+///   "transfers": [                      // recent history, at most 100 entries exposed
+///     { "type": "in" | "out", "direction": "in", "kind": "payment", "amount_atoms": 0,
+///       "fee_atoms": 0, "height": 123, "confirmations": 3, "final": true, "spent": false }
+///   ]
 /// }
 /// ```
 /// All atom/count values are exact non-negative JSON integers below 2^53; any missing required
 /// field or invalid value invalidates the snapshot (it is treated as absent -> Unavailable).
 /// A top-level `watch` flag in the snapshot is ignored: the persisted identity-bound settings
-/// file is always authoritative.
+/// file is always authoritative. Unknown extra fields are ignored. The optional history entries
+/// are sanitized individually (malformed entries are skipped, strings are capped to safe token
+/// characters); `transfers`/`rewards` are only exposed while the evaluated state is Live.
 fn acc_parse_watch_snapshot(j: &J) -> Option<viewwatch::WatchInputs> {
     if !matches!(j, J::Obj(_)) {
         return None;
@@ -1416,7 +2625,23 @@ fn acc_parse_watch_snapshot(j: &J) -> Option<viewwatch::WatchInputs> {
         return None;
     }
     ins.snapshot_expired = bval("snapshot_expired").unwrap_or(false);
-    ins.lag_reason = sval("lag_reason").unwrap_or_default();
+    ins.lag_reason = acc_clean_text(&sval("lag_reason").unwrap_or_default(), 200);
+    // Additive bond provenance (optional). A legacy snapshot without the flag keeps the
+    // historical behaviour (bond cache known); a malformed flag fails closed to unknown, which
+    // withholds the bond-derived figures instead of trusting them.
+    ins.bonds_known = match j.get("bonds_known") {
+        None | Some(J::Null) => true,
+        Some(J::Bool(b)) => *b,
+        Some(_) => false,
+    };
+    ins.bond_cache_at = match j.get("bond_cache_at") {
+        None | Some(J::Null) => 0,
+        Some(v) => acc_j_u64(Some(v)).unwrap_or(0),
+    };
+    ins.bond_cache_height = match j.get("bond_cache_height") {
+        None | Some(J::Null) => 0,
+        Some(v) => acc_j_u64(Some(v)).unwrap_or(0),
+    };
     let lj = match j.get("ledger") {
         Some(l @ J::Obj(_)) => l,
         _ => return None,
@@ -1455,8 +2680,183 @@ fn acc_parse_watch_snapshot(j: &J) -> Option<viewwatch::WatchInputs> {
     Some(ins)
 }
 
+/// Printable text capped to `max_chars` characters (control characters removed); used for the
+/// optional snapshot `lag_reason` so an oversized/garbage string cannot bloat the status.
+fn acc_clean_text(raw: &str, max_chars: usize) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(max_chars).collect()
+}
+
+/// Sanitize a short token from the optional snapshot history: lower-case ASCII letters, digits,
+/// `-` and `_` only, capped to `max_chars`; anything else is dropped. An empty result becomes
+/// `fallback`. Never emits control characters, paths, spaces or quotes.
+fn acc_sanitize_token(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let mut out = String::new();
+    for b in raw.trim().bytes() {
+        let b = b.to_ascii_lowercase();
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' {
+            if out.len() >= max_chars {
+                break;
+            }
+            out.push(b as char);
+        }
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
+/// One sanitized recent transaction-history entry from the optional snapshot `transfers` array.
+/// Exact integer atoms; strings are sanitized tokens. Never carries an address, tx id or memo.
+#[derive(Clone, Debug, PartialEq)]
+struct AccWatchTransfer {
+    /// "in" | "out" (validated).
+    side: String,
+    /// UI classification token (sanitized `direction`, defaults to `side`).
+    direction: String,
+    /// Role token (`payment`, `miner`, `development`, `staking`, `founder`, `launch-reserve`, …;
+    /// sanitized, defaults to `unknown`).
+    kind: String,
+    amount_atoms: u128,
+    fee_atoms: u128,
+    height: u64,
+    confirmations: u64,
+    final_: bool,
+    spent: bool,
+}
+
+impl AccWatchTransfer {
+    fn to_aj(&self) -> AJ {
+        AJ::obj(vec![
+            ("type", AJ::Str(self.side.clone())),
+            ("direction", AJ::Str(self.direction.clone())),
+            ("kind", AJ::Str(self.kind.clone())),
+            ("amount_atoms", AJ::U(self.amount_atoms)),
+            ("fee_atoms", AJ::U(self.fee_atoms)),
+            ("height", AJ::U(self.height as u128)),
+            ("confirmations", AJ::U(self.confirmations as u128)),
+            ("final", AJ::Bool(self.final_)),
+            ("spent", AJ::Bool(self.spent)),
+        ])
+    }
+}
+
+/// Parse the optional `transfers` array of `run/watch.snapshot.json` additively. Every entry is
+/// validated individually: malformed entries are skipped (never shown with zeroed/guessed
+/// values), strings are sanitized, and at most `ACC_WATCH_MAX_TRANSFERS` entries are exposed.
+/// Absent or non-array `transfers` yields an empty list.
+fn acc_parse_watch_transfers(j: &J) -> Vec<AccWatchTransfer> {
+    let items = match j.get("transfers") {
+        Some(J::Arr(a)) => a,
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for it in items {
+        if out.len() >= ACC_WATCH_MAX_TRANSFERS {
+            break;
+        }
+        if !matches!(it, J::Obj(_)) {
+            continue;
+        }
+        let side = match it.get("type").and_then(|v| v.s()).map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if s == "in" || s == "out" => s,
+            _ => continue,
+        };
+        let Some(amount_atoms) = acc_j_atoms(it.get("amount_atoms")) else { continue };
+        let opt_atoms = |k: &str| -> Option<Option<u128>> {
+            match it.get(k) {
+                None | Some(J::Null) => Some(None),
+                Some(v) => acc_j_atoms(Some(v)).map(Some),
+            }
+        };
+        let Some(fee_atoms) = opt_atoms("fee_atoms") else { continue };
+        let opt_u = |k: &str| -> Option<Option<u64>> {
+            match it.get(k) {
+                None | Some(J::Null) => Some(None),
+                Some(v) => acc_j_u64(Some(v)).map(Some),
+            }
+        };
+        let Some(height) = opt_u("height") else { continue };
+        let Some(confirmations) = opt_u("confirmations") else { continue };
+        let opt_b = |k: &str| -> Option<Option<bool>> {
+            match it.get(k) {
+                None | Some(J::Null) => Some(None),
+                Some(J::Bool(b)) => Some(Some(*b)),
+                Some(_) => None,
+            }
+        };
+        let Some(final_) = opt_b("final") else { continue };
+        let Some(spent) = opt_b("spent") else { continue };
+        let kind = acc_sanitize_token(it.get("kind").and_then(|v| v.s()).unwrap_or(""), ACC_WATCH_KIND_MAX_CHARS, "unknown");
+        let direction = acc_sanitize_token(
+            it.get("direction").and_then(|v| v.s()).unwrap_or(""),
+            ACC_WATCH_DIRECTION_MAX_CHARS,
+            &side,
+        );
+        out.push(AccWatchTransfer {
+            side,
+            direction,
+            kind,
+            amount_atoms,
+            fee_atoms: fee_atoms.unwrap_or(0),
+            height: height.unwrap_or(0),
+            confirmations: confirmations.unwrap_or(0),
+            final_: final_.unwrap_or(false),
+            spent: spent.unwrap_or(false),
+        });
+    }
+    out
+}
+
+/// Optional unclaimed reward-account credits (watch-only `get_reward_account`), additive
+/// diagnostics — never part of the balance/ledger total.
+#[derive(Clone, Debug, PartialEq)]
+struct AccWatchRewards {
+    supported: bool,
+    registered: bool,
+    claimable_atoms: u128,
+    total_atoms: u128,
+}
+
+impl AccWatchRewards {
+    fn to_aj(&self) -> AJ {
+        AJ::obj(vec![
+            ("supported", AJ::Bool(self.supported)),
+            ("registered", AJ::Bool(self.registered)),
+            ("claimable_atoms", AJ::U(self.claimable_atoms)),
+            ("total_atoms", AJ::U(self.total_atoms)),
+        ])
+    }
+}
+
+/// Parse the optional `rewards` object of `run/watch.snapshot.json`: `claimable_atoms` and
+/// `total_atoms` are required exact non-negative integers with claimable <= total; optional
+/// `supported` / `registered` booleans default to true. Anything invalid yields `None` (the
+/// optional diagnostics are simply absent; the required snapshot fields are unaffected).
+fn acc_parse_watch_rewards(j: &J) -> Option<AccWatchRewards> {
+    let r = match j.get("rewards") {
+        Some(x @ J::Obj(_)) => x,
+        _ => return None,
+    };
+    let claimable_atoms = acc_j_atoms(r.get("claimable_atoms"))?;
+    let total_atoms = acc_j_atoms(r.get("total_atoms"))?;
+    if claimable_atoms > total_atoms {
+        return None;
+    }
+    // Absent/null flags keep the legacy default (true); a present non-boolean value is a
+    // malformed diagnostics object and yields None (fail closed; review fix).
+    let flag = |k: &str| match r.get(k) {
+        None | Some(J::Null) => Some(true),
+        Some(J::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    Some(AccWatchRewards { supported: flag("supported")?, registered: flag("registered")?, claimable_atoms, total_atoms })
+}
+
 /// Result of evaluating the live-balance watch state once (also used for the automatic-staking
-/// inputs so both features read the same snapshot).
+/// inputs so both features read the same snapshot, and by the wallet alert engine's monitor /
+/// ledger detectors so the status JSON is never re-parsed).
 struct AccWatchView {
     json: String,
     watch_enabled: bool,
@@ -1465,6 +2865,40 @@ struct AccWatchView {
     immature_atoms: Option<u128>,
     bonded_atoms: Option<u128>,
     pending_out_atoms: Option<u128>,
+    /// `viewwatch::BalanceState::as_str()` (`live|stale|unavailable|cached`).
+    balance_state: String,
+    /// `viewwatch::Indicator::as_str()` (`green|yellow|red`).
+    indicator: String,
+    /// Fixed monitor reason code (`alerts::MONITOR_REASON_CODES`) for non-Live samples.
+    reason_code: &'static str,
+    /// Watching is enabled but no parsable scanner snapshot exists (Unavailable / Red).
+    scanner_missing: bool,
+    /// Snapshot timestamp / scan height / ledger of the current Live snapshot (all `None` unless
+    /// Live: stale/unavailable/cached snapshots never feed the ledger-delta detector).
+    snapshot_at: Option<u64>,
+    scan_height: Option<u64>,
+    ledger: Option<viewwatch::Ledger>,
+}
+
+impl AccWatchView {
+    /// Last Live ledger counters in wallet-alert-engine form (`None` unless Live) — the
+    /// observed baseline for ledger-derived alert events (deposits, rewards, maturity).
+    fn observed_ledger(&self) -> Option<alerts::ObservedLedger> {
+        let l = self.ledger.as_ref()?;
+        Some(alerts::ObservedLedger {
+            scan_height: self.scan_height?,
+            snapshot_at: self.snapshot_at?,
+            deposits_atoms: l.deposits_atoms,
+            mining_rewards_atoms: l.mining_rewards_atoms,
+            staking_rewards_atoms: l.staking_rewards_atoms,
+            mining_rewards_immature_atoms: l.mining_rewards_immature_atoms,
+            staking_rewards_immature_atoms: l.staking_rewards_immature_atoms,
+            immature_atoms: l.immature_atoms,
+            spendable_atoms: l.spendable_atoms,
+            bonded_atoms: l.bonded_atoms,
+            bond_count: l.bond_count,
+        })
+    }
 }
 
 /// Evaluate `/api/watch/status` and the `/api/status` embedded `watch` object from persisted
@@ -1482,12 +2916,31 @@ fn acc_watch_view(b: &Arc<Base>, now: u64, unlocked_override: Option<bool>) -> A
         None => !b.wallet.is_unlocked(),
     };
     let screen_locked = app_lock_load(root).get("lock_on_screen_off").and_then(|v| v.b()).unwrap_or(true);
-    let parsed = fs::read_to_string(root.join(ACC_WATCH_SNAPSHOT_FILE))
-        .ok()
-        .and_then(|s| parse_json(&s).ok())
-        .and_then(|j| acc_parse_watch_snapshot(&j))
+    let snap_path = root.join(ACC_WATCH_SNAPSHOT_FILE);
+    // Distinguish "no snapshot written yet" (normal right after enrolment, while the first full
+    // scan runs) from "a snapshot file exists but is unreadable": the UI message must not send a
+    // healthy first-time user to revoke and re-enrol (review fix). Too large / empty counts as
+    // present-but-unreadable, absent as missing.
+    let snap_meta = match fs::metadata(&snap_path) {
+        Ok(m) if m.is_file() => Some(m),
+        _ => None,
+    };
+    let snapshot_missing = snap_meta.is_none();
+    let snap_doc = match snap_meta {
+        Some(m) if m.len() > 0 && m.len() <= ACC_WATCH_MAX_SNAPSHOT_BYTES => {
+            fs::read_to_string(&snap_path).ok().and_then(|s| parse_json(&s).ok())
+        }
+        _ => None,
+    };
+    let parsed = snap_doc
+        .as_ref()
+        .and_then(|j| acc_parse_watch_snapshot(j))
         // A future-dated snapshot is invalid (clock/forgery) and never evaluated as fresh.
         .filter(|ins| ins.snapshot_at <= now);
+    // Optional additive history/diagnostics from the same snapshot document (strictly optional:
+    // absent or malformed entries never affect the required snapshot fields above).
+    let transfers = snap_doc.as_ref().map(acc_parse_watch_transfers).unwrap_or_default();
+    let rewards = snap_doc.as_ref().and_then(acc_parse_watch_rewards);
     let (mut ins, scanner_note) = match parsed {
         Some(ins) => (ins, false),
         None => {
@@ -1496,6 +2949,10 @@ fn acc_watch_view(b: &Arc<Base>, now: u64, unlocked_override: Option<bool>) -> A
             ins.view_level = if watch_on { "unreadable".to_string() } else { "unavailable".to_string() };
             ins.connected = false;
             ins.canonical = false;
+            // No parsed snapshot: no verified bond cache provenance is known.
+            ins.bonds_known = false;
+            ins.bond_cache_at = 0;
+            ins.bond_cache_height = 0;
             (ins, watch_on)
         }
     };
@@ -1517,6 +2974,18 @@ fn acc_watch_view(b: &Arc<Base>, now: u64, unlocked_override: Option<bool>) -> A
     }
     let auto_display = acc_autostake_enabled(root, &identity, now);
     let permission = acc_alerts_permission(root);
+    let live = watch_on && st.balance_state == viewwatch::BalanceState::Live;
+    // Additive history/diagnostics are only exposed while the state is Live (same rule as the
+    // balance figures: Stale / Unavailable / Cached never expose snapshot values).
+    let transfers_json = if live {
+        AJ::Arr(transfers.iter().map(|t| t.to_aj()).collect())
+    } else {
+        AJ::Arr(Vec::new())
+    };
+    let rewards_json = match (live, &rewards) {
+        (true, Some(r)) => r.to_aj(),
+        _ => AJ::Null,
+    };
     let fields = AJ::Arr(
         st.fields
             .iter()
@@ -1552,11 +3021,25 @@ fn acc_watch_view(b: &Arc<Base>, now: u64, unlocked_override: Option<bool>) -> A
         ("last_success_at", AJ::opt_u64(st.last_success_at)),
         ("stale_reason", AJ::opt_str(&st.stale_reason)),
         ("view_level", AJ::Str(ins.view_level.clone())),
+        // Additive: true when no scanner snapshot file exists yet (first scan still running);
+        // false when a snapshot exists (valid or unreadable). Lets the UI tell the two apart.
+        ("snapshot_missing", AJ::Bool(snapshot_missing)),
         ("fields", fields),
         ("permission", AJ::Str(permission)),
+        // Additive v3.2.0 Phase 1: honest bond provenance (verified_cache | unknown |
+        // unavailable) and recent history / unclaimed reward-account diagnostics.
+        ("bonds_known", AJ::Bool(st.bonds_known)),
+        ("bonds_source", AJ::Str(st.bonds_source().to_string())),
+        ("bond_cache_at", AJ::opt_u64((st.bond_cache_at > 0).then_some(st.bond_cache_at))),
+        ("bond_cache_height", AJ::opt_u64((st.bond_cache_height > 0).then_some(st.bond_cache_height))),
+        ("transfers", transfers_json),
+        ("rewards", rewards_json),
     ])
     .to_json();
-    let live = watch_on && st.balance_state == viewwatch::BalanceState::Live;
+    // Wallet-alert monitor/ledger inputs: fixed reason code (never the status text, which
+    // includes heights) and the Live-only ledger counters (stale/unavailable snapshots never
+    // feed the delta detector).
+    let reason_code = alerts::monitor_reason_code(watch_on, scanner_note, st.stale_reason.as_deref().unwrap_or(""));
     AccWatchView {
         json,
         watch_enabled: watch_on,
@@ -1565,111 +3048,261 @@ fn acc_watch_view(b: &Arc<Base>, now: u64, unlocked_override: Option<bool>) -> A
         immature_atoms: if live { st.immature_atoms } else { None },
         bonded_atoms: if live { st.bonded_atoms } else { None },
         pending_out_atoms: if live { st.pending_out_atoms } else { None },
+        balance_state: st.balance_state.as_str().to_string(),
+        indicator: st.indicator.as_str().to_string(),
+        reason_code,
+        scanner_missing: scanner_note,
+        snapshot_at: if live { Some(ins.snapshot_at) } else { None },
+        scan_height: if live { Some(ins.scan_height) } else { None },
+        // Withheld bond-derived zeros (bonds_known=false) must not feed the alert delta detector:
+        // treat an unknown-bond Live sample as a gap and re-baseline silently (review fix).
+        ledger: if live && st.bonds_known { Some(ins.ledger.clone()) } else { None },
     }
 }
 
-// ---- wallet alerts: settings + redacted in-app history --------------------------------------
+// ---- wallet alerts: persisted outbox state, detection engine and status ---------------------
 
-/// `run/alerts.json` — persisted wallet-alert settings and in-app history:
-/// ```json
-/// {
-///   "version": 1,
-///   "notifications": false,                 // owner opt-in (default off)
-///   "permission": "granted"|"denied"|"unknown",  // Android POST_NOTIFICATIONS state
-///   "system_blocked": false,
-///   "history": [ {"id":"...","kind":"deposit|mining_mature|staking_mature|bond_confirmed|bond_failed|monitor_failed","at":1700000000,"amount_z0":"..."} ],
-///   "seen": ["<event id>"],                 // dedupe ids (alerts.rs policy)
-///   "duplicates": 0,
-///   "system_alerts": 0,
-///   "updated_at": 1700000000
-/// }
-/// ```
-/// The API never returns the stored history fields verbatim: entries are mapped to the generic
-/// public title/body of their kind (redacted per the alerts policy: no amount, address, txid or
-/// identifier), and event ids only as dedupe keys.
-fn acc_alerts_doc(root: &Path) -> Option<J> {
-    let raw = fs::read_to_string(root.join(ACC_ALERTS_FILE)).ok()?;
-    let j = parse_json(&raw).ok()?;
-    if matches!(j, J::Obj(_)) {
-        Some(j)
-    } else {
-        None
+/// Load `run/alerts.json` (version 2; tolerant of version 1 docs, missing fields defaulted) and
+/// fail closed on corruption: an unparseable doc is moved aside once to `run/alerts.json.corrupt`
+/// and the default state is returned (`baseline_at = 0`), so the next tick takes a silent
+/// baseline and a corrupt file can never replay a burst of notifications.
+fn acc_alerts_load(root: &Path) -> alerts::OutboxState {
+    let p = root.join(ACC_ALERTS_FILE);
+    match fs::read_to_string(&p) {
+        Ok(raw) => match alerts::OutboxState::from_json(&raw) {
+            Ok(st) => st,
+            Err(_) => {
+                let keep = root.join("run/alerts.json.corrupt");
+                if !keep.exists() {
+                    let _ = fs::rename(&p, &keep);
+                }
+                alerts::OutboxState::default()
+            }
+        },
+        Err(_) => alerts::OutboxState::default(),
     }
 }
 
+/// Persist `run/alerts.json` atomically, owner-only (0600) on unix.
+fn acc_alerts_save(root: &Path, st: &alerts::OutboxState) -> Result<(), String> {
+    acc_write_atomic(root, ACC_ALERTS_FILE, &st.to_json())
+}
+
+/// Android POST_NOTIFICATIONS state last reported by an ack (default `unknown`; never
+/// fabricated as `granted`).
 fn acc_alerts_permission(root: &Path) -> String {
-    let p = acc_alerts_doc(root)
-        .and_then(|j| j.get("permission").and_then(|v| v.s()).map(|s| s.trim().to_ascii_lowercase()))
-        .unwrap_or_default();
-    match p.as_str() {
-        "granted" | "denied" | "unknown" => p,
-        // Never fabricate "granted": without a real Android POST_NOTIFICATIONS report the state
-        // is unknown.
-        _ => "unknown".to_string(),
-    }
+    acc_alerts_load(root).permission
 }
 
+/// The 10 per-category toggles as the `categories` object (`<kind>: bool`).
+fn acc_alerts_toggles_aj(t: &alerts::AlertToggles) -> AJ {
+    AJ::Obj(alerts::ALL_KINDS.iter().map(|k| (k.as_str().to_string(), AJ::Bool(t.is_on(*k)))).collect())
+}
+
+/// Android system notifications are blocked when the app reported it, or when the runtime
+/// permission is denied (a v1 doc with `permission:"denied"` and no explicit flag).
+fn acc_alerts_system_blocked(st: &alerts::OutboxState) -> bool {
+    st.system_blocked || st.permission == "denied"
+}
+
+/// `GET /api/alerts/status` (and the `/api/status` embedded `alerts` object). History entries are
+/// mapped to the generic public title/body of their kind (redacted per the alerts policy: never
+/// an amount, address, txid or identifier); event ids are only dedupe keys (ledger-derived ids
+/// are opaque hashes). `categories`, `acked_seq`, `outbox_seq`, `pending`, `last_event_at`,
+/// `baseline_pending`, `monitor_state` and `permission_at` are the v3.2.0 Phase 2 additions.
 fn acc_alerts_status_aj(root: &Path) -> AJ {
-    let doc = acc_alerts_doc(root);
-    let notifications = doc.as_ref().and_then(|j| j.get("notifications")).and_then(|v| v.b()).unwrap_or(false);
-    let permission = acc_alerts_permission(root);
-    let system_blocked = doc
-        .as_ref()
-        .and_then(|j| j.get("system_blocked"))
-        .and_then(|v| v.b())
-        .unwrap_or(permission == "denied");
-    let duplicates = doc.as_ref().and_then(|j| acc_j_u64(j.get("duplicates"))).unwrap_or(0);
-    let system_alerts = doc.as_ref().and_then(|j| acc_j_u64(j.get("system_alerts"))).unwrap_or(0);
-    let mut history: Vec<(String, alerts::AlertKind, u64)> = Vec::new();
-    if let Some(J::Arr(items)) = doc.as_ref().and_then(|j| j.get("history")) {
-        for it in items {
-            let Some(kind_s) = it.get("kind").and_then(|v| v.s()) else { continue };
-            let Some(kind) = alerts::AlertKind::from_str(kind_s) else { continue };
-            let at = acc_j_u64(it.get("at")).unwrap_or(0);
-            let id = it
-                .get("id")
-                .and_then(|v| v.s())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{}-{}", kind.as_str(), at));
-            history.push((id, kind, at));
-        }
-    }
+    let st = acc_alerts_load(root);
+    let permission = st.permission.clone();
+    let system_blocked = acc_alerts_system_blocked(&st);
     // Unique (kind, id) alert events (alerts::AlertLog::unique_event_count semantics).
-    let mut uniq: Vec<(alerts::AlertKind, String)> = Vec::new();
-    for (id, k, _) in &history {
-        if !uniq.iter().any(|(k2, id2)| k2 == k && id2 == id) {
-            uniq.push((*k, id.clone()));
+    let mut uniq: Vec<(alerts::AlertKind, &str)> = Vec::new();
+    for ev in &st.history {
+        if !uniq.iter().any(|(k, id)| *k == ev.kind && *id == ev.id.as_str()) {
+            uniq.push((ev.kind, ev.id.as_str()));
         }
     }
     let hist_aj = AJ::Arr(
-        history
+        st.history
             .iter()
-            .map(|(id, k, at)| {
+            .map(|ev| {
                 AJ::obj(vec![
-                    ("id", AJ::Str(id.clone())),
-                    ("kind", AJ::Str(k.as_str().to_string())),
-                    ("title", AJ::Str(k.public_title().to_string())),
-                    ("body", AJ::Str(k.public_body().to_string())),
-                    ("at", AJ::U(*at as u128)),
+                    ("id", AJ::Str(ev.id.clone())),
+                    ("kind", AJ::Str(ev.kind.as_str().to_string())),
+                    ("title", AJ::Str(ev.kind.public_title().to_string())),
+                    ("body", AJ::Str(ev.kind.public_body().to_string())),
+                    ("at", AJ::U(ev.at as u128)),
                 ])
             })
             .collect(),
     );
+    // Deliverable events not yet acked by Android (0 while the master switch is off).
+    let pending = if st.notifications { st.pending_count(&st.toggles) } else { 0 };
     AJ::obj(vec![
         ("ok", AJ::Bool(true)),
-        ("notifications", AJ::Bool(notifications)),
+        ("notifications", AJ::Bool(st.notifications)),
         ("permission", AJ::Str(permission)),
         ("system_blocked", AJ::Bool(system_blocked)),
+        // Additive alias matching the acceptance contract field name (`system_blocked`).
+        ("system_notifications_blocked", AJ::Bool(system_blocked)),
         ("unique_event_count", AJ::U(uniq.len() as u128)),
-        ("duplicates", AJ::U(duplicates as u128)),
+        ("duplicates", AJ::U(st.duplicates as u128)),
         ("history", hist_aj),
-        ("system_alerts", AJ::U(system_alerts as u128)),
+        ("system_alerts", AJ::U(st.system_alerts as u128)),
+        ("categories", acc_alerts_toggles_aj(&st.toggles)),
+        ("acked_seq", AJ::U(st.acked_seq as u128)),
+        ("outbox_seq", AJ::U(st.seq as u128)),
+        ("pending", AJ::U(pending as u128)),
+        ("last_event_at", AJ::opt_u64(st.last_event_at())),
+        ("baseline_pending", AJ::Bool(st.baseline_at == 0)),
+        ("monitor_state", AJ::Str(st.monitor.phase.clone())),
+        ("permission_at", AJ::U(st.permission_at as u128)),
     ])
 }
 
 fn acc_alerts_status_json(root: &Path) -> String {
     acc_alerts_status_aj(root).to_json()
+}
+
+/// Map the durable autostake engine to the alert engine's typed view. `suppress` (identity
+/// mismatch: fail closed) yields an empty view so no autostake-sourced event can be emitted and
+/// no watermark advances.
+fn acc_alerts_autostake_view(engine: &autobond::Engine, suppress: bool) -> alerts::AutostakeView {
+    if suppress {
+        return alerts::AutostakeView::default();
+    }
+    let pending = engine.pending.as_ref().map(|p| alerts::AutostakePending {
+        intent_id: p.id,
+        state: p.state.as_str().to_string(),
+        at: p.approved_at.unwrap_or(p.created_at),
+        bond_atoms: p.plan.bond_atoms,
+    });
+    let history = engine
+        .history
+        .iter()
+        .map(|h| alerts::AutostakeEntry { id: h.id, state: h.state.clone(), at: h.at, amount_atoms: h.amount_atoms })
+        .collect();
+    alerts::AutostakeView { pending, history }
+}
+
+/// True when the alert tick should run the autostake evaluation first: a pending intent (so its
+/// outcome is reconciled) or an enabled, authorised engine (so a warranted 100 Z0 bond proposal
+/// is queued even with no UI open). Read-only; `acc_autostake_status_json` handles the identity
+/// binding / fail-closed side and persists any change.
+fn acc_autostake_needs_tick(root: &Path) -> bool {
+    let e = acc_load_engine(root);
+    e.pending.is_some() || (e.settings.enabled && e.settings.authorised)
+}
+
+/// Build the monitor sample from the evaluated watch view: `red` = indicator red (Unavailable or
+/// Stale/Red disconnected), otherwise Yellow states only alert after `MONITOR_GRACE_SECS`.
+fn acc_monitor_sample(w: &AccWatchView, now: u64) -> alerts::MonitorSample {
+    let live = w.live && w.balance_state == "live";
+    let reason_code = if !w.watch_enabled {
+        "disabled"
+    } else if w.scanner_missing {
+        "no_snapshot"
+    } else {
+        w.reason_code
+    };
+    alerts::MonitorSample {
+        watch_enabled: w.watch_enabled,
+        live,
+        red: w.indicator == "red",
+        reason_code,
+        now,
+    }
+}
+
+/// Wallet alert engine tick (`alerts.md` section 4.5). Detects events from (a) consecutive Live
+/// watch-snapshot ledger deltas, (b) durable `run/autostake.json` proposal/history transitions
+/// and (c) the read-only monitor state transitions; appends them to the bounded outbox/history
+/// in `run/alerts.json` version 2 under `ACC_LOCK` and persists atomically. Nothing is detected
+/// while the master switch is off; the first tick after enable takes a silent baseline; the tick
+/// is write-free when nothing moved.
+///
+/// Lock order: the autostake evaluation (which takes `ACC_LOCK` itself) runs BEFORE `ACC_LOCK`
+/// is taken here; `ACC_LOCK` is then held only for the short read-modify-write (ACC_LOCK ->
+/// wallet mutexes only, never across a node RPC or a waited wallet job).
+fn acc_alerts_tick(b: &Arc<Base>, now: u64) {
+    let _ = acc_alerts_tick_impl(b, now, false);
+}
+
+/// Same as [`acc_alerts_tick`] but returns the evaluated watch view (used by `/api/watch/status`
+/// so the view is built once). `auto_evaluated` = the caller already ran the autostake status
+/// evaluation for this request (GET /api/autostake/status), so it is not run a second time.
+fn acc_alerts_tick_impl(b: &Arc<Base>, now: u64, auto_evaluated: bool) -> AccWatchView {
+    // 1. Autostake evaluation FIRST, outside ACC_LOCK. Only while wallet alerts are enabled:
+    //    with the master switch off the alerts tick has no side effects on the staking engine.
+    let pre_load = acc_alerts_load(&b.root);
+    let baseline_pending = pre_load.notifications && pre_load.baseline_at == 0;
+    // Take the silent baseline before any autostake evaluation when notifications were just
+    // enabled, so a proposal queued by that first tick is still announced (review fix).
+    if !baseline_pending && !auto_evaluated && pre_load.notifications && acc_autostake_needs_tick(&b.root) {
+        let _ = acc_autostake_status_json(b, now);
+    }
+    let watch = acc_watch_view(b, now, None);
+    {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = acc_alerts_load(&b.root);
+        if !st.notifications {
+            return watch;
+        }
+        let identity = b.wallet.identity_basis();
+        let mut engine = acc_load_engine(&b.root);
+        // Bound in memory only (never persisted here; the autostake routes own persistence).
+        let (bound, _) = acc_engine_bind(&mut engine, &identity, now);
+        let identity_mismatch = !engine.settings.identity.trim().is_empty() && !bound;
+        let auto = acc_alerts_autostake_view(&engine, identity_mismatch);
+        let sample = acc_monitor_sample(&watch, now);
+        if st.baseline_at == 0 {
+            // Silent baseline: first tick after enable / re-enable / corrupt file. Records the
+            // current ledger, autostake watermarks and monitor phase without emitting anything.
+            let observed = watch.observed_ledger();
+            st.baseline(observed.as_ref(), &auto, &sample, now);
+            let _ = acc_alerts_save(&b.root, &st);
+            return watch;
+        }
+        let mut cands: Vec<alerts::Candidate> = Vec::new();
+        let mut changed = false;
+        // (a) Ledger deltas only between consecutive Live canonical snapshots; a non-Live sample
+        //     clears `observed` so the next Live snapshot silently re-baselines (gap policy); a
+        //     rollback/reorg yields no events and silently replaces `observed`.
+        if watch.live {
+            let cur = watch.observed_ledger();
+            if let (Some(prev), Some(cur)) = (st.observed.as_ref(), cur.as_ref()) {
+                cands.extend(alerts::detect_ledger_events(prev, cur));
+            }
+            if st.observed != cur {
+                st.observed = cur;
+                changed = true;
+            }
+        } else if st.observed.is_some() {
+            st.observed = None;
+            changed = true;
+        }
+        // (b) Autostake proposal (Proposed) / confirmed / failed transitions (watermark dedupe).
+        let hw_before = st.autostake;
+        cands.extend(alerts::detect_autostake_events(&auto, &mut st.autostake));
+        if st.autostake != hw_before {
+            changed = true;
+        }
+        // (c) Monitor interruption / recovery: red immediate, yellow after the grace period,
+        //     once per episode, recovery once after a notified episode.
+        let mon_before = st.monitor.clone();
+        if let Some(c) = alerts::detect_monitor_event(&mut st.monitor, &sample) {
+            cands.push(c);
+        }
+        if st.monitor != mon_before {
+            changed = true;
+        }
+        cands.sort_by(|a, b| (a.at, a.id.as_str()).cmp(&(b.at, b.id.as_str())));
+        let added = st.ingest(cands, now);
+        if added > 0 || changed {
+            st.updated_at = now;
+            let _ = acc_alerts_save(&b.root, &st);
+        }
+    }
+    watch
 }
 
 // ---- automatic staking: conservative BondInputs ---------------------------------------------
@@ -1733,7 +3366,10 @@ fn acc_bond_inputs(
         ins.tip_matches = true;
         ins.free_spendable_atoms = watch.spendable_atoms.unwrap_or(0);
         ins.immature_atoms = watch.immature_atoms.unwrap_or(0);
-        ins.bonded_atoms = watch.bonded_atoms.unwrap_or(0);
+        // Live snapshot with unknown bond provenance (`bonds_known:false`): the bonded figure
+        // is withheld from the API, so read the same separately verified bond cache the scanner
+        // uses instead of silently treating it as zero.
+        ins.bonded_atoms = watch.bonded_atoms.unwrap_or_else(|| acc_bonded_from_cache(root));
         ins.pending_reserved_atoms = watch.pending_out_atoms.unwrap_or(0);
     } else {
         let fresh = facts.unlocked
@@ -1765,38 +3401,76 @@ fn acc_bond_inputs(
 /// formatted fee limit and a short (non-secret) wallet identity fingerprint.
 fn acc_autostake_status_json(b: &Arc<Base>, now: u64) -> String {
     let root = &b.root;
-    let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let identity = b.wallet.identity_basis();
-    let mut engine = acc_load_engine(root);
-    let (_, mut changed) = acc_engine_bind(&mut engine, &identity, now);
-    let node = acc_node_info(root);
-    let synced = acc_node_synced(root, &node);
-    let facts = acc_wallet_facts(b, &node, synced);
-    let watch = acc_watch_view(b, now, Some(facts.unlocked));
-    let ins = acc_bond_inputs(root, &engine, &node, &watch, &facts, synced, now);
-    let owned = acc_submitting_job_owned(&b.wallet, root);
-    if acc_reconcile_engine(root, &mut engine, now, !facts.busy && !owned) {
-        changed = true;
-    }
-    let ev = engine.evaluate(&ins);
-    if engine.pending.is_none() && ev.state == autobond::AutoState::Approval {
-        if engine.queue_proposal(&ins, now, &node.tip_hash).is_ok() {
+    let (base, short, fee_limit_atoms) = {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let identity = b.wallet.identity_basis();
+        let mut engine = acc_load_engine(root);
+        let had_identity = !engine.settings.identity.trim().is_empty();
+        let (bound, mut changed) = acc_engine_bind(&mut engine, &identity, now);
+        let identity_mismatch = had_identity && !bound;
+        let node = acc_node_info(root);
+        let synced = acc_node_synced(root, &node);
+        let facts = acc_wallet_facts(b, &node, synced);
+        let watch = acc_watch_view(b, now, Some(facts.unlocked));
+        let ins = acc_bond_inputs(root, &engine, &node, &watch, &facts, synced, now);
+        let owned = acc_submitting_job_owned(&b.wallet, root);
+        if !identity_mismatch && acc_reconcile_engine(root, &mut engine, now, !facts.busy && !owned) {
             changed = true;
         }
-    }
-    if changed {
-        let _ = acc_persist_engine(root, &engine);
-    }
-    let base = engine.status_json(&ins);
-    let short = acc_short_identity(&engine.settings.identity);
+        let ev = engine.evaluate(&ins);
+        if engine.pending.is_none() && ev.state == autobond::AutoState::Approval {
+            if engine.queue_proposal(&ins, now, &node.tip_hash).is_ok() {
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = acc_persist_engine(root, &engine);
+        }
+        (engine.status_json(&ins), acc_short_identity(&engine.settings.identity), ins.max_fee_atoms)
+    };
+    // Additive Phase 3 approval view. Computed outside ACC_LOCK so the read-only node RPC
+    // lookups (gettxstatus / getstakepool) never run while the lock is held.
+    let node = acc_node_info(root);
+    let (ae, approval_aj) = acc_approval_snapshot(b, &node, now);
+    let can_dismiss = ae.as_ref().map_or(false, |e| e.can_dismiss);
+    let can_reconcile = ae.as_ref().map_or(false, |e| e.can_reconcile);
+    let approval_phase = ae.as_ref().map(|e| e.phase.clone()).unwrap_or_else(|| "none".to_string());
     acc_json_insert_fields(
         &base,
         &[
-            ("fee_limit_z0", AJ::Str(autobond::fmt_z0_atoms(ins.max_fee_atoms))),
+            ("fee_limit_z0", AJ::Str(autobond::fmt_z0_atoms(fee_limit_atoms))),
             ("wallet_identity", AJ::Str(short.clone())),
             ("identity", AJ::Str(short)),
+            ("approval", approval_aj),
+            ("can_dismiss", AJ::Bool(can_dismiss)),
+            ("can_reconcile", AJ::Bool(can_reconcile)),
+            ("approval_phase", AJ::Str(approval_phase)),
         ],
     )
+}
+
+/// Snapshot the pending intent under ACC_LOCK and compute its approval evidence (cache,
+/// result file, node tip/window, read-only payment lookups) outside the lock.
+fn acc_approval_snapshot(b: &Arc<Base>, node: &AccNodeInfo, now: u64) -> (Option<AccApprovalEvidence>, AJ) {
+    let root = &b.root;
+    let snap = {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut engine = acc_load_engine(root);
+        let identity = b.wallet.identity_basis();
+        let _ = acc_engine_bind(&mut engine, &identity, now);
+        acc_pending_snap(&engine)
+    };
+    match snap {
+        None => (None, acc_no_pending_approval_aj()),
+        Some(s) => {
+            let busy = b.wallet.is_busy();
+            let tx = |id: &str| acc_gettxstatus(root, id);
+            let sp = |id: &str| acc_stakepool_has_id(root, id);
+            let ev = acc_approval_evidence(root, &s, node, busy, &tx, &sp);
+            let aj = acc_approval_aj(&ev);
+            (Some(ev), aj)
+        }
+    }
 }
 
 // ---- automatic staking: route helpers (pure enough for unit tests) --------------------------
@@ -1953,18 +3627,39 @@ fn acc_route_autostake_cancel(b: &Arc<Base>, now: u64) -> String {
 /// POST /api/autostake/reconcile: reconcile an unresolved intent against the cached bonds list
 /// and wallet state. Never broadcasts anything and never creates a replacement.
 fn acc_route_autostake_reconcile(b: &Arc<Base>, now: u64) -> String {
+    let mut mismatch = false;
     {
         let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut engine = acc_load_engine(&b.root);
         let identity = b.wallet.identity_basis();
-        let _ = acc_engine_bind(&mut engine, &identity, now);
-        let busy = b.wallet.is_busy();
-        let owned = acc_submitting_job_owned(&b.wallet, &b.root);
-        if acc_reconcile_engine(&b.root, &mut engine, now, !busy && !owned) {
-            let _ = acc_persist_engine(&b.root, &engine);
+        let had_identity = !engine.settings.identity.trim().is_empty();
+        let (bound, changed) = acc_engine_bind(&mut engine, &identity, now);
+        if had_identity && !bound {
+            // Wallet identity changed: the engine was failed closed above. Never reconcile an
+            // intent recorded for a different wallet identity.
+            mismatch = true;
+            if changed {
+                let _ = acc_persist_engine(&b.root, &engine);
+            }
+        } else {
+            let busy = b.wallet.is_busy();
+            let owned = acc_submitting_job_owned(&b.wallet, &b.root);
+            if acc_reconcile_engine(&b.root, &mut engine, now, !busy && !owned) || changed {
+                let _ = acc_persist_engine(&b.root, &engine);
+            }
         }
     }
-    acc_autostake_status_json(b, now)
+    let st = acc_autostake_status_json(b, now);
+    if mismatch {
+        return acc_json_insert_fields(
+            &st,
+            &[
+                ("ok", AJ::Bool(false)),
+                ("reconcile_error", AJ::Str("wallet identity mismatch; automatic staking authorisation was revoked".to_string())),
+            ],
+        );
+    }
+    st
 }
 
 /// Poll a wallet job until it is no longer running (job() takes and releases its own locks, so
@@ -2002,11 +3697,189 @@ fn acc_exit_aj(exit: Option<i32>) -> AJ {
     }
 }
 
+// ---- automatic staking Phase 3: approval helpers --------------------------------------------
+
+/// Refuse client-supplied fee/plan/path fields on the autostake prepare/commit/dismiss bodies:
+/// the fee, the fee cap and the plan/result files are chosen by the server policy only.
+fn acc_reject_client_plan_fields(j: &J) -> Result<(), String> {
+    for k in ["fee", "send_fee", "max_fee_atoms", "max_fee_z0", "plan_json", "result_json", "plan", "plan_path", "result_path", "path"] {
+        if j.get(k).map_or(false, |v| !matches!(v, J::Null)) {
+            return Err(format!("{k} is not accepted: fees, the fee cap and plan/result files are fixed by the approved policy"));
+        }
+    }
+    Ok(())
+}
+
+/// Guard for the public `POST /api/wallet/cmd` route: a client request may never choose the
+/// stake plan/result files, the CLI fee cap or a plan/path argument. Those are fixed server-side
+/// by the automatic-staking approval flow (and wallet.rs additionally allowlists only the bare
+/// server-fixed names for `stake`). Rejected before `wallet.cmd` is called.
+fn acc_wallet_cmd_guard(j: &J) -> Result<(), String> {
+    let Some(args) = j.get("args") else { return Ok(()) };
+    for k in ["plan_json", "result_json", "max_fee_atoms", "plan", "plan_path", "result_path", "path"] {
+        if args.get(k).map_or(false, |v| !matches!(v, J::Null)) {
+            return Err(format!("{k} is not accepted: plan/result files and the fee cap are fixed by the server approval flow"));
+        }
+    }
+    if j.get("cmd").and_then(|v| v.s()) == Some("stake") {
+        if let J::Obj(pairs) = args {
+            for (k, v) in pairs {
+                if let Some(s) = v.s() {
+                    if s.contains("autostake.") || s.contains("..") || s.starts_with('/') || s.starts_with('\\') || s.contains(":\\") {
+                        return Err(format!("{k} is not accepted: plan/result files are fixed by the server approval flow"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expected chain name of a stake plan: the node's `getinfo.network` when the node answered and
+/// the wallet header's network; both must agree when both are known. Refuses when neither is.
+fn acc_expected_chain(b: &Arc<Base>, node: &AccNodeInfo) -> Result<String, String> {
+    let wallet_net = b.wallet.wallet_network();
+    match (&node.network, &wallet_net) {
+        (Some(n), Some(w)) if n != w => Err(format!("the node network ({n}) does not match the wallet network ({w}); refusing the stake plan")),
+        (Some(n), _) => Ok(n.clone()),
+        (None, Some(w)) => Ok(w.clone()),
+        (None, None) => Err("the wallet network is not available; cannot verify the stake plan chain".to_string()),
+    }
+}
+
+fn acc_plan_expectations<'a>(chain: &'a str, max_fee_atoms: u64, dry_run: bool) -> autostake_plan::PlanExpectations<'a> {
+    autostake_plan::PlanExpectations { chain, bond_fee_atoms: 0, send_fee_atoms: 0, max_fee_atoms, hard_cap_atoms: ACC_MAX_FEE_ATOMS as u64, dry_run, max_bonds: 1 }
+}
+
+/// The approval-ready `BondInputs` for validated plan terms (engine evaluation, digest and
+/// plan covering the FULL approved plan, not only the fee).
+fn acc_approval_inputs(b: &Arc<Base>, engine: &autobond::Engine, terms: &autobond::ApprovalTerms, node: &AccNodeInfo, now: u64) -> autobond::BondInputs {
+    let synced = acc_node_synced(&b.root, node);
+    let facts = acc_wallet_facts(b, node, synced);
+    let watch = acc_watch_view(b, now, Some(facts.unlocked));
+    let mut ins = acc_bond_inputs(&b.root, engine, node, &watch, &facts, synced, now);
+    ins.approval = Some(terms.clone());
+    ins.fee_atoms = terms.total_fee_atoms;
+    ins.max_fee_atoms = engine.settings.max_fee_atoms;
+    ins.prepared_note = !terms.prep_required;
+    ins.preparation_permitted = terms.prep_required;
+    ins.notes_atoms = Vec::new();
+    ins
+}
+
+/// Response fields of the validated plan (the old `plan` object is kept; every Phase 3 field is
+/// additive). Includes the preparing payment inputs, fee, change, merge summary, total fee,
+/// owner fee limit, remaining notes and the CLI plan digest.
+fn acc_plan_detail_aj(v: &autostake_plan::ValidatedPlan, fee_limit_atoms: u64, owner_confirmed_fee_required: bool) -> Vec<(&'static str, AJ)> {
+    let p = &v.plan;
+    let b = &p.bonds[0];
+    let prep = &b.prep;
+    let t = &v.terms;
+    let prep_inputs = AJ::Arr(
+        prep.inputs
+            .iter()
+            .map(|i| AJ::obj(vec![("commitment", i.commitment.as_ref().map(|s| AJ::Str(s.clone())).unwrap_or(AJ::Null)), ("amount_atoms", AJ::U(i.amount_atoms as u128)), ("height", AJ::U(i.height as u128))]))
+            .collect(),
+    );
+    vec![
+        ("plan_digest", AJ::Str(p.plan_digest.clone())),
+        ("chain", AJ::Str(p.chain.clone())),
+        ("bond_atoms", AJ::U(autobond::BOND_ATOMS)),
+        ("bond_fee_atoms", AJ::U(t.bond_fee_atoms)),
+        ("send_fee_atoms", AJ::U(t.send_fee_atoms)),
+        ("total_fee_atoms", AJ::U(t.total_fee_atoms)),
+        ("total_fee_z0", AJ::Str(autobond::fmt_z0_atoms(t.total_fee_atoms))),
+        ("fee_limit_atoms", AJ::U(fee_limit_atoms as u128)),
+        ("fee_limit_z0", AJ::Str(autobond::fmt_z0_atoms(fee_limit_atoms as u128))),
+        ("max_total_fee_atoms", AJ::U(fee_limit_atoms as u128)),
+        ("prep_required", AJ::Bool(t.prep_required)),
+        ("prep_input_count", AJ::U(t.prep_input_count as u128)),
+        ("prep_input_atoms", AJ::Arr(t.prep_input_atoms.iter().map(|&x| AJ::U(x)).collect())),
+        ("prep_inputs", prep_inputs),
+        ("prep_input_total_atoms", AJ::U(prep.input_total_atoms as u128)),
+        ("prep_to_self_atoms", AJ::U(t.prep_to_self_atoms)),
+        ("prep_payment_fee_atoms", AJ::U(t.prep_payment_fee_atoms)),
+        ("prep_payment_fee_z0", AJ::Str(autobond::fmt_z0_atoms(t.prep_payment_fee_atoms))),
+        ("prep_fee_floor_atoms", AJ::U(t.prep_fee_floor_atoms)),
+        ("prep_change_atoms", AJ::U(t.prep_change_atoms)),
+        ("merge_count", AJ::U(t.merge_count as u128)),
+        ("merge_input_count", AJ::U(t.merge_input_count as u128)),
+        ("merge_fee_atoms", AJ::U(t.merge_fee_atoms)),
+        ("merge_fee_floor_atoms", AJ::U(t.merge_fee_floor_atoms)),
+        ("merge_input_total_atoms", AJ::U(t.merge_input_total_atoms)),
+        ("fee_floor_base_atoms", AJ::U(p.fee_floor_base_atoms as u128)),
+        ("fee_floor_per_item_atoms", AJ::U(p.fee_floor_per_item_atoms as u128)),
+        ("remaining_after_atoms", AJ::U(t.remaining_after_atoms)),
+        ("notes_after_atoms", AJ::Arr(t.notes_after_atoms.iter().map(|&x| AJ::U(x)).collect())),
+        ("node_height", AJ::U(p.node_height as u128)),
+        ("tip_height", AJ::U(p.tip_height as u128)),
+        ("reference_height", AJ::opt_u64(p.reference_height)),
+        ("owner_confirmed_fee_required", AJ::Bool(owner_confirmed_fee_required)),
+    ]
+}
+
+/// Build the prepared-preview sidecar from a validated plan. `plan_sha256` hashes the exact
+/// plan file bytes the preview wrote; `result_sha256` hashes the dry-run result file when present.
+#[allow(clippy::too_many_arguments)]
+fn acc_build_prepared(intent_id: u64, run_id: String, identity: &str, validated: &autostake_plan::ValidatedPlan, now: u64, plan_sha256: String, result_sha256: String) -> AccPrepared {
+    let p = &validated.plan;
+    let b = &p.bonds[0];
+    let prep = &b.prep;
+    let t = &validated.terms;
+    AccPrepared {
+        version: ACC_PREPARED_VERSION,
+        intent_id,
+        run_id,
+        at: now,
+        prepared_note: !t.prep_required,
+        preparation_permitted: t.prep_required,
+        fee_atoms: t.bond_fee_atoms,
+        max_fee_atoms: t.fee_limit_atoms,
+        notes_atoms: p.notes_after_atoms.iter().map(|&x| x as u128).collect(),
+        terms: t.clone(),
+        prep_commitments: prep.inputs.iter().map(|i| i.commitment.clone()).collect(),
+        merge_input_counts: b.merges.iter().map(|m| m.input_count as u64).collect(),
+        merge_fees: b.merges.iter().map(|m| m.fee_atoms as u128).collect(),
+        merge_floors: b.merges.iter().map(|m| m.fee_floor_atoms as u128).collect(),
+        fee_floor_base_atoms: p.fee_floor_base_atoms,
+        fee_floor_per_item_atoms: p.fee_floor_per_item_atoms,
+        plan_node_height: p.node_height,
+        plan_tip_height: p.tip_height,
+        plan_reference_height: p.reference_height,
+        wallet_identity: identity.to_string(),
+        plan_path: ACC_AUTOSTAKE_PLAN_FILE.to_string(),
+        result_path: ACC_AUTOSTAKE_RESULT_FILE.to_string(),
+        plan_sha256,
+        result_sha256,
+        committed_at: 0,
+        commit_plan_sha256: String::new(),
+    }
+}
+
 /// POST /api/autostake/approve/prepare {allow_preparation?}: requires the fresh-auth window and
-/// an unlocked wallet. Ensures ONE durable proposal exists, refreshes the plan through a
-/// read-only stake dry-run (the normal wallet stake path with dry_run:true), records the
-/// prepared flags for commit, and returns the preview. Nothing is signed or submitted here.
+/// an unlocked wallet. Ensures ONE durable proposal exists, runs the read-only stake dry-run
+/// with the server-fixed plan/result files and the owner fee limit as `--max-fee-atoms`,
+/// strictly validates the CLI plan JSON (version/schema/chain/bond/preparing payment/merge
+/// arithmetic/caps), verifies the wallet/keystore files were not modified, records the full
+/// approval terms in the engine digest and the 0600 prepared sidecar (with run_id), and returns
+/// the preview including same-wallet preparation details, the total fee, the fee limit and the
+/// disclosure text. `allow_preparation` is accepted as an informational acknowledgement only:
+/// the server decides from the validated plan. Nothing is signed or submitted here.
 fn acc_route_autostake_prepare(b: &Arc<Base>, body: &str, fresh: bool, unlocked: bool, now: u64) -> Result<String, String> {
+    let wallet = Arc::clone(&b.wallet);
+    let mut run = |req: &J| -> Result<(Option<i32>, String, String), String> {
+        let job_json = wallet.cmd(req)?;
+        let job_id = parse_json(&job_json).ok().and_then(|jj| acc_j_u64(jj.get("id"))).ok_or_else(|| "the stake preview did not start".to_string())?;
+        match acc_wait_wallet_job(&wallet, job_id, ACC_DRY_RUN_TIMEOUT_SECS) {
+            Ok(v) => Ok(v),
+            Err(e) if e == "timeout" => Err("the stake preview is still running; try again when it finishes".to_string()),
+            Err(e) => Err(e),
+        }
+    };
+    acc_route_autostake_prepare_with(b, body, fresh, unlocked, now, &mut run)
+}
+
+fn acc_route_autostake_prepare_with(b: &Arc<Base>, body: &str, fresh: bool, unlocked: bool, now: u64, run: &mut dyn FnMut(&J) -> Result<(Option<i32>, String, String), String>) -> Result<String, String> {
     if !fresh {
         return Err(wallet::REAUTH_MSG.to_string());
     }
@@ -2014,19 +3887,14 @@ fn acc_route_autostake_prepare(b: &Arc<Base>, body: &str, fresh: bool, unlocked:
         return Err("unlock the wallet with fresh authentication first".to_string());
     }
     let j = parse_json(body).unwrap_or(J::Null);
-    if j.get("allow_preparation").and_then(|v| v.b()).unwrap_or(false) {
-        // Same-wallet preparation is only allowed when the owner explicitly approved the exact
-        // preparation plan and its total fee. This approval build has no verified fee preview
-        // for preparation, so it never signs a preparation payment: prepared notes only.
-        return Err("same-wallet preparation is not available in this approval build (an exact prepared note is required)".to_string());
-    }
+    acc_reject_client_plan_fields(&j)?;
     let identity = b.wallet.identity_basis();
     if identity.is_empty() {
         return Err("wallet identity is not available; unlock the wallet with fresh authentication first".to_string());
     }
 
     // 1. Ensure a durable pending proposal exists (no signature; one proposal at a time).
-    {
+    let (intent_id, cap_atoms_u128, tip_hash) = {
         let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut engine = acc_load_engine(&b.root);
         let (bound, mut changed) = acc_engine_bind(&mut engine, &identity, now);
@@ -2057,48 +3925,83 @@ fn acc_route_autostake_prepare(b: &Arc<Base>, body: &str, fresh: bool, unlocked:
                 return Err(format!("no bond proposal is required right now ({}): {}", ev.reason, ev.message));
             }
         }
+        if let Some(p) = engine.pending.as_ref() {
+            if p.state != autobond::IntentState::Proposed {
+                if changed {
+                    let _ = acc_persist_engine(&b.root, &engine);
+                }
+                return Err(format!("the proposal is {} and cannot be prepared (only a proposed approval can be previewed)", p.state.as_str()));
+            }
+        }
         if changed {
             let _ = acc_persist_engine(&b.root, &engine);
         }
-    }
-
-    // 2. Refresh the plan with a read-only stake dry-run (no proof submitted; nothing signed).
-    let dry_req = parse_json(r#"{"cmd":"stake","args":{"amount":"100","max_bonds":"1","dry_run":true}}"#).map_err(|e| e.to_string())?;
-    let job_json = b.wallet.cmd(&dry_req)?;
-    let job_id = parse_json(&job_json)
-        .ok()
-        .and_then(|jj| acc_j_u64(jj.get("id")))
-        .ok_or_else(|| "the stake preview did not start".to_string())?;
-    let (dry_exit, dry_out, dry_err) = match acc_wait_wallet_job(&b.wallet, job_id, ACC_DRY_RUN_TIMEOUT_SECS) {
-        Ok(v) => v,
-        Err(e) if e == "timeout" => return Err("the stake preview is still running; try again when it finishes".to_string()),
-        Err(e) => return Err(e),
+        let pid = engine.pending.as_ref().map(|p| p.id).ok_or_else(|| "no pending bond proposal".to_string())?;
+        (pid, engine.settings.max_fee_atoms, node.tip_hash)
     };
-    let combined = format!("{}\n{}", dry_out, dry_err).to_lowercase();
-    let prep_tokens = ["prepar", "exact note", "no note", "need a note", "missing note", "consolidat", "splitting", "self-payment", "self payment"];
-    let prep_hint = prep_tokens.iter().any(|t| combined.contains(t));
-    // Positive evidence of a prepared exact note only: exit 0, the dry-run completion marker,
-    // no preparation wording. Anything else is not treated as a prepared note (fail closed;
-    // the CLI must never silently prepare/consolidate or pay an unapproved fee).
-    let dry_ok = dry_exit == Some(0) && combined.contains("dry run: nothing created") && !prep_hint;
-    if !dry_ok && dry_exit != Some(0) {
-        let auth_tokens = ["reauth", "passphrase", "locked", "unlock", "authentication"];
-        if prep_hint {
-            // Needs same-wallet preparation; no note data is guessed here (prepared_note=false).
-        } else if auth_tokens.iter().any(|t| combined.contains(t)) {
-            return Err(format!("the stake preview could not run (wallet locked or authentication expired): {}", acc_redacted_tail(b, &combined, 1200)));
-        } else {
-            return Err(format!("the stake preview failed: {}", acc_redacted_tail(b, &combined, 1200)));
-        }
+    if cap_atoms_u128 > ACC_MAX_FEE_ATOMS {
+        return Err(format!("the fee limit exceeds the {} Z0 policy cap", autobond::fmt_z0_atoms(ACC_MAX_FEE_ATOMS)));
     }
+    let cap_atoms = cap_atoms_u128 as u64;
+    let _ = tip_hash;
+    let node0 = acc_node_info(&b.root);
+    let chain = acc_expected_chain(b, &node0)?;
+    let expected = acc_plan_expectations(&chain, cap_atoms, true);
+
+    // 2. Run the read-only stake dry-run: --plan-json and --result-json are server-fixed files
+    //    under run/ (wallet.rs allowlist); --max-fee-atoms is the owner-approved fee limit.
+    let dry_req = acc_stake_request(ACC_AUTOSTAKE_PLAN_NAME, Some(ACC_AUTOSTAKE_RESULT_NAME), cap_atoms_u128, true)?;
+    // Flush the hot wallet-rpc's synced state and stop it (without a flush-save) BEFORE
+    // fingerprinting, and keep the RPC down for the whole comparison window, so neither a
+    // background save nor a restarted RPC can rewrite the wallet file around the dry-run
+    // preview job (emulator finding).
+    b.wallet.preview_fingerprint_begin();
+    let _preview_hold = AccPreviewHold(Arc::clone(&b.wallet));
+    b.wallet.stop_rpc_for_preview();
+    let fp_before = acc_wallet_state_fingerprint(&b.root);
+    let (dry_exit, dry_out, dry_err) = run(&dry_req)?;
+    let fp_after = acc_wallet_state_fingerprint(&b.root);
+    if fp_before != fp_after {
+        return Err("the stake preview modified the wallet files; refusing to record the preview".to_string());
+    }
+    let tail = format!("{}\n{}", dry_out, dry_err);
+    let redacted_tail = acc_redacted_tail(b, &tail, 1200);
+    let plan_raw = match fs::read_to_string(b.root.join(ACC_AUTOSTAKE_PLAN_FILE)) {
+        Ok(raw) => raw,
+        Err(_) => {
+            if dry_exit != Some(0) {
+                return Err(format!("the stake preview failed: {}", redacted_tail));
+            }
+            return Err("the stake preview did not write its plan; nothing was recorded".to_string());
+        }
+    };
+    let plan = match autostake_plan::parse_plan(&plan_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            if dry_exit != Some(0) {
+                return Err(format!("the stake preview failed: {}", redacted_tail));
+            }
+            return Err(format!("the stake preview produced an invalid plan: {e}"));
+        }
+    };
+    // Validation is authoritative: specific refusals (over the fee limit, not executable,
+    // non-empty queue, bad arithmetic) are returned with their exact reason.
+    let validated = autostake_plan::validate_plan(&plan, &expected)?;
+    if dry_exit != Some(0) {
+        return Err(format!("the stake preview failed: {}", redacted_tail));
+    }
+    let plan_sha256 = sha256::sha256_hex(plan_raw.as_bytes());
+    let result_sha256 = fs::read(b.root.join(ACC_AUTOSTAKE_RESULT_FILE)).map(|bytes| sha256::sha256_hex(&bytes)).unwrap_or_else(|_| "absent".to_string());
     let dry_json = AJ::obj(vec![
-        ("ok", AJ::Bool(dry_ok)),
+        ("ok", AJ::Bool(true)),
         ("exit", acc_exit_aj(dry_exit)),
         ("out_tail", AJ::Str(acc_redacted_tail(b, &dry_out, 1600))),
         ("err", AJ::Str(acc_redacted_tail(b, &dry_err, 1600))),
+        ("plan_sha256", AJ::Str(plan_sha256.clone())),
     ]);
 
-    // 3. Record the refreshed preview state in the engine (still nothing signed).
+    // 3. Record the validated approval terms in the engine (still nothing signed) and write the
+    //    0600 sidecar. The whole step is under ACC_LOCK; all inputs are re-checked.
     let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fresh_now = b.wallet.fresh_ok();
     if !fresh_now {
@@ -2113,18 +4016,18 @@ fn acc_route_autostake_prepare(b: &Arc<Base>, body: &str, fresh: bool, unlocked:
         let _ = acc_persist_engine(&b.root, &engine);
         return Err("wallet identity mismatch; automatic staking authorisation was revoked".to_string());
     }
+    let Some(cur_pending) = engine.pending.as_ref() else {
+        return Err("inputs changed; fresh authentication and confirmation required (the proposal was cleared — prepare the approval again)".to_string());
+    };
+    if cur_pending.id != intent_id || cur_pending.state != autobond::IntentState::Proposed {
+        return Err(format!("inputs changed; fresh authentication and confirmation required (the proposal is now {} — prepare the approval again)", cur_pending.state.as_str()));
+    }
+    if engine.settings.max_fee_atoms != cap_atoms_u128 {
+        return Err("inputs changed; fresh authentication and confirmation required (the fee limit changed while preparing — prepare the approval again)".to_string());
+    }
     let node = acc_node_info(&b.root);
-    let synced = acc_node_synced(&b.root, &node);
-    let facts = acc_wallet_facts(b, &node, synced);
-    let watch = acc_watch_view(b, now, Some(facts.unlocked));
-    let mut refreshed = acc_bond_inputs(&b.root, &engine, &node, &watch, &facts, synced, now);
-    refreshed.prepared_note = dry_ok;
-    // Preparation payments are never authorised by this approval build (no verified fee
-    // preview); fee_atoms stays 0 and the commit re-checks the plan is exactly 100 Z0, fee 0,
-    // with no preparation.
-    refreshed.preparation_permitted = false;
-    refreshed.fee_atoms = 0;
-    refreshed.notes_atoms = Vec::new();
+    let mut refreshed = acc_approval_inputs(b, &engine, &validated.terms, &node, now);
+    refreshed.max_fee_atoms = engine.settings.max_fee_atoms;
     // Bind the proposal to the current chain tip hash: a tip that moved makes the preview
     // "changed" (the owner confirms the refreshed preview).
     engine.refresh_tip_hash(&node.tip_hash);
@@ -2135,39 +4038,67 @@ fn acc_route_autostake_prepare(b: &Arc<Base>, body: &str, fresh: bool, unlocked:
             return Err(e);
         }
     };
-    if preview.plan.prep.is_some() {
-        // Defensive: never offer a preparation payment that has no approved fee preview.
-        let _ = acc_persist_engine(&b.root, &engine);
-        return Err("same-wallet preparation is not available in this approval build (an exact prepared note is required)".to_string());
+    let committable = preview.approval_required && preview.plan.approval.as_ref() == Some(&validated.terms) && preview.plan.plan_digest == validated.terms.plan_digest;
+    let mut run_id = String::new();
+    let mut persisted_sidecar = false;
+    if committable {
+        run_id = format!("{}:{}", preview.intent_id, rand_hex(8));
+        if let Some(p) = engine.pending.as_mut() {
+            p.run_id = run_id.clone();
+        }
+        acc_persist_engine(&b.root, &engine)?;
+        let rec = acc_build_prepared(preview.intent_id, run_id.clone(), &identity, &validated, now, plan_sha256.clone(), result_sha256);
+        acc_save_prepared(&b.root, &rec)?;
+        persisted_sidecar = true;
+    } else {
+        acc_persist_engine(&b.root, &engine)?;
+        // A preview that is not committable invalidates any earlier prepared sidecar for this
+        // intent (the owner must prepare again once the inputs are eligible).
+        let _ = fs::remove_file(b.root.join(ACC_AUTOSTAKE_PREP_FILE));
     }
-    acc_persist_engine(&b.root, &engine)?;
-    let prep_body = AJ::obj(vec![
-        ("intent_id", AJ::U(preview.intent_id as u128)),
-        ("prepared_note", AJ::Bool(refreshed.prepared_note)),
-        ("preparation_permitted", AJ::Bool(refreshed.preparation_permitted)),
-        ("fee_atoms", AJ::U(refreshed.fee_atoms)),
-        ("max_fee_atoms", AJ::U(refreshed.max_fee_atoms)),
-        ("notes_atoms", AJ::Arr(refreshed.notes_atoms.iter().map(|&x| AJ::U(x)).collect())),
-        ("at", AJ::U(now as u128)),
-    ])
-    .to_json();
-    acc_write_atomic(&b.root, ACC_AUTOSTAKE_PREP_FILE, &prep_body)?;
-    Ok(AJ::obj(vec![
-        ("ok", AJ::Bool(true)),
-        ("intent_id", AJ::U(preview.intent_id as u128)),
-        ("plan", acc_plan_aj(&preview.plan)),
-        ("preview_changed", AJ::Bool(preview.preview_changed)),
-        ("fee_disclosure", AJ::Bool(preview.fee_disclosure)),
-        ("disclosure_text", AJ::Str(preview.disclosure_text.clone())),
-        ("approval_required", AJ::Bool(preview.approval_required)),
-        ("fresh_auth_required", AJ::Bool(preview.fresh_auth_required)),
-        ("dry_run", dry_json),
-    ])
-    .to_json())
+    let approval_disclosure = autostake_plan::approval_disclosure(&validated.plan, cap_atoms);
+    let fee_disclosure = preview.fee_disclosure || validated.terms.total_fee_atoms > 0;
+    let mut parts: Vec<String> = Vec::new();
+    if !approval_disclosure.is_empty() {
+        parts.push(approval_disclosure);
+    }
+    if !preview.disclosure_text.is_empty() && !parts.iter().any(|x| x == &preview.disclosure_text) {
+        parts.push(preview.disclosure_text.clone());
+    }
+    let disclosure_text = parts.join(" ");
+    let owner_confirmed_fee_required = validated.terms.total_fee_atoms > 0 || preview.fee_disclosure;
+    let next_action = engine.pending.as_ref().map(|p| p.next_action.clone()).unwrap_or_default();
+    let mut fields: Vec<(String, AJ)> = vec![
+        ("ok".to_string(), AJ::Bool(true)),
+        ("intent_id".to_string(), AJ::U(preview.intent_id as u128)),
+        ("run_id".to_string(), AJ::Str(run_id)),
+        ("plan".to_string(), acc_plan_aj(&preview.plan)),
+        ("preview_changed".to_string(), AJ::Bool(preview.preview_changed)),
+        ("fee_disclosure".to_string(), AJ::Bool(fee_disclosure)),
+        ("disclosure_text".to_string(), AJ::Str(disclosure_text)),
+        ("approval_required".to_string(), AJ::Bool(preview.approval_required)),
+        ("fresh_auth_required".to_string(), AJ::Bool(preview.fresh_auth_required)),
+        ("prepared".to_string(), AJ::Bool(persisted_sidecar)),
+        ("can_commit".to_string(), AJ::Bool(persisted_sidecar)),
+        ("preparation_allowed".to_string(), AJ::Bool(true)),
+        ("allow_preparation_acknowledged".to_string(), AJ::Bool(true)),
+        ("prepared_note".to_string(), AJ::Bool(!validated.terms.prep_required)),
+        ("preparation_permitted".to_string(), AJ::Bool(validated.terms.prep_required)),
+        ("max_fee_atoms".to_string(), AJ::U(cap_atoms_u128)),
+        ("next_action".to_string(), AJ::Str(next_action)),
+        ("dry_run".to_string(), dry_json.clone()),
+    ];
+    for (k, v) in acc_plan_detail_aj(&validated, cap_atoms, owner_confirmed_fee_required) {
+        fields.push((k.to_string(), v));
+    }
+    Ok(AJ::Obj(fields).to_json())
 }
 
-/// Interpret the official stake CLI stdout: Some(true) = at least one bond submitted, Some(false)
-/// = the command finished without submitting (dry run / "0 bond(s) submitted"), None = unknown.
+/// LEGACY (log/diagnostics only; NEVER used for an approval decision since Phase 3): interpret
+/// the official stake CLI stdout: Some(true) = at least one bond submitted, Some(false) = the
+/// command finished without submitting, None = unknown. Every outcome decision is taken from
+/// the stake result JSON (`autostake_plan::classify_result`).
+#[allow(dead_code)]
 fn acc_stake_output_submitted(out: &str) -> Option<bool> {
     let lower = out.to_lowercase();
     if lower.contains("dry run") || lower.contains("nothing submitted") || lower.contains("nothing created") {
@@ -2185,9 +4116,10 @@ fn acc_stake_output_submitted(out: &str) -> Option<bool> {
     None
 }
 
-/// Whether a FAILED stake command output shows the failure happened before any broadcast
-/// (refusal / validation / lock / preview error with no positive submission line). Anything
-/// ambiguous is treated as "may have been broadcast" -> Unknown (never a replacement).
+/// LEGACY (diagnostics only; never used for a decision since Phase 3): whether a FAILED stake
+/// command output shows the failure happened before any broadcast. Kept for the existing unit
+/// test and log hints; the watcher/reconcile use the result JSON instead.
+#[allow(dead_code)]
 fn acc_stake_failure_predates_broadcast(all_lower: &str) -> bool {
     if all_lower.contains("bond(s) submitted") && !all_lower.contains("0 bond(s) submitted") {
         return false;
@@ -2224,39 +4156,57 @@ fn acc_stake_failure_predates_broadcast(all_lower: &str) -> bool {
     TOKENS.iter().any(|t| all_lower.contains(t))
 }
 
-/// POST /api/autostake/approve/commit {owner_confirmed_fee?}:
-/// requires the fresh-auth window and an unlocked wallet. Rebuilds the current inputs, requires
-/// the digest to match the prepared/queued intent (changed inputs, fees or tip -> Err "inputs
-/// changed; fresh authentication and confirmation required"; no second dry-run is ever run
-/// here), commits the approval (durable Submitting intent persisted BEFORE any signer starts)
-/// and executes the fixed 100 Z0 bond plan ONLY through the normal wallet stake job. The plan
-/// must be exactly one 100 Z0 bond with fee 0 and no preparation payment; client-supplied
-/// `send_fee`/`allow_preparation` are refused (the fee cap cannot be bypassed by a request
-/// field). Returns `{ok, intent_id, job_id, plan, confirmed:false, state:"submitting"}`; the
-/// background thread records the outcome (never confirmed from the job exit alone: Pending ->
-/// reconcile against the cached bonds list) and relocks the wallet.
-fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: bool, now: u64) -> Result<String, String> {
+/// Work handed from `acc_commit_prepare` to the commit route once the durable Submitting intent,
+/// baseline, starting job marker and stale-result deletion are persisted under ACC_LOCK.
+#[derive(Debug)]
+struct AccCommitReady {
+    intent_id: u64,
+    run_id: String,
+    plan: autobond::BondPlan,
+    terms: autobond::ApprovalTerms,
+    /// Real-run request for the normal wallet stake job with exactly the approved values
+    /// (--fee 0 --send-fee 0 --max-fee-atoms <approved total> --plan-json autostake.commit.plan.json
+    /// --result-json autostake.result.json).
+    job_req: J,
+}
+
+fn acc_commit_fail_changed(reason: &str) -> String {
+    format!("inputs changed; fresh authentication and confirmation required ({reason})")
+}
+
+/// Phase 3 commit preparation (everything before the real wallet job is started):
+///   A. under ACC_LOCK: pending Proposed intent, identity, prepared sidecar (full approval
+///      terms, run_id, fee limit, wallet identity), owner fee limit unchanged;
+///   B. read-only re-plan dry-run (outside the lock) with the same fee/send-fee/max-fee cap and
+///      the fixed run/autostake.commit.plan.json file; the full validated approval terms, the
+///      plan digest, the tip height and the node height must equal the prepared ones — any
+///      difference refuses with "inputs changed; fresh authentication and confirmation required";
+///   C. under ACC_LOCK: re-check everything, require owner confirmation of the disclosed fee
+///      (owner_confirmed_fee) when the plan pays a fee, call commit_approval (full-plan equality +
+///      digest + hard fee cap), persist Submitting, baseline, starting job marker, delete any
+///      stale result file and record the commit on the sidecar.
+#[allow(clippy::too_many_arguments)]
+fn acc_commit_prepare(
+    b: &Arc<Base>,
+    owner_confirmed_fee: bool,
+    req_run_id: Option<&str>,
+    fresh: bool,
+    unlocked: bool,
+    now: u64,
+    run: &mut dyn FnMut(&J) -> Result<(Option<i32>, String, String), String>,
+) -> Result<AccCommitReady, String> {
     if !fresh {
         return Err(wallet::REAUTH_MSG.to_string());
     }
     if !unlocked {
         return Err("unlock the wallet with fresh authentication first".to_string());
     }
-    let j = parse_json(body).unwrap_or(J::Null);
-    let owner_confirmed_fee = j.get("owner_confirmed_fee").and_then(|v| v.b()).unwrap_or(false);
-    if j.get("send_fee").map_or(false, |v| !matches!(v, J::Null)) {
-        // The approved fee cap is enforced by the policy; a request field may never choose an
-        // arbitrary preparation/send fee that the owner did not approve.
-        return Err("send_fee is not accepted: the bond fee is fixed by the approved policy".to_string());
-    }
-    if j.get("allow_preparation").and_then(|v| v.b()).unwrap_or(false) {
-        return Err("same-wallet preparation is not available in this approval build (an exact prepared note is required)".to_string());
-    }
     let identity = b.wallet.identity_basis();
     if identity.is_empty() {
         return Err("wallet identity is not available; unlock the wallet with fresh authentication first".to_string());
     }
-    let commit = {
+    // ---- Phase A: read the approved preview ----
+    let (intent_id, sidecar, cap_atoms_u128) = {
         let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut engine = acc_load_engine(&b.root);
         let (bound, changed) = acc_engine_bind(&mut engine, &identity, now);
@@ -2273,77 +4223,234 @@ fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: 
         if state != autobond::IntentState::Proposed {
             return Err(format!("proposal is {} and cannot be approved", state.as_str()));
         }
-        let Some(prep_rec) = acc_load_prepared(&b.root, intent_id) else {
-            return Err(
-                "inputs changed; fresh authentication and confirmation required (no prepared preview is recorded — prepare the approval again)"
-                    .to_string(),
-            );
+        let Some(sidecar) = acc_load_prepared(&b.root, intent_id) else {
+            return Err(acc_commit_fail_changed("no valid prepared preview is recorded — prepare the approval again"));
         };
-        if prep_rec.preparation_permitted || prep_rec.fee_atoms != 0 {
-            return Err("same-wallet preparation or a non-zero fee is not available in this approval build (an exact prepared note and zero fee are required)".to_string());
+        if sidecar.wallet_identity != identity {
+            return Err(acc_commit_fail_changed("the prepared preview belongs to another wallet identity"));
         }
-        let node = acc_node_info(&b.root);
-        let synced = acc_node_synced(&b.root, &node);
-        let facts = acc_wallet_facts(b, &node, synced);
-        let watch = acc_watch_view(b, now, Some(facts.unlocked));
-        let mut refreshed = acc_bond_inputs(&b.root, &engine, &node, &watch, &facts, synced, now);
-        refreshed.prepared_note = prep_rec.prepared_note;
-        refreshed.preparation_permitted = false;
-        refreshed.fee_atoms = 0;
-        refreshed.notes_atoms = Vec::new();
-        // A moved chain tip changes the digest basis, so commit_approval refuses below.
-        engine.refresh_tip_hash(&node.tip_hash);
-        let fresh_now = b.wallet.fresh_ok();
-        if !fresh_now {
-            return Err(wallet::REAUTH_MSG.to_string());
-        }
-        if !b.wallet.is_unlocked() {
-            return Err("unlock the wallet with fresh authentication first".to_string());
-        }
-        match engine.commit_approval(&refreshed, fresh_now, owner_confirmed_fee, now) {
-            Ok(c) => {
-                if c.plan.prep.is_some() || c.plan.bond_atoms != autobond::BOND_ATOMS || c.plan.fee_atoms != 0 {
-                    // Never execute a plan that differs from the approved fixed zero-fee bond.
-                    let _ = engine.mark_failed(c.intent_id, "plan differs from the approved fixed 100 Z0 zero-fee bond", now);
-                    let _ = acc_persist_engine(&b.root, &engine);
-                    return Err("the approved plan changed and cannot be executed; request a fresh preview".to_string());
-                }
-                acc_persist_engine(&b.root, &engine)?;
-                // Baseline of exact 100 Z0 bonds in the cached bonds list (for reconcile) and
-                // the starting job marker are written INSIDE this same ACC_LOCK critical
-                // section as the durable Submitting intent. A concurrent status/reconcile poll
-                // (which needs ACC_LOCK) can therefore never observe Submitting without the
-                // marker and resolve it to Unknown while the commit route is still between the
-                // lock release and wallet.cmd below.
-                let baseline = acc_bonds_cache_parse(&b.root).map(|(_, out)| (true, acc_parse_bond_rows(&out).idx_100));
-                let _ = acc_save_bonds_before(&b.root, c.intent_id, baseline, now);
-                acc_save_job_marker(&b.root, c.intent_id, 0, true, now_unix())?;
-                c
+        if let Some(rid) = req_run_id {
+            if rid != sidecar.run_id {
+                return Err(acc_commit_fail_changed("run_id does not match the prepared preview"));
             }
-            Err(e) => {
-                // commit_approval may cancel an ineligible proposal; persist that state too.
-                let _ = acc_persist_engine(&b.root, &engine);
-                return Err(if e.contains("inputs changed") {
-                    "inputs changed; fresh authentication and confirmation required".to_string()
-                } else {
-                    e
-                });
-            }
+        }
+        (intent_id, sidecar, engine.settings.max_fee_atoms)
+    };
+    if cap_atoms_u128 > ACC_MAX_FEE_ATOMS {
+        return Err("the fee limit exceeds the policy cap".to_string());
+    }
+    let cap_atoms = cap_atoms_u128 as u64;
+    if sidecar.terms.fee_limit_atoms != cap_atoms_u128 || sidecar.max_fee_atoms != cap_atoms_u128 {
+        return Err(acc_commit_fail_changed("the fee limit changed — prepare the approval again"));
+    }
+    // ---- Phase B: read-only re-plan on the current state (no signing) ----
+    let expected = acc_plan_expectations(&sidecar.terms.chain, cap_atoms, true);
+    let replan_req = acc_stake_request(ACC_AUTOSTAKE_COMMIT_PLAN_NAME, None, cap_atoms_u128, true)?;
+    // Flush the hot wallet-rpc's synced state and stop it (without a flush-save) BEFORE
+    // fingerprinting, and keep the RPC down for the whole comparison window, so neither a
+    // background save nor a restarted RPC can rewrite the wallet file around the dry-run
+    // preview job (emulator finding).
+    b.wallet.preview_fingerprint_begin();
+    let _preview_hold = AccPreviewHold(Arc::clone(&b.wallet));
+    b.wallet.stop_rpc_for_preview();
+    let fp_before = acc_wallet_state_fingerprint(&b.root);
+    let (exit, out, err) = run(&replan_req)?;
+    let fp_after = acc_wallet_state_fingerprint(&b.root);
+    if fp_before != fp_after {
+        return Err("the stake re-plan modified the wallet files; refusing to commit".to_string());
+    }
+    let replan_raw = match fs::read_to_string(b.root.join(ACC_AUTOSTAKE_COMMIT_PLAN_FILE)) {
+        Ok(raw) => raw,
+        Err(_) => return Err(format!("the stake re-plan failed: {}", acc_redacted_tail(b, &format!("{out}\n{err}"), 1200))),
+    };
+    let replan_plan = match autostake_plan::parse_plan(&replan_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(if exit != Some(0) {
+                format!("the stake re-plan failed: {}", acc_redacted_tail(b, &format!("{out}\n{err}"), 1200))
+            } else {
+                acc_commit_fail_changed(&format!("the re-plan produced an invalid plan: {e}"))
+            });
         }
     };
-    // Execute the fixed plan through the normal wallet stake job (syncer + prover while the
-    // wallet is unlocked in the fresh-auth window). No other signer path exists here. The job
-    // runs with the default zero bond fee and no preparation payment. The starting marker
-    // written under ACC_LOCK above makes status/reconcile treat the intent as owned during the
-    // short window before the job id is recorded below.
-    let args: Vec<(String, AJ)> = vec![("amount".to_string(), AJ::Str("100".to_string())), ("max_bonds".to_string(), AJ::Str("1".to_string()))];
-    let req_s = AJ::obj(vec![("cmd", AJ::Str("stake".to_string())), ("args", AJ::Obj(args))]).to_json();
-    let req_j = parse_json(&req_s).map_err(|e| e.to_string())?;
-    let job_id = match b.wallet.cmd(&req_j) {
+    let replan = match autostake_plan::validate_plan(&replan_plan, &expected) {
+        Ok(v) => v,
+        Err(e) => return Err(acc_commit_fail_changed(&format!("re-plan: {e}"))),
+    };
+    if exit != Some(0) {
+        return Err(format!("the stake re-plan failed: {}", acc_redacted_tail(b, &format!("{out}\n{err}"), 1200)));
+    }
+    if replan.terms != sidecar.terms || replan.plan.plan_digest != sidecar.terms.plan_digest {
+        return Err(acc_commit_fail_changed("the stake plan, fees, preparing payment, remaining notes or chain tip changed since the prepared preview"));
+    }
+    if replan.plan.node_height != sidecar.plan_node_height || replan.plan.tip_height != sidecar.terms.tip_height || replan.plan.reference_height != sidecar.terms.reference_height {
+        return Err(acc_commit_fail_changed("the chain tip moved since the prepared preview"));
+    }
+    let commit_plan_sha256 = sha256::sha256_hex(replan_raw.as_bytes());
+    // Fee disclosure: the owner must explicitly confirm a plan that pays any fee (or a
+    // remainder below 10 Z0 disclosed by the engine).
+    let disclosure = autostake_plan::approval_disclosure(&replan.plan, cap_atoms);
+    // ---- Phase C: commit under ACC_LOCK ----
+    let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh_now = b.wallet.fresh_ok();
+    if !fresh_now {
+        return Err(wallet::REAUTH_MSG.to_string());
+    }
+    if !b.wallet.is_unlocked() {
+        return Err("unlock the wallet with fresh authentication first".to_string());
+    }
+    let mut engine = acc_load_engine(&b.root);
+    let (bound, changed) = acc_engine_bind(&mut engine, &identity, now);
+    if !engine.settings.identity.trim().is_empty() && !bound {
+        if changed {
+            let _ = acc_persist_engine(&b.root, &engine);
+        }
+        return Err("wallet identity mismatch; automatic staking authorisation was revoked".to_string());
+    }
+    let (cur_id, cur_state) = match engine.pending.as_ref() {
+        Some(p) => (p.id, p.state),
+        None => return Err("no pending bond proposal".to_string()),
+    };
+    if cur_id != intent_id || cur_state != autobond::IntentState::Proposed {
+        return Err(acc_commit_fail_changed("the proposal changed — prepare the approval again"));
+    }
+    let Some(sidecar2) = acc_load_prepared(&b.root, intent_id) else {
+        return Err(acc_commit_fail_changed("no valid prepared preview is recorded — prepare the approval again"));
+    };
+    if sidecar2.run_id != sidecar.run_id || sidecar2.terms != sidecar.terms || sidecar2.wallet_identity != identity || sidecar2.plan_sha256 != sidecar.plan_sha256 {
+        return Err(acc_commit_fail_changed("the prepared preview changed — prepare the approval again"));
+    }
+    if engine.settings.max_fee_atoms != cap_atoms_u128 {
+        return Err(acc_commit_fail_changed("the fee limit changed — prepare the approval again"));
+    }
+    if (replan.terms.total_fee_atoms > 0 || !disclosure.is_empty()) && !owner_confirmed_fee {
+        return Err(format!(
+            "fee disclosure not confirmed by owner: {}",
+            if disclosure.is_empty() { "the plan pays a fee; confirm the total fee to approve this bond".to_string() } else { disclosure }
+        ));
+    }
+    let node = acc_node_info(&b.root);
+    let mut refreshed = acc_approval_inputs(b, &engine, &replan.terms, &node, now);
+    refreshed.max_fee_atoms = engine.settings.max_fee_atoms;
+    // A moved chain tip changes the digest basis: commit_approval refuses below.
+    engine.refresh_tip_hash(&node.tip_hash);
+    match engine.commit_approval(&refreshed, fresh_now, owner_confirmed_fee, now) {
+        Ok(c) => {
+            let plan_ok = c.plan.approval.as_ref() == Some(&replan.terms)
+                && c.plan.bond_atoms == autobond::BOND_ATOMS
+                && c.plan.total_fee_atoms == replan.terms.total_fee_atoms
+                && c.plan.plan_digest == replan.terms.plan_digest;
+            if !plan_ok {
+                // Never execute a plan that differs from the approved validated plan.
+                let _ = engine.mark_failed(c.intent_id, "plan differs from the approved validated stake plan", now);
+                let _ = acc_persist_engine(&b.root, &engine);
+                return Err("the approved plan changed and cannot be executed; request a fresh preview".to_string());
+            }
+            acc_persist_engine(&b.root, &engine)?;
+            // Baseline of exact 100 Z0 bonds in the cached bonds list (for reconcile), the
+            // starting job marker and the deletion of any stale result file are written INSIDE
+            // this same ACC_LOCK critical section as the durable Submitting intent. A concurrent
+            // status/reconcile poll (which needs ACC_LOCK) can therefore never observe Submitting
+            // without the marker or read an old result file.
+            let baseline = acc_bonds_cache_parse(&b.root).map(|(_, out)| (true, acc_parse_bond_rows(&out).idx_100));
+            let _ = acc_save_bonds_before(&b.root, c.intent_id, baseline, now);
+            acc_save_job_marker(&b.root, c.intent_id, 0, true, now_unix())?;
+            let _ = fs::remove_file(b.root.join(ACC_AUTOSTAKE_RESULT_FILE));
+            let mut rec2 = sidecar2;
+            rec2.committed_at = now;
+            rec2.commit_plan_sha256 = commit_plan_sha256;
+            let _ = acc_save_prepared(&b.root, &rec2);
+            // Real run: exactly the approved fee/send-fee values and the approved TOTAL fee as
+            // the enforced cap; server-fixed plan/result files.
+            let job_req = acc_stake_request(ACC_AUTOSTAKE_COMMIT_PLAN_NAME, Some(ACC_AUTOSTAKE_RESULT_NAME), replan.terms.total_fee_atoms, false)?;
+            Ok(AccCommitReady { intent_id: c.intent_id, run_id: sidecar.run_id.clone(), plan: c.plan, terms: replan.terms, job_req })
+        }
+        Err(e) => {
+            // commit_approval may cancel an ineligible proposal; persist that state too.
+            let _ = acc_persist_engine(&b.root, &engine);
+            Err(if e.contains("inputs changed") { acc_commit_fail_changed("the approval digest changed") } else { e })
+        }
+    }
+}
+
+/// POST /api/autostake/approve/commit {owner_confirmed_fee?, run_id?}: requires the fresh-auth
+/// window and an unlocked wallet. Rejects client-supplied fee/send_fee/max_fee/plan/path fields
+/// (`allow_preparation` is informational only). Requires the prepared sidecar (run_id, identity,
+/// full approval terms, digest), re-plans read-only through the fixed commit plan file and
+/// compares the FULL approval fields + digest + tip; any difference refuses with "inputs changed;
+/// fresh authentication and confirmation required". Then commits the approval (durable
+/// Submitting intent + baseline + starting marker persisted under ACC_LOCK BEFORE any signer
+/// starts), runs the real stake CLI job with the approved values and the total fee as
+/// `--max-fee-atoms`, and starts the background watcher that reads the result JSON (never
+/// stdout tokens) and relocks the wallet.
+fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: bool, now: u64) -> Result<String, String> {
+    // Basic guards first, so an unauthenticated/locked request never starts a wallet job.
+    if !fresh {
+        return Err(wallet::REAUTH_MSG.to_string());
+    }
+    if !unlocked {
+        return Err("unlock the wallet with fresh authentication first".to_string());
+    }
+    // Production only: make sure a bonds baseline cache exists before committing, so an
+    // unresolved intent can always be reconciled/dismissed (review fix). Only when the wallet
+    // can actually commit a Proposed intent for the current identity and is in full mode; all
+    // other cases (no proposal, identity mismatch, voting-only wallet) are left to
+    // acc_route_autostake_commit_with so their normal errors are reported before any job runs.
+    // Tests call acc_route_autostake_commit_with directly with their injected runner.
+    let baseline_needed = if b.wallet.mode() == "full" && acc_bonds_cache_parse(&b.root).is_none() {
+        let engine = acc_load_engine(&b.root);
+        let bound = engine.settings.identity.trim().to_string();
+        let cur = b.wallet.identity_basis();
+        let cur = cur.trim().to_string();
+        let identity_ok = if bound.is_empty() { !cur.is_empty() } else { bound == cur };
+        identity_ok && engine.pending.as_ref().map_or(false, |p| p.state == autobond::IntentState::Proposed)
+    } else {
+        false
+    };
+    if baseline_needed {
+        let req = parse_json(r#"{"cmd":"bonds"}"#).map_err(|e| e.to_string())?;
+        let job_json = b.wallet.cmd(&req)?;
+        let jid = parse_json(&job_json).ok().and_then(|jj| acc_j_u64(jj.get("id"))).ok_or_else(|| "could not read the bonds baseline before committing; try again".to_string())?;
+        match acc_wait_wallet_job(&b.wallet, jid, 60) {
+            Ok((Some(0), _, _)) if acc_bonds_cache_parse(&b.root).is_some() => {}
+            _ => return Err("could not read the bonds baseline before committing; nothing was signed — try again".to_string()),
+        }
+    }
+    let wallet = Arc::clone(&b.wallet);
+    let mut run = |req: &J| -> Result<(Option<i32>, String, String), String> {
+        let job_json = wallet.cmd(req)?;
+        let job_id = parse_json(&job_json).ok().and_then(|jj| acc_j_u64(jj.get("id"))).ok_or_else(|| "the stake re-plan did not start".to_string())?;
+        match acc_wait_wallet_job(&wallet, job_id, ACC_DRY_RUN_TIMEOUT_SECS) {
+            Ok(v) => Ok(v),
+            Err(e) if e == "timeout" => Err("the stake re-plan is still running; try again when it finishes".to_string()),
+            Err(e) => Err(e),
+        }
+    };
+    acc_route_autostake_commit_with(b, body, fresh, unlocked, now, &mut run)
+}
+
+fn acc_route_autostake_commit_with(b: &Arc<Base>, body: &str, fresh: bool, unlocked: bool, now: u64, run: &mut dyn FnMut(&J) -> Result<(Option<i32>, String, String), String>) -> Result<String, String> {
+    if !fresh {
+        return Err(wallet::REAUTH_MSG.to_string());
+    }
+    if !unlocked {
+        return Err("unlock the wallet with fresh authentication first".to_string());
+    }
+    let j = parse_json(body).unwrap_or(J::Null);
+    let owner_confirmed_fee = j.get("owner_confirmed_fee").and_then(|v| v.b()).unwrap_or(false);
+    // `allow_preparation` is informational only: the server decides from the validated plan.
+    acc_reject_client_plan_fields(&j)?;
+    let req_run_id = j.get("run_id").and_then(|v| v.s()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let ready = acc_commit_prepare(b, owner_confirmed_fee, req_run_id.as_deref(), fresh, unlocked, now, run)?;
+    // Execute the approved plan through the normal wallet stake job (syncer + prover while the
+    // wallet is unlocked in the fresh-auth window). No other signer path exists here. The
+    // starting marker written under ACC_LOCK above makes status/reconcile treat the intent as
+    // owned during the short window before the job id is recorded below.
+    let job_id = match b.wallet.cmd(&ready.job_req) {
         Err(e) => {
             let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut engine = acc_load_engine(&b.root);
-            let _ = engine.mark_failed(commit.intent_id, &format!("stake command not started: {}", e), now_unix());
+            let _ = engine.mark_failed(ready.intent_id, &format!("stake command not started: {}", e), now_unix());
             let _ = acc_persist_engine(&b.root, &engine);
             let _ = fs::remove_file(b.root.join(ACC_AUTOSTAKE_JOB_FILE));
             return Err(format!("bond not created: {}", e));
@@ -2353,7 +4460,7 @@ fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: 
             None => {
                 let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut engine = acc_load_engine(&b.root);
-                let _ = engine.mark_unknown(commit.intent_id, now_unix());
+                let _ = engine.mark_unknown(ready.intent_id, now_unix());
                 let _ = acc_persist_engine(&b.root, &engine);
                 let _ = fs::remove_file(b.root.join(ACC_AUTOSTAKE_JOB_FILE));
                 return Err("the stake job started without a job id; reconcile the intent before any retry".to_string());
@@ -2365,70 +4472,154 @@ fn acc_route_autostake_commit(b: &Arc<Base>, body: &str, fresh: bool, unlocked: 
     // the outcome.
     {
         let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = acc_save_job_marker(&b.root, commit.intent_id, job_id, false, now_unix());
+        let _ = acc_save_job_marker(&b.root, ready.intent_id, job_id, false, now_unix());
     }
-    // Background outcome watcher: job exit success only moves the intent to Pending (the bond
-    // is confirmed later by reconcile against the confirmed bonds list); the wallet relocks.
+    // Background outcome watcher: the stake result JSON is authoritative (classification in
+    // autostake_plan::classify_result). A bond -> Pending (reconcile confirms against the cached
+    // bonds list); preparing payments without a bond -> PrepPaid ("prep_paid_bond_missing");
+    // provably nothing submitted -> Failed; anything else/missing result/timeout -> Unknown.
+    // stdout/stderr are never consulted for a decision. The wallet relocks afterwards.
     let wallet = Arc::clone(&b.wallet);
     let root = b.root.clone();
-    let intent_id = commit.intent_id;
-    let secrets = log_secrets(b);
+    let intent_id = ready.intent_id;
     let _ = std::thread::Builder::new().name(format!("autostake-job-{job_id}")).spawn(move || {
-        let outcome = acc_wait_wallet_job(&wallet, job_id, ACC_STAKE_JOB_TIMEOUT_SECS);
-        let now2 = now_unix();
-        let mut handled = false;
-        if let Ok((exit, out, err)) = outcome {
-            handled = true;
-            let submitted = acc_stake_output_submitted(&out);
-            let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut engine = acc_load_engine(&root);
-            match (exit, submitted) {
-                (Some(0), Some(false)) => {
-                    let _ = engine.mark_failed(intent_id, "the stake command finished without submitting a bond", now2);
-                }
-                (Some(0), _) => {
-                    let _ = engine.reconcile(intent_id, None, None, now2);
-                }
-                (_, Some(true)) => {
-                    let _ = engine.reconcile(intent_id, None, None, now2);
-                }
-                _ => {
-                    let all = format!("{}\n{}", out, err).to_lowercase();
-                    if acc_stake_failure_predates_broadcast(&all) {
-                        let raw = format!("{} {}", out.trim(), err.trim());
-                        let reason = acc_tail_chars(&insights::redact_log(&raw, &secrets), 200);
-                        let _ = engine.mark_failed(intent_id, &format!("stake command failed before broadcast: {}", reason), now2);
-                    } else {
-                        let _ = engine.mark_unknown(intent_id, now2);
-                    }
-                }
+        let mut timed_out = false;
+        let result_raw = match acc_wait_wallet_job(&wallet, job_id, ACC_STAKE_JOB_TIMEOUT_SECS) {
+            Ok((_exit, _out, _err)) => fs::read_to_string(root.join(ACC_AUTOSTAKE_RESULT_FILE)).ok(),
+            Err(_) => {
+                timed_out = true;
+                None
             }
-            let _ = acc_persist_engine(&root, &engine);
-            let _ = fs::remove_file(root.join(ACC_AUTOSTAKE_JOB_FILE));
-        }
-        if !handled {
-            // Timeout/lost watcher: the outcome is unknown. Move the Submitting intent to
-            // Unknown (never failed, never re-signed) and clear the marker so status/reconcile
-            // can reconcile it once the original transaction is visible on chain.
-            let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut engine = acc_load_engine(&root);
-            let _ = engine.mark_unknown(intent_id, now2);
-            let _ = acc_persist_engine(&root, &engine);
-            let _ = fs::remove_file(root.join(ACC_AUTOSTAKE_JOB_FILE));
-        }
+        };
+        let now2 = now_unix();
+        let node = acc_node_info(&root);
+        let tip = if node.online && node.height > 0 { Some(node.height) } else { None };
+        let _ = acc_apply_result_outcome(&root, intent_id, result_raw.as_deref(), timed_out, tip, node.payment_window, now2, "watcher");
         // Relock the spending session after the bond job (only when no other wallet job is
         // busy: wallet.lock() refuses while another operation is running).
         let _ = wallet.lock();
     });
     Ok(AJ::obj(vec![
         ("ok", AJ::Bool(true)),
-        ("intent_id", AJ::U(commit.intent_id as u128)),
+        ("intent_id", AJ::U(ready.intent_id as u128)),
         ("job_id", AJ::U(job_id as u128)),
-        ("plan", acc_plan_aj(&commit.plan)),
+        ("run_id", AJ::Str(ready.run_id.clone())),
+        ("plan", acc_plan_aj(&ready.plan)),
+        ("plan_digest", AJ::Str(ready.terms.plan_digest.clone())),
+        ("total_fee_atoms", AJ::U(ready.terms.total_fee_atoms)),
+        ("total_fee_z0", AJ::Str(autobond::fmt_z0_atoms(ready.terms.total_fee_atoms))),
+        ("max_fee_atoms", AJ::U(ready.terms.total_fee_atoms)),
+        ("fee_limit_atoms", AJ::U(ready.terms.fee_limit_atoms)),
+        ("bond_fee_atoms", AJ::U(ready.terms.bond_fee_atoms)),
+        ("send_fee_atoms", AJ::U(ready.terms.send_fee_atoms)),
+        ("prep_required", AJ::Bool(ready.terms.prep_required)),
+        ("prep_fee_atoms", AJ::U(ready.terms.prep_payment_fee_atoms)),
+        ("prep_to_self_atoms", AJ::U(ready.terms.prep_to_self_atoms)),
+        ("prep_change_atoms", AJ::U(ready.terms.prep_change_atoms)),
+        ("prep_input_count", AJ::U(ready.terms.prep_input_count as u128)),
+        ("prep_input_atoms", AJ::Arr(ready.terms.prep_input_atoms.iter().map(|&x| AJ::U(x)).collect())),
+        ("prep_inputs_hash", AJ::Str(ready.terms.prep_inputs_hash.clone())),
+        ("merge_count", AJ::U(ready.terms.merge_count as u128)),
+        ("merge_fee_atoms", AJ::U(ready.terms.merge_fee_atoms)),
+        ("remaining_after_atoms", AJ::U(ready.terms.remaining_after_atoms)),
         ("confirmed", AJ::Bool(false)),
         ("state", AJ::Str("submitting".to_string())),
     ])
     .to_json())
+}
+
+/// POST /api/autostake/dismiss {intent_id, confirm:true, stop_after_prep?}: requires the
+/// fresh-auth window. Computes the dismissal evidence route-side:
+///   (i) the fresh cached bonds list (at >= approval, baseline known) shows ZERO new 100 Z0
+///       indices, AND
+///   (ii) the stake result says submitted:false / no bond (or is a clean refusal before submit),
+///        OR the unconfirmed creation's deadline (`reference_height + payment_window + 1`) is
+///        past the node tip and the own-node stake pool no longer holds it.
+/// Refuses otherwise with the exact reason. Calls the engine dismiss method (Unknown or PrepPaid
+/// only), records the history entry ("dismissed" or "failed") with the disclosed preparing
+/// payment ids and fees, clears the pending slot, archives the intent for late-bond surfacing
+/// and returns the status JSON (including the history).
+fn acc_route_autostake_dismiss(b: &Arc<Base>, body: &str, fresh: bool, now: u64) -> Result<String, String> {
+    if !fresh {
+        return Err(wallet::REAUTH_MSG.to_string());
+    }
+    let j = parse_json(body).unwrap_or(J::Null);
+    let intent_id = acc_j_u64(j.get("intent_id")).ok_or_else(|| "intent_id is required".to_string())?;
+    if j.get("confirm").and_then(|v| v.b()) != Some(true) {
+        return Err("dismiss requires confirm: true".to_string());
+    }
+    for k in ["state", "evidence", "fees_paid_atoms", "prep_payment_ids", "merge_payment_ids", "prep_fee_atoms", "merge_fee_atoms", "baseline", "baseline_idx", "baseline_known", "note", "reason", "dismiss_state", "bond_index", "bond_id"] {
+        if j.get(k).map_or(false, |v| !matches!(v, J::Null)) {
+            return Err(format!("{k} is not accepted: dismissal evidence is computed by the server"));
+        }
+    }
+    let stop_after_prep = j.get("stop_after_prep").and_then(|v| v.b()).unwrap_or(false);
+    let node = acc_node_info(&b.root);
+    // Read-only snapshot under ACC_LOCK; node lookups below run outside the lock.
+    let snap = {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut engine = acc_load_engine(&b.root);
+        let identity = b.wallet.identity_basis();
+        let had_identity = !engine.settings.identity.trim().is_empty();
+        let (bound, changed) = acc_engine_bind(&mut engine, &identity, now);
+        if had_identity && !bound {
+            if changed {
+                let _ = acc_persist_engine(&b.root, &engine);
+            }
+            return Err("wallet identity mismatch; automatic staking authorisation was revoked".to_string());
+        }
+        match engine.pending.as_ref() {
+            Some(p) if p.id == intent_id => acc_pending_snap(&engine).ok_or_else(|| "no pending bond intent".to_string())?,
+            Some(p) => return Err(format!("intent id {} does not match pending intent {}", intent_id, p.id)),
+            None => return Err("no pending bond intent".to_string()),
+        }
+    };
+    let busy = b.wallet.is_busy();
+    let tx = |id: &str| acc_gettxstatus(&b.root, id);
+    let sp = |id: &str| acc_stakepool_has_id(&b.root, id);
+    let ev = acc_approval_evidence(&b.root, &snap, &node, busy, &tx, &sp);
+    if !ev.can_dismiss {
+        return Err(format!("dismiss refused: {}", ev.dismiss_reason.clone().unwrap_or_else(|| "verified evidence that no bond was created is missing".to_string())));
+    }
+    let evidence = autobond::DismissEvidence {
+        state: ev.dismiss_state.clone().unwrap_or_else(|| "dismissed".to_string()),
+        note: ev.dismiss_reason.clone().unwrap_or_else(|| "verified evidence: no new 100 Z0 bond was created".to_string()),
+        prep_payment_ids: ev.prep_payment_ids.clone(),
+        merge_payment_ids: ev.merge_payment_ids.clone(),
+        prep_fee_atoms: ev.prep_fee_atoms,
+        merge_fee_atoms: ev.merge_fee_atoms,
+        prep_to_self_atoms: ev.prep_to_self_atoms,
+        fees_paid_atoms: ev.fees_paid_atoms,
+        recorded_bond_index: ev.bond_index,
+        recorded_bond_commitment: ev.bond_commitment.clone(),
+        recorded_bond_id: ev.bond_ids.first().cloned(),
+        baseline_known: ev.baseline_known,
+        baseline_idx: ev.baseline_idx.clone(),
+        stop_after_prep,
+    };
+    let dismissed_state = {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut engine = acc_load_engine(&b.root);
+        let identity = b.wallet.identity_basis();
+        let had_identity = !engine.settings.identity.trim().is_empty();
+        let (bound, _changed) = acc_engine_bind(&mut engine, &identity, now);
+        if had_identity && !bound {
+            return Err("wallet identity mismatch; automatic staking authorisation was revoked".to_string());
+        }
+        let st = engine.dismiss(intent_id, evidence, now)?;
+        acc_persist_engine(&b.root, &engine)?;
+        st
+    };
+    let st = acc_autostake_status_json(b, now);
+    Ok(acc_json_insert_fields(
+        &st,
+        &[
+            ("ok", AJ::Bool(true)),
+            ("dismissed", AJ::Bool(true)),
+            ("dismissed_intent_id", AJ::U(intent_id as u128)),
+            ("dismissed_state", AJ::Str(dismissed_state)),
+        ],
+    ))
 }
 
 // ---- watch routes ---------------------------------------------------------------------------
@@ -2483,6 +4674,112 @@ fn acc_route_watch_enable(b: &Arc<Base>, body: &str, fresh: bool, now: u64) -> R
             ("scanner_ready", AJ::Bool(scanner_ready)),
             ("secret_accessible", AJ::Bool(next.secret_accessible)),
             ("notice", notice),
+        ],
+    ))
+}
+
+/// Parsed `POST /api/watch/enroll` body: the NEW watch-only wallet's passphrase (64 lowercase
+/// hex characters generated on the device — never the signing wallet's passphrase) and the
+/// normalized fallback interval (30..600 s, default 60).
+struct AccWatchEnrollReq {
+    passphrase: String,
+    fallback: u64,
+}
+
+/// `^[0-9a-f]{64}$` — the only accepted watch-wallet passphrase shape.
+fn acc_watch_passphrase_ok(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validate the enrolment body without echoing any value (the passphrase is secret material and
+/// is never included in an error message or log line). Errors are short and fixed-shape.
+fn acc_parse_watch_enroll_body(body: &str) -> Result<AccWatchEnrollReq, String> {
+    let j = parse_json(body).map_err(|_| "invalid JSON body".to_string())?;
+    if !matches!(j, J::Obj(_)) {
+        return Err("request body must be a JSON object".to_string());
+    }
+    let pass = match j.get("passphrase") {
+        Some(J::Str(s)) if acc_watch_passphrase_ok(s) => s.clone(),
+        _ => return Err("passphrase must be 64 lowercase hex characters".to_string()),
+    };
+    let raw = match j.get("fallback_seconds") {
+        None | Some(J::Null) => 0u64,
+        Some(v) => acc_j_u64(Some(v)).ok_or_else(|| "fallback_seconds must be a whole number of seconds".to_string())?,
+    };
+    let fallback = if raw == 0 {
+        viewwatch::DEFAULT_FALLBACK_SECONDS
+    } else {
+        raw.clamp(viewwatch::MIN_FALLBACK_SECONDS, viewwatch::MAX_FALLBACK_SECONDS)
+    };
+    Ok(AccWatchEnrollReq { passphrase: pass, fallback })
+}
+
+/// POST /api/watch/enroll {passphrase, fallback_seconds?}: requires the fresh-auth window and an
+/// unlocked full-mode wallet. Prepares the isolated read-only watch-only wallet under
+/// `data/watch/` (full view key exported with `z0-wallet export-view-key --full` into a 0600
+/// `run/secrets` temp, then `z0-wallet create-watch`), wiping previous watch material first.
+/// Guards (fresh window, full mode, wallet file, identity, update pending, recovery in flight,
+/// staking daemon starting, busy slot, locked session) are all enforced before any file is
+/// touched; the wallet-side checks are repeated authoritatively under the wallet state lock.
+/// The response carries only non-secret fields (identity, wallet fingerprint, birthday, view
+/// level, fallback, scanner readiness) and the read-only watch status summary; neither the view
+/// key nor either passphrase is ever logged or returned.
+fn acc_route_watch_enroll(b: &Arc<Base>, body: &str, fresh: bool, now: u64) -> Result<String, String> {
+    if !fresh {
+        return Err(wallet::REAUTH_MSG.to_string());
+    }
+    let req = acc_parse_watch_enroll_body(body)?;
+    if b.wallet.mode() != "full" {
+        return Err("live-balance enrolment requires the full wallet mode".to_string());
+    }
+    if !b.wallet.wallet_exists() {
+        return Err("no wallet file yet: create or import a wallet first".to_string());
+    }
+    let identity = b.wallet.identity_basis();
+    if identity.is_empty() {
+        return Err("wallet identity is not available; unlock the wallet with fresh authentication first".to_string());
+    }
+    // The route's copy of the watch-wallet passphrase is wiped after the call; watch_enrol holds
+    // its own SecretBytes copy and never logs or returns it.
+    let mut pass_buf: Vec<u8> = req.passphrase.into_bytes();
+    let res = match std::str::from_utf8(&pass_buf) {
+        Ok(p) => b.wallet.watch_enrol(p, req.fallback),
+        Err(_) => Err("passphrase must be 64 lowercase hex characters".to_string()),
+    };
+    for x in pass_buf.iter_mut() {
+        *x = 0;
+    }
+    pass_buf.clear();
+    let enrolled = res?;
+    // A stale binding to a previous wallet must not block the fresh enrolment (review fix):
+    // watch_enrol has just replaced the watch material for the CURRENT wallet identity. If
+    // run/watch.json was bound to a different identity, drop that binding and leave watch=false
+    // so the bridge's next /api/watch/enable binds the current identity (it still requires the
+    // fresh-auth window + the sealed device material). Disable now clears the binding too.
+    {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = acc_load_watch_settings(&b.root);
+        let cur_bound = cur.bound_identity.trim();
+        if !cur_bound.is_empty() && cur_bound != identity {
+            let mut n = cur.clone();
+            n.settings.watch = false;
+            n.settings.alerts = false;
+            n.settings.background_permission = false;
+            n.secret_accessible = false;
+            n.bound_identity = String::new();
+            acc_write_atomic(&b.root, ACC_WATCH_FILE, &n.to_json())?;
+        }
+    }
+    // Read the scanner status after the enrolment: the watch wallet file now exists, so
+    // `scanner_ready` is true once the device seals the watch-wallet passphrase (ViewVault).
+    let view = acc_watch_view(b, now, None);
+    let scanner_ready = acc_watch_scanner_ready(&b.root);
+    Ok(acc_json_insert_fields(
+        &enrolled,
+        &[
+            ("fallback_seconds", AJ::U(req.fallback as u128)),
+            ("scanner_ready", AJ::Bool(scanner_ready)),
+            ("watch", AJ::Bool(view.watch_enabled)),
         ],
     ))
 }
@@ -2549,43 +4846,142 @@ fn acc_route_watch_disable(b: &Arc<Base>, now: u64) -> Result<String, String> {
 
 // ---- alert routes ---------------------------------------------------------------------------
 
-/// POST /api/alerts/settings {notifications:bool}: enabling requires the fresh-auth window;
-/// disabling is always allowed. Persists run/alerts.json (0600), preserving any history /
-/// permission fields written by the app.
+/// POST /api/alerts/settings `{notifications?:bool, categories?:{"<kind>":bool,...}}` (at least
+/// one field). `notifications:true` still requires the fresh-auth window; `false` and category
+/// toggles are always allowed (the 10 category switches only take effect while the master
+/// switch is on — stored inert otherwise). Category keys must be the canonical kind strings
+/// (`AlertKind::as_str`, validated by `alerts::parse_category_updates`); unknown keys and
+/// non-boolean values are rejected. Turning the master switch off (or on from off) resets the
+/// detection baseline so the next tick takes a silent baseline (no replay burst); the outbox,
+/// history, seen ids, sequence and ack cursor are always preserved. Persists `run/alerts.json`
+/// version 2 (0600) and returns the alerts status.
 fn acc_route_alerts_settings(b: &Arc<Base>, body: &str, fresh: bool, now: u64) -> Result<String, String> {
     let j = parse_json(body).map_err(|_| "invalid JSON".to_string())?;
-    let want = j
-        .get("notifications")
-        .and_then(|v| v.b())
-        .ok_or_else(|| "notifications must be true or false".to_string())?;
-    if want && !fresh {
+    if !matches!(j, J::Obj(_)) {
+        return Err("notifications or categories is required".to_string());
+    }
+    let want = match j.get("notifications") {
+        None => None,
+        Some(J::Bool(v)) => Some(*v),
+        Some(_) => return Err("notifications must be true or false".to_string()),
+    };
+    let categories = j.get("categories");
+    if want.is_none() && categories.is_none() {
+        return Err("notifications or categories is required".to_string());
+    }
+    // Strictly validate the categories object through the alert policy's own parser (canonical
+    // kind keys only, boolean values only) before any state is touched.
+    let updates = match categories {
+        None => Vec::new(),
+        Some(cats) => alerts::parse_category_updates(&cats.to_json())?,
+    };
+    if want == Some(true) && !fresh {
         return Err(wallet::REAUTH_MSG.to_string());
     }
     {
         let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut doc: Vec<(String, J)> = match acc_alerts_doc(&b.root) {
-            Some(J::Obj(v)) => v,
-            _ => Vec::new(),
-        };
-        let set = |v: &mut Vec<(String, J)>, k: &str, val: J| {
-            if let Some(slot) = v.iter_mut().find(|(a, _)| a == k) {
-                slot.1 = val;
-            } else {
-                v.push((k.to_string(), val));
+        let mut st = acc_alerts_load(&b.root);
+        for (kind, on) in updates {
+            st.toggles.set(kind, on);
+        }
+        if let Some(want) = want {
+            if want != st.notifications {
+                // off -> on or on -> off: a silent baseline is owed on the next tick; observed
+                // ledger and monitor state are cleared; outbox/history/seen/seq are preserved.
+                st.reset_for_disable();
             }
-        };
-        if !doc.iter().any(|(k, _)| k == "version") {
-            set(&mut doc, "version", J::Num(1.0));
+            st.notifications = want;
         }
-        set(&mut doc, "notifications", J::Bool(want));
-        if !doc.iter().any(|(k, _)| k == "permission") {
-            // Android reports the real permission state; the dashboard never fabricates it.
-            set(&mut doc, "permission", J::Str("unknown".to_string()));
-        }
-        set(&mut doc, "updated_at", J::Num(now as f64));
-        acc_write_atomic(&b.root, ACC_ALERTS_FILE, &J::Obj(doc).to_json())?;
+        st.version = alerts::OUTBOX_VERSION;
+        st.updated_at = now;
+        acc_alerts_save(&b.root, &st)?;
     }
     Ok(acc_alerts_status_json(&b.root))
+}
+
+/// Validate the `GET /api/alerts/outbox` query: `after` = non-negative integer (default 0;
+/// missing or invalid → error), `limit` = default 16, clamped to 1..=64.
+fn acc_alerts_parse_outbox_query(q: &HashMap<String, String>) -> Result<(u64, usize), String> {
+    let after = match q.get("after") {
+        None => 0u64,
+        Some(s) => s.trim().parse::<u64>().map_err(|_| "after must be a non-negative integer".to_string())?,
+    };
+    let limit = match q.get("limit") {
+        None => alerts::OUTBOX_DEFAULT_LIMIT,
+        Some(s) => s
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "limit must be a non-negative integer".to_string())?
+            .clamp(1, alerts::OUTBOX_MAX_LIMIT),
+    };
+    Ok((after, limit))
+}
+
+/// `GET /api/alerts/outbox` JSON — build it after [`acc_alerts_tick`] so detection is current.
+/// Returns the deliverable outbox entries (`seq > after`, category enabled in the current
+/// toggles, ascending, capped at `limit`) with the exact fields `seq,id,kind,at,amount_z0` only
+/// — never an address, txid, detail text or log line. `amount_z0` is the only potentially
+/// sensitive value and goes only to the token-authenticated loopback caller (the same trust as
+/// `/api/status` balances). Master switch off → `events: []`, `more: false`, `seq` unchanged.
+/// `trimmed_below` = oldest retained outbox seq (`seq+1` when empty): an `after` cursor below
+/// `trimmed_below - 1` missed trimmed events (bounded retention) and should jump to `seq`.
+fn acc_alerts_outbox_aj(b: &Arc<Base>, after: u64, limit: usize) -> AJ {
+    let limit = limit.clamp(1, alerts::OUTBOX_MAX_LIMIT);
+    let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let st = acc_alerts_load(&b.root);
+    let (events, more, trimmed_below) = st.deliverable_after(after, limit);
+    let events_aj = AJ::Arr(
+        events
+            .iter()
+            .map(|e| {
+                AJ::obj(vec![
+                    ("seq", AJ::U(e.seq as u128)),
+                    ("id", AJ::Str(e.id.clone())),
+                    ("kind", AJ::Str(e.kind.as_str().to_string())),
+                    ("at", AJ::U(e.at as u128)),
+                    ("amount_z0", e.amount_z0.as_ref().map(|s| AJ::Str(s.clone())).unwrap_or(AJ::Null)),
+                ])
+            })
+            .collect(),
+    );
+    AJ::obj(vec![
+        ("ok", AJ::Bool(true)),
+        ("seq", AJ::U(st.seq as u128)),
+        ("after", AJ::U(after as u128)),
+        ("limit", AJ::U(limit as u128)),
+        ("notifications", AJ::Bool(st.notifications)),
+        ("categories", acc_alerts_toggles_aj(&st.toggles)),
+        ("permission", AJ::Str(st.permission.clone())),
+        ("system_blocked", AJ::Bool(acc_alerts_system_blocked(&st))),
+        ("acked_seq", AJ::U(st.acked_seq as u128)),
+        ("trimmed_below", AJ::U(trimmed_below as u128)),
+        ("more", AJ::Bool(more)),
+        ("events", events_aj),
+    ])
+}
+
+/// POST /api/alerts/ack: parse the bounded ack body (`acked_seq`, `delivered[]` ≤128,
+/// `permission`, `system_blocked`, `duplicates` ≤1000 — see `alerts::parse_ack_request`) and
+/// apply it idempotently under `ACC_LOCK`, persisting atomically. No fresh auth: an ack is
+/// telemetry/watermark only (no signing or wallet access). Recorded even while the master
+/// switch is off so `/api/alerts/status` shows the real Android permission/blocked state.
+fn acc_alerts_ack(b: &Arc<Base>, body: &str, now: u64) -> Result<String, String> {
+    let req = alerts::parse_ack_request(body)?;
+    let out = {
+        let _g = ACC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = acc_alerts_load(&b.root);
+        let out = st.apply_ack(&req, now);
+        acc_alerts_save(&b.root, &st)?;
+        out
+    };
+    Ok(AJ::obj(vec![
+        ("ok", AJ::Bool(true)),
+        ("acked_seq", AJ::U(out.acked_seq as u128)),
+        ("seq", AJ::U(out.seq as u128)),
+        ("system_alerts", AJ::U(out.system_alerts as u128)),
+        ("duplicates", AJ::U(out.duplicates as u128)),
+    ])
+    .to_json())
 }
 
 // ---- Storage Saver contract view ------------------------------------------------------------
@@ -7522,7 +9918,12 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
         }
         ("POST", "/api/wallet/cmd") => {
             let j = parse_json(&r.body).unwrap_or(J::Null);
-            jreply(&mut s, b.wallet.cmd(&j));
+            // Client bodies may never supply the server-fixed stake plan/result files, the CLI
+            // fee cap or a plan/path field (Phase 3 automatic-staking approval flow).
+            match acc_wallet_cmd_guard(&j) {
+                Ok(()) => jreply(&mut s, b.wallet.cmd(&j)),
+                Err(e) => jreply(&mut s, Err(e)),
+            }
         }
         ("POST", "/api/wallet/job") => {
             let id = parse_json(&r.body).ok().and_then(|j| j.get("id").and_then(|v| v.f())).unwrap_or(0.0) as u64;
@@ -7626,7 +10027,12 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
         // contract view. All are authenticated by the guards above; state-changing routes also
         // require the CSRF header and (where noted) the fresh-auth window / unlocked wallet.
         ("GET", "/api/autostake/status") => {
-            let body = acc_autostake_status_json(b, now_unix());
+            let now = now_unix();
+            let body = acc_autostake_status_json(b, now);
+            // Wallet-alert engine tick: the autostake evaluation above already ran (and its
+            // result was just persisted), so the tick only detects proposal/outcome transitions
+            // and monitor/ledger changes and never evaluates the staking engine a second time.
+            let _ = acc_alerts_tick_impl(b, now, true);
             respond(&mut s, "200 OK", "application/json", "", &body);
         }
         // Requires the fresh-auth window (fresh_ok); binds to the stable wallet identity.
@@ -7652,23 +10058,53 @@ fn handle(b: &Arc<Base>, mut s: TcpStream) {
             let body = acc_route_autostake_reconcile(b, now_unix());
             respond(&mut s, "200 OK", "application/json", "", &body);
         }
+        // Phase 3: owner dismiss of an unresolved intent (Unknown / PrepPaid) with verified
+        // evidence computed server-side; requires the fresh-auth window.
+        ("POST", "/api/autostake/dismiss") => {
+            jreply(&mut s, acc_route_autostake_dismiss(b, &r.body, b.wallet.fresh_ok(), now_unix()))
+        }
         ("GET", "/api/watch/status") => {
-            let body = acc_watch_view(b, now_unix(), None).json;
-            respond(&mut s, "200 OK", "application/json", "", &body);
+            // Tick first so the ledger/monitor alert state stays current while the UI polls;
+            // the returned view is the one the tick evaluated (no second evaluation).
+            let view = acc_alerts_tick_impl(b, now_unix(), false);
+            respond(&mut s, "200 OK", "application/json", "", &view.json);
         }
         // Requires the fresh-auth window; persists identity-bound watch settings (no view key
         // is ever received through this API).
         ("POST", "/api/watch/enable") => jreply(&mut s, acc_route_watch_enable(b, &r.body, b.wallet.fresh_ok(), now_unix())),
+        // Requires the fresh-auth window + unlocked full-mode wallet; exports the full view key
+        // into an isolated watch-only wallet under data/watch. The body passphrase is the NEW
+        // watch-only wallet's (device-generated); neither it nor the view key is logged/returned.
+        ("POST", "/api/watch/enroll") => jreply(&mut s, acc_route_watch_enroll(b, &r.body, b.wallet.fresh_ok(), now_unix())),
         // Requires the fresh-auth window; changes the fallback interval (30..600 s).
         ("POST", "/api/watch/fallback") => jreply(&mut s, acc_route_watch_fallback(b, &r.body, b.wallet.fresh_ok(), now_unix())),
         // Always allowed; removes dashboard access immediately (ViewVault owns the sealed file).
         ("POST", "/api/watch/disable") => jreply(&mut s, acc_route_watch_disable(b, now_unix())),
         ("GET", "/api/alerts/status") => {
+            // Runs the alert engine tick first (detection from the persisted watch snapshot /
+            // autostake engine / monitor state), then returns the redacted status.
+            let now = now_unix();
+            acc_alerts_tick(b, now);
             let body = acc_alerts_status_json(&b.root);
             respond(&mut s, "200 OK", "application/json", "", &body);
         }
-        // Enabling requires the fresh-auth window; disabling is always allowed.
+        // Enabling notifications requires the fresh-auth window; disabling and per-category
+        // toggles are always allowed.
         ("POST", "/api/alerts/settings") => jreply(&mut s, acc_route_alerts_settings(b, &r.body, b.wallet.fresh_ok(), now_unix())),
+        // Android delivery poll (token-authenticated loopback GET): runs the alert engine tick
+        // (which may evaluate/queue/reconcile automatic staking so proposals are detected with no
+        // UI open) and returns deliverable outbox events after the cursor.
+        ("GET", "/api/alerts/outbox") => match acc_alerts_parse_outbox_query(&r.query) {
+            Ok((after, limit)) => {
+                acc_alerts_tick(b, now_unix());
+                let body = acc_alerts_outbox_aj(b, after, limit).to_json();
+                respond(&mut s, "200 OK", "application/json", "", &body);
+            }
+            Err(e) => jreply(&mut s, Err(e)),
+        },
+        // Android delivery acknowledgement + permission/blocked report (cookie+CSRF; idempotent
+        // cursor/delivered-seq accounting; no fresh auth needed: telemetry only).
+        ("POST", "/api/alerts/ack") => jreply(&mut s, acc_alerts_ack(b, &r.body, now_unix())),
         ("GET", "/api/storage/forecast") => {
             let body = acc_storage_forecast_json(b);
             respond(&mut s, "200 OK", "application/json", "", &body);
@@ -12079,6 +14515,7 @@ mod acc_routes_tests {
         let a = acc_json(&raw);
         assert_eq!(a.get("permission").and_then(|v| v.s()), Some("denied"));
         assert_eq!(a.get("system_blocked").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("system_notifications_blocked").and_then(|v| v.b()), Some(true), "additive acceptance-contract alias");
         assert_eq!(a.get("unique_event_count").and_then(|v| v.f()), Some(3.0));
         assert_eq!(a.get("duplicates").and_then(|v| v.f()), Some(2.0));
         let hist = a.get("history").and_then(|v| match v { J::Arr(x) => Some(x.clone()), _ => None }).unwrap();
@@ -12105,6 +14542,958 @@ mod acc_routes_tests {
         // Disabling is always allowed without fresh auth.
         let a = acc_json(&acc_route_alerts_settings(&b, r#"{"notifications":false}"#, false, 101).unwrap());
         assert_eq!(a.get("notifications").and_then(|v| v.b()), Some(false));
+        // v3.2.0 Phase 2: the same settings route learns per-category toggles and the status
+        // carries the new outbox/monitor fields (categories persisted, ack/counters defaults).
+        let a = acc_json(&acc_route_alerts_settings(&b, r#"{"categories":{"deposit":false,"bond_failed":false}}"#, false, 102).unwrap());
+        assert_eq!(a.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(false));
+        assert_eq!(a.get("categories").and_then(|c| c.get("bond_failed")).and_then(|v| v.b()), Some(false));
+        assert_eq!(a.get("categories").and_then(|c| c.get("monitor_recovered")).and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("acked_seq").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(a.get("outbox_seq").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(a.get("pending").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(a.get("last_event_at").and_then(|v| v.f()), Some(1_700_000_004.0));
+        assert_eq!(a.get("permission_at").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(a.get("monitor_state").and_then(|v| v.s()), Some("off"));
+        let on_disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(on_disk.get("version").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(on_disk.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(false));
+        assert_eq!(on_disk.get("categories").and_then(|c| c.get("bond_failed")).and_then(|v| v.b()), Some(false));
+        // Validation errors leave the stored state untouched.
+        let before = fs::read_to_string(dir.join("run/alerts.json")).unwrap();
+        for (body, needle) in [
+            (r#"{"categories":{"nope":true}}"#, "unknown alert category"),
+            (r#"{"categories":{"deposit":"yes"}}"#, "must be true or false"),
+            (r#"{"categories":[true]}"#, "categories must be a JSON object"),
+            (r#"{"categories":null}"#, "categories must be a JSON object"),
+            (r#"{}"#, "required"),
+            (r#"{"notifications":null}"#, "notifications must be true or false"),
+            (r#"{"notifications":true}"#, "reauth required"),
+            (r#"[]"#, "required"),
+        ] {
+            let fresh = !needle.contains("reauth");
+            let e = acc_route_alerts_settings(&b, body, fresh, 103).unwrap_err();
+            assert!(e.contains(needle), "{body} -> {e}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("run/alerts.json")).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- v3.2.0 Phase 2: wallet alert engine (outbox / monitor / autostake) route + state tests --
+
+    /// Synthetic live-balance ledger counters for the alert engine tests (exact atoms).
+    #[derive(Clone)]
+    struct AccTestLedger {
+        spendable: u128,
+        immature: u128,
+        bonded: u128,
+        bond_count: u32,
+        pending_change: u128,
+        pending_out: u128,
+        deposits: u128,
+        mining_rewards: u128,
+        staking_rewards: u128,
+        mining_imm: u128,
+        staking_imm: u128,
+        note_count: u32,
+    }
+
+    impl Default for AccTestLedger {
+        fn default() -> Self {
+            AccTestLedger {
+                spendable: 0,
+                immature: 0,
+                bonded: 0,
+                bond_count: 0,
+                pending_change: 0,
+                pending_out: 0,
+                deposits: 0,
+                mining_rewards: 0,
+                staking_rewards: 0,
+                mining_imm: 0,
+                staking_imm: 0,
+                note_count: 0,
+            }
+        }
+    }
+
+    /// Complete synthetic scanner snapshot document (`run/watch.snapshot.json`). `node_h == h`
+    /// gives a canonical fresh full-view snapshot that evaluates Live (when watch is enabled and
+    /// `at` is fresh); `node_h > h` evaluates Stale/Yellow "scan behind node".
+    fn acc_alerts_snap(h: u64, node_h: u64, at: u64, l: &AccTestLedger) -> String {
+        let tip_s = format!("tipsynth{h:016x}");
+        let tip_n = format!("tipsynth{node_h:016x}");
+        format!(
+            r#"{{"version":1,"watch":false,"view_level":"full","connected":true,"canonical":true,"node_height":{nh},"scan_height":{h},"node_tip_hash":"{tn}","scan_tip_hash":"{ts}","last_good_height":{h},"last_good_hash":"{ts}","snapshot_at":{at},"ledger":{{"spendable_atoms":{sp},"immature_atoms":{im},"bonded_atoms":{bo},"bond_count":{bc},"pending_change_atoms":{pch},"pending_out_atoms":{pout},"deposits_atoms":{dep},"mining_rewards_atoms":{mr},"staking_rewards_atoms":{sr},"mining_rewards_immature_atoms":{mi},"staking_rewards_immature_atoms":{si},"note_count":{nc}}}}}"#,
+            nh = node_h, h = h, tn = tip_n, ts = tip_s, at = at,
+            sp = l.spendable, im = l.immature, bo = l.bonded, bc = l.bond_count,
+            pch = l.pending_change, pout = l.pending_out, dep = l.deposits,
+            mr = l.mining_rewards, sr = l.staking_rewards, mi = l.mining_imm, si = l.staking_imm, nc = l.note_count
+        )
+    }
+
+    fn acc_alerts_put_snap(dir: &Path, h: u64, node_h: u64, at: u64, l: &AccTestLedger) {
+        fs::write(dir.join("run/watch.snapshot.json"), acc_alerts_snap(h, node_h, at, l)).unwrap();
+    }
+
+    fn acc_alerts_st(b: &Arc<Base>) -> J {
+        acc_json(&acc_alerts_status_json(&b.root))
+    }
+
+    /// `(outbox response, events[])` from the outbox builder.
+    fn acc_alerts_events(b: &Arc<Base>, after: u64, limit: usize) -> (J, Vec<J>) {
+        let j = acc_json(&acc_alerts_outbox_aj(b, after, limit).to_json());
+        let evs = match j.get("events") {
+            Some(J::Arr(v)) => v.clone(),
+            _ => Vec::new(),
+        };
+        (j, evs)
+    }
+
+    #[test]
+    fn alerts_engine_ledger_baseline_deposit_rewards_maturity_reorg_and_gap() {
+        let (b, dir) = acc_test_base("acc-alerts-ledger");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let t0 = 1_800_000_000u64;
+        let z = autobond::UNIT_ATOMS;
+        // Master switch off: the tick is a no-op and writes nothing.
+        acc_alerts_tick(&b, t0);
+        assert!(!dir.join("run/alerts.json").exists(), "no state is written while notifications are off");
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("baseline_pending").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("off"));
+        // Enabling requires the fresh-auth window.
+        assert!(acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, false, t0).unwrap_err().contains("reauth required"));
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, t0).unwrap();
+        assert!(acc_route_alerts_settings(&b, r#"{"notifications":true}"#, false, t0).unwrap_err().contains("reauth required"));
+        let st = acc_json(&acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0).unwrap());
+        assert_eq!(st.get("notifications").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("baseline_pending").and_then(|v| v.b()), Some(true));
+        let on_disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(on_disk.get("version").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(on_disk.get("notifications").and_then(|v| v.b()), Some(true));
+        assert_eq!(on_disk.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(true));
+        // Baseline: first Live snapshot -> silent baseline (0 events), observed counters stored.
+        let mut l = AccTestLedger::default();
+        l.spendable = 110 * z;
+        acc_alerts_put_snap(&dir, 1000, 1000, t0, &l);
+        acc_alerts_tick(&b, t0);
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("baseline_pending").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("live"));
+        assert_eq!(st.get("outbox_seq").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(st.get("unique_event_count").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 0, "baseline tick emits nothing");
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("observed").and_then(|o| o.get("scan_height")).and_then(|v| v.f()), Some(1000.0));
+        assert_eq!(disk.get("observed").and_then(|o| o.get("deposits_atoms")).and_then(|v| v.s()), Some("0"), "atoms stored as exact decimal strings");
+        // Deposit +10 Z0 at height 1001.
+        l.deposits = 10 * z;
+        l.spendable += 10 * z;
+        l.note_count = 1;
+        acc_alerts_put_snap(&dir, 1001, 1001, t0 + 5, &l);
+        acc_alerts_tick(&b, t0 + 5);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(o.get("trimmed_below").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(false));
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("deposit"));
+        assert_eq!(evs[0].get("at").and_then(|v| v.f()), Some((t0 + 5) as f64));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("10"));
+        let id1 = evs[0].get("id").and_then(|v| v.s()).unwrap().to_string();
+        assert!(id1.starts_with("deposit:1001:") && id1.len() == "deposit:1001:".len() + 16, "{id1}");
+        assert_eq!(id1, alerts::ledger_event_id("deposit", 1001, 0, 10 * z), "stable opaque dedupe id");
+        // The status API never exposes an amount or stored history fields; history is generic.
+        let raw_status = acc_alerts_status_json(&b.root);
+        assert!(!raw_status.contains("amount_z0") && !raw_status.contains("\"10\""), "{raw_status}");
+        let st = acc_json(&raw_status);
+        assert_eq!(st.get("outbox_seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(st.get("pending").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(st.get("last_event_at").and_then(|v| v.f()), Some((t0 + 5) as f64));
+        assert_eq!(st.get("unique_event_count").and_then(|v| v.f()), Some(1.0));
+        let hist = match st.get("history") {
+            Some(J::Arr(v)) => v.clone(),
+            _ => panic!("history missing"),
+        };
+        assert_eq!(hist[0].get("kind").and_then(|v| v.s()), Some("deposit"));
+        assert_eq!(hist[0].get("title").and_then(|v| v.s()), Some("New deposit"));
+        assert_eq!(hist[0].get("body").and_then(|v| v.s()), Some("Open the app to view your updated balance."));
+        // The persisted file never carries snapshot tip hashes, identity, addresses or txids.
+        let raw_file = fs::read_to_string(dir.join("run/alerts.json")).unwrap();
+        assert!(!raw_file.contains("tipsynth") && !raw_file.contains("z0w1:") && !raw_file.contains("address") && !raw_file.contains("txid"), "{raw_file}");
+        // Same snapshot ticked again: nothing new and the file is not rewritten (write-free tick).
+        acc_alerts_tick(&b, t0 + 6);
+        assert_eq!(fs::read_to_string(dir.join("run/alerts.json")).unwrap(), raw_file, "a no-op tick must not rewrite state");
+        acc_alerts_put_snap(&dir, 1001, 1001, t0 + 5, &l);
+        acc_alerts_tick(&b, t0 + 7);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 1, "re-reporting the same snapshot never duplicates");
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(1.0));
+        // Mining reward received (+2 Z0 at height 1002, cumulative counter and immature bucket).
+        l.mining_rewards = 2 * z;
+        l.mining_imm = 2 * z;
+        l.immature = 2 * z;
+        acc_alerts_put_snap(&dir, 1002, 1002, t0 + 10, &l);
+        acc_alerts_tick(&b, t0 + 10);
+        let (_, evs) = acc_alerts_events(&b, 1, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("mining_reward"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("2"));
+        assert!(evs[0].get("id").and_then(|v| v.s()).unwrap().starts_with("mining_reward:1002:"));
+        // Mining reward matures (immature bucket drains into spendable; cumulative counter flat).
+        l.mining_imm = 0;
+        l.immature = 0;
+        l.spendable += 2 * z;
+        acc_alerts_put_snap(&dir, 1003, 1003, t0 + 15, &l);
+        acc_alerts_tick(&b, t0 + 15);
+        let (_, evs) = acc_alerts_events(&b, 2, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("mining_mature"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("2"));
+        // Staking reward received (+5 Z0 at height 1004).
+        l.staking_rewards = 5 * z;
+        l.staking_imm = 5 * z;
+        l.immature = 5 * z;
+        acc_alerts_put_snap(&dir, 1004, 1004, t0 + 20, &l);
+        acc_alerts_tick(&b, t0 + 20);
+        let (_, evs) = acc_alerts_events(&b, 3, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("staking_reward"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("5"));
+        // Staking reward matures at height 1005.
+        l.staking_imm = 0;
+        l.immature = 0;
+        l.spendable += 5 * z;
+        acc_alerts_put_snap(&dir, 1005, 1005, t0 + 25, &l);
+        acc_alerts_tick(&b, t0 + 25);
+        let (_, evs) = acc_alerts_events(&b, 4, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("staking_mature"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("5"));
+        // Reorg/rollback (scan height lower than the previous observation): no event, silently
+        // re-baselined on the rollback snapshot.
+        acc_alerts_put_snap(&dir, 1004, 1004, t0 + 30, &l);
+        acc_alerts_tick(&b, t0 + 30);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 5, "rollback emits no event");
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(5.0));
+        // A later honest delta is measured from the re-baselined rollback snapshot.
+        l.deposits += 7 * z;
+        l.spendable += 7 * z;
+        acc_alerts_put_snap(&dir, 1006, 1006, t0 + 35, &l);
+        acc_alerts_tick(&b, t0 + 35);
+        let (_, evs) = acc_alerts_events(&b, 5, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("deposit"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("7"), "delta measured from the rollback re-baseline");
+        // Gap: disabling live balances (or a non-Live sample) clears the observed baseline; the
+        // next Live snapshot after re-enabling re-baselines silently (no burst for the gap).
+        let _ = acc_route_watch_disable(&b, t0 + 40).unwrap();
+        acc_alerts_tick(&b, t0 + 40);
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("off"));
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("observed"), Some(&J::Null));
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, t0 + 45).unwrap();
+        l.deposits += 100 * z;
+        l.spendable += 100 * z;
+        acc_alerts_put_snap(&dir, 1010, 1010, t0 + 50, &l);
+        acc_alerts_tick(&b, t0 + 50);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 6, "gap re-baseline is silent");
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(6.0));
+        // The next real change after the silent re-baseline alerts normally.
+        l.deposits += 3 * z;
+        l.spendable += 3 * z;
+        acc_alerts_put_snap(&dir, 1011, 1011, t0 + 55, &l);
+        acc_alerts_tick(&b, t0 + 55);
+        let (_, evs) = acc_alerts_events(&b, 6, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(7.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("deposit"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("3"));
+        // Final status: generic titles for all kinds, 7 unique events, no amounts anywhere.
+        let st = acc_alerts_st(&b);
+        let hist = match st.get("history") {
+            Some(J::Arr(v)) => v.clone(),
+            _ => panic!("history missing"),
+        };
+        let titles: Vec<String> = hist.iter().map(|h| h.get("title").and_then(|v| v.s()).unwrap_or("").to_string()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "New deposit",
+                "Mining reward received",
+                "Mining reward matured",
+                "Staking reward received",
+                "Staking reward matured",
+                "New deposit",
+                "New deposit",
+            ]
+        );
+        assert_eq!(st.get("unique_event_count").and_then(|v| v.f()), Some(7.0));
+        assert_eq!(st.get("pending").and_then(|v| v.f()), Some(7.0));
+        assert_eq!(st.get("outbox_seq").and_then(|v| v.f()), Some(7.0));
+        assert_eq!(st.get("last_event_at").and_then(|v| v.f()), Some((t0 + 55) as f64));
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("live"));
+        assert!(!acc_alerts_status_json(&b.root).contains("amount_z0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_engine_monitor_red_grace_recovery_and_watch_disable() {
+        let (b, dir) = acc_test_base("acc-alerts-monitor");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let t0 = 1_800_100_000u64;
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, t0).unwrap();
+        acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0).unwrap();
+        // No snapshot yet: watching enabled, scanner missing (Unavailable / Red). The first tick
+        // is a silent baseline (phase down, failing false, down_since = t0).
+        acc_alerts_tick(&b, t0);
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("down"));
+        assert_eq!(st.get("outbox_seq").and_then(|v| v.f()), Some(0.0));
+        // A red sample after the baseline fires immediately: episode 1, reason no_snapshot.
+        acc_alerts_tick(&b, t0 + 1);
+        let (_, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("monitor_failed"));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("monitor_failed:1:no_snapshot"));
+        assert_eq!(evs[0].get("amount_z0"), Some(&J::Null));
+        // Repeated down samples: no further event (one per episode).
+        acc_alerts_tick(&b, t0 + 2);
+        acc_alerts_tick(&b, t0 + 3);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 1);
+        // A fresh canonical Live snapshot recovers once: monitor_recovered:1.
+        let mut l = AccTestLedger::default();
+        l.spendable = 50 * autobond::UNIT_ATOMS;
+        acc_alerts_put_snap(&dir, 2000, 2000, t0 + 10, &l);
+        acc_alerts_tick(&b, t0 + 10);
+        let (_, evs) = acc_alerts_events(&b, 1, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("monitor_recovered"));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("monitor_recovered:1"));
+        assert_eq!(acc_alerts_st(&b).get("monitor_state").and_then(|v| v.s()), Some("live"));
+        acc_alerts_tick(&b, t0 + 11);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 2, "live again emits nothing");
+        // Yellow (scan behind node) is tolerated for 600 s of continuous non-Live samples:
+        // down_since latches on the first non-Live sample; 599 s is silent, 600 s fires episode 2.
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 20, &l);
+        acc_alerts_tick(&b, t0 + 20);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 2, "yellow is tolerated before the grace period");
+        for &dt in &[21u64, 300, 619] {
+            // keep the snapshot fresh (age <= 180 s) while the state stays "behind node"
+            acc_alerts_put_snap(&dir, 1999, 2000, t0 + dt, &l);
+            acc_alerts_tick(&b, t0 + dt);
+        }
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 2, "599 s of yellow does not alert");
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 620, &l);
+        acc_alerts_tick(&b, t0 + 620); // 620 - 20 = 600 s
+        let (_, evs) = acc_alerts_events(&b, 2, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(3.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("monitor_failed"));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("monitor_failed:2:behind_node"));
+        // Recovery episode 2.
+        acc_alerts_put_snap(&dir, 2000, 2000, t0 + 630, &l);
+        acc_alerts_tick(&b, t0 + 630);
+        let (_, evs) = acc_alerts_events(&b, 3, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("monitor_recovered:2"));
+        // Yellow bouncing back to Live before the grace period emits nothing and resets
+        // down_since (no failure, no recovery); a later sustained outage gets episode 3.
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 700, &l);
+        acc_alerts_tick(&b, t0 + 700);
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 900, &l);
+        acc_alerts_tick(&b, t0 + 900); // 200 s of yellow -> tolerated
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 4);
+        acc_alerts_put_snap(&dir, 2000, 2000, t0 + 905, &l);
+        acc_alerts_tick(&b, t0 + 905); // Live again before the grace: silent
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 4);
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 910, &l);
+        acc_alerts_tick(&b, t0 + 910); // down_since re-latched at t0+910
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 1509, &l);
+        acc_alerts_tick(&b, t0 + 1509); // 599 s -> silent
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 4);
+        acc_alerts_put_snap(&dir, 1999, 2000, t0 + 1510, &l);
+        acc_alerts_tick(&b, t0 + 1510); // 600 s -> episode 3
+        let (_, evs) = acc_alerts_events(&b, 4, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("monitor_failed:3:behind_node"));
+        // Disabling live balances ends the episode silently: monitoring off, no recovery event.
+        let _ = acc_route_watch_disable(&b, t0 + 1520).unwrap();
+        acc_alerts_tick(&b, t0 + 1520);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 5, "watch off emits neither failure nor recovery");
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("off"));
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("monitor").and_then(|m| m.get("phase")).and_then(|v| v.s()), Some("off"));
+        assert_eq!(disk.get("monitor").and_then(|m| m.get("failing")).and_then(|v| v.b()), Some(false));
+        // Re-enable + Live snapshot: not failing, so no recovery event; the episode counter is kept.
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, t0 + 1530).unwrap();
+        acc_alerts_put_snap(&dir, 2000, 2000, t0 + 1535, &l);
+        acc_alerts_tick(&b, t0 + 1535);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 5);
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("monitor").and_then(|m| m.get("episode")).and_then(|v| v.f()), Some(3.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_engine_autostake_proposal_confirmed_failed_watermarks_and_identity_mismatch() {
+        let (b, dir) = acc_test_base("acc-alerts-auto");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let identity = b.wallet.identity_basis();
+        let t0 = 1_800_200_000u64;
+        // Enable the real staking engine (fresh auth) and wallet notifications (fresh auth).
+        acc_route_autostake_enable(&b, r#"{"term":"open","max_fee_atoms":0}"#, true, t0).unwrap();
+        acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0).unwrap();
+        // Baseline tick: nothing pending yet -> no events, watermarks 0.
+        acc_alerts_tick(&b, t0);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 0);
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("baseline_at").and_then(|v| v.f()), Some(t0 as f64));
+        assert_eq!(disk.get("autostake").and_then(|a| a.get("proposal_hw")).and_then(|v| v.f()), Some(0.0));
+        assert_eq!(disk.get("autostake").and_then(|a| a.get("result_hw")).and_then(|v| v.f()), Some(0.0));
+        // Queue a synthetic 100 Z0 proposal through the real engine (synthetic 110 Z0 inputs).
+        let free = autobond::THRESHOLD_ATOMS;
+        let ins = autobond::BondInputs {
+            auto: true,
+            free_spendable_atoms: free,
+            prepared_note: true,
+            notes_atoms: vec![free],
+            ..autobond::BondInputs::default()
+        };
+        let mut eng = acc_load_engine(&dir);
+        let ev = eng.queue_proposal(&ins, t0 + 10, "tip-synth-1").unwrap();
+        assert_eq!(ev.state, autobond::AutoState::Approval, "{}", ev.message);
+        assert_eq!(eng.pending.as_ref().unwrap().id, 1);
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 10);
+        let (_, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("autostake_proposal"));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("autostake_proposal:intent:1"));
+        assert_eq!(evs[0].get("at").and_then(|v| v.f()), Some((t0 + 10) as f64));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("100"));
+        // The same pending proposal ticked again never repeats.
+        acc_alerts_tick(&b, t0 + 11);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 1);
+        // Confirm intent 1 through the real engine (synthetic Approved state -> mark_confirmed).
+        let mut eng = acc_load_engine(&dir);
+        eng.pending.as_mut().unwrap().state = autobond::IntentState::Approved;
+        eng.mark_confirmed(1, 777, t0 + 20).unwrap();
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 20);
+        let (_, evs) = acc_alerts_events(&b, 1, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("bond_confirmed"));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("bond_confirmed:intent:1"));
+        assert_eq!(evs[0].get("at").and_then(|v| v.f()), Some((t0 + 20) as f64));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("100"));
+        // Re-confirmation of the same intent (reorg at another height): no repeat, no second entry.
+        let mut eng = acc_load_engine(&dir);
+        assert!(eng.reconcile(1, Some("synthtxid"), Some(780), t0 + 25).is_ok());
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 25);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 2);
+        // Second proposal (id 2) -> proposal event; a pre-broadcast failure -> bond_failed.
+        let mut eng = acc_load_engine(&dir);
+        let ev = eng.queue_proposal(&ins, t0 + 30, "tip-synth-2").unwrap();
+        assert_eq!(ev.state, autobond::AutoState::Approval, "{}", ev.message);
+        assert_eq!(eng.pending.as_ref().unwrap().id, 2);
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 30);
+        let (_, evs) = acc_alerts_events(&b, 2, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(3.0));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("autostake_proposal:intent:2"));
+        let mut eng = acc_load_engine(&dir);
+        eng.mark_failed(2, "synthetic pre-broadcast failure", t0 + 40).unwrap();
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 40);
+        let (_, evs) = acc_alerts_events(&b, 3, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(4.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("bond_failed"));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("bond_failed:intent:2"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("100"));
+        // A "stopped" history entry advances the result watermark silently.
+        let mut eng = acc_load_engine(&dir);
+        eng.history.push(autobond::HistoryEntry::new(3, t0 + 50, "stopped", autobond::BOND_ATOMS, 0, 0, None, "", String::new()));
+        eng.next_id = 4;
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 50);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 4, "stopped produces no alert");
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("autostake").and_then(|a| a.get("proposal_hw")).and_then(|v| v.f()), Some(2.0));
+        assert_eq!(disk.get("autostake").and_then(|a| a.get("result_hw")).and_then(|v| v.f()), Some(3.0));
+        // Watermarks and the outbox survive a restart: reload from disk, tick -> nothing new.
+        let reloaded = acc_alerts_load(&dir);
+        assert_eq!(reloaded.autostake, alerts::AutostakeHw { proposal_hw: 2, result_hw: 3 });
+        assert_eq!(reloaded.seq, 4);
+        acc_alerts_tick(&b, t0 + 51);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 4);
+        // Identity mismatch (engine bound to another wallet identity): autostake-sourced events
+        // are suppressed fail-closed and the result watermark does not advance.
+        let mut eng = acc_load_engine(&dir);
+        eng.history.push(autobond::HistoryEntry::new(4, t0 + 60, "confirmed", autobond::BOND_ATOMS, 0, 0, Some(800), "", String::new()));
+        eng.next_id = 5;
+        // The genuine (matched) engine state is kept aside, never persisted during the mismatch.
+        let good_engine_json = eng.to_json();
+        assert!(good_engine_json.contains(&identity));
+        eng.settings.identity = "z0w1:0123456789abcdef0123456789abcdef".to_string();
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 60);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 4, "identity mismatch suppresses autostake events");
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("autostake").and_then(|a| a.get("result_hw")).and_then(|v| v.f()), Some(3.0));
+        // Restoring the genuine bound engine: the deferred confirmation (id 4 > watermark 3) is
+        // detected exactly once, and the proposal watermark never moves for a non-proposed intent.
+        fs::write(dir.join("run/autostake.json"), &good_engine_json).unwrap();
+        acc_alerts_tick(&b, t0 + 70);
+        let (_, evs) = acc_alerts_events(&b, 4, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("bond_confirmed:intent:4"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("100"));
+        acc_alerts_tick(&b, t0 + 71);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 5);
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("unique_event_count").and_then(|v| v.f()), Some(5.0));
+        assert_eq!(identity.len(), 37);
+        // Third proposal (id 5): the /api/autostake/status call site evaluates the engine first
+        // and then ticks with auto_evaluated=true; that tick alone records the proposal alert.
+        let mut eng = acc_load_engine(&dir);
+        let ev = eng.queue_proposal(&ins, t0 + 80, "tip-synth-3").unwrap();
+        assert_eq!(ev.state, autobond::AutoState::Approval, "{}", ev.message);
+        assert_eq!(eng.pending.as_ref().unwrap().id, 5);
+        acc_persist_engine(&dir, &eng).unwrap();
+        let body = acc_autostake_status_json(&b, t0 + 80);
+        assert!(body.contains("\"fee_limit_z0\""), "{body}");
+        let _ = acc_alerts_tick_impl(&b, t0 + 80, true);
+        let (_, evs) = acc_alerts_events(&b, 5, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(evs[0].get("id").and_then(|v| v.s()), Some("autostake_proposal:intent:5"));
+        // An approved (not proposed) pending intent advances the proposal watermark silently:
+        // an already-approved intent can never emit a stale proposal alert later.
+        let mut eng = acc_load_engine(&dir);
+        eng.pending.as_mut().unwrap().state = autobond::IntentState::Approved;
+        eng.pending.as_mut().unwrap().approved_at = Some(t0 + 85);
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 85);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 6, "an approved intent never emits a proposal alert");
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("autostake").and_then(|a| a.get("proposal_hw")).and_then(|v| v.f()), Some(5.0));
+        // Even if that intent is moved back to Proposed in the stored engine, the watermark
+        // blocks any repeat of the proposal alert.
+        let mut eng = acc_load_engine(&dir);
+        eng.pending.as_mut().unwrap().state = autobond::IntentState::Proposed;
+        acc_persist_engine(&dir, &eng).unwrap();
+        acc_alerts_tick(&b, t0 + 86);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_outbox_pagination_category_toggles_settings_and_ack() {
+        let (b, dir) = acc_test_base("acc-alerts-outbox");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let t0 = 1_800_300_000u64;
+        let z = autobond::UNIT_ATOMS;
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, t0).unwrap();
+        acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0).unwrap();
+        let mut l = AccTestLedger::default();
+        acc_alerts_put_snap(&dir, 3000, 3000, t0, &l);
+        acc_alerts_tick(&b, t0); // baseline
+        // Four events: deposit 10, mining_reward 2, mining_mature 2, deposit 5.
+        l.deposits += 10 * z;
+        l.spendable += 10 * z;
+        acc_alerts_put_snap(&dir, 3001, 3001, t0 + 1, &l);
+        acc_alerts_tick(&b, t0 + 1);
+        l.mining_rewards += 2 * z;
+        l.mining_imm += 2 * z;
+        l.immature += 2 * z;
+        acc_alerts_put_snap(&dir, 3002, 3002, t0 + 2, &l);
+        acc_alerts_tick(&b, t0 + 2);
+        l.mining_imm = 0;
+        l.immature = 0;
+        l.spendable += 2 * z;
+        acc_alerts_put_snap(&dir, 3003, 3003, t0 + 3, &l);
+        acc_alerts_tick(&b, t0 + 3);
+        l.deposits += 5 * z;
+        l.spendable += 5 * z;
+        acc_alerts_put_snap(&dir, 3004, 3004, t0 + 4, &l);
+        acc_alerts_tick(&b, t0 + 4);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 4);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(4.0));
+        assert_eq!(o.get("trimmed_below").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(false));
+        let kinds: Vec<&str> = evs.iter().map(|e| e.get("kind").and_then(|v| v.s()).unwrap()).collect();
+        assert_eq!(kinds, vec!["deposit", "mining_reward", "mining_mature", "deposit"]);
+        // Pagination: limit caps the page, reports more, and continues after the last seq.
+        let (o, page) = acc_alerts_events(&b, 0, 2);
+        let seqs: Vec<f64> = page.iter().map(|e| e.get("seq").and_then(|v| v.f()).unwrap()).collect();
+        assert_eq!(seqs, vec![1.0, 2.0]);
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(true));
+        assert_eq!(o.get("limit").and_then(|v| v.f()), Some(2.0));
+        let (o, page) = acc_alerts_events(&b, 2, 2);
+        let seqs: Vec<f64> = page.iter().map(|e| e.get("seq").and_then(|v| v.f()).unwrap()).collect();
+        assert_eq!(seqs, vec![3.0, 4.0]);
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(false));
+        let (o, page) = acc_alerts_events(&b, 4, 16);
+        assert_eq!(page.len(), 0);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(4.0));
+        // Query validation: defaults, clamp 1..=64, invalid values are errors.
+        assert_eq!(acc_alerts_parse_outbox_query(&parse_query("after=2&limit=0")).unwrap(), (2, 1));
+        assert_eq!(acc_alerts_parse_outbox_query(&parse_query("limit=999")).unwrap(), (0, 64));
+        assert_eq!(acc_alerts_parse_outbox_query(&parse_query("")).unwrap(), (0, 16));
+        assert_eq!(
+            acc_alerts_parse_outbox_query(&parse_query("after=-1")).unwrap_err(),
+            "after must be a non-negative integer"
+        );
+        assert!(acc_alerts_parse_outbox_query(&parse_query("after=abc")).is_err());
+        assert_eq!(
+            acc_alerts_parse_outbox_query(&parse_query("limit=x")).unwrap_err(),
+            "limit must be a non-negative integer"
+        );
+        // Category toggles: {categories:{deposit:false}} persists (version 2) without fresh auth;
+        // deposit events stay in the in-app history but are filtered out of delivery.
+        let st = acc_json(&acc_route_alerts_settings(&b, r#"{"categories":{"deposit":false}}"#, false, t0 + 5).unwrap());
+        assert_eq!(st.get("notifications").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("categories").and_then(|c| c.get("mining_reward")).and_then(|v| v.b()), Some(true));
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(false));
+        assert_eq!(disk.get("notifications").and_then(|v| v.b()), Some(true), "category toggles keep the master switch");
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(4.0));
+        let kinds: Vec<&str> = evs.iter().map(|e| e.get("kind").and_then(|v| v.s()).unwrap()).collect();
+        assert_eq!(kinds, vec!["mining_reward", "mining_mature"]);
+        assert_eq!(o.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(false));
+        // A new deposit (seq 5) is recorded in history but not delivered while disabled.
+        l.deposits += 1 * z;
+        l.spendable += 1 * z;
+        acc_alerts_put_snap(&dir, 3005, 3005, t0 + 5, &l);
+        acc_alerts_tick(&b, t0 + 5);
+        let (o, evs) = acc_alerts_events(&b, 4, 16);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(5.0));
+        assert_eq!(evs.len(), 0);
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(false));
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("unique_event_count").and_then(|v| v.f()), Some(5.0));
+        assert_eq!(st.get("pending").and_then(|v| v.f()), Some(2.0), "pending counts deliverable unacked events only");
+        assert_eq!(st.get("last_event_at").and_then(|v| v.f()), Some((t0 + 5) as f64));
+        // Re-enabling the category never retro-delivers seq 5 (the Android cursor moved past it).
+        acc_route_alerts_settings(&b, r#"{"categories":{"deposit":true}}"#, false, t0 + 6).unwrap();
+        assert_eq!(acc_alerts_events(&b, 5, 16).1.len(), 0, "no retro-delivery after re-enabling");
+        // The next deposit (seq 6) is delivered again.
+        l.deposits += 2 * z;
+        l.spendable += 2 * z;
+        acc_alerts_put_snap(&dir, 3006, 3006, t0 + 7, &l);
+        acc_alerts_tick(&b, t0 + 7);
+        let (_, evs) = acc_alerts_events(&b, 5, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("deposit"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("2"));
+        // Ack: cursor + delivered accounting; a retried ack is idempotent for system_alerts and
+        // counts the replayed seqs as duplicates.
+        let a = acc_json(&acc_alerts_ack(&b, r#"{"acked_seq":2,"delivered":[2]}"#, t0 + 8).unwrap());
+        assert_eq!(a.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("acked_seq").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(a.get("seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(a.get("system_alerts").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(a.get("duplicates").and_then(|v| v.f()), Some(0.0));
+        let a = acc_json(&acc_alerts_ack(&b, r#"{"acked_seq":2,"delivered":[2]}"#, t0 + 9).unwrap());
+        assert_eq!(a.get("system_alerts").and_then(|v| v.f()), Some(1.0), "retry never double counts");
+        assert_eq!(a.get("duplicates").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(a.get("acked_seq").and_then(|v| v.f()), Some(2.0));
+        // Next ack: seq 6 delivered (+ permission report), cursor clamped to seq, duplicates added.
+        let a = acc_json(&acc_alerts_ack(
+            &b,
+            r#"{"acked_seq":99,"delivered":[6],"permission":"granted","system_blocked":false,"duplicates":2}"#,
+            t0 + 10,
+        )
+        .unwrap());
+        assert_eq!(a.get("acked_seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(a.get("system_alerts").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(a.get("duplicates").and_then(|v| v.f()), Some(3.0));
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("permission").and_then(|v| v.s()), Some("granted"));
+        assert_eq!(st.get("permission_at").and_then(|v| v.f()), Some((t0 + 10) as f64));
+        assert_eq!(st.get("system_blocked").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("acked_seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(st.get("pending").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(st.get("system_alerts").and_then(|v| v.f()), Some(2.0));
+        assert_eq!(st.get("duplicates").and_then(|v| v.f()), Some(3.0));
+        // Permission denied + blocked report (ack needs no fresh auth); reflected in status/watch.
+        let a = acc_json(&acc_alerts_ack(&b, r#"{"acked_seq":6,"permission":"denied","system_blocked":true}"#, t0 + 11).unwrap());
+        assert_eq!(a.get("system_alerts").and_then(|v| v.f()), Some(2.0));
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("permission").and_then(|v| v.s()), Some("denied"));
+        assert_eq!(st.get("system_blocked").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("system_notifications_blocked").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("permission_at").and_then(|v| v.f()), Some((t0 + 11) as f64));
+        assert!(acc_watch_view(&b, t0 + 11, None).json.contains("\"permission\":\"denied\""));
+        // Invalid ack bodies are rejected without touching the persisted state.
+        let before = fs::read_to_string(dir.join("run/alerts.json")).unwrap();
+        for bad in [
+            r#"{} trailing"#,
+            r#"{"permission":"maybe"}"#,
+            r#"{"acked_seq":-1}"#,
+            r#"{"acked_seq":"3"}"#,
+            r#"{"delivered":"1,2"}"#,
+            r#"{"delivered":[1,"x"]}"#,
+            r#"{"system_blocked":"yes"}"#,
+            r#"{"duplicates":1001}"#,
+            r#"[]"#,
+            r#"not json"#,
+        ] {
+            assert!(acc_alerts_ack(&b, bad, t0 + 12).is_err(), "must reject {bad}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("run/alerts.json")).unwrap(), before);
+        // Master off: nothing is deliverable, the outbox/seq survive, an ack still records the
+        // permission/blocked report for the status card, and re-enabling needs fresh auth and
+        // re-baselines silently.
+        acc_route_alerts_settings(&b, r#"{"notifications":false}"#, false, t0 + 20).unwrap();
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("notifications").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("baseline_pending").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("off"));
+        assert_eq!(st.get("pending").and_then(|v| v.f()), Some(0.0), "nothing deliverable while the master switch is off");
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 0);
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(false));
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(6.0), "seq/outbox are preserved while off");
+        acc_alerts_ack(&b, r#"{"permission":"granted","system_blocked":false}"#, t0 + 21).unwrap();
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("permission").and_then(|v| v.s()), Some("granted"));
+        assert_eq!(st.get("permission_at").and_then(|v| v.f()), Some((t0 + 21) as f64));
+        assert!(acc_route_alerts_settings(&b, r#"{"notifications":true}"#, false, t0 + 22).unwrap_err().contains("reauth required"));
+        let st = acc_json(&acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0 + 22).unwrap());
+        assert_eq!(st.get("notifications").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("baseline_pending").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("outbox_seq").and_then(|v| v.f()), Some(6.0), "outbox/seq survive the off->on cycle");
+        assert_eq!(st.get("unique_event_count").and_then(|v| v.f()), Some(6.0));
+        // Even a large balance change on the re-enable baseline tick stays silent.
+        l.deposits += 500 * z;
+        l.spendable += 500 * z;
+        acc_alerts_put_snap(&dir, 3010, 3010, t0 + 23, &l);
+        acc_alerts_tick(&b, t0 + 23);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(6.0));
+        assert_eq!(evs.len(), 6);
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("baseline_pending").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("monitor_state").and_then(|v| v.s()), Some("live"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_corrupt_state_fails_closed_and_rebaselines_silently() {
+        let (b, dir) = acc_test_base("acc-alerts-corrupt");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let t0 = 1_800_400_000u64;
+        let z = autobond::UNIT_ATOMS;
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, t0).unwrap();
+        acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0).unwrap();
+        let mut l = AccTestLedger::default();
+        acc_alerts_put_snap(&dir, 4000, 4000, t0, &l);
+        acc_alerts_tick(&b, t0); // baseline
+        l.deposits = 25 * z;
+        l.spendable = 25 * z;
+        acc_alerts_put_snap(&dir, 4001, 4001, t0 + 1, &l);
+        acc_alerts_tick(&b, t0 + 1);
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 1);
+        // Corrupt the state file: the next tick moves it aside once and starts from defaults with
+        // the master switch off -> no events, no panic, no state written.
+        fs::write(dir.join("run/alerts.json"), "{not valid json").unwrap();
+        acc_alerts_tick(&b, t0 + 2);
+        assert!(dir.join("run/alerts.json.corrupt").exists());
+        assert_eq!(fs::read_to_string(dir.join("run/alerts.json.corrupt")).unwrap(), "{not valid json");
+        assert!(!dir.join("run/alerts.json").exists(), "a default state is not written while notifications are off");
+        let st = acc_alerts_st(&b);
+        assert_eq!(st.get("notifications").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("outbox_seq").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(st.get("permission").and_then(|v| v.s()), Some("unknown"));
+        assert_eq!(acc_alerts_events(&b, 0, 16).1.len(), 0);
+        // Re-enable (fresh): the next tick takes a silent baseline even though the balance is
+        // much larger than before the corruption; only later deltas alert.
+        acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, t0 + 3).unwrap();
+        l.deposits = 1000 * z;
+        l.spendable = 1000 * z;
+        acc_alerts_put_snap(&dir, 4002, 4002, t0 + 4, &l);
+        acc_alerts_tick(&b, t0 + 4);
+        let (o, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 0, "corrupt state never replays or bursts notifications");
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(0.0));
+        l.deposits += 1 * z;
+        l.spendable += 1 * z;
+        acc_alerts_put_snap(&dir, 4003, 4003, t0 + 5, &l);
+        acc_alerts_tick(&b, t0 + 5);
+        let (_, evs) = acc_alerts_events(&b, 0, 16);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("1"));
+        // An already existing .corrupt is never overwritten; the corrupt file is ignored.
+        fs::write(dir.join("run/alerts.json"), "{broken again").unwrap();
+        acc_alerts_tick(&b, t0 + 6);
+        assert_eq!(fs::read_to_string(dir.join("run/alerts.json.corrupt")).unwrap(), "{not valid json");
+        assert_eq!(acc_alerts_st(&b).get("notifications").and_then(|v| v.b()), Some(false));
+        // The tick never panics on a fresh directory with no files at all.
+        let (b2, dir2) = acc_test_base("acc-alerts-empty");
+        acc_alerts_tick(&b2, t0);
+        assert!(!dir2.join("run/alerts.json").exists());
+        let (o, evs) = acc_alerts_events(&b2, 0, 16);
+        assert_eq!(evs.len(), 0);
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(o.get("trimmed_below").and_then(|v| v.f()), Some(1.0));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    /// Send one HTTP/1.1 request to a one-shot `handle()` loopback server built on `b`.
+    fn acc_alerts_http(b: &Arc<Base>, method: &str, path: &str, cookie: Option<&str>, csrf: Option<&str>, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b2 = Arc::clone(b);
+        let h = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle(&b2, stream);
+            }
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n");
+        if let Some(ck) = cookie {
+            req.push_str(&format!("Cookie: z0dash={ck}\r\n"));
+        }
+        if let Some(cs) = csrf {
+            req.push_str(&format!("X-Z0-CSRF: {cs}\r\n"));
+        }
+        if method != "GET" {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        c.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        let _ = h.join();
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[test]
+    fn alerts_outbox_and_ack_routes_cookie_csrf_and_flow() {
+        let (b, dir) = acc_test_base("acc-alerts-http");
+        let tok = "ab".repeat(32);
+        *b.dash_token.lock().unwrap() = tok.clone();
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let now = now_unix();
+        let z = autobond::UNIT_ATOMS;
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, now).unwrap();
+        acc_route_alerts_settings(&b, r#"{"notifications":true}"#, true, now).unwrap();
+        let mut l = AccTestLedger::default();
+        acc_alerts_put_snap(&dir, 5000, 5000, now, &l);
+        acc_alerts_tick(&b, now); // baseline
+        l.deposits = 4 * z;
+        l.spendable = 4 * z;
+        acc_alerts_put_snap(&dir, 5001, 5001, now, &l);
+        // GET outbox / status without the cookie -> 401 JSON (the shared auth gate).
+        let r = acc_alerts_http(&b, "GET", "/api/alerts/outbox?after=0", None, None, "");
+        assert!(r.starts_with("HTTP/1.1 401 Unauthorized"), "{r}");
+        assert!(r.contains("\"error\":\"auth\""), "{r}");
+        let r = acc_alerts_http(&b, "GET", "/api/alerts/status", None, None, "");
+        assert!(r.starts_with("HTTP/1.1 401 Unauthorized"), "{r}");
+        // GET outbox with the device cookie: the route runs the tick and returns the event.
+        let r = acc_alerts_http(&b, "GET", "/api/alerts/outbox?after=0&limit=16", Some(&tok), None, "");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let body = r.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap();
+        let o = acc_json(&body);
+        assert_eq!(o.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(o.get("notifications").and_then(|v| v.b()), Some(true));
+        assert_eq!(o.get("seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(o.get("after").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(o.get("limit").and_then(|v| v.f()), Some(16.0));
+        assert_eq!(o.get("trimmed_below").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(o.get("more").and_then(|v| v.b()), Some(false));
+        let evs = match o.get("events") {
+            Some(J::Arr(v)) => v.clone(),
+            _ => panic!("events missing"),
+        };
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].get("seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(evs[0].get("kind").and_then(|v| v.s()), Some("deposit"));
+        assert_eq!(evs[0].get("amount_z0").and_then(|v| v.s()), Some("4"));
+        assert_eq!(o.get("categories").and_then(|c| c.get("deposit")).and_then(|v| v.b()), Some(true));
+        assert_eq!(o.get("permission").and_then(|v| v.s()), Some("unknown"));
+        assert_eq!(o.get("system_blocked").and_then(|v| v.b()), Some(false));
+        assert_eq!(o.get("acked_seq").and_then(|v| v.f()), Some(0.0));
+        assert!(
+            !body.contains("z0w1:") && !body.contains("amount_atoms") && !body.contains("tipsynth"),
+            "no identity / ledger labels in the outbox: {body}"
+        );
+        // Invalid query -> JSON error (jreply), not a panic or an empty page.
+        let r = acc_alerts_http(&b, "GET", "/api/alerts/outbox?after=-5", Some(&tok), None, "");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("after must be a non-negative integer"), "{r}");
+        // POST ack with the cookie but without the CSRF header -> 403 (CSRF guard), state untouched.
+        let before = fs::read_to_string(dir.join("run/alerts.json")).unwrap();
+        let r = acc_alerts_http(&b, "POST", "/api/alerts/ack", Some(&tok), None, r#"{"acked_seq":1,"delivered":[1]}"#);
+        assert!(r.starts_with("HTTP/1.1 403 Forbidden"), "{r}");
+        assert!(r.contains("\"error\":\"csrf\""), "{r}");
+        assert_eq!(fs::read_to_string(dir.join("run/alerts.json")).unwrap(), before);
+        // POST ack with cookie + CSRF -> applied (no fresh auth needed).
+        let r = acc_alerts_http(
+            &b,
+            "POST",
+            "/api/alerts/ack",
+            Some(&tok),
+            Some(b.csrf.as_str()),
+            r#"{"acked_seq":1,"delivered":[1],"permission":"granted","system_blocked":false}"#,
+        );
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let a = acc_json(r.split_once("\r\n\r\n").unwrap().1);
+        assert_eq!(a.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("acked_seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(a.get("system_alerts").and_then(|v| v.f()), Some(1.0));
+        // GET status with the cookie shows the ack + permission; never an amount.
+        let r = acc_alerts_http(&b, "GET", "/api/alerts/status", Some(&tok), None, "");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let body = r.split_once("\r\n\r\n").unwrap().1;
+        let st = acc_json(body);
+        assert_eq!(st.get("permission").and_then(|v| v.s()), Some("granted"));
+        assert_eq!(st.get("acked_seq").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(st.get("pending").and_then(|v| v.f()), Some(0.0));
+        assert!(!body.contains("amount_z0") && !body.contains("\"4\""), "{body}");
+        // POST settings: category toggles work with cookie+CSRF (no fresh auth); notifications:true
+        // is refused without the fresh-auth window; a CSRF-less category POST is 403.
+        let r = acc_alerts_http(&b, "POST", "/api/alerts/settings", Some(&tok), Some(b.csrf.as_str()), r#"{"categories":{"deposit":false}}"#);
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("\"categories\"") && r.contains("\"deposit\":false"), "{r}");
+        let r = acc_alerts_http(&b, "POST", "/api/alerts/settings", Some(&tok), Some(b.csrf.as_str()), r#"{"notifications":true}"#);
+        assert!(r.contains("reauth required"), "{r}");
+        let r = acc_alerts_http(&b, "POST", "/api/alerts/settings", Some(&tok), None, r#"{"categories":{"deposit":true}}"#);
+        assert!(r.starts_with("HTTP/1.1 403 Forbidden"), "{r}");
+        // The /api/watch/status route also runs the tick: a new Live snapshot delta is recorded
+        // (events are recorded regardless of the category toggles that only filter delivery).
+        l.deposits += 1 * z;
+        l.spendable += 1 * z;
+        acc_alerts_put_snap(&dir, 5002, 5002, now, &l);
+        let r = acc_alerts_http(&b, "GET", "/api/watch/status", Some(&tok), None, "");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let disk = acc_json(&fs::read_to_string(dir.join("run/alerts.json")).unwrap());
+        assert_eq!(disk.get("seq").and_then(|v| v.f()), Some(2.0), "the watch status route runs the alert tick");
+        // /api/autostake/status (GET) also runs the tick after its staking evaluation.
+        let r = acc_alerts_http(&b, "GET", "/api/autostake/status", Some(&tok), None, "");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("\"fee_limit_z0\""), "{r}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -12430,14 +15819,24 @@ mod acc_routes_tests {
         acc_route_autostake_enable(&b, r#"{"term":"open"}"#, true, 4010).unwrap();
         let e = acc_route_autostake_commit(&b, "{}", true, true, 4011).unwrap_err();
         assert!(e.contains("no pending bond proposal"), "{e}");
-        // Security review fix: a request can never choose a send fee or a preparation payment;
-        // the capped policy fixes the fee at zero and requires a prepared exact note.
+        // Security review fix: a request can never choose a send fee, a bond fee, the fee cap or a
+        // plan/result path; the server policy fixes them. Phase 3 permits same-wallet preparation
+        // when the validated plan requires it, so `allow_preparation` is informational only.
         let e = acc_route_autostake_commit(&b, r#"{"send_fee":"50"}"#, true, true, 4011).unwrap_err();
         assert!(e.contains("send_fee is not accepted"), "{e}");
+        for body in [r#"{"fee":"1000"}"#, r#"{"max_fee_atoms":1000}"#, r#"{"plan_json":"autostake.plan.json"}"#, r#"{"result_json":"autostake.result.json"}"#, r#"{"plan":"x"}"#, r#"{"path":"/tmp/x"}"#] {
+            let e = acc_route_autostake_commit(&b, body, true, true, 4011).unwrap_err();
+            assert!(e.contains("is not accepted") && e.contains("fixed by the approved policy"), "{body}: {e}");
+            let e = acc_route_autostake_prepare(&b, body, true, true, 4011).unwrap_err();
+            assert!(e.contains("is not accepted") && e.contains("fixed by the approved policy"), "prepare {body}: {e}");
+        }
+        // `allow_preparation` is accepted as an informational acknowledgement (the server decides
+        // from the validated plan): with no proposal the normal "no pending proposal" /
+        // "no bond proposal is required" errors are returned instead of a preparation refusal.
         let e = acc_route_autostake_commit(&b, r#"{"allow_preparation":true}"#, true, true, 4011).unwrap_err();
-        assert!(e.contains("same-wallet preparation is not available"), "{e}");
+        assert!(e.contains("no pending bond proposal"), "{e}");
         let e = acc_route_autostake_prepare(&b, r#"{"allow_preparation":true}"#, true, true, 4011).unwrap_err();
-        assert!(e.contains("same-wallet preparation is not available"), "{e}");
+        assert!(e.contains("no bond proposal is required right now"), "{e}");
         // Queue a durable Proposed proposal by hand: commit without a recorded prepared preview
         // refuses as "inputs changed" and leaves the proposal untouched (no signature).
         let mut e = autobond::Engine::new();
@@ -12504,6 +15903,1508 @@ mod acc_routes_tests {
         // Identity mismatch on the status route disables the engine (fail closed).
         let e = acc_route_autostake_disable(&b, 4025).unwrap();
         let _ = e;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // v3.2.0 Phase 1: POST /api/watch/enroll + additive history / bond provenance in the
+    // snapshot contract and GET /api/watch/status.
+    // ---------------------------------------------------------------------------------------
+
+    const ENROL_PASS: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn watch_enroll_route_validation_guards_and_no_secret_echo() {
+        let (b, dir) = acc_test_base("acc-enroll");
+        let now = 1_800_000_000u64;
+        let body = |pass: &str, fb: &str| format!("{{\"passphrase\":\"{pass}\"{fb}}}");
+        // 1. The fresh-auth window is required before anything else.
+        let e = acc_route_watch_enroll(&b, &body(ENROL_PASS, ""), false, now).unwrap_err();
+        assert!(e.contains("reauth required"), "{e}");
+        // 2. Body validation: shape, passphrase regex, fallback; never echoes the passphrase.
+        for (bad_body, needle) in [
+            ("not json".to_string(), "invalid JSON body"),
+            ("[]".to_string(), "JSON object"),
+            ("{}".to_string(), "64 lowercase hex"),
+            (r#"{"passphrase":"short"}"#.to_string(), "64 lowercase hex"),
+            (r#"{"passphrase":"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"}"#.to_string(), "64 lowercase hex"),
+            (r#"{"passphrase":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"}"#.to_string(), "64 lowercase hex"),
+            (format!("{{\"passphrase\":\"{}0\"}}", "a".repeat(64)), "64 lowercase hex"),
+            (r#"{"passphrase":123}"#.to_string(), "64 lowercase hex"),
+            (r#"{"passphrase":null}"#.to_string(), "64 lowercase hex"),
+        ] {
+            let e = acc_route_watch_enroll(&b, &bad_body, true, now).unwrap_err();
+            assert!(e.contains(needle), "{bad_body} -> {e}");
+            assert!(!e.contains("0123456789ABCDEF") && !e.contains("abcdeg") && !e.contains("aaaa"), "the error never echoes the passphrase: {e}");
+        }
+        for (bad_fb, needle) in [
+            (r#","fallback_seconds":"60""#, "fallback_seconds"),
+            (r#","fallback_seconds":-5"#, "fallback_seconds"),
+            (r#","fallback_seconds":1.5"#, "fallback_seconds"),
+            (r#","fallback_seconds":true"#, "fallback_seconds"),
+        ] {
+            let body_s = format!("{{\"passphrase\":\"{ENROL_PASS}\"{bad_fb}}}");
+            let e = acc_route_watch_enroll(&b, &body_s, true, now).unwrap_err();
+            assert!(e.contains(needle), "{body_s} -> {e}");
+            assert!(!e.contains(ENROL_PASS), "{e}");
+        }
+        // Fallback normalization: default 60, clamped 30..600.
+        let ok = |fb: &str| acc_parse_watch_enroll_body(&body(ENROL_PASS, fb)).map(|r| r.fallback);
+        assert_eq!(acc_parse_watch_enroll_body(&format!("{{\"passphrase\":\"{ENROL_PASS}\"}}")).unwrap().fallback, 60);
+        assert_eq!(acc_parse_watch_enroll_body(&format!("{{\"passphrase\":\"{ENROL_PASS}\",\"fallback_seconds\":null}}")).unwrap().fallback, 60);
+        assert_eq!(acc_parse_watch_enroll_body(&format!("{{\"passphrase\":\"{ENROL_PASS}\",\"fallback_seconds\":0}}")).unwrap().fallback, 60);
+        assert_eq!(ok(r#","fallback_seconds":30"#), Ok(30));
+        assert_eq!(ok(r#","fallback_seconds":600"#), Ok(600));
+        assert_eq!(ok(r#","fallback_seconds":5"#), Ok(30));
+        assert_eq!(ok(r#","fallback_seconds":9999"#), Ok(600));
+        assert_eq!(acc_parse_watch_enroll_body(&body(ENROL_PASS, r#","fallback_seconds":45"#)).unwrap().passphrase, ENROL_PASS);
+        // 3. Mode / wallet / identity guards run before the wallet is touched.
+        let e = acc_route_watch_enroll(&b, &body(ENROL_PASS, ""), true, now).unwrap_err();
+        assert!(e.contains("full wallet mode"), "{e}");
+        b.wallet.set_mode("full").unwrap();
+        let e = acc_route_watch_enroll(&b, &body(ENROL_PASS, ""), true, now).unwrap_err();
+        assert!(e.contains("no wallet file yet"), "{e}");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        // Fresh flag passed but the wallet session is locked: the wallet enforces the real
+        // fresh-auth window (fresh_ok implies an unlocked session) and refuses.
+        let e = acc_route_watch_enroll(&b, &body(ENROL_PASS, ""), true, now).unwrap_err();
+        assert!(e.contains("reauth required"), "{e}");
+        assert!(!e.contains(ENROL_PASS), "{e}");
+        assert!(!dir.join("data/watch").exists(), "a refused enrolment touches no file");
+        assert!(!acc_watch_scanner_ready(&dir));
+        // 4. Armed unlocked session: update-pending guard refuses before any file is touched.
+        b.wallet.test_arm_session("password123");
+        fs::write(dir.join("run/update.pending"), "nonce\n").unwrap();
+        let e = acc_route_watch_enroll(&b, &body(ENROL_PASS, r#","fallback_seconds":45"#), true, now).unwrap_err();
+        assert!(e.contains("app update is pending"), "{e}");
+        assert!(!e.contains(ENROL_PASS) && !e.contains("password123"), "{e}");
+        assert!(!dir.join("data/watch").exists());
+        assert!(!b.wallet.test_is_busy());
+        fs::remove_file(dir.join("run/update.pending")).unwrap();
+        // 5. No recorded birthday and no hot RPC in this root: the enrolment refuses rather than
+        //    guessing the scan start height ("unlock the wallet first"), cleans the reservation
+        //    and never touches data/watch or the watch material.
+        fs::create_dir_all(dir.join("data/watch")).unwrap();
+        fs::write(dir.join("data/watch/z0-wallet.json"), "OLD-WATCH").unwrap();
+        let e = acc_route_watch_enroll(&b, &body(ENROL_PASS, ""), true, now).unwrap_err();
+        assert!(e.contains("unlock the wallet first"), "{e}");
+        assert!(!e.contains(ENROL_PASS) && !e.contains("password123"), "{e}");
+        assert_eq!(fs::read_to_string(dir.join("data/watch/z0-wallet.json")).unwrap(), "OLD-WATCH", "the previous watch material was not wiped before the birthday was chosen");
+        assert!(!b.wallet.test_is_busy(), "busy slot released after the refusal");
+        assert!(!dir.join("run/secrets").exists() || fs::read_dir(dir.join("run/secrets")).map(|rd| rd.count()).unwrap_or(0) == 0, "no temp secret left behind");
+        // 6. A valid route body never exposes the passphrase through the JSON helpers either.
+        assert!(!acc_route_watch_enroll(&b, &body(ENROL_PASS, ""), true, now).unwrap_err().contains(ENROL_PASS));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_snapshot_history_rewards_and_bond_provenance_are_additive_and_sanitized() {
+        let (b, dir) = acc_test_base("acc-watch-history");
+        acc_write_wallet_header(&dir, "0011223344556677");
+        let now = 1_800_000_000u64;
+        // Enable watching (fresh auth), no scanner material yet.
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, now).unwrap();
+        let snap = |extra: &str| {
+            format!(
+                r#"{{"view_level":"full","connected":true,"canonical":true,"node_height":1234,"scan_height":1234,"node_tip_hash":"aa","scan_tip_hash":"aa","last_good_height":1234,"last_good_hash":"aa","snapshot_at":{now}{extra},"ledger":{{"spendable_atoms":11000000000,"immature_atoms":500000000,"bonded_atoms":130000000000,"bond_count":13,"pending_change_atoms":0,"pending_out_atoms":0,"deposits_atoms":5000000000,"mining_rewards_atoms":500000000,"staking_rewards_atoms":250000000,"note_count":5}}}}"#
+            )
+        };
+        // 1. Legacy snapshot (no new optional fields): bond figures exposed as before, new
+        //    additive fields default to their safe values.
+        fs::write(dir.join("run/watch.snapshot.json"), snap("")).unwrap();
+        let raw = acc_watch_view(&b, now + 5, None).json;
+        let w = acc_json(&raw);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("live"));
+        assert_eq!(w.get("bonds_known").and_then(|v| v.b()), Some(true));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("verified_cache"));
+        assert_eq!(w.get("bond_cache_at"), Some(&J::Null));
+        assert_eq!(w.get("bond_cache_height"), Some(&J::Null));
+        assert_eq!(w.get("bonded_atoms").and_then(|v| v.f()), Some(130_000_000_000.0));
+        assert_eq!(w.get("total_atoms").and_then(|v| v.f()), Some(141_500_000_000.0));
+        assert_eq!(w.get("transfers").and_then(|v| v.idx(0)), None, "no history in a legacy snapshot");
+        assert_eq!(w.get("rewards"), Some(&J::Null));
+        // 2. Additive provenance + history + rewards.
+        let extra = format!(
+            r#","bonds_known":true,"bond_cache_at":{},"bond_cache_height":1234,"rewards":{{"supported":true,"registered":true,"claimable_atoms":123,"total_atoms":500}},"transfers":[{{"type":"in","direction":"in","kind":"payment","amount_atoms":5000000000,"fee_atoms":0,"height":1200,"confirmations":35,"final":true,"spent":false,"address":"z0secretaddress","txid":"deadbeef"}},{{"type":"OUT","direction":"OUT","kind":"  Miner/EVM..\n<script>","amount_atoms":1,"fee_atoms":2,"height":1300,"confirmations":0,"final":false,"spent":true}},{{"type":"in","kind":"payment","amount_atoms":1.5}},{{"type":"in","kind":"payment","amount_atoms":9007199254740992}},{{"type":"sideways","amount_atoms":1}},{{"type":"in","kind":"payment","amount_atoms":7,"final":"yes"}},{{"type":"in","amount_atoms":-1}}],"unknown_extra":{{"ignored":true}}"#,
+            now - 10
+        );
+        fs::write(dir.join("run/watch.snapshot.json"), snap(&extra)).unwrap();
+        let raw = acc_watch_view(&b, now + 5, None).json;
+        let w = acc_json(&raw);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("live"));
+        assert_eq!(w.get("bonds_known").and_then(|v| v.b()), Some(true));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("verified_cache"));
+        assert_eq!(w.get("bond_cache_at").and_then(|v| v.f()), Some((now - 10) as f64));
+        assert_eq!(w.get("bond_cache_height").and_then(|v| v.f()), Some(1234.0));
+        assert_eq!(w.get("bonded_atoms").and_then(|v| v.f()), Some(130_000_000_000.0));
+        // Rewards diagnostics.
+        let rw = w.get("rewards").unwrap();
+        assert_eq!(rw.get("supported").and_then(|v| v.b()), Some(true));
+        assert_eq!(rw.get("registered").and_then(|v| v.b()), Some(true));
+        assert_eq!(rw.get("claimable_atoms").and_then(|v| v.f()), Some(123.0));
+        assert_eq!(rw.get("total_atoms").and_then(|v| v.f()), Some(500.0));
+        assert!(raw.contains(r#""claimable_atoms":123"#) && raw.contains(r#""total_atoms":500"#), "exact integers: {raw}");
+        // Transfers: two valid entries survive; malformed ones are skipped; strings sanitized;
+        // private/extra snapshot fields are never exposed.
+        let tr = match w.get("transfers") {
+            Some(J::Arr(a)) => a.clone(),
+            other => panic!("transfers array: {other:?}"),
+        };
+        assert_eq!(tr.len(), 2, "{raw}");
+        assert_eq!(tr[0].get("type").and_then(|v| v.s()), Some("in"));
+        assert_eq!(tr[0].get("direction").and_then(|v| v.s()), Some("in"));
+        assert_eq!(tr[0].get("kind").and_then(|v| v.s()), Some("payment"));
+        assert_eq!(tr[0].get("amount_atoms").and_then(|v| v.f()), Some(5_000_000_000.0));
+        assert_eq!(tr[0].get("fee_atoms").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(tr[0].get("height").and_then(|v| v.f()), Some(1200.0));
+        assert_eq!(tr[0].get("confirmations").and_then(|v| v.f()), Some(35.0));
+        assert_eq!(tr[0].get("final").and_then(|v| v.b()), Some(true));
+        assert_eq!(tr[0].get("spent").and_then(|v| v.b()), Some(false));
+        assert_eq!(tr[1].get("type").and_then(|v| v.s()), Some("out"), "type is lower-cased");
+        assert_eq!(tr[1].get("direction").and_then(|v| v.s()), Some("out"));
+        assert_eq!(tr[1].get("kind").and_then(|v| v.s()), Some("minerevmscript"), "kind sanitized to [a-z0-9_-]");
+        assert_eq!(tr[1].get("spent").and_then(|v| v.b()), Some(true));
+        assert_eq!(tr[1].get("final").and_then(|v| v.b()), Some(false));
+        assert!(raw.contains(r#""amount_atoms":5000000000"#), "exact integer transfer atoms: {raw}");
+        for forbidden in ["z0secretaddress", "deadbeef", "<script>", "unknown_extra", "9007199254740992", "1.5"] {
+            assert!(!raw.contains(forbidden), "status must not contain {forbidden}: {raw}");
+        }
+        // 3. Missing optional direction defaults to `type`; overlong tokens are capped.
+        let long_kind = format!("{}{}", "K".repeat(60), "tail");
+        let extra2 = format!(r#","transfers":[{{"type":"in","kind":"{long_kind}","amount_atoms":9}},{{"type":"out","direction":"sent","kind":"","amount_atoms":3,"height":7}}]"#);
+        fs::write(dir.join("run/watch.snapshot.json"), snap(&extra2)).unwrap();
+        let tr = match acc_json(&acc_watch_view(&b, now + 5, None).json).get("transfers") {
+            Some(J::Arr(a)) => a.clone(),
+            other => panic!("transfers: {other:?}"),
+        };
+        assert_eq!(tr.len(), 2);
+        let k32 = "k".repeat(32);
+        assert_eq!(tr[0].get("direction").and_then(|v| v.s()), Some("in"), "direction defaults to type");
+        assert_eq!(tr[0].get("kind").and_then(|v| v.s()), Some(k32.as_str()), "kind capped at 32 chars");
+        assert_eq!(tr[0].get("fee_atoms").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(tr[0].get("height").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(tr[0].get("final").and_then(|v| v.b()), Some(false));
+        assert_eq!(tr[1].get("direction").and_then(|v| v.s()), Some("sent"));
+        assert_eq!(tr[1].get("kind").and_then(|v| v.s()), Some("unknown"), "empty kind falls back to unknown");
+        // 4. History cap: at most ACC_WATCH_MAX_TRANSFERS entries are exposed, in order.
+        let many: Vec<String> = (0..150).map(|i| format!(r#"{{"type":"in","kind":"miner","amount_atoms":{i},"height":{i}}}"#)).collect();
+        fs::write(dir.join("run/watch.snapshot.json"), snap(&format!(r#","transfers":[{}]"#, many.join(",")))).unwrap();
+        let tr = match acc_json(&acc_watch_view(&b, now + 5, None).json).get("transfers") {
+            Some(J::Arr(a)) => a.clone(),
+            other => panic!("transfers: {other:?}"),
+        };
+        assert_eq!(tr.len(), ACC_WATCH_MAX_TRANSFERS);
+        assert_eq!(tr[0].get("amount_atoms").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(tr[99].get("amount_atoms").and_then(|v| v.f()), Some(99.0));
+        // 5. bonds_known=false: bond-derived figures and the total are withheld (never shown as
+        //    zero), full-view figures stay; provenance is honest (`unknown`).
+        fs::write(dir.join("run/watch.snapshot.json"), snap(r#","bonds_known":false,"bond_cache_at":0,"transfers":[{"type":"in","amount_atoms":5}]"#)).unwrap();
+        let raw = acc_watch_view(&b, now + 5, None).json;
+        let w = acc_json(&raw);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("live"));
+        assert_eq!(w.get("indicator").and_then(|v| v.s()), Some("green"));
+        assert_eq!(w.get("bonds_known").and_then(|v| v.b()), Some(false));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("unknown"));
+        assert_eq!(w.get("bond_cache_at"), Some(&J::Null));
+        assert_eq!(w.get("bonded_atoms"), Some(&J::Null));
+        assert_eq!(w.get("bond_count"), Some(&J::Null));
+        assert_eq!(w.get("staking_rewards_atoms"), Some(&J::Null));
+        assert_eq!(w.get("total_atoms"), Some(&J::Null));
+        assert_eq!(w.get("spendable_atoms").and_then(|v| v.f()), Some(11_000_000_000.0));
+        assert_eq!(w.get("immature_atoms").and_then(|v| v.f()), Some(500_000_000.0));
+        assert_eq!(w.get("deposits_atoms").and_then(|v| v.f()), Some(5_000_000_000.0));
+        let fields: Vec<(String, String)> = match w.get("fields") {
+            Some(J::Arr(a)) => a.iter().filter_map(|f| Some((f.get("field")?.s()?.to_string(), f.get("source")?.s()?.to_string()))).collect(),
+            other => panic!("fields: {other:?}"),
+        };
+        let src = |name: &str| fields.iter().find(|(f, _)| f == name).map(|(_, s)| s.as_str());
+        assert_eq!(src("bonded"), Some("unavailable"));
+        assert_eq!(src("bond_count"), Some("unavailable"));
+        assert_eq!(src("staking_rewards"), Some("unavailable"));
+        assert_eq!(src("spendable"), Some("full_view"));
+        assert_eq!(src("pending_out"), Some("separate"));
+        // A malformed bonds_known flag fails closed to unknown (figures withheld).
+        fs::write(dir.join("run/watch.snapshot.json"), snap(r#","bonds_known":"yes""#)).unwrap();
+        let w = acc_json(&acc_watch_view(&b, now + 5, None).json);
+        assert_eq!(w.get("bonds_known").and_then(|v| v.b()), Some(false));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("unknown"));
+        assert_eq!(w.get("bonded_atoms"), Some(&J::Null));
+        // 6. Non-Live states never expose history, rewards or bond figures.
+        let stale_extra = format!(
+            r#","bonds_known":true,"bond_cache_at":{},"rewards":{{"claimable_atoms":1,"total_atoms":2}},"transfers":[{{"type":"in","amount_atoms":5}}]"#,
+            now - 10
+        );
+        fs::write(dir.join("run/watch.snapshot.json"), snap(&stale_extra)).unwrap();
+        let raw_stale = acc_watch_view(&b, now + 1000, None).json;
+        let w = acc_json(&raw_stale);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("stale"));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(w.get("transfers").and_then(|v| v.idx(0)), None, "stale: no history");
+        assert_eq!(w.get("rewards"), Some(&J::Null), "stale: no rewards diagnostics");
+        assert!(!raw_stale.contains("amount_atoms"), "stale status exposes no history amounts: {raw_stale}");
+        // Future-dated snapshot still discarded entirely (freshness rule unchanged).
+        fs::write(dir.join("run/watch.snapshot.json"), snap(&format!(r#","bonds_known":true,"bond_cache_at":{},"transfers":[{{"type":"in","amount_atoms":5}}]"#, now)).replace(&format!("\"snapshot_at\":{now}"), &format!("\"snapshot_at\":{}", now + 100))).unwrap();
+        let w = acc_json(&acc_watch_view(&b, now + 5, None).json);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(w.get("transfers").and_then(|v| v.idx(0)), None);
+        // 7. Malformed optional rewards are ignored (no diagnostics); a rewards object that is
+        //    not an object is ignored; claimable > total is rejected.
+        for bad_rewards in [
+            r#","rewards":"yes""#.to_string(),
+            r#","rewards":{"claimable_atoms":1}"#.to_string(),
+            r#","rewards":{"claimable_atoms":900,"total_atoms":100}"#.to_string(),
+            r#","rewards":{"claimable_atoms":-1,"total_atoms":100}"#.to_string(),
+            r#","rewards":{"claimable_atoms":1.5,"total_atoms":100}"#.to_string(),
+        ] {
+            fs::write(dir.join("run/watch.snapshot.json"), snap(&bad_rewards)).unwrap();
+            let w = acc_json(&acc_watch_view(&b, now + 5, None).json);
+            assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("live"), "optional diagnostics never break the live snapshot: {bad_rewards}");
+            assert_eq!(w.get("rewards"), Some(&J::Null), "invalid rewards ignored: {bad_rewards}");
+        }
+        // supported:false / registered:false are passed through with the reported numbers.
+        fs::write(dir.join("run/watch.snapshot.json"), snap(r#","rewards":{"supported":false,"registered":false,"claimable_atoms":0,"total_atoms":0}"#)).unwrap();
+        let w = acc_json(&acc_watch_view(&b, now + 5, None).json);
+        let rw = w.get("rewards").unwrap();
+        assert_eq!(rw.get("supported").and_then(|v| v.b()), Some(false));
+        assert_eq!(rw.get("registered").and_then(|v| v.b()), Some(false));
+        assert_eq!(rw.get("claimable_atoms").and_then(|v| v.f()), Some(0.0));
+        // transfers that is not an array is ignored (empty list), never an error.
+        fs::write(dir.join("run/watch.snapshot.json"), snap(r#","transfers":{"type":"in"}"#)).unwrap();
+        let w = acc_json(&acc_watch_view(&b, now + 5, None).json);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("live"));
+        assert_eq!(w.get("transfers").and_then(|v| v.idx(0)), None);
+        // 8. Oversized snapshot files (> 4 MiB) are treated as absent -> Unavailable / Red.
+        let big = format!("{}{}", r#"{"x":""#, "A".repeat((ACC_WATCH_MAX_SNAPSHOT_BYTES as usize) + 16));
+        fs::write(dir.join("run/watch.snapshot.json"), &big).unwrap();
+        let w = acc_json(&acc_watch_view(&b, now + 5, None).json);
+        assert_eq!(w.get("balance_state").and_then(|v| v.s()), Some("unavailable"));
+        assert_eq!(w.get("indicator").and_then(|v| v.s()), Some("red"));
+        assert!(w.get("status_text").and_then(|v| v.s()).unwrap_or("").contains("scanner is not running"));
+        assert_eq!(w.get("bonds_known").and_then(|v| v.b()), Some(false));
+        assert_eq!(w.get("bonds_source").and_then(|v| v.s()), Some("unavailable"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_snapshot_parser_keeps_strict_required_fields_with_optional_history() {
+        // Optional additive fields never relax the required-field contract: a snapshot missing a
+        // required ledger field is still rejected even when it carries valid history/rewards.
+        let good = r#"{"view_level":"full","connected":true,"canonical":true,"node_height":10,"scan_height":10,"node_tip_hash":"aa","scan_tip_hash":"aa","snapshot_at":100,"bonds_known":true,"bond_cache_at":90,"bond_cache_height":10,"rewards":{"claimable_atoms":1,"total_atoms":2},"transfers":[{"type":"in","amount_atoms":1}],"ledger":{"spendable_atoms":1,"immature_atoms":0,"bonded_atoms":0,"bond_count":0,"pending_change_atoms":0,"pending_out_atoms":0,"deposits_atoms":0,"mining_rewards_atoms":0,"staking_rewards_atoms":0,"note_count":1}}"#;
+        let ins = acc_parse_watch_snapshot(&parse_json(good).unwrap()).expect("complete snapshot parses");
+        assert!(ins.bonds_known);
+        assert_eq!(ins.bond_cache_at, 90);
+        assert_eq!(ins.bond_cache_height, 10);
+        for (needle, repl) in [
+            ("\"bonded_atoms\":0,", ""),
+            ("\"bonded_atoms\":0,", "\"bonded_atoms\":null,"),
+            ("\"note_count\":1", "\"note_count\":1.5"),
+            ("\"snapshot_at\":100", "\"snapshot_at\":0"),
+            ("\"connected\":true", "\"connected\":\"true\""),
+            ("\"scan_tip_hash\":\"aa\"", "\"scan_tip_hash\":\" \""),
+            ("\"immature_atoms\":0,", "\"immature_atoms\":-1,"),
+        ] {
+            let bad = good.replace(needle, repl);
+            assert!(acc_parse_watch_snapshot(&parse_json(&bad).unwrap()).is_none(), "must reject: {needle} -> {repl}");
+        }
+        // Unknown extra fields everywhere are ignored; bonds_known / bond_cache_at / rewards /
+        // transfers are decoupled from the required schema.
+        let no_extras = good.replace(r#""bonds_known":true,"# , "").replace(r#","bond_cache_at":90,"# , ",").replace(r#","bond_cache_height":10"#, "").replace(r#","rewards":{"claimable_atoms":1,"total_atoms":2}"#, "").replace(r#","transfers":[{"type":"in","amount_atoms":1}]"#, "");
+        let ins = acc_parse_watch_snapshot(&parse_json(&no_extras).unwrap()).expect("legacy snapshot parses");
+        assert!(ins.bonds_known, "legacy snapshots keep bonds known");
+        assert_eq!(ins.bond_cache_at, 0);
+        assert_eq!(ins.bond_cache_height, 0);
+        let odd = good.replace("\"bonds_known\":true", "\"bonds_known\":123").replace("\"bond_cache_at\":90", "\"bond_cache_at\":\"soon\"").replace("\"bond_cache_height\":10", "\"bond_cache_height\":-4");
+        let ins = acc_parse_watch_snapshot(&parse_json(&odd).unwrap()).expect("optional provenance types never reject the required schema");
+        assert!(!ins.bonds_known, "malformed bonds_known fails closed to unknown");
+        assert_eq!(ins.bond_cache_at, 0);
+        assert_eq!(ins.bond_cache_height, 0);
+        // lag_reason is cleaned (control characters removed) and capped without breaking the
+        // existing "appended to catch-up text" behaviour.
+        let lagged = good.replace("\"view_level\":\"full\"", "\"view_level\":\"full\",\"lag_reason\":\"behind\\u0007 node\"");
+        let ins = acc_parse_watch_snapshot(&parse_json(&lagged).unwrap()).unwrap();
+        assert_eq!(ins.lag_reason, "behind node");
+        let huge_lag = format!("{}", "x".repeat(400));
+        let lagged = good.replace("\"view_level\":\"full\"", &format!("\"view_level\":\"full\",\"lag_reason\":\"{huge_lag}\""));
+        let ins = acc_parse_watch_snapshot(&parse_json(&lagged).unwrap()).unwrap();
+        assert_eq!(ins.lag_reason.chars().count(), 200);
+        // Transfers parser is independent of the required fields and returns [] when absent.
+        let j = parse_json(good).unwrap();
+        let tr = acc_parse_watch_transfers(&j);
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0].amount_atoms, 1);
+        assert!(acc_parse_watch_transfers(&parse_json(r#"{"transfers":[]}"#).unwrap()).is_empty());
+        assert!(acc_parse_watch_transfers(&parse_json(r#"{}"#).unwrap()).is_empty());
+        assert_eq!(acc_parse_watch_rewards(&parse_json(r#"{"rewards":{"claimable_atoms":3,"total_atoms":3}}"#).unwrap()).map(|r| (r.claimable_atoms, r.total_atoms, r.supported, r.registered)), Some((3, 3, true, true)));
+        // Present-but-non-boolean flags are malformed, never promoted to "supported".
+        for bad in [
+            r#"{"rewards":{"supported":0,"registered":"false","claimable_atoms":3,"total_atoms":3}}"#,
+            r#"{"rewards":{"supported":"true","claimable_atoms":3,"total_atoms":3}}"#,
+            r#"{"rewards":{"registered":1,"claimable_atoms":3,"total_atoms":3}}"#,
+        ] {
+            assert!(acc_parse_watch_rewards(&parse_json(bad).unwrap()).is_none(), "malformed rewards must yield None: {bad}");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // v3.2.0 Phase 1: golden snapshot fixture shared with the Android scanner host tests
+    // (tests/host/com/gabara/z0node/WatchHelpersTest.java renders exactly these bytes from
+    // WatchSnapshotBuilder; the file is tests/host/fixtures/watch-snapshot.golden.json).
+    // ---------------------------------------------------------------------------------------
+    #[test]
+    fn watch_snapshot_golden_fixture_is_live_green() {
+        let raw = include_str!("../../tests/host/fixtures/watch-snapshot.golden.json");
+        let j = parse_json(raw.trim()).expect("golden snapshot is valid JSON");
+        let ins = acc_parse_watch_snapshot(&j).expect("golden snapshot satisfies the strict parser");
+        assert_eq!(ins.view_level, "full");
+        assert!(ins.connected && ins.canonical);
+        assert!(ins.bonds_known, "golden snapshot reports a verified bond cache");
+        assert_eq!(ins.bond_cache_at, 1_799_999_800);
+        assert_eq!(ins.bond_cache_height, 61_200);
+        assert_eq!(ins.ledger.spendable_atoms, 11_000_000_000);
+        assert_eq!(ins.ledger.immature_atoms, 500_000_000);
+        assert_eq!(ins.ledger.bonded_atoms, 130_000_000_000);
+        assert_eq!(ins.ledger.bond_count, 13);
+        assert_eq!(ins.ledger.staking_rewards_atoms, 250_000_000);
+        assert_eq!(ins.ledger.deposits_atoms, 5_000_000_000);
+        assert_eq!(ins.ledger.mining_rewards_atoms, 500_000_000);
+        assert_eq!(ins.ledger.note_count, 5);
+        // Optional additive history / reward diagnostics in the same document. The five unspent
+        // incoming notes sum to the 11.5 Z0 balance (WatchLedgerBuilder cross-check), so the
+        // fixture is a snapshot the scanner can actually emit end to end.
+        let tr = acc_parse_watch_transfers(&j);
+        assert_eq!(tr.len(), 5, "five sanitized history entries (the unspent notes behind the balance), newest first");
+        assert_eq!(tr[0].side, "in");
+        assert_eq!(tr[0].direction, "in");
+        assert_eq!(tr[0].kind, "staking");
+        assert_eq!(tr[0].amount_atoms, 2_000_000_000);
+        assert_eq!(tr[0].height, 61_230);
+        assert_eq!(tr[0].confirmations, 5);
+        assert!(tr[0].final_ && !tr[0].spent);
+        assert_eq!(tr[1].kind, "staking");
+        assert_eq!(tr[1].amount_atoms, 2_000_000_000);
+        assert_eq!(tr[2].kind, "staking");
+        assert_eq!(tr[2].amount_atoms, 2_000_000_000);
+        assert_eq!(tr[3].kind, "payment");
+        assert_eq!(tr[3].amount_atoms, 5_000_000_000);
+        assert_eq!(tr[3].height, 61_200);
+        assert_eq!(tr[3].confirmations, 35);
+        assert!(tr[3].final_ && !tr[3].spent);
+        assert_eq!(tr[4].kind, "miner");
+        assert_eq!(tr[4].amount_atoms, 500_000_000);
+        assert_eq!(tr[4].height, 61_100);
+        assert_eq!(tr[4].confirmations, 135);
+        assert!(tr[4].final_ && !tr[4].spent);
+        assert_eq!(tr.iter().map(|x| x.amount_atoms).sum::<u128>(), 11_500_000_000u128, "the unspent notes sum to the balance");
+        let rw = acc_parse_watch_rewards(&j).expect("golden rewards diagnostics parse");
+        assert!(rw.supported && rw.registered);
+        assert_eq!(rw.claimable_atoms, 1_234);
+        assert_eq!(rw.total_atoms, 5_678);
+        // Evaluated within the 180 s freshness bound: Live / Green with exact figures; the eye
+        // stays closed while spending is locked.
+        let mut ins2 = ins.clone();
+        ins2.watch = true;
+        ins2.now = 1_800_000_040;
+        ins2.spending_locked = true;
+        ins2.screen_locked = false;
+        ins2.backgrounded = false;
+        let st = viewwatch::evaluate(&ins2);
+        assert_eq!(st.balance_state, viewwatch::BalanceState::Live);
+        assert_eq!(st.indicator, viewwatch::Indicator::Green);
+        assert_eq!(st.spendable_atoms, Some(11_000_000_000));
+        assert_eq!(st.immature_atoms, Some(500_000_000));
+        assert_eq!(st.bonded_atoms, Some(130_000_000_000));
+        assert_eq!(st.bond_count, Some(13));
+        assert_eq!(st.staking_rewards_atoms, Some(250_000_000));
+        assert_eq!(st.total_atoms, Some(11_000_000_000 + 500_000_000 + 130_000_000_000));
+        assert_eq!(st.bonds_source(), "verified_cache");
+        assert_eq!(st.bond_cache_at, 1_799_999_800);
+        assert_eq!(st.bond_cache_height, 61_200);
+        assert!(st.balance_eligible);
+        assert!(!st.eye_open, "spending locked keeps the eye closed");
+        // The same snapshot ages to Stale/Yellow beyond the freshness bound and is evaluated
+        // as unavailable when watching is off (never shown as live numbers).
+        let mut old = ins.clone();
+        old.watch = true;
+        old.now = 1_800_000_000 + 181;
+        assert_eq!(viewwatch::evaluate(&old).balance_state, viewwatch::BalanceState::Stale);
+        let mut off = ins.clone();
+        off.watch = false;
+        off.now = 1_800_000_040;
+        assert_eq!(viewwatch::evaluate(&off).balance_state, viewwatch::BalanceState::Cached);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // v3.2.0 Phase 3: automatic-staking approval flow with same-wallet preparation, accurate
+    // fee previews, enforced fee caps, result JSON reconciliation, PrepPaid recovery, dismiss.
+    // ---------------------------------------------------------------------------------------
+
+    const P3_DIGEST: &str = autostake_plan::tests::DIGEST;
+
+    #[test]
+    fn phase3_wallet_cmd_guard_refuses_server_fixed_fields() {
+        // Fee policy constants stay aligned: the owner fee limit and the CLI forwarding cap are
+        // the same 10 Z0 bound, and the wallet.rs argv builder refuses anything above it.
+        assert_eq!(ACC_MAX_FEE_ATOMS as u64, wallet::STAKE_MAX_FEE_CAP_ATOMS);
+        assert_eq!(ACC_MAX_FEE_ATOMS, 1_000_000_000);
+        assert!(ACC_MAX_FEE_ATOMS <= 10 * autobond::UNIT_ATOMS);
+        let g = |s: &str| acc_wallet_cmd_guard(&parse_json(s).unwrap());
+        for body in [
+            r#"{"cmd":"stake","args":{"amount":"100","plan_json":"autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","result_json":"autostake.result.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","max_fee_atoms":"1000000"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","plan":"x"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","path":"/tmp/x"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","plan_path":"autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","result_path":"autostake.result.json"}}"#,
+            r#"{"cmd":"send","args":{"to":"x","amount":"1","plan_json":"autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"../autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"run/autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"/abs/autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"C:\\x\\autostake.plan.json"}}"#,
+            r#"{"cmd":"stake","args":{"amount":"autostake.result.json"}}"#,
+        ] {
+            let e = g(body).unwrap_err();
+            assert!(e.contains("is not accepted") && e.contains("server approval flow"), "{body}: {e}");
+        }
+        // Legitimate manual requests (no plan/result/cap fields, no path-like values) pass.
+        for body in [
+            r#"{"cmd":"stake","args":{"amount":"100","max_bonds":"1","fee":"0","send_fee":"0","dry_run":true}}"#,
+            r#"{"cmd":"stake","args":{"amount":"100","fee":"low","resume":true}}"#,
+            r#"{"cmd":"send","args":{"to":"self","amount":"1","fee":"0"}}"#,
+            r#"{"cmd":"stake","args":{"plan_json":null}}"#,
+            r#"{"cmd":"balance"}"#,
+        ] {
+            assert!(g(body).is_ok(), "{body}");
+        }
+    }
+
+    /// Live watch snapshot + enabled autostake base for the Phase 3 route tests.
+    fn acc_p3_live_base(tag: &str, spendable_atoms: u64, max_fee_atoms: u64, now: u64) -> (Arc<Base>, PathBuf) {
+        acc_test_set_node(Some(acc_p3_node(Some(1000), 240)));
+        let (b, dir) = acc_test_base(tag);
+        acc_write_wallet_header(&dir, "0011223344556677");
+        b.wallet.test_arm_session("password123");
+        acc_route_watch_enable(&b, r#"{"fallback_seconds":60}"#, true, now).unwrap();
+        let snap = format!(
+            r#"{{"view_level":"full","connected":true,"canonical":true,"node_height":1000,"scan_height":1000,"node_tip_hash":"aa","scan_tip_hash":"aa","last_good_height":1000,"last_good_hash":"aa","snapshot_at":{now},"ledger":{{"spendable_atoms":{spendable_atoms},"immature_atoms":0,"bonded_atoms":0,"bond_count":0,"pending_change_atoms":0,"pending_out_atoms":0,"deposits_atoms":0,"mining_rewards_atoms":0,"staking_rewards_atoms":0,"note_count":1}}}}"#
+        );
+        fs::write(dir.join("run/watch.snapshot.json"), snap).unwrap();
+        acc_route_autostake_enable(&b, &format!(r#"{{"term":"open","max_fee_atoms":{max_fee_atoms}}}"#), true, now).unwrap();
+        (b, dir)
+    }
+
+    /// Run the prepare route with a fake CLI runner that writes `plan_json` to the fixed
+    /// run/autostake.plan.json path and exits as given.
+    fn acc_p3_prepare_with_plan(b: &Arc<Base>, dir: &Path, plan_json: &str, exit: Option<i32>, now: u64) -> Result<String, String> {
+        let mut run = |req: &J| -> Result<(Option<i32>, String, String), String> {
+            let args = req.get("args").cloned().unwrap_or(J::Null);
+            assert_eq!(req.get("cmd").and_then(|v| v.s()), Some("stake"));
+            assert_eq!(args.get("amount").and_then(|v| v.s()), Some("100"));
+            assert_eq!(args.get("max_bonds").and_then(|v| v.s()), Some("1"));
+            assert_eq!(args.get("fee").and_then(|v| v.s()), Some("0"));
+            assert_eq!(args.get("send_fee").and_then(|v| v.s()), Some("0"));
+            assert_eq!(args.get("dry_run").and_then(|v| v.b()), Some(true));
+            assert_eq!(args.get("plan_json").and_then(|v| v.s()), Some("autostake.plan.json"));
+            assert_eq!(args.get("result_json").and_then(|v| v.s()), Some("autostake.result.json"));
+            if !plan_json.is_empty() {
+                fs::write(dir.join("run/autostake.plan.json"), plan_json).map_err(|e| e.to_string())?;
+            }
+            Ok((exit, if exit == Some(0) { "dry run: nothing created".to_string() } else { String::new() }, if exit == Some(0) { String::new() } else { "z0-wallet: refused".to_string() }))
+        };
+        acc_route_autostake_prepare_with(b, r#"{"allow_preparation":true}"#, true, true, now, &mut run)
+    }
+
+    /// Run the commit preparation with a fake re-plan runner writing `plan_json` to the fixed
+    /// run/autostake.commit.plan.json path.
+    fn acc_p3_commit_prepare(b: &Arc<Base>, dir: &Path, plan_json: &str, owner_confirmed: bool, run_id: Option<&str>, now: u64) -> Result<AccCommitReady, String> {
+        let mut run = |req: &J| -> Result<(Option<i32>, String, String), String> {
+            let args = req.get("args").cloned().unwrap_or(J::Null);
+            assert_eq!(req.get("cmd").and_then(|v| v.s()), Some("stake"));
+            assert_eq!(args.get("dry_run").and_then(|v| v.b()), Some(true));
+            assert_eq!(args.get("plan_json").and_then(|v| v.s()), Some("autostake.commit.plan.json"));
+            assert!(args.get("result_json").map_or(true, |v| matches!(v, J::Null)), "commit re-plan must not write the result file");
+            assert_eq!(args.get("amount").and_then(|v| v.s()), Some("100"));
+            assert_eq!(args.get("max_bonds").and_then(|v| v.s()), Some("1"));
+            assert_eq!(args.get("fee").and_then(|v| v.s()), Some("0"));
+            assert_eq!(args.get("send_fee").and_then(|v| v.s()), Some("0"));
+            fs::write(dir.join("run/autostake.commit.plan.json"), plan_json).map_err(|e| e.to_string())?;
+            Ok((Some(0), "dry run: nothing created".to_string(), String::new()))
+        };
+        acc_commit_prepare(b, owner_confirmed, run_id, true, true, now, &mut run)
+    }
+
+    fn acc_p3_run_id(resp: &str) -> String {
+        acc_json(resp).get("run_id").and_then(|v| v.s()).unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn phase3_prepare_validates_plan_stores_full_sidecar_and_refuses_over_limit() {
+        let now = now_unix();
+        let (b, dir) = acc_p3_live_base("acc-p3-prep", 15_000_000_000, 1_000_000, now);
+        assert!(acc_watch_view(&b, now, Some(true)).live, "the live watch snapshot must make the inputs fresh");
+        let plan = autostake_plan::tests::prep_plan_json();
+
+        // ---- valid plan requiring preparation: full preview + 0600 sidecar ----
+        let resp = acc_p3_prepare_with_plan(&b, &dir, &plan, Some(0), now).unwrap();
+        let r = acc_json(&resp);
+        assert_eq!(r.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("approval_required").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("prepared").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("can_commit").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("preparation_allowed").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("allow_preparation_acknowledged").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("intent_id").and_then(|v| v.f()), Some(1.0));
+        let run_id = r.get("run_id").and_then(|v| v.s()).unwrap().to_string();
+        assert!(run_id.starts_with("1:") && run_id.len() > 6, "{run_id}");
+        let raw = &resp;
+        assert!(raw.contains(r#""total_fee_atoms":400000"#), "{raw}");
+        assert!(raw.contains(r#""total_fee_z0":"0.004""#), "{raw}");
+        assert!(raw.contains(r#""fee_limit_atoms":1000000"#), "{raw}");
+        assert!(raw.contains(r#""prep_payment_fee_atoms":400000"#), "{raw}");
+        assert!(raw.contains(r#""prep_to_self_atoms":10000000000"#), "{raw}");
+        assert!(raw.contains(r#""prep_change_atoms":4999600000"#), "{raw}");
+        assert!(raw.contains(r#""plan_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef""#), "{raw}");
+        assert_eq!(r.get("fee_disclosure").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("owner_confirmed_fee_required").and_then(|v| v.b()), Some(true));
+        let disc = r.get("disclosure_text").and_then(|v| v.s()).unwrap();
+        assert!(disc.contains("same-wallet preparing payment") && disc.contains("total fee of this 100 Z0 bond is 0.004 Z0"), "{disc}");
+        // Old response fields kept for UI/acceptance compatibility.
+        let rp = r.get("plan").unwrap();
+        assert_eq!(rp.get("bond_atoms").and_then(|v| v.f()), Some(10_000_000_000.0));
+        assert_eq!(rp.get("fee_atoms").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(rp.get("prep").and_then(|p| p.get("destination")).and_then(|v| v.s()), Some("same_wallet_only"));
+        assert_eq!(rp.get("prep").and_then(|p| p.get("to_self_atoms")).and_then(|v| v.f()), Some(10_000_000_000.0));
+        assert!(r.get("dry_run").and_then(|d| d.get("ok")).and_then(|v| v.b()).unwrap());
+        assert_eq!(r.get("prep_input_count").and_then(|v| v.f()), Some(1.0));
+        let inputs = r.get("prep_inputs").and_then(|v| v.idx(0)).unwrap();
+        assert_eq!(inputs.get("commitment").and_then(|v| v.s()), Some("bb22"));
+        assert_eq!(inputs.get("amount_atoms").and_then(|v| v.f()), Some(15_000_000_000.0));
+
+        // Sidecar: full approval fields, run_id, identity, fixed paths, plan hash.
+        let rec = acc_load_prepared(&dir, 1).expect("prepared sidecar");
+        assert_eq!(rec.version, ACC_PREPARED_VERSION);
+        assert_eq!(rec.run_id, run_id);
+        assert_eq!(rec.intent_id, 1);
+        assert!(rec.prepared_note == false && rec.preparation_permitted);
+        assert_eq!(rec.fee_atoms, 0);
+        assert_eq!(rec.max_fee_atoms, 1_000_000);
+        let t = &rec.terms;
+        assert_eq!(t.chain, "z0-main");
+        assert_eq!(t.total_fee_atoms, 400_000);
+        assert_eq!(t.prep_payment_fee_atoms, 400_000);
+        assert_eq!(t.prep_fee_floor_atoms, 400_000);
+        assert_eq!(t.prep_input_count, 1);
+        assert_eq!(t.prep_input_atoms, vec![15_000_000_000u128]);
+        assert_eq!(t.prep_to_self_atoms, 10_000_000_000);
+        assert_eq!(t.prep_change_atoms, 4_999_600_000);
+        assert_eq!(t.merge_count, 0);
+        assert_eq!(t.merge_fee_atoms, 0);
+        assert_eq!(t.remaining_after_atoms, 4_999_600_000);
+        assert_eq!(t.notes_after_atoms, vec![4_999_600_000u128]);
+        assert_eq!(t.plan_digest, P3_DIGEST);
+        assert_eq!(t.fee_limit_atoms, 1_000_000);
+        assert_eq!(t.tip_height, 12345);
+        assert_eq!(t.reference_height, Some(12345));
+        assert_eq!(rec.prep_commitments, vec![Some("bb22".to_string())]);
+        assert!(rec.merge_input_counts.is_empty() && rec.merge_fees.is_empty() && rec.merge_floors.is_empty());
+        assert_eq!(rec.fee_floor_base_atoms, 100_000);
+        assert_eq!(rec.fee_floor_per_item_atoms, 100_000);
+        assert_eq!(rec.plan_node_height, 12345);
+        assert_eq!(rec.plan_tip_height, 12345);
+        assert_eq!(rec.plan_reference_height, Some(12345));
+        assert_eq!(rec.wallet_identity, b.wallet.identity_basis());
+        assert_eq!(rec.plan_path, ACC_AUTOSTAKE_PLAN_FILE);
+        assert_eq!(rec.result_path, ACC_AUTOSTAKE_RESULT_FILE);
+        assert_eq!(rec.plan_sha256, sha256::sha256_hex(plan.as_bytes()));
+        assert_eq!(rec.committed_at, 0);
+        assert_eq!(rec.notes_atoms, vec![4_999_600_000u128]);
+        let sidecar_raw = fs::read_to_string(dir.join("run/autostake.prepared.json")).unwrap();
+        for needle in ["\"version\":2", "\"plan_digest\":\"0123456789", "\"run_id\":\"1:", "\"wallet_identity\":\"z0w1:", "\"max_total_fee_atoms\":1000000", "\"total_fee_atoms\":400000", "\"prep_commitments\":[\"bb22\"]", "\"planned_commitment_hash\"", "\"merge_count\":0"] {
+            if needle == "\"planned_commitment_hash\"" {
+                continue;
+            }
+            assert!(sidecar_raw.contains(needle), "sidecar missing {needle}: {sidecar_raw}");
+        }
+        // The engine stored the FULL plan (approval terms) and the run id.
+        let eng = acc_load_engine(&dir);
+        let pend = eng.pending.as_ref().unwrap();
+        assert_eq!(pend.state, autobond::IntentState::Proposed);
+        assert_eq!(pend.run_id, run_id);
+        assert_eq!(pend.plan.approval.as_ref(), Some(&rec.terms));
+        assert_eq!(pend.plan.plan_digest, P3_DIGEST);
+        assert_eq!(pend.plan.total_fee_atoms, 400_000);
+        // Status exposes the proposal phase (additive fields).
+        let st = acc_json(&acc_autostake_status_json(&b, now + 1));
+        assert_eq!(st.get("approval_phase").and_then(|v| v.s()), Some("proposed"));
+        assert_eq!(st.get("can_dismiss").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("approval").and_then(|a| a.get("state")).and_then(|v| v.s()), Some("proposed"));
+        assert_eq!(st.get("approval").and_then(|a| a.get("plan_digest")).and_then(|v| v.s()), Some(P3_DIGEST));
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- exact-note plan with a zero fee limit: no preparation, zero total fee ----
+        let (b2, dir2) = acc_p3_live_base("acc-p3-prep-exact", 15_000_000_000, 0, now);
+        let resp = acc_p3_prepare_with_plan(&b2, &dir2, &autostake_plan::tests::exact_plan_json(), Some(0), now).unwrap();
+        let r = acc_json(&resp);
+        assert_eq!(r.get("approval_required").and_then(|v| v.b()), Some(true));
+        assert_eq!(r.get("prep_required").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("total_fee_atoms").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(r.get("owner_confirmed_fee_required").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("fee_disclosure").and_then(|v| v.b()), Some(false));
+        assert_eq!(r.get("disclosure_text").and_then(|v| v.s()), Some(""));
+        let rec = acc_load_prepared(&dir2, 1).unwrap();
+        assert!(!rec.terms.prep_required && rec.terms.total_fee_atoms == 0);
+        assert!(rec.prepared_note && !rec.preparation_permitted);
+        assert_eq!(rec.terms.remaining_after_atoms, 5_000_000_000);
+        let _ = fs::remove_dir_all(&dir2);
+
+        // ---- over the owner fee limit: exact refusal, nothing recorded ----
+        let (b3, dir3) = acc_p3_live_base("acc-p3-prep-cap", 15_000_000_000, 0, now);
+        let over = plan
+            .replace("\"max_fee_atoms\":1000000", "\"max_fee_atoms\":0")
+            .replace("\"fee_cap_ok\":true", "\"fee_cap_ok\":false")
+            .replace("\"executable\":true,\"error\":null", "\"executable\":false,\"error\":\"fee cap exceeded: the plan's total fee is 400000 atoms, above --max-fee-atoms 0\"");
+        let e = acc_p3_prepare_with_plan(&b3, &dir3, &over, Some(1), now).unwrap_err();
+        assert!(e.contains("above the approved fee limit") && e.contains("raise the fee limit") && e.contains("/api/autostake/fee"), "{e}");
+        assert!(acc_load_prepared(&dir3, 1).is_none(), "no sidecar for an over-limit plan");
+        assert_eq!(acc_load_engine(&dir3).pending.as_ref().map(|p| p.state), Some(autobond::IntentState::Proposed));
+        // Still refused when the client claims owner_confirmed via allow_preparation (server decides).
+        let e = acc_route_autostake_prepare_with(&b3, r#"{"allow_preparation":true,"owner_confirmed_fee":true}"#, true, true, now, &mut |_req| {
+            fs::write(dir3.join("run/autostake.plan.json"), &over).unwrap();
+            Ok((Some(1), String::new(), "z0-wallet: fee cap exceeded".to_string()))
+        })
+        .unwrap_err();
+        assert!(e.contains("above the approved fee limit"), "{e}");
+        let _ = fs::remove_dir_all(&dir3);
+
+        // ---- other plan refusals ----
+        let cases: Vec<(String, Option<i32>, &str)> = vec![
+            (plan.replace("z0-wallet-stake-plan", "z0-other-plan"), Some(0), "schema"),
+            (plan.replace("\"chain\":\"z0-main\"", "\"chain\":\"z0-test\""), Some(0), "chain"),
+            (plan.replace("\"queue_before\":[]", "\"queue_before\":[10000000000]"), Some(0), "queue"),
+            (plan.replace("\"executable\":true,\"error\":null", "\"executable\":false,\"error\":\"insufficient funds\""), Some(0), "not executable"),
+            (plan.replace("\"change_atoms\":4999600000", "\"change_atoms\":4999500000"), Some(0), "change arithmetic"),
+            ("not a json plan".to_string(), Some(0), "invalid plan"),
+            (String::new(), Some(1), "stake preview failed"),
+        ];
+        for (i, (bad_plan, exit, needle)) in cases.into_iter().enumerate() {
+            let (bt, dirt) = acc_p3_live_base(&format!("acc-p3-prep-bad-{i}"), 15_000_000_000, 1_000_000, now);
+            let e = acc_p3_prepare_with_plan(&bt, &dirt, &bad_plan, exit, now).unwrap_err();
+            assert!(e.contains(needle), "case {i}: expected {needle:?}, got {e}");
+            assert!(acc_load_prepared(&dirt, 1).is_none(), "case {i}: no sidecar");
+            let _ = fs::remove_dir_all(&dirt);
+        }
+        // A preview that modifies the wallet files is refused and nothing is recorded.
+        let (bm, dirm) = acc_p3_live_base("acc-p3-prep-mutate", 15_000_000_000, 1_000_000, now);
+        let e = acc_route_autostake_prepare_with(&bm, "{}", true, true, now, &mut |_req| {
+            fs::write(dirm.join("run/autostake.plan.json"), &plan).unwrap();
+            fs::write(dirm.join("data/wallet/z0-wallet.json"), r#"{"format":"z0-wallet","version":2,"network":"z0-main","salt":"00","changed":true}"#).unwrap();
+            Ok((Some(0), "dry run: nothing created".to_string(), String::new()))
+        })
+        .unwrap_err();
+        assert!(e.contains("modified the wallet files"), "{e}");
+        assert!(acc_load_prepared(&dirm, 1).is_none());
+        let _ = fs::remove_dir_all(&dirm);
+
+        // Client-supplied plan/path/fee fields are rejected by prepare.
+        let (bc, dirc) = acc_p3_live_base("acc-p3-prep-client", 15_000_000_000, 1_000_000, now);
+        for body in [r#"{"plan_json":"autostake.plan.json"}"#, r#"{"max_fee_atoms":0}"#, r#"{"fee":"1"}"#, r#"{"path":"/tmp/plan.json"}"#] {
+            let e = acc_p3_prepare_with_plan(&bc, &dirc, &plan, Some(0), now).err();
+            assert!(e.is_none(), "control prepare works");
+            let e = acc_route_autostake_prepare_with(&bc, body, true, true, now, &mut |_req| Ok((Some(0), String::new(), String::new()))).unwrap_err();
+            assert!(e.contains("is not accepted") && e.contains("fixed by the approved policy"), "{body}: {e}");
+        }
+        let _ = fs::remove_dir_all(&dirc);
+    }
+
+    /// Two-input variant of the prep plan (valid plan with a different input count, floor, fee
+    /// and change): used to prove the commit re-plan compares the FULL plan.
+    fn acc_p3_two_input_plan() -> String {
+        autostake_plan::tests::prep_plan_json()
+            .replace(
+                r#""inputs":[{"commitment":"bb22","amount_atoms":15000000000,"height":90}],"inputs_atoms":[15000000000],"input_count":1,"input_total_atoms":15000000000,"change_atoms":4999600000"#,
+                r#""inputs":[{"commitment":"bb22","amount_atoms":12000000000,"height":90},{"commitment":"bb33","amount_atoms":3000000000,"height":80}],"inputs_atoms":[12000000000,3000000000],"input_count":2,"input_total_atoms":15000000000,"change_atoms":4999500000"#,
+            )
+            .replace(r#""fee_floor_atoms":400000,"payment_fee_atoms":400000"#, r#""fee_floor_atoms":500000,"payment_fee_atoms":500000"#)
+            .replace(r#""prep_fee_atoms":400000,"merge_fee_atoms":0,"total_fee_atoms":400000"#, r#""prep_fee_atoms":500000,"merge_fee_atoms":0,"total_fee_atoms":500000"#)
+            .replace(r#""total_fee_atoms":400000,"prep_fee_total_atoms":400000"#, r#""total_fee_atoms":500000,"prep_fee_total_atoms":500000"#)
+    }
+
+    fn acc_p3_with_cap(plan: &str, old: u64, new: u64) -> String {
+        plan.replace(&format!("\"max_fee_atoms\":{old}"), &format!("\"max_fee_atoms\":{new}"))
+    }
+
+    #[test]
+    fn phase3_commit_replans_full_plan_and_runs_fixed_cli_args() {
+        let now = now_unix();
+        let plan = autostake_plan::tests::prep_plan_json();
+        // ---- valid commit: full re-plan match, fixed real-run argv, durable state ----
+        let (b, dir) = acc_p3_live_base("acc-p3-commit", 15_000_000_000, 1_000_000, now);
+        let prep_resp = acc_p3_prepare_with_plan(&b, &dir, &plan, Some(0), now).unwrap();
+        let run_id = acc_p3_run_id(&prep_resp);
+        // A stale result file from an earlier run must be removed under ACC_LOCK at commit.
+        fs::write(dir.join("run/autostake.result.json"), r#"{"stale":true}"#).unwrap();
+        let ready = acc_p3_commit_prepare(&b, &dir, &plan, true, Some(&run_id), now).unwrap();
+        assert_eq!(ready.intent_id, 1);
+        assert_eq!(ready.run_id, run_id);
+        assert_eq!(ready.terms.total_fee_atoms, 400_000);
+        assert_eq!(ready.terms.plan_digest, P3_DIGEST);
+        // Real-run CLI request: exact approved values, total fee as the enforced cap, fixed files.
+        let jr = &ready.job_req;
+        let args = jr.get("args").unwrap();
+        assert_eq!(jr.get("cmd").and_then(|v| v.s()), Some("stake"));
+        assert_eq!(args.get("amount").and_then(|v| v.s()), Some("100"));
+        assert_eq!(args.get("max_bonds").and_then(|v| v.s()), Some("1"));
+        assert_eq!(args.get("fee").and_then(|v| v.s()), Some("0"));
+        assert_eq!(args.get("send_fee").and_then(|v| v.s()), Some("0"));
+        assert_eq!(args.get("max_fee_atoms").and_then(|v| v.s()), Some("400000"), "enforced cap equals the approved TOTAL fee");
+        assert_eq!(args.get("plan_json").and_then(|v| v.s()), Some("autostake.commit.plan.json"));
+        assert_eq!(args.get("result_json").and_then(|v| v.s()), Some("autostake.result.json"));
+        assert!(args.get("dry_run").map_or(true, |v| matches!(v, J::Null)), "the real run is not a dry run");
+        // Durable state written under ACC_LOCK before the signer starts.
+        let eng = acc_load_engine(&dir);
+        let pend = eng.pending.as_ref().unwrap();
+        assert_eq!(pend.state, autobond::IntentState::Submitting);
+        assert_eq!(pend.approved_at, Some(now));
+        assert_eq!(pend.broadcast_count, 0);
+        assert_eq!(pend.plan.approval.as_ref(), Some(&ready.terms));
+        assert_eq!(pend.run_id, run_id);
+        assert!(!dir.join("run/autostake.result.json").exists(), "stale result file removed at commit");
+        let marker = acc_json(&fs::read_to_string(dir.join("run/autostake.job.json")).unwrap());
+        assert_eq!(marker.get("intent_id").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(marker.get("starting").and_then(|v| v.b()), Some(true));
+        assert_eq!(marker.get("job_id").and_then(|v| v.f()), Some(0.0));
+        let baseline = acc_json(&fs::read_to_string(dir.join("run/autostake.bonds_before.json")).unwrap());
+        assert_eq!(baseline.get("intent_id").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(baseline.get("known").and_then(|v| v.b()), Some(false));
+        let rec = acc_load_prepared(&dir, 1).unwrap();
+        assert_eq!(rec.committed_at, now);
+        assert_eq!(rec.commit_plan_sha256, sha256::sha256_hex(plan.as_bytes()));
+        assert_eq!(rec.terms, ready.terms);
+        // A second commit attempt is refused (proposal already approved).
+        let e = acc_p3_commit_prepare(&b, &dir, &plan, true, Some(&run_id), now).unwrap_err();
+        assert!(e.contains("proposal is submitting") && e.contains("cannot be approved"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- commit re-plan mismatch cases: every one refuses with "inputs changed" ----
+        let commit_err = |tag: &str, prepared_plan: &str, cap: u64, spend: u64, replan: &str, owner: bool, run_id_bad: Option<&str>| -> String {
+            let (bb, dd) = acc_p3_live_base(tag, spend, cap, now);
+            let pr = acc_p3_prepare_with_plan(&bb, &dd, prepared_plan, Some(0), now).unwrap();
+            let rid = acc_p3_run_id(&pr);
+            let e = acc_p3_commit_prepare(&bb, &dd, replan, owner, run_id_bad.or(Some(&rid)), now).unwrap_err();
+            let _ = fs::remove_dir_all(&dd);
+            e
+        };
+        // owner_confirmed_fee missing -> disclosure refusal (not inputs changed)
+        let e = commit_err("acc-p3-cm-owner", &plan, 1_000_000, 15_000_000_000, &plan, false, None);
+        assert!(e.contains("fee disclosure not confirmed by owner") && e.contains("0.004 Z0"), "{e}");
+        // run_id mismatch
+        let e = commit_err("acc-p3-cm-rid", &plan, 1_000_000, 15_000_000_000, &plan, true, Some("1:deadbeef"));
+        assert!(e.contains("inputs changed") && e.contains("fresh authentication and confirmation required") && e.contains("run_id"), "{e}");
+        // plan digest changed
+        let digest2 = plan.replace(P3_DIGEST, &"f".repeat(64));
+        let e = commit_err("acc-p3-cm-digest", &plan, 1_000_000, 15_000_000_000, &digest2, true, None);
+        assert!(e.contains("inputs changed") && e.contains("fresh authentication and confirmation required"), "{e}");
+        // chain tip / node height moved
+        let tip2 = plan.replace("\"node_height\":12345,\"tip_height\":12345,\"reference_height\":12345", "\"node_height\":12346,\"tip_height\":12346,\"reference_height\":12346");
+        let e = commit_err("acc-p3-cm-tip", &plan, 1_000_000, 15_000_000_000, &tip2, true, None);
+        assert!(e.contains("inputs changed") && e.contains("fresh authentication and confirmation required"), "{e}");
+        // invalid change arithmetic in the re-plan
+        let bad_change = plan.replace("\"change_atoms\":4999600000", "\"change_atoms\":4999500000");
+        let e = commit_err("acc-p3-cm-change", &plan, 1_000_000, 15_000_000_000, &bad_change, true, None);
+        assert!(e.contains("inputs changed") && e.contains("change arithmetic"), "{e}");
+        // prep input count changed (1 -> 2 inputs; floor/payment fee/total fee/change all move)
+        let two = acc_p3_two_input_plan();
+        let e = commit_err("acc-p3-cm-inputs", &plan, 1_000_000, 15_000_000_000, &two, true, None);
+        assert!(e.contains("inputs changed") && e.contains("fresh authentication and confirmation required"), "{e}");
+        // a merge plan (merge count/fees) differs from the prepared prep-only plan
+        let merge = acc_p3_with_cap(&autostake_plan::tests::merge_plan_json(), 2_000_000, 2_000_000);
+        let prep2 = acc_p3_with_cap(&plan, 1_000_000, 2_000_000);
+        let e = commit_err("acc-p3-cm-merge", &merge, 2_000_000, 15_000_000_000, &prep2, true, None);
+        assert!(e.contains("inputs changed") && e.contains("fresh authentication and confirmation required"), "{e}");
+        // merge plan prepared and re-planned identically commits (control), with its own total fee cap.
+        {
+            let (bb, dd) = acc_p3_live_base("acc-p3-cm-merge-ok", 15_000_000_000, 2_000_000, now);
+            let pr = acc_p3_prepare_with_plan(&bb, &dd, &merge, Some(0), now).unwrap();
+            let r = acc_json(&pr);
+            assert_eq!(r.get("merge_count").and_then(|v| v.f()), Some(1.0));
+            assert_eq!(r.get("merge_input_count").and_then(|v| v.f()), Some(4.0));
+            assert_eq!(r.get("total_fee_atoms").and_then(|v| v.f()), Some(1_300_000.0));
+            let rid = acc_p3_run_id(&pr);
+            let ready = acc_p3_commit_prepare(&bb, &dd, &merge, true, Some(&rid), now).unwrap();
+            assert_eq!(ready.job_req.get("args").and_then(|a| a.get("max_fee_atoms")).and_then(|v| v.s()), Some("1300000"));
+            assert_eq!(ready.terms.merge_count, 1);
+            assert_eq!(ready.terms.merge_fee_atoms, 700_000);
+            assert_eq!(ready.terms.merge_fee_floor_atoms, 700_000);
+            assert_eq!(ready.terms.prep_payment_fee_atoms, 600_000);
+            let rec = acc_load_prepared(&dd, 1).unwrap();
+            assert_eq!(rec.merge_input_counts, vec![4u64]);
+            assert_eq!(rec.merge_fees, vec![700_000u128]);
+            assert_eq!(rec.merge_floors, vec![700_000u128]);
+            assert_eq!(rec.prep_commitments, vec![None, Some("c3".into()), Some("c4".into())]);
+            let _ = fs::remove_dir_all(&dd);
+        }
+
+        // ---- old sidecar fails closed; wallet identity mismatch; fee limit change ----
+        {
+            let (bb, dd) = acc_p3_live_base("acc-p3-cm-old", 15_000_000_000, 1_000_000, now);
+            let pr = acc_p3_prepare_with_plan(&bb, &dd, &plan, Some(0), now).unwrap();
+            let rid = acc_p3_run_id(&pr);
+            // Old-format sidecar (b77570f style: no version/plan_digest) -> requires new prepare.
+            fs::write(dd.join("run/autostake.prepared.json"), r#"{"intent_id":1,"prepared_note":false,"preparation_permitted":false,"fee_atoms":0,"max_fee_atoms":1000000,"notes_atoms":[],"at":1}"#).unwrap();
+            assert!(acc_load_prepared(&dd, 1).is_none());
+            let e = acc_p3_commit_prepare(&bb, &dd, &plan, true, Some(&rid), now).unwrap_err();
+            assert!(e.contains("inputs changed") && e.contains("fresh authentication and confirmation required") && e.contains("prepare the approval again"), "{e}");
+            // No sidecar at all.
+            let _ = fs::remove_file(dd.join("run/autostake.prepared.json"));
+            let e = acc_p3_commit_prepare(&bb, &dd, &plan, true, Some(&rid), now).unwrap_err();
+            assert!(e.contains("inputs changed") && e.contains("no valid prepared preview"), "{e}");
+            // Sidecar for another wallet identity fails closed.
+            let mut rec = acc_build_prepared(1, rid.clone(), "z0w1:another-identity", &autostake_plan::validate_plan(&autostake_plan::parse_plan(&plan).unwrap(), &acc_plan_expectations("z0-main", 1_000_000, true)).unwrap(), now, "x".into(), "y".into());
+            rec.intent_id = 1;
+            acc_save_prepared(&dd, &rec).unwrap();
+            assert!(acc_load_prepared(&dd, 1).is_some());
+            let e = acc_p3_commit_prepare(&bb, &dd, &plan, true, Some(&rid), now).unwrap_err();
+            assert!(e.contains("inputs changed") && e.contains("another wallet identity"), "{e}");
+            let _ = fs::remove_dir_all(&dd);
+        }
+        {
+            let (bb, dd) = acc_p3_live_base("acc-p3-cm-fee", 15_000_000_000, 1_000_000, now);
+            let pr = acc_p3_prepare_with_plan(&bb, &dd, &plan, Some(0), now).unwrap();
+            let rid = acc_p3_run_id(&pr);
+            acc_route_autostake_fee(&bb, r#"{"max_fee_atoms":500000}"#, true, now).unwrap();
+            let e = acc_p3_commit_prepare(&bb, &dd, &plan, true, Some(&rid), now).unwrap_err();
+            assert!(e.contains("inputs changed") && e.contains("fee limit changed"), "{e}");
+            let _ = fs::remove_dir_all(&dd);
+        }
+    }
+
+    fn acc_p3_terms(plan_json: &str, cap: u64) -> autobond::ApprovalTerms {
+        let plan = autostake_plan::parse_plan(plan_json).unwrap();
+        let exp = autostake_plan::PlanExpectations { chain: "z0-main", bond_fee_atoms: 0, send_fee_atoms: 0, max_fee_atoms: cap, hard_cap_atoms: ACC_MAX_FEE_ATOMS as u64, dry_run: true, max_bonds: 1 };
+        autostake_plan::validate_plan(&plan, &exp).unwrap().terms
+    }
+
+    fn acc_p3_ins(terms: &autobond::ApprovalTerms, free: u128, cap: u64) -> autobond::BondInputs {
+        let mut ins = autobond::BondInputs::default();
+        ins.auto = true;
+        ins.authorised = true;
+        ins.term_approved = true;
+        ins.free_spendable_atoms = free;
+        ins.max_fee_atoms = cap as u128;
+        ins.fee_atoms = terms.total_fee_atoms;
+        ins.prepared_note = !terms.prep_required;
+        ins.preparation_permitted = terms.prep_required;
+        ins.approval = Some(terms.clone());
+        ins
+    }
+
+    fn acc_p3_engine_committed(terms: &autobond::ApprovalTerms, free: u128, cap: u64, identity: &str, approved_at: u64) -> autobond::Engine {
+        let ins = acc_p3_ins(terms, free, cap);
+        let mut e = autobond::Engine::new();
+        e.enable(identity, "open", cap as u128, true, approved_at.saturating_sub(10)).unwrap();
+        e.queue_proposal(&ins, approved_at.saturating_sub(5), "tip-approved").unwrap();
+        e.prepare_approval(&ins, true, approved_at.saturating_sub(4)).unwrap();
+        e.commit_approval(&ins, true, true, approved_at).unwrap();
+        e
+    }
+
+    fn acc_p3_prep_record(id: &str) -> autobond::RecordedPayment {
+        autobond::RecordedPayment { id: id.into(), kind: "stake_preparation".into(), amount_atoms: 10_000_000_000, fee_atoms: 400_000, change_atoms: 4_999_600_000, reference_height: 115, valid_until_height: 356, unconfirmed: false }
+    }
+
+    fn acc_p3_bond_record(index: u64, unconfirmed: bool, reference_height: u64) -> autobond::RecordedBond {
+        autobond::RecordedBond { index: Some(index), id: "b0nd1d".into(), commitment: "abcdef0123456789".repeat(4), reference_height, amount_atoms: autobond::BOND_ATOMS, fee_atoms: 0, unconfirmed }
+    }
+
+    fn acc_p3_put_bonds(root: &Path, at: u64, idx: &[u64]) {
+        let mut out = String::from("height 800 epoch 2; window 1..2 (open); eligible weight 0 Z0\n");
+        if idx.is_empty() {
+            out.push_str("no bonds\n");
+        } else {
+            for i in idx {
+                out.push_str(&format!("#{i}  100.00000000 Z0 open from epoch 1 active claims 0 (0 Z0) missed 0\n"));
+            }
+        }
+        fs::write(root.join("run/wallet.bonds.json"), format!(r#"{{"at":{at},"out":{}}}"#, jstr(&out))).unwrap();
+    }
+
+    fn acc_p3_node(tip: Option<u64>, window: u64) -> AccNodeInfo {
+        AccNodeInfo { online: tip.is_some(), height: tip.unwrap_or(0), tip_hash: format!("tip-{}", tip.unwrap_or(0)), network: Some("z0-main".into()), payment_window: window }
+    }
+
+    fn acc_p3_no_tx(_id: &str) -> Option<autostake_plan::TxStatus> {
+        None
+    }
+
+    fn acc_p3_no_pool(_id: &str) -> Option<bool> {
+        None
+    }
+
+    #[test]
+    fn phase3_reconcile_confirm_conflict_prepaid_finality_and_deadline() {
+        let plan = autostake_plan::tests::prep_plan_json();
+        let terms = acc_p3_terms(&plan, 1_000_000);
+        let id = "z0w1:testidentity";
+        let approved_at = 1000u64;
+
+        // ---- a) matching result bond index + single new 100 Z0 index -> confirmed once ----
+        let dir = std::env::temp_dir().join(format!("z0-p3-rec-a-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let rec = autobond::OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 400_000, bonds: vec![acc_p3_bond_record(3, false, 120)], prep_payments: vec![acc_p3_prep_record("prep0001aaaa")], plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.record_bond_submitted(1, rec, approved_at + 5).unwrap();
+        acc_save_bonds_before(&dir, 1, Some((true, vec![0])), approved_at).unwrap();
+        // Cache fetched before the approval cannot confirm.
+        acc_p3_put_bonds(&dir, approved_at - 1, &[0, 3]);
+        assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 6, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Pending);
+        // Fresh cache with the recorded index [3] as the only new 100 Z0 bond -> confirmed.
+        acc_p3_put_bonds(&dir, approved_at + 7, &[0, 3]);
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
+        assert!(e.pending.is_none());
+        assert_eq!(e.confirmed_count(), 1);
+        let h = &e.history[0];
+        assert_eq!(h.confirmed_height, Some(800));
+        assert_eq!(h.bond_index, Some(3));
+        assert_eq!(h.prep_payment_ids, vec!["prep0001aaaa".to_string()]);
+        assert_eq!(h.fee_atoms, 400_000);
+        assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 9, true, &acc_p3_node(None, 0), &acc_p3_no_tx), "idempotent");
+
+        // ---- b) single new index differing from the result's recorded index -> conflict, no confirm ----
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let rec = autobond::OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 400_000, bonds: vec![acc_p3_bond_record(3, false, 120)], prep_payments: vec![acc_p3_prep_record("prep0001aaaa")], plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.record_bond_submitted(1, rec, approved_at + 5).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 7, &[0, 5]);
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(None, 0), &acc_p3_no_tx), "conflict is noted");
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Pending, "never confirms the wrong bond");
+        assert_eq!(e.confirmed_count(), 0);
+        assert!(e.seen_manual_conflict);
+        let c = e.pending.as_ref().unwrap().conflict.clone().unwrap();
+        assert!(c.contains("bond index 5") && c.contains("bond index 3"), "{c}");
+        assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 9, true, &acc_p3_node(None, 0), &acc_p3_no_tx), "same conflict is not churned");
+
+        // ---- c) multiple new indices -> ambiguous conflict, no confirm ----
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let rec = autobond::OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 400_000, bonds: vec![acc_p3_bond_record(3, false, 120)], prep_payments: vec![acc_p3_prep_record("prep0001aaaa")], plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.record_bond_submitted(1, rec, approved_at + 5).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 7, &[0, 3, 5]);
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
+        assert_eq!(e.confirmed_count(), 0);
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Pending);
+        let c = e.pending.as_ref().unwrap().conflict.clone().unwrap();
+        assert!(c.contains("2 new 100 Z0 bonds") && c.contains("manual review"), "{c}");
+        // Status surfaces the conflict via the additive approval fields.
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- d) PrepPaid: prep payment finality via gettxstatus; dismiss evidence ----
+        let dir = std::env::temp_dir().join(format!("z0-p3-rec-d-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let prep_only = autobond::OutcomeRecord { ok: false, phase: "partial".into(), submitted: false, complete: true, error: Some("node stalled".into()), fees_paid_atoms: 400_000, prep_payments: vec![acc_p3_prep_record("prep0001aaaa")], plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.mark_prep_paid(1, prep_only, approved_at + 5).unwrap();
+        acc_save_bonds_before(&dir, 1, Some((true, vec![0])), approved_at).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 6, &[0]);
+        let tx_final = |q: &str| if q == "prep0001aaaa" { Some(autostake_plan::TxStatus { found: true, in_mempool: false, height: Some(700), final_: true, kind: "payment".into() }) } else { None };
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 7, true, &acc_p3_node(Some(800), 240), &tx_final));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::PrepPaid, "no bond -> stays PrepPaid (never auto-replaced)");
+        let o = e.pending.as_ref().unwrap().outcome.as_ref().unwrap();
+        assert!(o.prep_final);
+        assert_eq!(o.prep_final_height, Some(700));
+        assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(Some(800), 240), &tx_final));
+        // Evidence for the status view / dismiss route.
+        let snap = acc_pending_snap(&e).unwrap();
+        let node = acc_p3_node(Some(800), 240);
+        let ev = acc_approval_evidence(&dir, &snap, &node, false, &tx_final, &acc_p3_no_pool);
+        assert!(ev.prep_paid_bond_missing);
+        assert_eq!(ev.phase, "prep_paid_bond_missing");
+        assert_eq!(ev.prep_payment_ids, vec!["prep0001aaaa".to_string()]);
+        assert_eq!(ev.prep_fee_atoms, 400_000);
+        assert_eq!(ev.prep_to_self_atoms, 10_000_000_000);
+        assert!(ev.prep_final);
+        assert!(ev.zero_new_bonds && ev.cache_fresh && ev.baseline_known);
+        assert!(ev.can_dismiss && ev.dismiss_state.as_deref() == Some("dismissed"), "{:?}", ev.dismiss_reason);
+        assert_eq!(ev.bond_deadline_height, None, "no creation in flight for a prep-only outcome");
+        // Busy wallet / stale cache / unknown baseline refuse dismissal with exact reasons.
+        let ev_busy = acc_approval_evidence(&dir, &snap, &node, true, &tx_final, &acc_p3_no_pool);
+        assert!(!ev_busy.can_dismiss && ev_busy.dismiss_reason.unwrap().contains("wallet job is still running"));
+        fs::remove_file(dir.join("run/autostake.bonds_before.json")).unwrap();
+        let ev_nobase = acc_approval_evidence(&dir, &snap, &node, false, &tx_final, &acc_p3_no_pool);
+        assert!(!ev_nobase.can_dismiss && ev_nobase.dismiss_reason.unwrap().contains("baseline"));
+        acc_save_bonds_before(&dir, 1, Some((true, vec![0])), approved_at).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 6, &[0, 4]);
+        let ev_bond = acc_approval_evidence(&dir, &snap, &node, false, &tx_final, &acc_p3_no_pool);
+        assert!(!ev_bond.can_dismiss && ev_bond.dismiss_reason.unwrap().contains("new 100 Z0 bond"));
+        acc_p3_put_bonds(&dir, approved_at - 5, &[0]);
+        let ev_stale = acc_approval_evidence(&dir, &snap, &node, false, &tx_final, &acc_p3_no_pool);
+        assert!(!ev_stale.can_dismiss && ev_stale.dismiss_reason.unwrap().contains("older than the approval"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- e) unconfirmed creation: deadline = reference + window + 1; PrepPaid surfaced ----
+        let dir = std::env::temp_dir().join(format!("z0-p3-rec-e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let unconf = autobond::OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 400_000, bonds: vec![acc_p3_bond_record(3, true, 510)], prep_payments: vec![acc_p3_prep_record("prep0001aaaa")], bond_deadline_height: Some(510 + 240 + 1), plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.record_bond_submitted(1, unconf, approved_at + 5).unwrap();
+        acc_save_bonds_before(&dir, 1, Some((true, vec![0])), approved_at).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 6, &[0]);
+        // Tip at the deadline is not past it yet: only the prep payment finality is recorded
+        // (one state change), the intent stays Pending and never becomes PrepPaid early.
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 7, true, &acc_p3_node(Some(751), 240), &tx_final));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Pending);
+        assert!(e.pending.as_ref().unwrap().outcome.as_ref().unwrap().prep_final);
+        assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 70, true, &acc_p3_node(Some(751), 240), &tx_final), "no churn while inside the creation window");
+        // Tip past the deadline with zero new bonds and final prep payments -> PrepPaid.
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(Some(760), 240), &tx_final));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::PrepPaid);
+        let snap = acc_pending_snap(&e).unwrap();
+        let node = acc_p3_node(Some(760), 240);
+        let ev = acc_approval_evidence(&dir, &snap, &node, false, &tx_final, &acc_p3_no_pool);
+        assert!(ev.bond_unconfirmed && ev.deadline_passed);
+        assert_eq!(ev.bond_deadline_height, Some(751));
+        assert_eq!(ev.bond_index, Some(3));
+        assert!(ev.can_dismiss && ev.dismiss_state.as_deref() == Some("dismissed"));
+        // While the unconfirmed stake id is still in the own-node stake pool -> refused.
+        let pool_yes = |q: &str| if q == "b0nd1d" { Some(true) } else { None };
+        let ev_pool = acc_approval_evidence(&dir, &snap, &node, false, &tx_final, &pool_yes);
+        assert!(!ev_pool.can_dismiss && ev_pool.dismiss_reason.unwrap().contains("stake pool"));
+        // Tip not yet past the deadline -> refused.
+        let ev_early = acc_approval_evidence(&dir, &snap, &acc_p3_node(Some(750), 240), false, &tx_final, &acc_p3_no_pool);
+        assert!(!ev_early.deadline_passed);
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- f) unconfirmed exact-note bond past deadline: Pending -> Unknown; unknown -> PrepPaid ----
+        let dir = std::env::temp_dir().join(format!("z0-p3-rec-f-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let unconf_noprep = autobond::OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 0, bonds: vec![acc_p3_bond_record(3, true, 510)], bond_deadline_height: Some(751), plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.record_bond_submitted(1, unconf_noprep, approved_at + 5).unwrap();
+        acc_save_bonds_before(&dir, 1, Some((true, vec![0])), approved_at).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 6, &[0]);
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(Some(760), 240), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Unknown, "no prep payment: never PrepPaid, never Failed");
+        let snap = acc_pending_snap(&e).unwrap();
+        let ev = acc_approval_evidence(&dir, &snap, &acc_p3_node(Some(760), 240), false, &acc_p3_no_tx, &acc_p3_no_pool);
+        assert!(ev.can_dismiss && ev.dismiss_state.as_deref() == Some("dismissed"), "{:?}", ev.dismiss_reason);
+        // Unknown with prep payments + unconfirmed bond past deadline -> PrepPaid surfaced.
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let unconf = autobond::OutcomeRecord { ok: true, phase: "done".into(), submitted: true, complete: true, fees_paid_atoms: 400_000, bonds: vec![acc_p3_bond_record(3, true, 510)], prep_payments: vec![acc_p3_prep_record("prep0001aaaa")], bond_deadline_height: Some(751), plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+        e.mark_unknown_with_outcome(1, unconf, approved_at + 5).unwrap();
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 8, true, &acc_p3_node(Some(760), 240), &tx_final));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::PrepPaid);
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- g) crash recovery from the durable result file (dashboard restart) ----
+        let dir = std::env::temp_dir().join(format!("z0-p3-rec-g-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        e.mark_broadcast(1, "tx-x", approved_at + 3).unwrap_or(());
+        // reset to Submitting for the crash-recovery scenarios
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        // Within the 120 s grace window a Submitting intent is never resolved (b77570f).
+        fs::write(dir.join("run/autostake.result.json"), autostake_plan::tests::done_bond_json()).unwrap();
+        assert!(!acc_reconcile_engine_with(&dir, &mut e, approved_at + 60, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Submitting);
+        // Past grace: the result file is applied -> Pending with the recorded bond index; then confirm.
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 300, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Pending);
+        assert_eq!(e.pending.as_ref().unwrap().outcome.as_ref().unwrap().bonds[0].index, Some(3));
+        acc_save_bonds_before(&dir, 1, Some((true, vec![])), approved_at).unwrap();
+        acc_p3_put_bonds(&dir, approved_at + 301, &[3]);
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 302, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert!(e.pending.is_none() && e.confirmed_count() == 1);
+        // Crash with a prep-only partial result -> PrepPaid.
+        let _ = fs::remove_file(dir.join("run/wallet.bonds.json"));
+        let _ = fs::remove_file(dir.join("run/autostake.bonds_before.json"));
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let prep_partial = autostake_plan::tests::result_json(&format!(r#","any_submitted":true,"total_fee_atoms":400000,"fees_paid_atoms":400000,{}"#, autostake_plan::tests::prep_rec()))
+            .replace("\"ok\":true", "\"ok\":false")
+            .replace("\"error\":null", "\"error\":\"node stalled\"")
+            .replace("\"phase\":\"done\"", "\"phase\":\"partial\"");
+        fs::write(dir.join("run/autostake.result.json"), &prep_partial).unwrap();
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 300, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::PrepPaid);
+        assert_eq!(e.pending.as_ref().unwrap().outcome.as_ref().unwrap().prep_payments[0].id, "prep0001aaaa");
+        // Crash with a clean refusal result (digest matches, nothing submitted) -> Failed.
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let refused = autostake_plan::tests::result_json("").replace("\"ok\":true", "\"ok\":false").replace("\"error\":null", "\"error\":\"insufficient funds\"").replace("\"phase\":\"done\"", "\"phase\":\"error_before_submit\"");
+        fs::write(dir.join("run/autostake.result.json"), &refused).unwrap();
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 300, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert!(e.pending.is_none());
+        assert_eq!(e.history.last().unwrap().state, "failed");
+        // Crash with a result whose digest differs from the approved plan -> Unknown (never Failed).
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        let mismatch = refused.replace(P3_DIGEST, &"f".repeat(64));
+        fs::write(dir.join("run/autostake.result.json"), &mismatch).unwrap();
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 300, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        assert_eq!(e.history.len(), 0);
+        // Crash recovery refuses a result when the real run's commit plan digest differs from the
+        // approved plan: the Submitting intent moves to Unknown, not Pending and never Failed.
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        fs::write(dir.join("run/autostake.result.json"), autostake_plan::tests::done_bond_json()).unwrap();
+        fs::write(dir.join("run/autostake.commit.plan.json"), plan.replace(P3_DIGEST, &"e".repeat(64))).unwrap();
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 300, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        assert!(e.history.is_empty());
+        let _ = fs::remove_file(dir.join("run/autostake.commit.plan.json"));
+        // A watcher timeout leaves Unknown with a "timeout" outcome; when the job's result file
+        // appears later, reconcile recovers it from the file (Unknown -> Pending with the index).
+        let mut e = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, id, approved_at);
+        e.mark_unknown_with_outcome(1, autobond::OutcomeRecord { ok: false, phase: "timeout".into(), error: Some("watcher timeout".into()), source: "watcher".into(), ..Default::default() }, approved_at + 5).unwrap();
+        fs::write(dir.join("run/autostake.result.json"), autostake_plan::tests::done_bond_json()).unwrap();
+        assert!(acc_reconcile_engine_with(&dir, &mut e, approved_at + 300, true, &acc_p3_node(None, 240), &acc_p3_no_tx));
+        assert_eq!(e.pending.as_ref().unwrap().state, autobond::IntentState::Pending);
+        assert_eq!(e.pending.as_ref().unwrap().outcome.as_ref().unwrap().bonds[0].index, Some(3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_watcher_outcomes_dismiss_route_and_late_bonds() {
+        let now = now_unix();
+        let plan = autostake_plan::tests::prep_plan_json();
+        // Committed Submitting state for the watcher outcomes.
+        let committed = |tag: &str| -> (Arc<Base>, PathBuf) {
+            let (b, d) = acc_p3_live_base(tag, 15_000_000_000, 1_000_000, now);
+            let pr = acc_p3_prepare_with_plan(&b, &d, &plan, Some(0), now).unwrap();
+            let rid = acc_p3_run_id(&pr);
+            let _ = acc_p3_commit_prepare(&b, &d, &plan, true, Some(&rid), now).unwrap();
+            (b, d)
+        };
+        // ---- done with bond + prep -> Pending; status fields ----
+        let (b, dir) = committed("acc-p3-w-done");
+        let res = autostake_plan::tests::done_bond_json()
+            .replace(r#""prep_payments":[]"#, autostake_plan::tests::prep_rec())
+            .replace(r#""fees_paid_atoms":0"#, r#""fees_paid_atoms":400000"#)
+            .replace(r#""total_fee_atoms":0"#, r#""total_fee_atoms":400000"#);
+        fs::write(dir.join("run/autostake.result.json"), &res).unwrap();
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&res), false, None, 240, now + 10, "watcher"), "pending");
+        assert!(!dir.join(ACC_AUTOSTAKE_JOB_FILE).exists(), "job marker cleared after the outcome");
+        let eng = acc_load_engine(&dir);
+        let p = eng.pending.as_ref().unwrap();
+        assert_eq!(p.state, autobond::IntentState::Pending);
+        assert_eq!(p.broadcast_count, 1);
+        assert_eq!(p.outcome.as_ref().unwrap().bonds[0].index, Some(3));
+        assert_eq!(p.outcome.as_ref().unwrap().prep_payments[0].id, "prep0001aaaa");
+        let st = acc_json(&acc_autostake_status_json(&b, now + 11));
+        assert_eq!(st.get("can_reconcile").and_then(|v| v.b()), Some(true));
+        assert_eq!(st.get("can_dismiss").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("approval_phase").and_then(|v| v.s()), Some("pending"));
+        let a = st.get("approval").unwrap();
+        assert_eq!(a.get("phase").and_then(|v| v.s()), Some("pending"));
+        assert_eq!(a.get("result_present").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("result_valid").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("result_ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("result_phase").and_then(|v| v.s()), Some("done"));
+        assert_eq!(a.get("result_submitted").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("result_plan_digest_matches").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("bond_index").and_then(|v| v.f()), Some(3.0));
+        assert_eq!(a.get("bond_ids").and_then(|v| v.idx(0)).and_then(|v| v.s()), Some("b0nd1d"));
+        assert_eq!(a.get("prep_payment_ids").and_then(|v| v.idx(0)).and_then(|v| v.s()), Some("prep0001aaaa"));
+        assert_eq!(a.get("fees_paid_atoms").and_then(|v| v.f()), Some(400_000.0));
+        assert_eq!(a.get("prep_fee_atoms").and_then(|v| v.f()), Some(400_000.0));
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- prep-only partial -> PrepPaid; status + dismiss route with verified evidence ----
+        let (b, dir) = committed("acc-p3-w-prep");
+        let prep_partial = autostake_plan::tests::result_json(&format!(r#","any_submitted":true,"total_fee_atoms":400000,"fees_paid_atoms":400000,{}"#, autostake_plan::tests::prep_rec()))
+            .replace("\"ok\":true", "\"ok\":false")
+            .replace("\"error\":null", "\"error\":\"node stalled\"")
+            .replace("\"phase\":\"done\"", "\"phase\":\"partial\"");
+        fs::write(dir.join("run/autostake.result.json"), &prep_partial).unwrap();
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&prep_partial), false, None, 240, now + 10, "watcher"), "prep_paid");
+        let eng = acc_load_engine(&dir);
+        let p = eng.pending.as_ref().unwrap();
+        assert_eq!(p.state, autobond::IntentState::PrepPaid);
+        assert_eq!(p.prep_paid_at, now + 10);
+        // Dismiss refusals before any verified evidence exists.
+        let e = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true}"#, false, now + 11).unwrap_err();
+        assert!(e.contains("reauth required"), "{e}");
+        let e = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true}"#, true, now + 11).unwrap_err();
+        assert!(e.contains("dismiss refused") && e.contains("cached bonds list"), "{e}");
+        let e = acc_route_autostake_dismiss(&b, r#"{"intent_id":1}"#, true, now + 11).unwrap_err();
+        assert!(e.contains("confirm: true"), "{e}");
+        let e = acc_route_autostake_dismiss(&b, r#"{"intent_id":2,"confirm":true}"#, true, now + 11).unwrap_err();
+        assert!(e.contains("does not match pending intent 1"), "{e}");
+        let e = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true,"state":"failed"}"#, true, now + 11).unwrap_err();
+        assert!(e.contains("state is not accepted") && e.contains("computed by the server"), "{e}");
+        // Fresh cache but no baseline known -> refused.
+        acc_p3_put_bonds(&dir, now + 11, &[]);
+        let e = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true}"#, true, now + 12).unwrap_err();
+        assert!(e.contains("dismiss refused") && e.contains("baseline"), "{e}");
+        // Baseline known + fresh cache showing zero new 100 Z0 bonds -> allowed.
+        acc_save_bonds_before(&dir, 1, Some((true, vec![])), now).unwrap();
+        // Status first exposes can_dismiss + the prep ids/fees/deadline fields.
+        let st = acc_json(&acc_autostake_status_json(&b, now + 12));
+        assert_eq!(st.get("can_dismiss").and_then(|v| v.b()), Some(true));
+        let a = st.get("approval").unwrap();
+        assert_eq!(a.get("phase").and_then(|v| v.s()), Some("prep_paid_bond_missing"));
+        assert_eq!(a.get("prep_paid_bond_missing").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("dismiss_state").and_then(|v| v.s()), Some("dismissed"));
+        assert_eq!(a.get("can_dismiss").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("prep_payment_ids").and_then(|v| v.idx(0)).and_then(|v| v.s()), Some("prep0001aaaa"));
+        assert_eq!(a.get("prep_fee_atoms").and_then(|v| v.f()), Some(400_000.0));
+        assert_eq!(a.get("prep_to_self_atoms").and_then(|v| v.f()), Some(10_000_000_000.0));
+        // Prepayment detail (reference / validity deadline) and allowed owner actions.
+        let pp = a.get("prep_payments").and_then(|v| v.idx(0)).expect("prep_payments detail");
+        assert_eq!(pp.get("id").and_then(|v| v.s()), Some("prep0001aaaa"));
+        assert_eq!(pp.get("kind").and_then(|v| v.s()), Some("stake_preparation"));
+        assert_eq!(pp.get("amount_atoms").and_then(|v| v.f()), Some(10_000_000_000.0));
+        assert_eq!(pp.get("fee_atoms").and_then(|v| v.f()), Some(400_000.0));
+        assert_eq!(pp.get("reference_height").and_then(|v| v.f()), Some(115.0));
+        assert_eq!(pp.get("valid_until_height").and_then(|v| v.f()), Some(356.0));
+        let acts = match a.get("allowed_actions") {
+            Some(J::Arr(x)) => x.clone(),
+            other => panic!("allowed_actions: {other:?}"),
+        };
+        assert!(acts.iter().any(|v| v.s() == Some("reconcile")) && acts.iter().any(|v| v.s() == Some("dismiss")), "{acts:?}");
+        assert_eq!(a.get("deadline_passed").and_then(|v| v.b()), Some(false));
+        assert_eq!(a.get("result_complete").and_then(|v| v.b()), Some(true));
+        assert_eq!(a.get("result_submitted").and_then(|v| v.b()), Some(false));
+        // Disable first (always allowed, keeps PrepPaid) so the status returned after the
+        // dismissal does not queue a fresh proposal.
+        acc_route_autostake_disable(&b, now + 13).unwrap();
+        assert_eq!(acc_load_engine(&dir).pending.as_ref().map(|p| p.state), Some(autobond::IntentState::PrepPaid));
+        let out = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true}"#, true, now + 14).unwrap();
+        let o = acc_json(&out);
+        assert_eq!(o.get("ok").and_then(|v| v.b()), Some(true));
+        assert_eq!(o.get("dismissed").and_then(|v| v.b()), Some(true));
+        assert_eq!(o.get("dismissed_intent_id").and_then(|v| v.f()), Some(1.0));
+        assert_eq!(o.get("dismissed_state").and_then(|v| v.s()), Some("dismissed"));
+        assert_eq!(o.get("pending"), Some(&J::Null));
+        let hist = match o.get("history") {
+            Some(J::Arr(a)) => a.clone(),
+            other => panic!("history array missing: {other:?}"),
+        };
+        let h = hist.last().unwrap();
+        assert_eq!(h.get("state").and_then(|v| v.s()), Some("dismissed"));
+        assert_eq!(h.get("amount_atoms").and_then(|v| v.f()), Some(0.0));
+        assert_eq!(h.get("fee_atoms").and_then(|v| v.f()), Some(400_000.0));
+        assert_eq!(h.get("prep_fee_atoms").and_then(|v| v.f()), Some(400_000.0));
+        assert_eq!(h.get("prep_payment_ids").and_then(|v| v.idx(0)).and_then(|v| v.s()), Some("prep0001aaaa"));
+        assert!(h.get("note").and_then(|v| v.s()).unwrap().contains("fees paid 0.004 Z0"));
+        let eng = acc_load_engine(&dir);
+        assert!(eng.pending.is_none());
+        assert_eq!(eng.dismissed.len(), 1);
+        assert_eq!(eng.dismissed[0].intent_id, 1);
+        assert_eq!(eng.confirmed_count(), 0, "dismissal never counts a bond");
+        // A late bond after the dismissal is surfaced once (unattributed: no recorded index).
+        acc_p3_put_bonds(&dir, now + 20, &[2]);
+        let mut eng = acc_load_engine(&dir);
+        assert!(acc_reconcile_engine_with(&dir, &mut eng, now + 21, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
+        assert_eq!(eng.confirmed_count(), 0, "unattributed late bond is not counted");
+        assert_eq!(eng.history.last().unwrap().state, "late_bond");
+        assert!(eng.dismissed[0].late_bond.is_some());
+        assert!(!acc_reconcile_engine_with(&dir, &mut eng, now + 22, true, &acc_p3_node(None, 0), &acc_p3_no_tx), "surfaced once");
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- late bond matching a recorded index (unconfirmed bond dismissed past deadline) ----
+        let (b, dir) = committed("acc-p3-w-late");
+        acc_save_bonds_before(&dir, 1, Some((true, vec![])), now).unwrap();
+        acc_p3_put_bonds(&dir, now + 5, &[]);
+        let unconf = autostake_plan::tests::done_bond_json()
+            .replace(r#""unconfirmed":false"#, r#""unconfirmed":true"#)
+            .replace(r#""status":"accepted""#, r#""status":"unconfirmed""#)
+            .replace(r#""prep_payments":[]"#, autostake_plan::tests::prep_rec())
+            .replace(r#""fees_paid_atoms":0"#, r#""fees_paid_atoms":400000"#)
+            .replace(r#""total_fee_atoms":0"#, r#""total_fee_atoms":400000"#);
+        let emis = unconf.replace(P3_DIGEST, &"f".repeat(64)); // wrong digest -> Unknown with recorded bond index 3
+        fs::write(dir.join("run/autostake.result.json"), &emis).unwrap();
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&emis), false, None, 240, now + 6, "watcher"), "unknown");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        // The dismiss evidence derives the creation deadline from the recorded unconfirmed bond
+        // (reference 120 + payment window 240 + 1 = 361) and the node tip (1000) is past it with
+        // zero new 100 Z0 bonds in the fresh cache: the route accepts the deadline evidence and
+        // archives the recorded bond index 3.
+        let before = acc_approval_evidence(&dir, &acc_pending_snap(&eng).unwrap(), &acc_p3_node(Some(1000), 240), false, &acc_p3_no_tx, &acc_p3_no_pool);
+        assert!(before.bond_unconfirmed && before.deadline_passed);
+        assert_eq!(before.bond_deadline_height, Some(361));
+        assert!(before.can_dismiss && before.dismiss_state.as_deref() == Some("dismissed"), "{:?}", before.dismiss_reason);
+        let out = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true}"#, true, now + 7).unwrap();
+        let o = acc_json(&out);
+        assert_eq!(o.get("dismissed_state").and_then(|v| v.s()), Some("dismissed"));
+        assert!(o.get("approval").and_then(|a| a.get("state")).and_then(|v| v.s()) != Some("unknown"));
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.dismissed.len(), 1);
+        assert_eq!(eng.dismissed[0].recorded_bond_index, Some(3));
+        assert_eq!(eng.dismissed[0].prep_payment_ids, vec!["prep0001aaaa".to_string()]);
+        // A late bond matching the recorded index 3 is archived (confirmed once) by reconcile.
+        acc_p3_put_bonds(&dir, now + 30, &[3]);
+        let mut eng = acc_load_engine(&dir);
+        assert!(acc_reconcile_engine_with(&dir, &mut eng, now + 31, true, &acc_p3_node(None, 0), &acc_p3_no_tx));
+        assert_eq!(eng.confirmed_count(), 1);
+        assert_eq!(eng.history.last().unwrap().state, "confirmed");
+        assert_eq!(eng.history.last().unwrap().bond_index, Some(3));
+        assert_eq!(eng.dismissed[0].late_bond.as_ref().unwrap().index, 3);
+        assert_eq!(eng.dismissed[0].late_bond.as_ref().unwrap().matched, true);
+        assert!(!acc_reconcile_engine_with(&dir, &mut eng, now + 32, true, &acc_p3_node(None, 0), &acc_p3_no_tx), "no double count");
+        assert_eq!(eng.confirmed_count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+
+        // ---- remaining watcher classifications ----
+        // clean refusal (digest matches) -> Failed
+        let (_, dir) = committed("acc-p3-w-refused");
+        let refused = autostake_plan::tests::result_json("").replace("\"ok\":true", "\"ok\":false").replace("\"error\":null", "\"error\":\"insufficient funds\"").replace("\"phase\":\"done\"", "\"phase\":\"error_before_submit\"");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&refused), false, None, 240, now + 10, "watcher"), "failed");
+        let eng = acc_load_engine(&dir);
+        assert!(eng.pending.is_none());
+        assert_eq!(eng.history.last().unwrap().state, "failed");
+        let _ = fs::remove_dir_all(&dir);
+        // ok && !submitted && no payments -> Failed (nothing moved)
+        let (_, dir) = committed("acc-p3-w-nothing");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&autostake_plan::tests::result_json("")), false, None, 240, now + 10, "watcher"), "failed");
+        assert!(acc_load_engine(&dir).pending.is_none());
+        let _ = fs::remove_dir_all(&dir);
+        // missing result -> Unknown
+        let (_, dir) = committed("acc-p3-w-missing");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, None, false, None, 240, now + 10, "watcher"), "unknown");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        assert!(eng.pending.as_ref().unwrap().outcome.as_ref().unwrap().error.as_deref().unwrap().contains("missing"));
+        let _ = fs::remove_dir_all(&dir);
+        // malformed result -> Unknown
+        let (_, dir) = committed("acc-p3-w-malformed");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some("{not json"), false, None, 240, now + 10, "watcher"), "unknown");
+        assert_eq!(acc_load_engine(&dir).pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+        // plan_digest mismatch (even for an error_before_submit refusal) -> Unknown, never Failed
+        let (_, dir) = committed("acc-p3-w-mismatch");
+        let mismatch = refused.replace(P3_DIGEST, &"f".repeat(64));
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&mismatch), false, None, 240, now + 10, "watcher"), "unknown");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        assert!(eng.history.is_empty(), "a digest mismatch never marks Failed");
+        assert_eq!(eng.pending.as_ref().unwrap().outcome.as_ref().unwrap().plan_digest.as_deref(), Some("f".repeat(64).as_str()));
+        let _ = fs::remove_dir_all(&dir);
+        // timeout -> Unknown
+        let (_, dir) = committed("acc-p3-w-timeout");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, None, true, None, 240, now + 10, "watcher"), "unknown");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        assert_eq!(eng.pending.as_ref().unwrap().outcome.as_ref().unwrap().phase, "timeout");
+        let _ = fs::remove_dir_all(&dir);
+        // in_progress write-through after a bond -> Pending (partial)
+        let (_, dir) = committed("acc-p3-w-wt");
+        let wt = autostake_plan::tests::done_bond_json()
+            .replace("\"ok\":true", "\"ok\":false")
+            .replace("\"phase\":\"done\",\"complete\":true", "\"phase\":\"in_progress\",\"complete\":false");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&wt), false, None, 240, now + 10, "watcher"), "pending");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::Pending);
+        assert!(!eng.pending.as_ref().unwrap().outcome.as_ref().unwrap().complete);
+        let _ = fs::remove_dir_all(&dir);
+        // error_before_submit carrying prep payments is a partial prep outcome, never Failed
+        let (_, dir) = committed("acc-p3-w-partialprep");
+        let pp = autostake_plan::tests::result_json(&format!(r#","any_submitted":true,"total_fee_atoms":400000,"fees_paid_atoms":400000,{}"#, autostake_plan::tests::prep_rec()))
+            .replace("\"ok\":true", "\"ok\":false")
+            .replace("\"error\":null", "\"error\":\"stalled\"")
+            .replace("\"phase\":\"done\"", "\"phase\":\"partial\"");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&pp), false, Some(900), 240, now + 10, "watcher"), "prep_paid");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::PrepPaid);
+        let _ = fs::remove_dir_all(&dir);
+        // The real run wrote a commit plan whose digest differs from the approved plan: even a
+        // result that would otherwise be a clean "bond submitted" is Unknown, never Pending/Failed.
+        let (_, dir) = committed("acc-p3-w-planmismatch");
+        fs::write(dir.join("run/autostake.commit.plan.json"), plan.replace(P3_DIGEST, &"e".repeat(64))).unwrap();
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&autostake_plan::tests::done_bond_json()), false, None, 240, now + 10, "watcher"), "unknown");
+        let eng = acc_load_engine(&dir);
+        assert_eq!(eng.pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        assert!(eng.pending.as_ref().unwrap().outcome.as_ref().unwrap().error.as_deref().unwrap().contains("real run planned digest"));
+        let _ = fs::remove_dir_all(&dir);
+        // Fees above the approved cap -> Unknown (never Failed).
+        let (_, dir) = committed("acc-p3-w-overcap");
+        let over = autostake_plan::tests::result_json(&format!(r#","any_submitted":true,"total_fee_atoms":500000,"fees_paid_atoms":500000,{}"#, autostake_plan::tests::prep_rec().replace("400000", "500000")));
+        let over = over.replace("\"ok\":true", "\"ok\":false").replace("\"error\":null", "\"error\":\"x\"").replace("\"phase\":\"done\"", "\"phase\":\"partial\"");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&over), false, None, 240, now + 10, "watcher"), "unknown");
+        assert_eq!(acc_load_engine(&dir).pending.as_ref().unwrap().state, autobond::IntentState::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_error_before_submit_failed_and_dismiss_failed_state() {
+        let now = now_unix();
+        let plan = autostake_plan::tests::prep_plan_json();
+        // Committed Submitting state for the watcher outcomes.
+        let (_, dir) = {
+            let (b, d) = acc_p3_live_base("acc-p3-w-failed", 15_000_000_000, 1_000_000, now);
+            let pr = acc_p3_prepare_with_plan(&b, &d, &plan, Some(0), now).unwrap();
+            let rid = acc_p3_run_id(&pr);
+            let _ = acc_p3_commit_prepare(&b, &d, &plan, true, Some(&rid), now).unwrap();
+            (b, d)
+        };
+        // A clean error_before_submit result with the approved digest -> Failed (no money moved).
+        let refused = autostake_plan::tests::result_json("").replace("\"ok\":true", "\"ok\":false").replace("\"error\":null", "\"error\":\"insufficient funds\"").replace("\"phase\":\"done\"", "\"phase\":\"error_before_submit\"");
+        assert_eq!(acc_apply_result_outcome(&dir, 1, Some(&refused), false, None, 240, now + 10, "watcher"), "failed");
+        let eng = acc_load_engine(&dir);
+        assert!(eng.pending.is_none());
+        assert_eq!(eng.history.len(), 1);
+        assert_eq!(eng.history[0].state, "failed");
+        assert_eq!(eng.history[0].amount_atoms, autobond::BOND_ATOMS);
+        assert_eq!(eng.history[0].fee_atoms, 0);
+        let _ = fs::remove_dir_all(&dir);
+        // Unknown intent + clean refusal result recorded: dismiss route records "failed" (no money moved).
+        let (b, dir) = acc_p3_live_base("acc-p3-dismiss-failed", 15_000_000_000, 1_000_000, now);
+        {
+            let mut eng = acc_load_engine(&dir);
+            let terms = acc_p3_terms(&plan, 1_000_000);
+            let mut e2 = acc_p3_engine_committed(&terms, 15_000_000_000, 1_000_000, &b.wallet.identity_basis(), now);
+            let rec = autobond::OutcomeRecord { ok: false, phase: "error_before_submit".into(), complete: true, error: Some("refused".into()), plan_digest: Some(P3_DIGEST.into()), ..Default::default() };
+            e2.mark_unknown_with_outcome(1, rec, now + 2).unwrap();
+            acc_persist_engine(&dir, &e2).unwrap();
+            let _ = &mut eng;
+        }
+        acc_save_bonds_before(&dir, 1, Some((true, vec![])), now).unwrap();
+        acc_p3_put_bonds(&dir, now + 3, &[]);
+        acc_route_autostake_disable(&b, now + 4).unwrap();
+        let out = acc_route_autostake_dismiss(&b, r#"{"intent_id":1,"confirm":true}"#, true, now + 5).unwrap();
+        let o = acc_json(&out);
+        assert_eq!(o.get("dismissed_state").and_then(|v| v.s()), Some("failed"));
+        assert_eq!(o.get("dismissed").and_then(|v| v.b()), Some(true));
+        let eng = acc_load_engine(&dir);
+        let h = eng.history.last().unwrap();
+        assert_eq!(h.state, "failed");
+        assert_eq!(h.amount_atoms, 0);
+        assert_eq!(h.fee_atoms, 0);
+        assert_eq!(h.prep_payment_ids.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_dismiss_and_wallet_cmd_routes_exist_over_http() {
+        let (b, dir) = acc_test_base("acc-p3-http");
+        let tok = "cd".repeat(32);
+        *b.dash_token.lock().unwrap() = tok.clone();
+        acc_write_wallet_header(&dir, "0011223344556677");
+        // POST /api/autostake/dismiss exists (not 404) and requires the fresh-auth window.
+        let r = acc_alerts_http(&b, "POST", "/api/autostake/dismiss", Some(&tok), Some(b.csrf.as_str()), r#"{"intent_id":1,"confirm":true}"#);
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("reauth required"), "{r}");
+        // CSRF is still enforced for the new route.
+        let r = acc_alerts_http(&b, "POST", "/api/autostake/dismiss", Some(&tok), None, r#"{"intent_id":1,"confirm":true}"#);
+        assert!(r.starts_with("HTTP/1.1 403 Forbidden") && r.contains("\"error\":\"csrf\""), "{r}");
+        // POST /api/wallet/cmd refuses client-supplied plan/result/cap fields before any job.
+        let r = acc_alerts_http(&b, "POST", "/api/wallet/cmd", Some(&tok), Some(b.csrf.as_str()), r#"{"cmd":"stake","args":{"amount":"100","plan_json":"autostake.plan.json","dry_run":true}}"#);
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("plan_json is not accepted") && r.contains("server approval flow"), "{r}");
+        let r = acc_alerts_http(&b, "POST", "/api/wallet/cmd", Some(&tok), Some(b.csrf.as_str()), r#"{"cmd":"stake","args":{"amount":"100","max_fee_atoms":"400000","dry_run":true}}"#);
+        assert!(r.contains("max_fee_atoms is not accepted"), "{r}");
+        // GET /api/autostake/status carries the additive approval object and top-level flags.
+        let r = acc_alerts_http(&b, "GET", "/api/autostake/status", Some(&tok), None, "");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let body = r.split_once("\r\n\r\n").map(|(_, x)| x.to_string()).unwrap();
+        let st = acc_json(&body);
+        assert!(st.get("approval").is_some(), "approval object missing: {body}");
+        assert_eq!(st.get("can_dismiss").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("can_reconcile").and_then(|v| v.b()), Some(false));
+        assert_eq!(st.get("approval_phase").and_then(|v| v.s()), Some("none"));
+        assert_eq!(st.get("approval").and_then(|a| a.get("phase")).and_then(|v| v.s()), Some("none"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Host tests for the pure-Java helpers in app/src (AppUpdate, BackupCrypto, BackupPolicy, BackupZip,
 # KeeperHeartbeat, LogScrub, MinerActive, MinerGuard, NodeRpcJson, RelockPolicy, ReplayLog,
-# StoragePolicy, SyncPolicy, VaultPolicy, VoteJournalRecovery, WalletAlertsPolicy, WatchdogPolicy):
-# JavaHelpersTest (367 checks), StoragePolicyTest (63 checks),
+# StoragePolicy, SyncPolicy, VaultPolicy, VoteJournalRecovery, WalletAlertsPolicy, WatchdogPolicy,
+# WatchPolicy, WatchRpcJson, WatchBonds, WatchLedgerBuilder, WatchSnapshotBuilder, WatchRpcClient,
+# WatchScanner):
+# JavaHelpersTest (367 checks), StoragePolicyTest (88 checks),
 # AssetSyncTest/ReplayLog (126 checks, incl. the Phase 1 F024 reassessment cases and the
 # 2027-01-01 F024 re-assessment checks: later-3.0.x KEEP marker, restore nuances, carried backup),
 # SyncPolicyTest (102 checks, WP2 D1), NodeRpcJsonTest (97 checks, WP2 D2),
@@ -15,9 +17,25 @@
 # typed snapshot parsing, kind selection, resume variant, reviewDigest, pre/post-prompt blockers
 # for wallet and voter, redacted-details whitelist, copy constants, typed-only detection and the
 # BackupZip backup.last.json manifest),
-# WalletAlertsPolicyTest (320 checks, v3.2.0 private-by-default wallet alerts — channel/kind
+# WalletAlertsPolicyTest (453 checks, v3.2.0 private-by-default wallet alerts — channel/kind
 # constants, locked-screen redaction, unlocked detail, dedupe of replayed event ids, lifecycle
-# markers that are not alerts, denied-permission history preservation, null/unknown safety) and
+# markers that are not alerts, denied-permission history preservation, null/unknown safety; the
+# Phase 2 kind additions run the kind/label/redaction/dedupe loops over all ten alert kinds),
+# WalletAlertsDeliveryTest (433 checks, v3.2.0 Phase 2 Android alert delivery policy — strict
+# outbox JSON parsing and bounds, delivered-id set cap/round trip, per-category toggles,
+# duplicate prevention across restarts by cursor + delivered ids, locked/unlocked content and
+# the generic public version, permission denied in-app only (never retro-posted), poster
+# failure, cursor/more semantics, the bounded-retention trimmed_below jump, the server
+# sequence-regression rewind and the ack body with numbers and enum strings only),
+# WatchHelpersTest (517 checks, v3.2.0 Phase 1 live-balance scanner helpers: wallet identity
+# vectors, run/watch.json parsing, opt-out/identity decisions, watch-only argv, canonical/reorg
+# ports, strict z0d/wallet-rpc JSON parsers incl. the >1 MiB history bound, bond cache + claims
+# parsing, exact-atom ledger cross-checks, the golden watch.snapshot.json fixture shared with the
+# Rust test in main.rs, and the loopback HTTP client against a java.net.HttpServer stub),
+# WatchScannerTest (301 checks, the pure refresh/canonical/reorg/catch-up/backoff state machine
+# with fake z0d, wallet, clock and files — new-block live snapshot, fallback renewal and 150 s
+# cap, bracket retries, reorg rollback, deep-reorg full rescan, behind/disconnected snapshots,
+# bond provenance, opt-out/identity skips, checkpoint ring pruning, backoff and coalescing) and
 # WP4InstallGuardTest (45 checks, WP4 F147 review): drives the REAL AppUpdateManager.install()
 # (app/src) compiled against the minimal Android stubs in tests/host/android-stubs and a
 # loopback mock dashboard that flips update_pending to true once run/update.pending exists —
@@ -60,6 +78,13 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/app/src/com/gabara/z0node/VoteJournalRecovery.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/WalletAlertsPolicy.java")" \
   "$(W "$ROOT/app/src/com/gabara/z0node/WatchdogPolicy.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchPolicy.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchRpcJson.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchBonds.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchLedgerBuilder.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchSnapshotBuilder.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchRpcClient.java")" \
+  "$(W "$ROOT/app/src/com/gabara/z0node/WatchScanner.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/JavaHelpersTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/StoragePolicyTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/AssetSyncTest.java")" \
@@ -69,8 +94,14 @@ W() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1
   "$(W "$ROOT/tests/host/com/gabara/z0node/WP3HelpersTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/WP4HelpersTest.java")" \
   "$(W "$ROOT/tests/host/com/gabara/z0node/VoteJournalRecoveryTest.java")" \
-  "$(W "$ROOT/tests/host/com/gabara/z0node/WalletAlertsPolicyTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WalletAlertsPolicyTest.java")" \
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WalletAlertsDeliveryTest.java")" \
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WatchHelpersTest.java")" \
+  "$(W "$ROOT/tests/host/com/gabara/z0node/WatchScannerTest.java")" 2>"$OUT/javac.log" || { cat "$OUT/javac.log" >&2; exit 1; }
 grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
+# tests/host/fixtures/watch-snapshot.golden.json is located through Z0_ROOT (also read by the
+# Rust test in dashboard/src/main.rs that feeds it to acc_parse_watch_snapshot + evaluate).
+export Z0_ROOT="$ROOT"
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.JavaHelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.StoragePolicyTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.AssetSyncTest
@@ -81,6 +112,9 @@ grep -v "warning: \[options\]" "$OUT/javac.log" >&2 || true
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WP4HelpersTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.VoteJournalRecoveryTest
 "$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WalletAlertsPolicyTest
+"$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WalletAlertsDeliveryTest
+"$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WatchHelpersTest
+"$JAVA" -cp "$(W "$OUT")" com.gabara.z0node.WatchScannerTest
 
 # WP4 F147 review: AppUpdateManager.install() against the Android stubs + a loopback busy mock.
 GUARD_OUT="$OUT/guard"

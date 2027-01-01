@@ -13,11 +13,14 @@ public class WalletAlertsPolicyTest {
     static int pass = 0, fail = 0;
 
     static final String[] KINDS = {
-            "deposit", "mining_mature", "staking_mature", "bond_confirmed", "bond_failed", "monitor_failed"
+            "deposit", "mining_mature", "staking_mature", "bond_confirmed", "bond_failed", "monitor_failed",
+            "mining_reward", "staking_reward", "autostake_proposal", "monitor_recovered"
     };
     static final String[] LABELS = {
             "New deposit", "Mining reward matured", "Staking reward matured",
-            "Bond created", "Automatic bond failed", "Balance monitoring interrupted"
+            "Bond created", "Automatic bond failed", "Balance monitoring interrupted",
+            "Mining reward received", "Staking reward received",
+            "Automatic staking proposal ready", "Balance monitoring restored"
     };
     /** Synthetic placeholders only (never a real address or txid). */
     static final String ADDR = "z01fixtureaddress";
@@ -55,7 +58,8 @@ public class WalletAlertsPolicyTest {
         eq("constants: channel id", "z0-wallet-alerts", WalletAlertsPolicy.CHANNEL_ID);
         eq("constants: channel name", "Wallet alerts", WalletAlertsPolicy.CHANNEL_NAME);
         eq("constants: notification id base", 23000, WalletAlertsPolicy.NOTIF_ID_BASE);
-        eq("constants: six alert kinds", 6, WalletAlertsPolicy.KINDS.length);
+        eq("constants: ten alert kinds", 10, WalletAlertsPolicy.KINDS.length);
+        eq("constants: alert route hash", "#/settings/alerts", WalletAlertsPolicy.ALERT_ROUTE);
         for (int i = 0; i < KINDS.length; i++) {
             eq("constants: kind " + i + " is " + KINDS[i], KINDS[i], WalletAlertsPolicy.KINDS[i]);
             eq("constants: kindIndex(" + KINDS[i] + ")", i, WalletAlertsPolicy.kindIndex(KINDS[i]));
@@ -68,12 +72,22 @@ public class WalletAlertsPolicyTest {
             kindSet.add(k);
             idSet.add(WalletAlertsPolicy.notificationId(k));
         }
-        eq("constants: kinds are unique", 6, kindSet.size());
-        eq("constants: notification ids are unique and stable", 6, idSet.size());
+        eq("constants: kinds are unique", 10, kindSet.size());
+        eq("constants: notification ids are unique and stable", 10, idSet.size());
         check("constants: notification ids are NOTIF_ID_BASE + index",
                 WalletAlertsPolicy.notificationId("deposit") == 23000
                         && WalletAlertsPolicy.notificationId("deposit") == 23000
                         && WalletAlertsPolicy.notificationId("monitor_failed") == 23005);
+        check("constants: legacy notification ids 23000..23005 never moved",
+                WalletAlertsPolicy.notificationId("mining_mature") == 23001
+                        && WalletAlertsPolicy.notificationId("staking_mature") == 23002
+                        && WalletAlertsPolicy.notificationId("bond_confirmed") == 23003
+                        && WalletAlertsPolicy.notificationId("bond_failed") == 23004);
+        check("constants: new Phase 2 notification ids are 23006..23009",
+                WalletAlertsPolicy.notificationId("mining_reward") == 23006
+                        && WalletAlertsPolicy.notificationId("staking_reward") == 23007
+                        && WalletAlertsPolicy.notificationId("autostake_proposal") == 23008
+                        && WalletAlertsPolicy.notificationId("monitor_recovered") == 23009);
         eq("constants: notificationId(unknown)", -1, WalletAlertsPolicy.notificationId("bogus"));
         eq("constants: notificationId(null)", -1, WalletAlertsPolicy.notificationId(null));
         eq("constants: kindIndex(unknown)", -1, WalletAlertsPolicy.kindIndex("bogus"));
@@ -117,8 +131,12 @@ public class WalletAlertsPolicyTest {
             check("public: unlocked body for " + k + " names the kind",
                     unlockedBody != null && unlockedBody.contains(WalletAlertsPolicy.kindLabel(k)));
             check("public: unlocked body for " + k + " has no literal null", unlockedBody != null && !unlockedBody.contains("null"));
+            // Generic public text carries no digits at all besides the fixed "Z0" token.
+            check("public: locked title for " + k + " has no digits besides Z0", !lockedTitle.replace("Z0", "").matches(".*[0-9].*"));
+            check("public: locked body for " + k + " has no digits besides Z0", !lockedBody.replace("Z0", "").matches(".*[0-9].*"));
+            check("public: kind label for " + k + " has no digits", !WalletAlertsPolicy.kindLabel(k).matches(".*[0-9].*"));
         }
-        eq("public: each kind has its own locked sentence", 6, lockedBodies.size());
+        eq("public: each kind has its own locked sentence", 10, lockedBodies.size());
         String generic = WalletAlertsPolicy.publicBody(null, true);
         eq("public: null kind locked body is generic", WalletAlertsPolicy.LOCKED_GENERIC_BODY, generic);
         check("public: generic locked body carries no sensitive token", !WalletAlertsPolicy.containsSensitive(generic, withAmount));
@@ -247,64 +265,65 @@ public class WalletAlertsPolicyTest {
     }
 
     static void testDedupeReplayAndLifecycle() {
+        int n = KINDS.length;
         WalletAlertsPolicy.Log log = new WalletAlertsPolicy.Log();
-        WalletAlertsPolicy.Alert[] first = new WalletAlertsPolicy.Alert[6];
-        for (int i = 0; i < 6; i++) {
+        WalletAlertsPolicy.Alert[] first = new WalletAlertsPolicy.Alert[n];
+        for (int i = 0; i < n; i++) {
             first[i] = alert("evt-" + i, KINDS[i], 1700000000000L + i, "25");
             WalletAlertsPolicy.Content c = log.dispatch(first[i], true, true);
             check("dedupe: first dispatch " + KINDS[i] + " delivered", c != null && c.delivered && !c.duplicate);
             check("dedupe: first dispatch " + KINDS[i] + " locked text is generic", c.sensitiveHidden
                     && !WalletAlertsPolicy.containsSensitive(c.title + " " + c.body, first[i]));
         }
-        eq("dedupe: six unique events", 6, log.uniqueEventCount());
+        eq("dedupe: ten unique events", n, log.uniqueEventCount());
         eq("dedupe: no duplicates yet", 0, log.duplicateCount());
-        eq("dedupe: six system alerts", 6, log.systemAlerts);
-        eq("dedupe: six history entries", 6, log.history.size());
+        eq("dedupe: ten system alerts", n, log.systemAlerts);
+        eq("dedupe: ten history entries", n, log.history.size());
         check("dedupe: history preserved", log.historyPreserved());
         eq("dedupe: history keeps order (first id)", "evt-0", log.history.get(0).id);
-        eq("dedupe: history keeps order (last id)", "evt-5", log.history.get(5).id);
+        eq("dedupe: history keeps order (last id)", "evt-" + (n - 1), log.history.get(n - 1).id);
 
         log.recordLifecycle("restart");
         log.recordLifecycle("replay_same_events");
         log.recordLifecycle(null);
         log.recordLifecycle("something_unknown");
-        eq("lifecycle: restart is not an alert (unique)", 6, log.uniqueEventCount());
-        eq("lifecycle: restart is not an alert (systemAlerts)", 6, log.systemAlerts);
+        eq("lifecycle: restart is not an alert (unique)", n, log.uniqueEventCount());
+        eq("lifecycle: restart is not an alert (systemAlerts)", n, log.systemAlerts);
         eq("lifecycle: restart is not an alert (duplicates)", 0, log.duplicateCount());
-        eq("lifecycle: restart is not an alert (history)", 6, log.history.size());
+        eq("lifecycle: restart is not an alert (history)", n, log.history.size());
         check("lifecycle: history still preserved", log.historyPreserved());
 
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < n; i++) {
             WalletAlertsPolicy.Content d = log.dispatch(first[i], true, true);
             check("dedupe: replay " + KINDS[i] + " is a duplicate", d != null && d.duplicate && !d.delivered);
             check("dedupe: replay " + KINDS[i] + " text is still generic", d.sensitiveHidden
                     && !WalletAlertsPolicy.containsSensitive(d.title + " " + d.body, first[i]));
             eq("dedupe: replay " + KINDS[i] + " keeps the same notification id", 23000 + i, d.notificationId);
         }
-        eq("dedupe: six duplicates after one replay", 6, log.duplicateCount());
-        eq("dedupe: still six unique events", 6, log.uniqueEventCount());
-        eq("dedupe: still six system alerts after replay", 6, log.systemAlerts);
-        eq("dedupe: still six history entries after replay", 6, log.history.size());
+        eq("dedupe: ten duplicates after one replay", n, log.duplicateCount());
+        eq("dedupe: still ten unique events", n, log.uniqueEventCount());
+        eq("dedupe: still ten system alerts after replay", n, log.systemAlerts);
+        eq("dedupe: still ten history entries after replay", n, log.history.size());
         check("dedupe: history preserved after replay", log.historyPreserved());
 
-        for (int i = 0; i < 6; i++) log.dispatch(first[i], false, true);
-        eq("dedupe: replay again counts duplicates", 12, log.duplicateCount());
-        eq("dedupe: replay again never re-alerts", 6, log.systemAlerts);
-        eq("dedupe: replay again never grows history", 6, log.history.size());
-        eq("dedupe: replay again keeps unique count", 6, log.uniqueEventCount());
+        for (int i = 0; i < n; i++) log.dispatch(first[i], false, true);
+        eq("dedupe: replay again counts duplicates", 2 * n, log.duplicateCount());
+        eq("dedupe: replay again never re-alerts", n, log.systemAlerts);
+        eq("dedupe: replay again never grows history", n, log.history.size());
+        eq("dedupe: replay again keeps unique count", n, log.uniqueEventCount());
 
         WalletAlertsPolicy.Content lateDenied = log.dispatch(first[0], true, false);
         check("dedupe: replay with permission denied is still a duplicate", lateDenied != null && lateDenied.duplicate && !lateDenied.delivered);
-        eq("dedupe: replay never changes systemAlerts", 6, log.systemAlerts);
-        eq("dedupe: duplicate count includes denied replay", 13, log.duplicateCount());
+        eq("dedupe: replay never changes systemAlerts", n, log.systemAlerts);
+        eq("dedupe: duplicate count includes denied replay", 2 * n + 1, log.duplicateCount());
 
         WalletAlertsPolicy.Content unknown = log.dispatch(alert("evt-u", "restart", 1L, "25"), true, true);
         eq("dedupe: unknown kind dispatch returns null", null, unknown);
-        eq("dedupe: unknown kind is ignored (unique)", 6, log.uniqueEventCount());
-        eq("dedupe: unknown kind is ignored (systemAlerts)", 6, log.systemAlerts);
-        eq("dedupe: unknown kind is ignored (duplicates)", 13, log.duplicateCount());
+        eq("dedupe: unknown kind is ignored (unique)", n, log.uniqueEventCount());
+        eq("dedupe: unknown kind is ignored (systemAlerts)", n, log.systemAlerts);
+        eq("dedupe: unknown kind is ignored (duplicates)", 2 * n + 1, log.duplicateCount());
         eq("dedupe: null alert dispatch returns null", null, log.dispatch(null, true, true));
-        eq("dedupe: null alert is ignored (unique)", 6, log.uniqueEventCount());
+        eq("dedupe: null alert is ignored (unique)", n, log.uniqueEventCount());
     }
 
     static void testPermissionDenied() {

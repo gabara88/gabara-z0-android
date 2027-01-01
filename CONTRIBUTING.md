@@ -38,12 +38,12 @@ consensus rules, block format and network protocol live upstream in
 # 1. host-side tests (no device needed)
 (cd dashboard && cargo test --release --locked)            # 131 unit tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)    # 13 tests
-Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
-bash tests/host/test_android_hardening.sh                   # 1472 Android source-contract checks
-bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
+Z0_JDK_BIN=/path/to/jdk17/bin bash tests/host/run_java_tests.sh   # 3080 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, WalletAlertsPolicy 320→453, +433 WalletAlertsDelivery, +517 WatchHelpers, +301 WatchScanner)
+bash tests/host/test_android_hardening.sh                   # 2015 Android source-contract checks
+bash tests/host/run_native_tests.sh                             # eleven-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests               # also the z0-node statements, statements_cache, prune, pruning_staking and epoch_roots produce_final suites (the ~66k-block bond-exit test is #[ignore]d)
 bash tests/host/test_update_health.sh                       # 20 checks
-bash tests/host/test_update_android.sh                      # 217 checks (update_android.sh host tests)
+bash tests/host/test_update_android.sh                      # 220 checks (update_android.sh host tests)
 
 # 2. UI self-test and API smoke (fictitious fixtures; see tests/ui/README.md)
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server
