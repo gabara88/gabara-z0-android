@@ -671,6 +671,7 @@ public class NodeService extends Service {
         NotificationChannel ch = new NotificationChannel(CHANNEL, "Z0 Node", NotificationManager.IMPORTANCE_LOW);
         ch.setDescription("Z0 node, voter and dashboard");
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(ch);
+        WalletAlerts.ensureChannel(this);
     }
 
     private void acquireLocks() {

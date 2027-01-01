@@ -1832,9 +1832,9 @@ lacks "$ROOT/tests/ui/README.md" 'total:301' "tests/ui/README no longer reports 
 has "$APIMD" '# Dashboard HTTP routes and native bridge reference' "docs/API.md exists with the route/bridge reference (F118)"
 has "$APIMD" 'secureStoreAvailable()` | no (uncalled)' "docs/API.md marks the uncalled bridge helpers (F118)"
 n_api_routes="$(grep -cE '^\| (GET|POST) \| `' "$APIMD")"
-if [ "$n_api_routes" -eq 47 ]; then ok "docs/API.md lists all 45 route arms + login/logout ($n_api_routes rows, F118)"; else bad "docs/API.md route row count" "expected 47 rows, found $n_api_routes"; fi
+if [ "$n_api_routes" -eq 62 ]; then ok "docs/API.md lists all 60 route arms + login/logout ($n_api_routes rows, F118; v3.2.0 added 15 release-checks routes)"; else bad "docs/API.md route row count" "expected 62 rows, found $n_api_routes"; fi
 n_mn_routes="$(grep -E '\("(GET|POST)", "/' "$MN" | grep -v assert_eq | wc -l | tr -d ' ')"
-if [ "$n_mn_routes" -eq 45 ]; then ok "main.rs has 45 (method, path) route arms (F118)"; else bad "main.rs route arm count" "expected 45, found $n_mn_routes"; fi
+if [ "$n_mn_routes" -eq 60 ]; then ok "main.rs has 60 (method, path) route arms (F118; v3.2.0 release-checks routes)"; else bad "main.rs route arm count" "expected 60, found $n_mn_routes"; fi
 missing_routes=""
 for p in $(grep -oE '\("(GET|POST)", "/[^"]*"' "$MN" | sed -E 's/.*"(\/[^"]*)"/\1/' | sort -u); do
   match_f "\`$p\`" "$APIMD" || missing_routes="$missing_routes $p"

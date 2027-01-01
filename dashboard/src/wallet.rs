@@ -455,6 +455,98 @@ fn redact_wallet_log(root: &Path, text: &str) -> String {
     crate::insights::redact_log(text, &wallet_log_secrets(root))
 }
 
+// ---------------------------------------------------------------------------------------------
+// v3.2.0: stable public wallet identity for owner authorisations (automatic staking, live
+// balances). The identity is a domain-separated SHA-256 prefix of the wallet file's PUBLIC v2
+// header (network + KDF salt; never the encrypted payload, never a key or passphrase) and is
+// persisted to run/wallet.identity on the first successful unlock. A different wallet file has
+// a different salt, a corrupt/empty identity file or a missing wallet fails closed ("").
+// ---------------------------------------------------------------------------------------------
+
+const WALLET_IDENTITY_REL: &str = "run/wallet.identity";
+const WALLET_IDENTITY_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn wallet_identity_path(root: &Path) -> PathBuf {
+    root.join(WALLET_IDENTITY_REL)
+}
+
+fn valid_wallet_identity(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 128
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+
+/// Persisted identity: `None` = no file, `Some("")` = present but unreadable/invalid (fail closed).
+fn read_wallet_identity_file(root: &Path) -> Option<String> {
+    match fs::read_to_string(wallet_identity_path(root)) {
+        Ok(raw) => {
+            let t = raw.trim();
+            if valid_wallet_identity(t) {
+                Some(t.to_string())
+            } else {
+                Some(String::new())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(String::new()),
+    }
+}
+
+/// Fingerprint derived from the wallet file's public v2 header (`format`/`version`/`network`/
+/// `salt`). Returns None when the file is absent or not a v2 wallet header.
+fn derive_wallet_identity(root: &Path) -> Option<String> {
+    let p = root.join("data/wallet/z0-wallet.json");
+    let md = fs::metadata(&p).ok()?;
+    if !md.is_file() || md.len() == 0 || md.len() > WALLET_IDENTITY_MAX_FILE_BYTES {
+        return None;
+    }
+    let raw = fs::read_to_string(&p).ok()?;
+    let j = crate::parse_json(&raw).ok()?;
+    if j.get("format").and_then(|v| v.s()) != Some("z0-wallet") {
+        return None;
+    }
+    if j.get("version").and_then(|v| v.f()) != Some(2.0) {
+        return None;
+    }
+    let salt = j.get("salt").and_then(|v| v.s()).map(|s| s.trim()).filter(|s| !s.is_empty() && s.len() <= 128)?;
+    let network = j.get("network").and_then(|v| v.s()).unwrap_or("").trim();
+    let mut basis = String::from("z0-wallet-identity-v1|");
+    basis.push_str(network);
+    basis.push('|');
+    basis.push_str(salt);
+    let hex = crate::sha256::sha256_hex(basis.as_bytes());
+    Some(format!("z0w1:{}", &hex[..32]))
+}
+
+fn write_wallet_identity(root: &Path, id: &str) -> bool {
+    if !valid_wallet_identity(id) {
+        return false;
+    }
+    let dir = root.join("run");
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join("wallet.identity.tmp");
+    if fs::write(&tmp, format!("{}\n", id.trim())).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, wallet_identity_path(root)).is_ok()
+}
+
+/// Remove the cached identity file. Used when a new/restored wallet is created or a journal
+/// recovery completes: the next identity is re-derived from the wallet header (same value for
+/// the same wallet, a different value for a different wallet), and every existing authorisation
+/// bound to another identity still fails closed.
+fn clear_wallet_identity(root: &Path) {
+    let _ = fs::remove_file(wallet_identity_path(root));
+}
+
 fn tail_text(path: &Path, max: usize) -> String {
     let s = fs::read_to_string(path).unwrap_or_default();
     let t = s.trim();
@@ -1509,6 +1601,70 @@ impl WalletMon {
         self.wallet_path().exists()
     }
 
+    // ---------------------------------------------------------------- v3.2.0 accessors
+    // Small read-only state accessors used by the automatic-staking (approval mode), live
+    // balance and alert routes. They never change RPC/job/lock semantics and never expose or
+    // log passphrases.
+
+    /// True while the spending session is unlocked. Applies the normal idle auto-lock tick first
+    /// (the same rule `/api/status` applies), then releases the state lock.
+    pub fn is_unlocked(&self) -> bool {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        st.pass.is_some()
+    }
+
+    /// True while the fresh-authentication window opened by `fresh_auth`/`unlock` is open on
+    /// an unlocked session (sensitive routes: autostake enable/fee/approve, watch opt-in, alerts).
+    pub fn fresh_ok(&self) -> bool {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_locked(&mut st);
+        st.pass.is_some() && now() <= st.fresh_until
+    }
+
+    /// True while a wallet CLI job holds the single busy slot.
+    pub fn is_busy(&self) -> bool {
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).busy.is_some()
+    }
+
+    /// Stable public wallet identity fingerprint for binding owner authorisations (automatic
+    /// staking, live balances). It is derived from the public v2 wallet header (see
+    /// `derive_wallet_identity`) and persisted to `run/wallet.identity` on the first successful
+    /// unlock. Fail closed: a missing wallet, a restored installation awaiting confirmation, a
+    /// corrupt/empty identity file, or a persisted identity that differs from the wallet on disk
+    /// all return "" (authorisations bound to another identity are then disabled).
+    pub fn identity_basis(&self) -> String {
+        if self.restore_pending() {
+            return String::new();
+        }
+        if !self.wallet_path().is_file() {
+            return String::new();
+        }
+        let derived = derive_wallet_identity(&self.root);
+        match (read_wallet_identity_file(&self.root), derived) {
+            (Some(s), _) if s.is_empty() => String::new(),
+            (Some(s), Some(d)) if s == d => s,
+            (Some(_), Some(_)) => String::new(),
+            // Wallet present but header not derivable (legacy/unknown format): the persisted
+            // identity written on an earlier unlock stays authoritative.
+            (Some(s), None) => s,
+            (None, Some(d)) => d,
+            (None, None) => String::new(),
+        }
+    }
+
+    /// Persist the derived wallet identity on the first successful unlock (never overwrites an
+    /// existing identity file, so a tampered or mismatched file keeps failing closed).
+    fn note_identity_on_unlock(&self) {
+        if self.restore_pending() {
+            return;
+        }
+        let Some(d) = derive_wallet_identity(&self.root) else { return };
+        if read_wallet_identity_file(&self.root).is_none() {
+            let _ = write_wallet_identity(&self.root, &d);
+        }
+    }
+
     /// `voting-only` (default), `full` or `external`.
     pub fn mode(&self) -> String {
         match fs::read_to_string(self.root.join("run/wallet.mode")).unwrap_or_default().trim().to_ascii_lowercase().as_str() {
@@ -2050,6 +2206,7 @@ impl WalletMon {
                 self.touch(&mut st);
                 st.fresh_until = now() + FRESH_SECS;
                 st.last_error.clear();
+                self.note_identity_on_unlock();
                 return Ok("{\"ok\":true,\"unlocked\":true}".into());
             }
         }
@@ -2065,6 +2222,7 @@ impl WalletMon {
                 self.touch(&mut st);
                 st.fresh_until = now() + FRESH_SECS;
                 st.last_error.clear();
+                self.note_identity_on_unlock();
                 Ok("{\"ok\":true,\"unlocked\":true}".into())
             }
             Err(e) => {
@@ -2489,6 +2647,9 @@ impl WalletMon {
             if pass.len() < 8 {
                 return Err("passphrase must be at least 8 characters".into());
             }
+            // v3.2.0: a new wallet is a new identity — drop any cached identity file so bound
+            // owner authorisations (automatic staking, live balances) fail closed until re-bound.
+            clear_wallet_identity(&self.root);
             // Fallible, file-system preparation happens BEFORE the busy reservation so a refusal
             // or a failed write never leaves the busy flag set.
             let mut clean: Vec<PathBuf> = vec![];
@@ -2565,6 +2726,10 @@ impl WalletMon {
             if pass.len() < 8 {
                 return Err("passphrase must be at least 8 characters".into());
             }
+            // v3.2.0: a restored wallet is a new identity — drop any cached identity file so
+            // bound authorisations fail closed (also the next identity derives from the restored
+            // wallet's own header salt and therefore differs from any previous binding).
+            clear_wallet_identity(&self.root);
             let wallet = self.wallet_path();
             let mut args: Vec<String> = vec!["--wallet".into(), wallet.to_string_lossy().into(), "restore".into()];
             let mut envs: Vec<(String, SecretBytes)> = vec![(PASS_ENV.to_string(), SecretBytes::from_str(&pass))];
@@ -2779,6 +2944,15 @@ impl WalletMon {
                         return Err("bad max_bonds".into());
                     }
                     args.extend(["--max-bonds".into(), n]);
+                }
+                // v3.2.0: optional same-wallet preparation fee tier/amount for the approved
+                // automatic-bond plan (`--send-fee`); omitted the CLI default ("zero") applies.
+                if let Some(sf) = sarg("send_fee") {
+                    let sf = sf.trim().to_string();
+                    if sf.is_empty() || sf.len() > 16 || !sf.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+                        return Err("bad send_fee".into());
+                    }
+                    args.extend(["--send-fee".into(), sf]);
                 }
             }
             "unstake" => {
@@ -3869,7 +4043,15 @@ impl WalletMon {
         // are derived fresh from the state file the helper wrote).
         let (wallet_probe, voter_probe) = self.vote_journal_payload(node_chain, voter_running, true);
         drop(guard);
-        recover_result_json(kind, &run, wallet_probe, voter_probe)
+        let out = recover_result_json(kind, &run, wallet_probe, voter_probe);
+        // v3.2.0: a completed wallet journal recovery invalidates the cached identity file; the
+        // identity itself is re-derived from the wallet header (unchanged for the same wallet),
+        // and automatic staking stays paused after a completed recovery until re-authorised
+        // (the engine compares authorised_at with the recovery completion time).
+        if kind == "wallet" && crate::parse_json(&out).ok().and_then(|j| j.get("ok").and_then(|v| v.b())).unwrap_or(false) {
+            clear_wallet_identity(&self.root);
+        }
+        out
     }
 }
 

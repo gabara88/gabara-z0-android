@@ -900,6 +900,14 @@ const S = {
   // dismissal (this session only — never persisted).
   vj: null,
   vjDismissed: {},
+  // v3.2.0 additional scope: read-only live balance snapshot (/api/watch/status), automatic staking
+  // (/api/autostake/status) and wallet notifications (/api/alerts/status). All optional endpoints:
+  // absent/404 responses fall back to off/none so the dashboard works against older backends.
+  watch: null,
+  auto: null,
+  alerts: null,
+  storageForecast: null,
+  autoModal: null,
 };
 const PREF_COOKIE = "z0ui";
 
@@ -3856,6 +3864,13 @@ function walletSyncInfo(ws) {
   const ok = nn(s.last_ok_unix);
   const synced = nn(s.synced_unix);
   const lastOk = ok != null ? ok : synced != null && synced > 0 ? synced : null;
+  // v3.2.0: when read-only live balances are enabled the lock alone no longer makes the balance
+  // cached — the watch snapshot's own balance_state decides (live / stale / cached / unavailable).
+  // With monitoring off the original rule (locked => cached) is preserved unchanged.
+  const w = S.watch && typeof S.watch === "object" ? S.watch : null;
+  const wOn = !!(w && w.watch === true);
+  const wState = wOn ? String(w.balance_state || "").toLowerCase() : "";
+  const cached = wOn ? wState === "cached" || wState === "stale" : s.balance_cached === true || (!!ws && ws.exists && !ws.unlocked);
   return {
     has: !!(wl.sync && typeof wl.sync === "object"),
     error: s.sync_error ? String(s.sync_error).trim() : "",
@@ -3871,7 +3886,9 @@ function walletSyncInfo(ws) {
     balanceHeight: nn(s.balance_height),
     stale: s.balance_stale === true,
     staleReason: s.stale_reason ? String(s.stale_reason) : "",
-    cached: s.balance_cached === true || (!!ws && ws.exists && !ws.unlocked),
+    cached,
+    watch: wOn,
+    watchState: wState,
     nodeSyncState: s.node_sync_state ? String(s.node_sync_state) : null,
   };
 }
@@ -3904,6 +3921,11 @@ function walletChainTail(state) {
    the wallet is unlocked and serving is present tense; an error kept after locking is history. */
 function walletSyncBanner(ws) {
   if (!ws || !ws.exists || ws.mode === "voting-only") return "";
+  // v3.2.0: with live balances while locked enabled, the read-only watch snapshot decides the
+  // state (Live green / catching-up or stale yellow / failed or disconnected red / cached yellow)
+  // instead of inferring "cached" from the spending lock. Monitoring off keeps the original path.
+  const w = typeof watchStatus === "function" ? watchStatus() : S.watch && typeof S.watch === "object" ? S.watch : null;
+  if (w && w.watch === true && typeof watchSyncBannerHtml === "function") return watchSyncBannerHtml(ws, w);
   const y = walletSyncInfo(ws);
   const lastHeight = y.height != null ? y.height : y.balanceHeight;
   const lastTxt = y.lastOk ? fmtAgo(y.lastOk) + " (" + fmtDateTime(y.lastOk) + ")" : "never";
@@ -3933,6 +3955,12 @@ function walletSyncBanner(ws) {
   return `<div class="rowf mt8" id="walletSyncStatus" data-sync="cached"><span class="chip neutral">${icon("lock")}Cached balance</span><span class="note">Last successful wallet scan <b id="walletLastSync">${esc(lastTxt)}</b>${y.balanceHeight != null ? " · cached snapshot at height " + fmtN(y.balanceHeight) : ""}${y.height != null ? " · wallet height " + fmtN(y.height) : ""}</span></div>`;
 }
 function balanceStaleChip(ws) {
+  // v3.2.0: with live balances while locked enabled the watch snapshot's state is authoritative.
+  const w = typeof watchStatus === "function" ? watchStatus() : S.watch && typeof S.watch === "object" ? S.watch : null;
+  if (w && w.watch === true) {
+    const st = String(w.balance_state || "").toLowerCase();
+    return st === "stale" ? `<span class="chip warn" id="balanceStaleChip" style="margin-left:4px">stale</span>` : "";
+  }
   return walletSyncInfo(ws).stale ? `<span class="chip bad" id="balanceStaleChip" style="margin-left:4px">stale</span>` : "";
 }
 function overlayOpen() {
@@ -4862,6 +4890,24 @@ function walletEyeStateFor(connected, status) {
   if (!connected || !status) return "unknown";
   const wl = status.wallet || {};
   if ((wl.mode || "voting-only") !== "full" || !wl.wallet_exists) return "locked";
+  const w = S.watch && typeof S.watch === "object" ? S.watch : null;
+  // v3.2.0: the eye opens ONLY when the read-only watch snapshot itself confirms an open eye with
+  // spending unlocked, screen unlocked and a fresh live canonical full-view scan. A locked
+  // spending session (spending_locked / screen_locked) or a stale/unavailable snapshot keeps the
+  // eye closed, whatever the unlocked flag says. Watch off keeps the original confirmed-state rule.
+  if (w && w.watch === true) {
+    const spLocked = w.spending_locked !== false;
+    const scrLocked = w.screen_locked === true;
+    const live = String(w.balance_state || "").toLowerCase() === "live" && String(w.indicator || "").toLowerCase() === "green";
+    if (w.eye_open === true && !spLocked && !scrLocked && live && wl.unlocked === true) return "unlocked";
+    if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";
+    return "locked";
+  }
+  // Even with monitoring disabled, a reported spending/screen lock always keeps the eye closed.
+  if (w && (w.spending_locked === true || w.screen_locked === true)) {
+    if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";
+    return "locked";
+  }
   if (wl.unlocked === true) return "unlocked";
   if (wl.staking_locked === true || wl.daemon_running === true) return "attest-only";
   return "locked";
@@ -4946,6 +4992,7 @@ function viewOverview() {
   const fin = S.node.finality || f;
   const h = holdings();
   const rd = rewardsData();
+  const snap = balanceSnapshot();
   const syncSt = nodeSyncState(s);
   const sync = syncLabel(syncSt, numOrNull(s.core_replay_percent));
   let html = migrationBannerHtml(s) + replayBannerHtml(s);
@@ -4963,7 +5010,7 @@ function viewOverview() {
   const mode = ws.mode;
   let hero = "";
   if (mode === "voting-only") {
-    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("check-circle")} Local chain height</div><div class="hero-total">${fmtN(n.height)}</div><div class="hero-verified">${esc(n.network || "z0-main")} · ${esc(sync)} · voting-only mode (no wallet on this device)</div></div></div>
+    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("check-circle")} Local chain height</div><div class="hero-total">${fmtN(n.height)}</div><div class="hero-verified">${esc(n.network || "z0-main")} · ${esc(sync)} · voting-only mode (no wallet on this device)</div><div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div></div></div>
       <div class="hero-break">
         ${hb("","server","Node", n.running && n.rpc_ok ? "Online" : n.running ? "Starting" : "Stopped", (n.peers && n.peers.count != null ? n.peers.count + " peer(s)" : ""), n.running && n.rpc_ok ? "em" : "amber")}
         ${hb("","layers","Epoch", n.epoch != null ? String(n.epoch) : "—", n.epoch != null ? "next " + (n.epoch + 1) : "", "blue")}
@@ -4979,31 +5026,41 @@ function viewOverview() {
         <button class="btn btn-ghost btn-lg" onclick="openTab('settings')">${icon("settings")}Settings</button>
       </div></div>`;
   } else if (!ws.exists) {
-    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("wallet")} No wallet on this device yet</div><div class="hero-total">${ws.watchOnly ? "Watch-only" : "Set up wallet"}</div><div class="hero-verified">${ws.watchOnly ? "Import a view key to watch balances without spending keys." : "Create a new wallet or import your existing one to see holdings and stake."}</div></div></div>
+    hero = `<div class="hero"><div class="hero-inner"><div class="hero-left">${heroRingHtml()}<div><div class="hero-label">${icon("wallet")} No wallet on this device yet</div><div class="hero-total">${ws.watchOnly ? "Watch-only" : "Set up wallet"}</div><div class="hero-verified">${ws.watchOnly ? "Import a view key to watch balances without spending keys." : "Create a new wallet or import your existing one to see holdings and stake."}</div><div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div></div></div>
       <div class="hero-break">${hb("","server","Node", n.running && n.rpc_ok ? "Online" : "—", "height " + fmtN(n.height), "em")}${hb("","layers","Epoch", n.epoch != null ? String(n.epoch) : "—", "", "blue")}${hb("","users","Voter", v.running ? "Running" : "Stopped", "", v.running ? "violet" : "amber")}</div></div>
       <div class="qa-grid"><button class="btn btn-primary btn-lg" onclick="openTab('wallet')">${icon("wallet")}${ws.watchOnly ? "Import view key" : "Create or import wallet"}</button><button class="btn btn-ghost btn-lg" onclick="openTab('node')">${icon("server")}Node &amp; storage</button><button class="btn btn-ghost btn-lg" onclick="openTab('system')">${icon("activity")}System</button><button class="btn btn-ghost btn-lg" onclick="openTab('settings')">${icon("settings")}Settings</button></div></div>`;
   } else {
     const locked = !ws.unlocked;
-    const stale = !S.extra.balance && !!(ws.wl.balance);
+    const stale = snap.watch ? false : !S.extra.balance && !!(ws.wl.balance);
     const sy = walletSyncInfo(ws);
-    const totalTxt = h.total != null ? fmtZ0(h.total, 4) : locked ? "Locked" : "…";
+    const totalTxt = snap.watch ? (snap.live ? fmtAtomsZ0(snap.total) : "—") : h.total != null ? fmtZ0(h.total, 4) : locked ? "Locked" : "…";
     const verified = !S.connected
       ? "Connection lost — wallet state unknown"
-      : locked
-        ? ws.stakingLocked
-          ? "Automatic attestations running · spending locked · snapshot at height " + fmtN(h.b && h.b.height)
-          : "Wallet locked · " + (h.b ? "cached snapshot at height " + fmtN(h.b.height) : "unlock to load balances")
-        : "Verified on chain" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "");
+      : snap.watch
+        ? snap.live
+          ? "Live balance — read-only full view key · scan height " + fmtN(snap.scanHeight) + " / node height " + fmtN(snap.nodeHeight) + (snap.spendingLocked ? " · spending locked" : "")
+          : snap.state === "stale"
+            ? "Balance stale — " + (snap.staleReason || snap.statusText || "catching up")
+            : snap.state === "cached"
+              ? "Cached snapshot — live balances while locked are off"
+              : "Balance unavailable — " + (snap.staleReason || snap.statusText || "not available")
+        : locked
+          ? ws.stakingLocked
+            ? "Automatic attestations running · spending locked · snapshot at height " + fmtN(h.b && h.b.height)
+            : "Wallet locked · " + (h.b ? "cached snapshot at height " + fmtN(h.b.height) : "unlock to load balances")
+          : "Verified on chain" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "");
+    const ovSnapChip = snap.watch ? (snap.live ? ` <span class="chip ok" style="margin-left:4px">Live</span>` : snap.state === "unavailable" ? ` <span class="chip bad" style="margin-left:4px">Unavailable</span>` : snap.state === "cached" ? ` <span class="chip neutral" style="margin-left:4px">cached</span>` : "") : "";
     hero = `<div class="hero"><div class="hero-inner">
       <div class="hero-left">${heroRingHtml()}<div>
-        <div class="hero-label">${icon("check-circle")} Verified Holdings${balanceStaleChip(ws)}</div>
+        <div class="hero-label">${icon("check-circle")} Verified Holdings${ovSnapChip}${balanceStaleChip(ws)}</div>
         <div class="hero-total">${esc(totalTxt)}</div>
         <div class="hero-verified">${esc(verified)}${stale ? " · " + icon("refresh", "sm") + " cached" : ""}</div>
+        <div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div>
       </div></div>
       <div class="hero-break">
-        ${hb("wallet","wallet","Available Balance", h.spendable != null ? fmtZ0(h.spendable, 4) : "—", "spendable now", "em")}
-        ${hb("layers","layers","Bonded Balance", h.bonded != null ? fmtZ0(h.bonded, 4) : "—", h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
-        ${hb("gift","gift","Immature Balance", h.immature != null ? fmtZ0(h.immature, 4) : "—", "rewards maturing", "violet")}
+        ${hb("wallet","wallet","Available Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.spendable) : "—") : h.spendable != null ? fmtZ0(h.spendable, 4) : "—", snap.watch ? (snap.live ? "spendable now" : "—") : "spendable now", "em")}
+        ${hb("layers","layers","Bonded Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.bonded) : "—") : h.bonded != null ? fmtZ0(h.bonded, 4) : "—", snap.watch ? (snap.live ? (snap.bondCount != null ? snap.bondCount + " bonds" : "bond count unavailable") : "—") : h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
+        ${hb("gift","gift","Immature Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.immature) : "—") : h.immature != null ? fmtZ0(h.immature, 4) : "—", snap.watch ? (snap.live ? "rewards maturing" : "—") : "rewards maturing", "violet")}
         ${hb("zap","zap","Active Stake", h.active != null ? fmtZ0(h.active, 4) : "—", h.bondsKnown ? h.bonds.list.filter((b) => b.status === "active").length + " bond(s) earning" : "—", "amber")}
         ${hb("layers","layers","Pending Stake", h.pending != null ? fmtZ0(h.pending, 4) : "—", h.bondsKnown ? h.bonds.list.filter((b) => b.status === "pending").length + " bond(s) activating" : "—", "blue")}
         ${hb("gift","gift","Recorded Rewards", h.recorded != null ? fmtZ0(h.recorded, 6) : "—", h.recorded != null ? "not added again" : "—", "em")}
@@ -5020,6 +5077,7 @@ function viewOverview() {
   }
   html += hero;
   html += walletSyncBanner(ws);
+  html += overviewSnapshotHtml();
 
   // STATUS CARDS
   const peers = n.peers && n.peers.count != null ? n.peers.count : null;
@@ -5261,10 +5319,10 @@ function viewWallet() {
   // other content/diagnostic on this screen.
   const headVj = head + vjBannerBlock("wallet");
   if (ws.mode === "voting-only") {
-    return headVj + `<div class="card"><div class="empty">${icon("shield-plain")}<b>Voting-only mode</b><span>This node runs without a wallet: no spending keys exist on this device. To create or import a wallet, choose <b>Full local wallet</b> in Settings → Wallet security.</span><button class="btn btn-primary" onclick="openTab('settings','wallet')">Open wallet settings</button></div></div>`;
+    return headVj + walletLockStripHtml() + `<div class="card"><div class="empty">${icon("shield-plain")}<b>Voting-only mode</b><span>This node runs without a wallet: no spending keys exist on this device. To create or import a wallet, choose <b>Full local wallet</b> in Settings → Wallet security.</span><button class="btn btn-primary" onclick="openTab('settings','wallet')">Open wallet settings</button></div></div>`;
   }
   if (!ws.exists && ws.mode === "external") {
-    return headVj + `<div class="banner info mb12">${icon("eye")}<div class="bn-body"><b>External (watch-only) wallet.</b> Spending keys stay on your signing wallet (for example on a PC). Import a view key exported there to see balances and history here; this device cannot send, stake or claim.</div></div>
+    return headVj + walletLockStripHtml() + `<div class="banner info mb12">${icon("eye")}<div class="bn-body"><b>External (watch-only) wallet.</b> Spending keys stay on your signing wallet (for example on a PC). Import a view key exported there to see balances and history here; this device cannot send, stake or claim.</div></div>
       <div class="card"><div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Import a view key</h2></div>
         <div class="field"><label for="vk.text">View key (from <code>z0-wallet export-view-key --out viewkey.txt</code> on the signing wallet; <code>--full</code> also sees spends and derives subaddresses)</label><textarea id="vk.text" class="textarea mono" oninput="S.forms['vk.text']=this.value" placeholder="z0view…">${esc(S.forms["vk.text"] || "")}</textarea></div>
         <div class="frow mt12"><div class="field"><label for="vk.pass">New passphrase for the watch-only file (≥ 8 characters)</label><input id="vk.pass" class="input" type="password" oninput="S.forms['vk.pass']=this.value" value="${esc(S.forms["vk.pass"] || "")}"></div><div class="field"><label for="vk.pass2">Repeat passphrase</label><input id="vk.pass2" class="input" type="password" oninput="S.forms['vk.pass2']=this.value" value="${esc(S.forms["vk.pass2"] || "")}"></div></div>
@@ -5272,7 +5330,7 @@ function viewWallet() {
       </div>`;
   }
   if (!ws.exists) {
-    return headVj + `<div class="grid g2">
+    return headVj + walletLockStripHtml() + `<div class="grid g2">
       <div class="card"><div class="card-h"><div class="card-ic">${icon("wallet")}</div><h2>Create a new wallet</h2></div>
         <div class="note mb12">A new 24-word recovery phrase is generated by the official <code>z0-wallet create</code> and shown <b>once</b>. Write it down on paper and store it offline. The wallet file is encrypted with your passphrase (Argon2id + AES-256-GCM).</div>
         <div class="frow"><div class="field"><label for="cw.pass">Wallet passphrase (≥ 8 characters)</label><input id="cw.pass" class="input" type="password" oninput="S.forms['cw.pass']=this.value" value="${esc(S.forms["cw.pass"] || "")}"></div><div class="field"><label for="cw.pass2">Repeat passphrase</label><input id="cw.pass2" class="input" type="password" oninput="S.forms['cw.pass2']=this.value" value="${esc(S.forms["cw.pass2"] || "")}"></div></div>
@@ -5294,6 +5352,7 @@ function viewWallet() {
   // wallet exists
   const h = holdings();
   const unlocked = ws.unlocked;
+  const snap = balanceSnapshot();
   // v3.2.0: while the wallet voting history is blocked the balance is shown as cached even when
   // the wallet is unlocked; after recovery it stays cached until a scan newer than recovery_at.
   const live = !!S.extra.balance && unlocked && !vjBalanceCached(ws);
@@ -5315,41 +5374,64 @@ function viewWallet() {
 
   // HERO
   const sy = walletSyncInfo(ws);
-  const totalTxt = h.total != null ? fmtZ0(h.total, 4) : "—";
+  const totalTxt = snap.watch ? (snap.live ? fmtAtomsZ0(snap.total) : "—") : h.total != null ? fmtZ0(h.total, 4) : "—";
   const recAt = wl.recovery_at != null;
   const recFresh = recAt && wl.balance_fresh_after_recovery === true;
   const vjBlocked = vjInProgress("wallet");
+  // v3.2.0: with live balances while locked enabled the hero text comes from the read-only watch
+  // snapshot (Live / Stale / Cached / Unavailable) instead of the locked => cached inference.
+  const watchHeightTxt = snap.watch
+    ? snap.live
+      ? "Live balance — read-only full view key · scan height " + fmtN(snap.scanHeight) + " / node height " + fmtN(snap.nodeHeight) + (snap.spendingLocked ? " · spending locked" : "")
+      : snap.state === "stale"
+        ? "Balance stale — " + (snap.staleReason || snap.statusText || "catching up")
+        : snap.state === "cached"
+          ? "Cached snapshot — live balances while locked are off"
+          : "Balance unavailable — " + (snap.staleReason || snap.statusText || "not available")
+    : null;
   const heightTxt = !S.connected
     ? "Connection lost — wallet state unknown"
-    : vjBlocked
-      ? "Balance shown as cached — automatic attestations are stopped and the voting history needs review"
-      : recAt && !recFresh
-        ? "Balance cached — refreshes at the next scan" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "")
-        : recFresh
-          ? h.b && h.b.height != null
-            ? "Verified on chain (height " + fmtN(h.b.height) + ") — scanned after recovery"
-            : "Scanned after recovery"
-          : sy.stale
+    : watchHeightTxt != null
+      ? watchHeightTxt
+      : vjBlocked
+        ? "Balance shown as cached — automatic attestations are stopped and the voting history needs review"
+        : recAt && !recFresh
+          ? "Balance cached — refreshes at the next scan" + (h.b && h.b.height != null ? " (height " + fmtN(h.b.height) + ")" : "")
+          : recFresh
             ? h.b && h.b.height != null
-              ? "Balance stale — last updated at height " + fmtN(h.b.height)
-              : "Balance may be stale — wallet sync is delayed"
-            : !unlocked
+              ? "Verified on chain (height " + fmtN(h.b.height) + ") — scanned after recovery"
+              : "Scanned after recovery"
+            : sy.stale
               ? h.b && h.b.height != null
-                ? "Cached snapshot at height " + fmtN(h.b.height) + " · unlock to refresh"
-                : "Wallet locked — unlock to load balances"
-              : h.b && h.b.height != null
-                ? "Verified on chain (height " + fmtN(h.b.height) + ")"
-                : "Waiting for the hot wallet…";
+                ? "Balance stale — last updated at height " + fmtN(h.b.height)
+                : "Balance may be stale — wallet sync is delayed"
+              : !unlocked
+                ? h.b && h.b.height != null
+                  ? "Cached snapshot at height " + fmtN(h.b.height) + " · unlock to refresh"
+                  : "Wallet locked — unlock to load balances"
+                : h.b && h.b.height != null
+                  ? "Verified on chain (height " + fmtN(h.b.height) + ")"
+                  : "Waiting for the hot wallet…";
+  const wHeroChip = snap.watch
+    ? snap.live
+      ? `<span class="chip ok" style="margin-left:4px">Live</span>`
+      : snap.state === "unavailable"
+        ? `<span class="chip bad" style="margin-left:4px">Unavailable</span>`
+        : snap.state === "cached"
+          ? `<span class="chip neutral" style="margin-left:4px">cached</span>`
+          : ""
+    : live ? "" : h.b ? `<span class="chip neutral" style="margin-left:4px">cached</span>` : "";
   html += `<div class="hero"><div class="hero-inner">
     <div class="hero-left">${heroRingHtml()}<div>
-      <div class="hero-label">${icon("check-circle")} Total Holdings ${live ? "" : h.b ? `<span class="chip neutral" style="margin-left:4px">cached</span>` : ""}${balanceStaleChip(ws)}</div>
+      <div class="hero-label">${icon("check-circle")} Total Holdings ${wHeroChip}${balanceStaleChip(ws)}</div>
       <div class="hero-total">${esc(totalTxt)}</div>
-      <div class="hero-verified">${esc(heightTxt)}${h.stale ? " · last synced snapshot" : ""}${ws.watchOnly ? " · watch-only" : ""}</div>
+      <div class="hero-verified">${esc(heightTxt)}${!snap.watch && h.stale ? " · last synced snapshot" : ""}${ws.watchOnly ? " · watch-only" : ""}</div>
+      <div class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</div>
     </div></div>
     <div class="hero-break">
-      ${hb("", "wallet", "Spendable Balance", h.spendable != null ? fmtZ0(h.spendable, 4) : "—", h.pendingOut ? "pending out " + fmtZ0(h.pendingOut, 4) : "available now", "em")}
-      ${hb("", "layers", "Bonded (Staked)", h.bonded != null ? fmtZ0(h.bonded, 4) : "—", h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
-      ${hb("", "gift", "Immature Balance", h.immature != null ? fmtZ0(h.immature, 4) : "—", h.recorded != null ? "incl. " + fmtZ0(h.recorded, 4) + " rewards" : "rewards maturing", "violet")}
+      ${hb("", "wallet", "Spendable Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.spendable) : "—") : h.spendable != null ? fmtZ0(h.spendable, 4) : "—", snap.watch ? (snap.live ? (snap.pendingOut ? "pending out " + fmtAtomsZ0(snap.pendingOut) : "available now") : "—") : h.pendingOut ? "pending out " + fmtZ0(h.pendingOut, 4) : "available now", "em")}
+      ${hb("", "layers", "Bonded (Staked)", snap.watch ? (snap.live ? fmtAtomsZ0(snap.bonded) : "—") : h.bonded != null ? fmtZ0(h.bonded, 4) : "—", snap.watch ? (snap.live ? (snap.bondCount != null ? snap.bondCount + " bonds" : "bond count unavailable") : "—") : h.bondsKnown ? h.bonds.count + " bonds · " + h.bonds.list.filter((b) => b.status === "active").length + " active" : "unlock to refresh bonds", "blue")}
+      ${hb("", "gift", "Immature Balance", snap.watch ? (snap.live ? fmtAtomsZ0(snap.immature) : "—") : h.immature != null ? fmtZ0(h.immature, 4) : "—", snap.watch ? (snap.live ? "rewards maturing" : "—") : h.recorded != null ? "incl. " + fmtZ0(h.recorded, 4) + " rewards" : "rewards maturing", "violet")}
     </div>
   </div>
   <div class="qa-grid five">
@@ -5369,6 +5451,10 @@ function viewWallet() {
         ${unlocked ? `<button onclick="closeMenus();doLockSpending()">${icon("lock")}Lock spending${ws.staking ? " (keep staking)" : ""}</button>` : `<button onclick="closeMenus();openUnlockModal()">${icon("unlock")}Unlock wallet</button>`}
       </div></div>
   </div></div>`;
+  // v3.2.0: exact balance snapshot (same snapshot object as Overview, Staking and Rewards), the
+  // spending lock text and the per-field sources. Shown locked and unlocked, before the early
+  // return of the locked layout below.
+  html += walletSnapshotHtml();
   const busyMsg = /wallet operation is running|try again shortly/i;
   if (S.walletErr && !busyMsg.test(S.walletErr)) html += `<div class="banner bad mt12">${icon("alert")}<div class="bn-body">${esc(S.walletErr)}</div></div>`;
   // v3.2.0: for the typed vote-journal blocker the guided banner above replaces the raw service
@@ -5589,9 +5675,18 @@ async function refreshStatus(force) {
         applyPerf();
       }
     }
+    // v3.2.0: optional read-only snapshot / autostake / alerts endpoints (tolerant: absent
+    // endpoints fall back to off/none so older backends and fixture selftests keep working).
+    let auxChanged = false;
+    try {
+      auxChanged = await refreshAuxStatus(j);
+    } catch (e) {
+      auxChanged = false;
+    }
+    if (seq !== statusSeq) return;
     renderChrome();
     checkAlerts(j);
-    if (txt !== S.lastStatusRaw || force) {
+    if (txt !== S.lastStatusRaw || force || auxChanged) {
       S.lastStatusRaw = txt;
       renderView(!!force);
     }
@@ -6301,6 +6396,10 @@ function stakingOverview() {
     ${statCard({ icon: "rotate-ccw", k: "Unbonding", v: bonds ? fmtZ0(bonds.unbonding, 2) : "—", s: bonds ? `${unbondCount} bond${unbondCount === 1 ? "" : "s"} in the exit wait` : "—", tone: "violet" })}
     ${statCard({ icon: "gift", k: "Recorded Rewards", v: recorded != null ? fmtZ0(recorded, 6) : "—", s: rd.recordedNoteCount != null ? `${rd.recordedNoteCount} attestation note${rd.recordedNoteCount === 1 ? "" : "s"}` : "staking rewards recorded", tone: "blue" })}
   </div>`;
+
+  // v3.2.0: automatic staking card (state, approval banner, pending proposal, history) and the
+  // spending lock text. Additive: the existing staking content below is unchanged.
+  html += autoStakeCardHtml();
 
   // finality banner
   html += `<div class="mt12">${votingExplanationBanner()}</div>`;
@@ -7203,6 +7302,9 @@ function viewRewards() {
   const rew = S.extra.reward || null;
   let html = pageHead("Rewards", "See where every reward comes from: staking attestations, mining credits and reward-account claims.", "");
   html += `<div class="banner info mb12">${icon("info")}<div class="bn-body"><b>How rewards work:</b> <b>staking rewards</b> are minted inside the attestation transaction of each epoch (the staking daemon claims them automatically while it runs) and arrive as reward notes after the reward maturity. <b>Mining rewards</b> are pool credits held by the node in a reward account and turned into a note by an official claim request. <b>Finality voting pays no separate reward</b> under the current protocol. No figure here is a promise.</div></div>`;
+  // v3.2.0: the same wallet snapshot summary as Overview and Wallet (rewards are subsets of
+  // the total snapshot and are not added again).
+  html += rewardsSnapshotHtml();
   if (ws.mode === "voting-only") {
     return html + `<div class="card"><div class="empty">${icon("gift")}<b>Wallet mode is voting-only</b><span>Reward notes belong to the wallet address. Enable the wallet (full or watch-only) to see them here, or check your PC wallet.</span><button class="btn btn-primary" onclick="openTab('settings','wallet')">Wallet settings</button></div></div>`;
   }
@@ -8220,6 +8322,7 @@ function storageSaverHtml(st, opts) {
     </div>
     <p class="saver-explain" data-saver-summary data-saver-explain>${esc(info.explanation)}</p>
     <div class="saver-reason info" data-saver-forecast-unavailable>Forecast unavailable — the dashboard did not report a retention forecast (older backend). No numbers are shown.</div>
+    ${saverForecastV2Html(st)}
     ${info.reason && info.reason !== info.explanation ? `<div class="saver-reason ${info.tone === "bad" ? "bad" : info.tone === "warn" ? "warn" : info.tone === "info" ? "info" : ""}" data-saver-reason>${esc(info.reason)}</div>` : ""}
     ${errLine}
     <div class="saver-note">${riskLine}</div>
@@ -8278,6 +8381,7 @@ function storageSaverHtml(st, opts) {
     ${errLine}
     ${fv.scenarioHtml}
     <div class="saver-metrics">${tiles}</div>
+    ${saverForecastV2Html(st)}
     <div class="saver-note">Punched allocation bytes, prune-log-reported bytes and the one-time statements-cache startup compaction are separate figures and are never added together. A model projection is labelled as a projection, not a measurement. A checkpoint list upgrade does not establish which local proofs are stored.</div>
     <div class="saver-note">${riskLine}</div>
     ${details}
@@ -8827,6 +8931,8 @@ function settingsWallet() {
   html += `<div class="card mt16"><div class="card-h"><div class="card-ic">${icon("shield")}</div><h2>Device Lock &amp; Saved Passphrase</h2></div>${nativeHas("sealPassphrase")
     ? `<div class="note">${esc(vaultCardNoteHtml())}</div><div class="rows tight mt8">${krow("Device screen lock", nativeDeviceSecure() ? `<span class="ok">set</span>` : `<span class="warn">not set — set one in Android Settings to enable this</span>`)}${krow("Saved passphrase", vaultSavedRowHtml())}</div>${nativeSealed() ? `<div class="rowf mt12"><button class="btn btn-ghost" onclick="forgetSealed()">${icon("trash")}Forget saved passphrase</button></div>` : ""}`
     : `<div class="note">Available in the Gabara Z0 Node Android app: the passphrase can be saved sealed by an Android Keystore key bound to the device lock; saving asks for the device lock once and unsealing always requires confirming the device lock in the app right before it. In a browser the passphrase is only ever held in the dashboard's memory while unlocked.</div>`}</div>`;
+  // v3.2.0: read-only live balances while the spending session stays locked (optional endpoint).
+  html += liveBalancesCardHtml();
   return html;
 }
 function settingsStaking() {
@@ -8837,7 +8943,7 @@ function settingsStaking() {
     <div class="rowf mt12"><button class="btn btn-primary" onclick="startDaemonFlow()" ${ws.staking || ws.starting || ws.mode !== "full" || !ws.unlocked || ws.busy || ws.restorePending ? "disabled" : ""}>${icon("play")}Start automatic attestations</button><button class="btn btn-ghost" onclick="stopDaemonFlow()" ${!ws.staking ? "disabled" : ""}>${icon("square")}Stop daemon</button><button class="btn btn-ghost" onclick="openTab('staking','overview')">${icon("layers")}Open Staking &amp; Voting</button></div>
     ${ws.restorePending ? `<div class="note mt8"><b>Restored from backup — signing locked:</b> confirm the previous device is retired in Settings → Backup &amp; recovery before starting automatic attestations.</div>` : ""}
     <div class="banner warn mt12">${icon("alert")}<div class="bn-body"><b>Never run the same staking keys on two machines.</b> Keep the PC wallet closed while the tablet daemon runs: two signers can sign different checkpoints for the same epoch and the bond is forfeited.</div></div>
-  </div>`;
+  </div>` + autoStakeSettingsCardHtml();
 }
 function settingsNode() {
   const s = S.status || {};
@@ -8873,6 +8979,7 @@ function settingsStorage() {
     </div>
     <div class="note mt8">Storage Saver keeps full proofs for the chosen retention window; the forecast, eligibility, fill plan and post-fill measurement are on the Storage Saver card. Low-storage protection warns at 30 / 20 / 10 / 5 GiB, stops the node gracefully below the configured stop reserve and resumes above the resume threshold.</div>
     <div class="rowf mt12"><button class="btn btn-soft" onclick="openTab('node','storage')">${icon("drive")}Storage details &amp; history</button><button class="btn btn-ghost" onclick="openTab('node','pruning')">${icon("filter")}Gabara Storage Saver</button></div>
+    ${saverForecastV2Html(st)}
   </div>`;
 }
 function settingsMining() {
@@ -8907,7 +9014,7 @@ function settingsAlerts() {
   return `<div class="card"><div class="card-h"><div class="card-ic">${icon("bell")}</div><h2>Notifications &amp; In-app Alerts</h2></div>
     <div class="note">The dashboard raises in-app toast alerts when a state changes while it is open. These preferences are stored on this device only. Device-level notifications are the Android service's persistent status notification (managed by Android).</div>
     <div class="list mt12">${rowT("storage", "Storage warnings", "Warning tier reached, under 3 days left, or the low-storage stop activates")}${rowT("offline", "Node or voter offline", "Node stops, RPC stops answering, or the voter exits")}${rowT("daemon", "Staking daemon stopped", "Automatic attestations stop (offline epoch — no reward)")}</div>
-  </div>`;
+  </div>` + walletAlertsCardHtml();
 }
 function settingsUpdates() {
   const s = S.status || {};
@@ -9855,6 +9962,1289 @@ async function wizFinish() {
 }
 
 /* ------------------------------------------------------------------------------------------------
+   20b. v3.2.0: live locked-wallet snapshot, automatic staking, wallet notifications, forecast v2
+   ------------------------------------------------------------------------------------------------ */
+/* Exact atom -> decimal Z0 text: integer string math only (no floating point rounding), trailing
+   zeros trimmed, at most 8 decimals, no thousands separators: 4329800000 -> "43.298 Z0",
+   10999999999 -> "109.99999999 Z0", 0 -> "0 Z0". Null/undefined/invalid -> "—". */
+function atomsDecimalText(atoms) {
+  if (atoms == null || atoms === "") return null;
+  let s;
+  if (typeof atoms === "bigint") s = atoms.toString();
+  else if (typeof atoms === "number") {
+    if (!isFinite(atoms) || Math.floor(atoms) !== atoms) return null;
+    s = String(atoms);
+    if (/e/i.test(s)) {
+      try {
+        s = BigInt(atoms).toString();
+      } catch (e) {
+        return null;
+      }
+    }
+  } else if (typeof atoms === "string") s = atoms.trim();
+  else return null;
+  if (!/^-?\d+$/.test(s)) return null;
+  let neg = s.charAt(0) === "-";
+  if (neg) s = s.slice(1);
+  s = s.replace(/^0+(?=\d)/, "");
+  let whole, frac;
+  if (s.length <= 8) {
+    whole = "0";
+    frac = s.padStart(8, "0");
+  } else {
+    whole = s.slice(0, s.length - 8);
+    frac = s.slice(-8);
+  }
+  frac = frac.replace(/0+$/, "");
+  const out = whole + (frac ? "." + frac : "");
+  return (neg && out !== "0" ? "-" : "") + out;
+}
+function fmtAtomsZ0(atoms) {
+  const t = atomsDecimalText(atoms);
+  return t == null ? "—" : t + " Z0";
+}
+/* Exact decimal Z0 string -> atoms (up to 8 decimals); null when the text is not a valid amount. */
+function z0ToAtomsExact(z0) {
+  const t = String(z0 == null ? "" : z0).trim();
+  const m = /^(\d+)(?:\.(\d{0,8}))?$/.exec(t);
+  if (!m) return null;
+  const whole = m[1].replace(/^0+(?=\d)/, "");
+  if (whole.length > 8) return null;
+  const frac = ((m[2] || "") + "00000000").slice(0, 8);
+  const n = Number(whole) * 1e8 + Number(frac);
+  return Number.isSafeInteger(n) ? n : null;
+}
+function snapNum(v) {
+  if (typeof v === "number") return isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "" && isFinite(Number(v))) return Number(v);
+  return null;
+}
+/* Atom fields stay in their exact integer form (number or digit string) for fmtAtomsZ0. */
+function snapAtoms(v) {
+  return v != null && v !== "" && atomsDecimalText(v) != null ? v : null;
+}
+/* Tolerant GET for the optional v3.2.0 endpoints: 404 / non-JSON / network errors return null and
+   never throw, log or reject (existing fixture selftests run against backends without them). */
+async function softGet(path) {
+  try {
+    const r = await fetch(path, { method: "GET" });
+    if (!r || r.status === 401 || !r.ok) return null;
+    let j = null;
+    try {
+      j = await r.json();
+    } catch (e) {
+      return null;
+    }
+    return j && typeof j === "object" ? j : null;
+  } catch (e) {
+    return null;
+  }
+}
+function watchStatus() {
+  return S.watch && typeof S.watch === "object" ? S.watch : { watch: false };
+}
+function autoStatus() {
+  const a = S.auto && typeof S.auto === "object" ? S.auto : {};
+  return Object.assign({}, a, {
+    auto: a.auto === true,
+    auto_state: a.auto_state != null ? String(a.auto_state) : "",
+    history: Array.isArray(a.history) ? a.history : [],
+    pending: a.pending && typeof a.pending === "object" ? a.pending : null,
+    approval_required: a.approval_required === true,
+  });
+}
+function alertsStatus() {
+  const a = S.alerts && typeof S.alerts === "object" ? S.alerts : {};
+  return Object.assign({}, a, {
+    notifications: a.notifications === true,
+    permission: a.permission != null ? String(a.permission) : "",
+    system_blocked: a.system_blocked === true,
+    history: Array.isArray(a.history) ? a.history : [],
+  });
+}
+/* Fetch the optional v3.2.0 status objects once per status refresh. Missing endpoints fall back
+   to {watch:false,...} / off / empty history. Returns true when any stored object changed. */
+async function refreshAuxStatus(statusObj) {
+  const st = statusObj && typeof statusObj === "object" ? statusObj : S.status || {};
+  let w = null, a = null, al = null, sf = null;
+  try {
+    const res = await Promise.all([softGet("/api/watch/status"), softGet("/api/autostake/status"), softGet("/api/alerts/status"), softGet("/api/storage/forecast")]);
+    w = res[0];
+    a = res[1];
+    al = res[2];
+    sf = res[3];
+  } catch (e) {}
+  const embW = st.watch && typeof st.watch === "object" && !Array.isArray(st.watch) ? st.watch : null;
+  const embA = (st.autostake && typeof st.autostake === "object" ? st.autostake : null) || (st.auto_stake && typeof st.auto_stake === "object" && !Array.isArray(st.auto_stake) ? st.auto_stake : null);
+  const embAl = st.alerts && typeof st.alerts === "object" && !Array.isArray(st.alerts) ? st.alerts : null;
+  const nextW = w || embW || { watch: false };
+  const nextA = a || embA || { auto: false, auto_state: "off", history: [] };
+  const nextAl = al || embAl || { notifications: false, history: [] };
+  const nextSf = sf && typeof sf === "object" ? sf : null;
+  const before = JSON.stringify([S.watch, S.auto, S.alerts, S.storageForecast]);
+  S.watch = nextW;
+  S.auto = nextA;
+  S.alerts = nextAl;
+  S.storageForecast = nextSf;
+  return before !== JSON.stringify([S.watch, S.auto, S.alerts, S.storageForecast]);
+}
+function toastApiErr(e, fallback) {
+  const msg = String((e && e.message) || "");
+  if ((e && e.code === "http_404") || /Unexpected response|\(404\)|http_404|not found/i.test(msg)) toast("Not available in this preview", "info", 3000);
+  else toast(msg || fallback || "Request failed", "bad");
+}
+function snapIndTone(ind) {
+  const s = String(ind || "").toLowerCase();
+  return s === "green" ? "ok" : s === "yellow" || s === "amber" ? "warn" : "bad";
+}
+function snapIndicatorText(ind) {
+  const t = snapIndTone(ind);
+  return t === "ok" ? "Green — Live" : t === "warn" ? "Yellow — Catching up or cached" : "Red — Failed or disconnected";
+}
+function snapStateLabel(state) {
+  const s = String(state || "").toLowerCase();
+  return s === "live" ? "Live" : s === "stale" ? "Stale" : s === "cached" ? "Cached" : "Unavailable";
+}
+/* Spending lock: the watch snapshot's spending_locked flag when reported, otherwise the wallet's
+   unlocked state. Without a full local wallet spending is always locked. */
+function spendingLockedNow() {
+  const ws = walletState();
+  if (ws.mode !== "full" || !ws.exists) return true;
+  const w = S.watch && typeof S.watch === "object" ? S.watch : null;
+  if (w && typeof w.spending_locked === "boolean") return w.spending_locked;
+  return !ws.unlocked;
+}
+function spendLockStateText() {
+  return "Spending: " + (spendingLockedNow() ? "Locked" : "Unlocked");
+}
+function eyeStateTextNow() {
+  return walletEyeState() === "unlocked" ? "Eye open" : "Eye closed — spending locked";
+}
+/* ONE snapshot object for Overview, Wallet, Staking and Rewards. With live balances while locked
+   enabled (watch === true) every field comes from /api/watch/status; stale or unavailable states
+   never present numbers as live ("—"). With monitoring off the original wallet-held display is
+   kept (live while unlocked, the cached snapshot while locked). */
+function balanceSnapshot() {
+  const ws = walletState();
+  const h = holdings();
+  const w = watchStatus();
+  const watching = w.watch === true;
+  const connected = !!S.connected;
+  const hasWallet = ws.mode !== "voting-only" && ws.exists;
+  if (watching) {
+    const st0 = String(w.balance_state || "").toLowerCase();
+    let state = st0 === "live" || st0 === "stale" || st0 === "cached" ? st0 : "unavailable";
+    const ind0 = String(w.indicator || "").toLowerCase();
+    let ind = ind0 === "green" || ind0 === "yellow" || ind0 === "red" ? ind0 : state === "live" ? "green" : state === "unavailable" ? "red" : "yellow";
+    if (!connected) {
+      if (state === "live") state = "unavailable";
+      ind = "red";
+    }
+    const live = connected && state === "live" && ind === "green";
+    return {
+      watch: true,
+      connected,
+      hasWallet,
+      state,
+      stateLabel: snapStateLabel(state),
+      indicator: ind,
+      indicatorText: snapIndicatorText(ind),
+      tone: snapIndTone(ind),
+      live,
+      statusText: String(w.status_text || ""),
+      staleReason: String(w.stale_reason || ""),
+      eyeOpen: w.eye_open === true && live && w.spending_locked !== true && w.screen_locked !== true,
+      spendingLocked: typeof w.spending_locked === "boolean" ? w.spending_locked : !ws.unlocked,
+      screenLocked: w.screen_locked === true,
+      spendable: live ? snapAtoms(w.spendable_atoms) : null,
+      immature: live ? snapAtoms(w.immature_atoms) : null,
+      bonded: live ? snapAtoms(w.bonded_atoms) : null,
+      total: live ? snapAtoms(w.total_atoms) : null,
+      bondCount: live ? snapNum(w.bond_count) : null,
+      pendingChange: live ? snapAtoms(w.pending_change_atoms) : null,
+      pendingOut: live ? snapAtoms(w.pending_out_atoms) : null,
+      deposits: live ? snapAtoms(w.deposits_atoms) : null,
+      miningRewards: live ? snapAtoms(w.mining_rewards_atoms) : null,
+      stakingRewards: live ? snapAtoms(w.staking_rewards_atoms) : null,
+      scanHeight: snapNum(w.scan_height),
+      nodeHeight: snapNum(w.node_height),
+      fields: Array.isArray(w.fields) ? w.fields : [],
+      lastSuccessAt: snapNum(w.last_success_at),
+      source: "watch",
+    };
+  }
+  const sy = walletSyncInfo(ws);
+  const extraLive = !!S.extra.balance && ws.unlocked && !vjBalanceCached(ws);
+  let state, ind;
+  if (!connected) {
+    state = "unavailable";
+    ind = "red";
+  } else if (!hasWallet) {
+    state = "unavailable";
+    ind = "red";
+  } else if (sy.errorActive) {
+    state = "stale";
+    ind = "red";
+  } else if (sy.stale) {
+    state = "stale";
+    ind = "yellow";
+  } else if (extraLive || (ws.unlocked && h.b)) {
+    state = "live";
+    ind = "green";
+  } else if (h.b) {
+    state = "cached";
+    ind = "yellow";
+  } else {
+    state = "unavailable";
+    ind = "red";
+  }
+  const showVals = state === "live" || state === "cached";
+  const b = h.b || {};
+  const byRole = b.by_role && typeof b.by_role === "object" ? b.by_role : null;
+  const scanHeight = sy.height != null ? sy.height : snapNum(b.height);
+  const nh = S.status && S.status.node && typeof S.status.node === "object" ? snapNum(S.status.node.height) : null;
+  const nodeHeight = sy.nodeHeight != null ? sy.nodeHeight : nh;
+  const statusText = state === "live"
+    ? "Wallet unlocked — balance from the wallet session"
+    : state === "cached"
+      ? "Cached snapshot — live balances while locked are off"
+      : state === "stale"
+        ? sy.staleReason || sy.error || (sy.errorActive ? "Wallet synchronization error" : "Wallet balance may be stale")
+        : !connected
+          ? "Connection to the dashboard lost"
+          : !hasWallet
+            ? "No wallet on this device"
+            : "No balance available yet";
+  return {
+    watch: false,
+    connected,
+    hasWallet,
+    state,
+    stateLabel: snapStateLabel(state),
+    indicator: ind,
+    indicatorText: snapIndicatorText(ind),
+    tone: snapIndTone(ind),
+    live: state === "live",
+    statusText,
+    staleReason: sy.staleReason || "",
+    eyeOpen: walletEyeState() === "unlocked" && state === "live",
+    spendingLocked: spendingLockedNow(),
+    screenLocked: false,
+    spendable: showVals ? snapAtoms(h.spendable) : null,
+    immature: showVals ? snapAtoms(h.immature) : null,
+    bonded: showVals ? snapAtoms(h.bonded) : null,
+    total: showVals ? snapAtoms(h.total) : null,
+    bondCount: showVals ? (S.bonds && S.bonds.count != null ? S.bonds.count : snapNum(b.bond_count)) : null,
+    pendingChange: showVals ? snapAtoms(b.pending_change != null ? b.pending_change : b.pending_change_atoms) : null,
+    pendingOut: showVals ? snapAtoms(h.pendingOut) : null,
+    deposits: showVals ? snapAtoms(b.deposits) : null,
+    miningRewards: showVals && byRole ? snapAtoms(byRole.miner) : null,
+    stakingRewards: showVals && byRole ? snapAtoms(byRole.staking) : null,
+    scanHeight,
+    nodeHeight,
+    fields: [],
+    lastSuccessAt: sy.lastOk != null ? sy.lastOk : null,
+    source: "wallet",
+  };
+}
+function snapItem(label, id, val) {
+  return `<div class="snap-item"><span class="snap-k">${esc(label)}</span><span class="snap-v tnum" id="${id}">${esc(val)}</span></div>`;
+}
+function snapStateChip(id, snap) {
+  return `<span class="chip ${snap.tone}" id="${id}">${esc(snap.stateLabel)}</span>`;
+}
+function snapIndicatorSpan(id, snap) {
+  return `<span class="snap-ind ${snap.tone}" id="${id}">${esc(snap.indicatorText)}</span>`;
+}
+function fieldSourceLabel(src) {
+  const raw = src == null ? "" : String(src).trim();
+  const k = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  if (!k) return "unavailable";
+  if (/unavail|missing|not_available|unknown|unreadable|incoming/.test(k)) return "unavailable";
+  if (/full/.test(k)) return "full view key";
+  if (/verified|read|separate|rpc|bond|attest|source|ledger/.test(k)) return "separately verified read-only source";
+  return raw;
+}
+function fieldSourcesHtml(snap) {
+  const list = Array.isArray(snap.fields) ? snap.fields : [];
+  if (!list.length) {
+    return `<div class="snap-sources" id="wFieldSources"><div class="snap-src-k">Field sources</div><div class="note">${snap.watch ? "No field sources reported by the read-only monitor." : "Live balances while locked are off — values come from the wallet session."}</div></div>`;
+  }
+  const rows = list
+    .map((f) => {
+      // Accepts {field, source} objects (API contract) and [field, source] pairs (watch JSON).
+      let field = "";
+      let raw = "";
+      if (Array.isArray(f)) {
+        field = f[0] == null ? "" : String(f[0]);
+        raw = f[1] == null ? "" : String(f[1]);
+      } else if (f && typeof f === "object") {
+        const fv = f.field != null ? f.field : f.name;
+        const sv = f.source != null ? f.source : f.src;
+        field = fv == null ? "" : String(fv);
+        raw = sv == null ? "" : String(sv);
+      } else {
+        field = String(f == null ? "" : f);
+      }
+      const lab = fieldSourceLabel(raw);
+      const tone = lab === "full view key" ? "ok" : lab === "unavailable" ? "bad" : "blue";
+      return `<li data-field="${esc(field)}" data-source="${esc(raw)}"><span class="snap-src-f">${esc(field || "—")}</span><span class="chip ${tone}">${esc(lab)}</span></li>`;
+    })
+    .join("");
+  return `<div class="snap-sources" id="wFieldSources"><div class="snap-src-k">Field sources</div><ul>${rows}</ul></div>`;
+}
+/* Overview snapshot card: exact spendable/total, balance state, indicator and watch status text. */
+function overviewSnapshotHtml() {
+  const snap = balanceSnapshot();
+  return `<div class="card snap-card mt12" id="ovSnapshot" aria-label="Live wallet snapshot">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Wallet Balance Snapshot</h2><span class="sp"></span>${snapStateChip("ovBalanceState", snap)}${snapIndicatorSpan("ovIndicator", snap)}<span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span></div>
+    <div class="snap-grid">
+      ${snapItem("Spendable (exact)", "ovSpendableExact", fmtAtomsZ0(snap.spendable))}
+      ${snapItem("Total (exact)", "ovTotalExact", fmtAtomsZ0(snap.total))}
+    </div>
+    <div class="note mt8" id="ovWatchStatus">${esc(snap.statusText || "—")}</div>
+  </div>`;
+}
+/* Wallet snapshot card: every exact field, pending change kept separate from spendable, bond
+   count, heights and the per-field source list of the read-only watch snapshot. */
+function walletSnapshotHtml() {
+  const snap = balanceSnapshot();
+  const bondTxt = snap.bondCount != null ? snap.bondCount + " active bond" + (snap.bondCount === 1 ? "" : "s") : "—";
+  return `<div class="card snap-card mt12" id="wSnapshot" aria-label="Wallet balance snapshot">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Balance Snapshot</h2><span class="sp"></span>${snapStateChip("wBalanceState", snap)}${snapIndicatorSpan("wIndicator", snap)}<span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span></div>
+    <div class="snap-grid">
+      ${snapItem("Spendable (exact)", "wSpendableExact", fmtAtomsZ0(snap.spendable))}
+      ${snapItem("Immature (exact)", "wImmatureExact", fmtAtomsZ0(snap.immature))}
+      ${snapItem("Bonded (exact)", "wBondedExact", fmtAtomsZ0(snap.bonded))}
+      ${snapItem("Total (exact)", "wTotalExact", fmtAtomsZ0(snap.total))}
+      ${snapItem("Pending change", "wPendingChangeExact", fmtAtomsZ0(snap.pendingChange))}
+      ${snapItem("Pending out", "wPendingOutExact", fmtAtomsZ0(snap.pendingOut))}
+      ${snapItem("Bonds", "wBondCount", bondTxt)}
+      ${snapItem("Deposits", "wDeposits", fmtAtomsZ0(snap.deposits))}
+      ${snapItem("Mining rewards", "wMiningRewards", fmtAtomsZ0(snap.miningRewards))}
+      ${snapItem("Staking rewards", "wStakingRewards", fmtAtomsZ0(snap.stakingRewards))}
+      ${snapItem("Scan height", "wScanHeight", snap.scanHeight != null ? String(snap.scanHeight) : "—")}
+      ${snapItem("Node height", "wNodeHeight", snap.nodeHeight != null ? String(snap.nodeHeight) : "—")}
+    </div>
+    <div class="note mt8" id="wStatusText">${esc(snap.statusText || "—")}</div>
+    ${snap.staleReason && snap.state !== "live" ? `<div class="note mt8" id="wStaleReason">${esc(snap.staleReason)}</div>` : ""}
+    ${fieldSourcesHtml(snap)}
+  </div>`;
+}
+/* Rewards view summary strip: the same snapshot object as Overview and Wallet. */
+function rewardsSnapshotHtml() {
+  const snap = balanceSnapshot();
+  return `<div class="card snap-card snap-strip mt12" id="rwSnapshot" aria-label="Wallet balance snapshot">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Balance Snapshot</h2><span class="sp"></span>${snapStateChip("rwBalanceState", snap)}${snapIndicatorSpan("rwIndicator", snap)}</div>
+    <div class="snap-grid">
+      ${snapItem("Spendable (exact)", "rwSpendableExact", fmtAtomsZ0(snap.spendable))}
+      ${snapItem("Total (exact)", "rwTotalExact", fmtAtomsZ0(snap.total))}
+    </div>
+    <div class="note mt8">Rewards are subsets of the total snapshot and are not added again.</div>
+  </div>`;
+}
+function walletLockStripHtml() {
+  return `<div class="rowf mt8" id="walletLockStrip"><span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span><span class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</span></div>`;
+}
+/* Watch-mode wallet sync line: a locked wallet with a fresh canonical full-view scan reads Live
+   (green) instead of "Cached balance"; stale yellow, failed/disconnected or unavailable red. */
+function watchSyncBannerHtml(ws, w) {
+  const snap = balanceSnapshot();
+  const lastTxt = w.last_success_at ? fmtAgo(w.last_success_at) + " (" + fmtDateTime(w.last_success_at) + ")" : "never";
+  const hts = (snap.scanHeight != null ? "scan height " + fmtN(snap.scanHeight) : "scan height —") + (snap.nodeHeight != null ? " / node height " + fmtN(snap.nodeHeight) : "");
+  const txt = snap.statusText || snap.staleReason || "";
+  const tone = snap.tone;
+  const chipCls = tone === "ok" ? "ok" : tone === "warn" ? "warn" : "bad";
+  let word, sync, tail;
+  if (tone === "ok" && snap.state === "live") {
+    word = "Live";
+    sync = "live";
+    tail = "Live balance from the read-only full view key · " + hts;
+  } else if (snap.state === "stale" && tone !== "bad") {
+    word = "Catching up — stale";
+    sync = "stale";
+    tail = "Balance stale — catching up" + (txt ? ": " + txt : "") + " · " + hts;
+  } else if (snap.state === "cached" && tone !== "bad") {
+    word = "Cached balance";
+    sync = "cached";
+    tail = "Cached snapshot" + (txt ? ": " + txt : "") + " · last successful live scan " + lastTxt;
+  } else if (snap.state === "unavailable") {
+    word = "Unavailable — failed or disconnected";
+    sync = "unavailable";
+    tail = (txt || "the live balance is not available") + " · " + hts;
+  } else {
+    word = "Disconnected or failed";
+    sync = "failed";
+    tail = (txt || "the live balance failed or the node is disconnected") + " · " + hts;
+  }
+  return `<div class="rowf mt8" id="walletSyncStatus" data-sync="${sync}" data-watch-state="${esc(snap.state)}"><span class="chip ${chipCls}">${icon(tone === "ok" ? "check" : tone === "warn" ? "refresh" : "alert")}${esc(word)}</span><span class="note">${esc(tail)} · last successful scan <b id="walletLastSync">${esc(lastTxt)}</b></span></div>`;
+}
+
+/* ---- Automatic staking (approval path: nothing is ever signed while spending is locked) ---- */
+const AUTO_STATE_LABELS = { off: "Off", waiting: "Waiting", paused: "Paused", approval: "Approval required", pending: "Pending", confirmed: "Confirmed", failed: "Failed" };
+function autoStateKey(a) {
+  a = a || autoStatus();
+  const raw = String(a.auto_state || "").toLowerCase().trim();
+  if (AUTO_STATE_LABELS[raw]) return raw;
+  const lab = String(a.state_label || "").toLowerCase().trim();
+  for (const k in AUTO_STATE_LABELS) if (AUTO_STATE_LABELS[k].toLowerCase() === lab) return k;
+  if (a.auto !== true) return "off";
+  if (a.approval_required === true) return "approval";
+  if (a.pending) return "approval";
+  return "waiting";
+}
+function autoStateLabel(a) {
+  return AUTO_STATE_LABELS[autoStateKey(a)] || "Off";
+}
+function autoStateTone(k) {
+  return k === "confirmed" ? "ok" : k === "failed" ? "bad" : k === "approval" || k === "paused" ? "warn" : k === "pending" || k === "waiting" ? "blue" : "neutral";
+}
+/* A queued proposal awaits approval when the pending intent is still Proposed (or carries no
+   sub-state). An already approved/broadcast/confirmed pending intent is NOT awaiting approval. */
+function autoPendingAwaitingApproval(a) {
+  if (!a || !a.pending || typeof a.pending !== "object") return false;
+  const ps = String(a.pending.state || "").toLowerCase();
+  return ps === "" || ps === "proposed";
+}
+function autoNeedsApproval(a) {
+  a = a || autoStatus();
+  if (a.approval_required === true) return true;
+  if (autoStateKey(a) === "approval") return true;
+  return autoPendingAwaitingApproval(a);
+}
+function autoNum(v) {
+  return v == null || v === "" || !isFinite(Number(v)) ? null : Number(v);
+}
+/* Plan/preview values: a prepare response plan wins, then a queued pending proposal, then the
+   autostake status fields. Tolerates the alternative field names the backend may use. */
+function autoPlanView(previewPlan, extra) {
+  const a = autoStatus();
+  const p = previewPlan && typeof previewPlan === "object" ? previewPlan : a.pending && typeof a.pending === "object" ? a.pending : a;
+  const ex = extra && typeof extra === "object" ? extra : {};
+  // Also look inside a nested plan (a pending intent carries its BondPlan under .plan).
+  const pick = (keys) => {
+    for (const src of [p, a]) {
+      if (!src || typeof src !== "object") continue;
+      const objs = src.plan && typeof src.plan === "object" ? [src, src.plan] : [src];
+      for (const o of objs) {
+        for (const k of keys) {
+          if (o[k] != null && o[k] !== "") return o[k];
+        }
+      }
+    }
+    return null;
+  };
+  const bondAtoms = autoNum(pick(["bond_atoms", "bond_amount_atoms", "amount_atoms", "bond"]));
+  const feeAtoms = autoNum(pick(["fee_atoms", "estimated_fee_atoms", "fee"]));
+  const maxFeeAtoms = autoNum(pick(["max_fee_atoms", "fee_limit_atoms"]));
+  const remainingAfterAtoms = autoNum(pick(["remaining_after_atoms", "remaining_atoms", "after_atoms"]));
+  const prepRaw = pick(["prep_required", "preparation_required", "needs_preparation", "requires_preparation"]);
+  // A prepare plan carries the preparation itself as plan.prep ({input_atoms,to_self_atoms,...}).
+  const prepObj = (p && p.prep && typeof p.prep === "object") || (p && p.plan && typeof p.plan === "object" && p.plan.prep && typeof p.plan.prep === "object") || (a.pending && a.pending.plan && typeof a.pending.plan === "object" && a.pending.plan.prep && typeof a.pending.plan.prep === "object");
+  const prepRequired = prepRaw === true || prepRaw === "true" || !!prepObj;
+  const exDisc = ex.disclosure_text != null ? String(ex.disclosure_text) : "";
+  const disclosure = exDisc || String(extra && extra.fee_disclosure === true && previewPlan && previewPlan.disclosure_text ? previewPlan.disclosure_text : (p && p.disclosure_text) || (a.pending && a.pending.disclosure_text) || a.disclosure_text || "");
+  const feeDisclosure = ex.fee_disclosure === true || disclosure !== "";
+  return { bondAtoms, feeAtoms, maxFeeAtoms, remainingAfterAtoms, prepRequired, disclosure, feeDisclosure };
+}
+function planReasonText(plan) {
+  const s = plan && typeof plan === "object" ? plan : {};
+  // Prefer the human message over the short machine reason code.
+  const why = s.message || s.reason || s.waiting_reason || s.error || s.next_action || "";
+  return why ? String(why) : "";
+}
+/* Explicit negative plan flags only: a refreshed preview after preview_changed stays confirmable
+   (the warning asks the owner to confirm again); an ineligible / not-approvable plan disables it. */
+function planIneligibleReason(plan) {
+  const s = plan && typeof plan === "object" ? plan : {};
+  const st = String(s.status || "").toLowerCase();
+  const neg = s.eligible === false || s.ok === false || s.can_approve === false || s.approval_required === false || s.eligible_now === false || st === "not_eligible" || st === "ineligible" || st === "below_threshold" || st === "changed" || st === "failed" || st === "error";
+  if (!neg) return "";
+  return planReasonText(s) || "Not eligible right now or the inputs changed below the threshold — no bond was created. Review the refreshed status and approve again.";
+}
+function autoConfirmedCount(a) {
+  if (a.confirmed_new_bonds != null && isFinite(Number(a.confirmed_new_bonds))) return Math.max(0, Math.trunc(Number(a.confirmed_new_bonds)));
+  return a.history.filter((h) => String((h && (h.state || h.status)) || "").toLowerCase() === "confirmed").length;
+}
+function autoHistoryHtml(a) {
+  const hist = a.history;
+  if (!hist.length) return `<div class="note" id="asHistoryEmpty">No automatic bonds yet.</div>`;
+  return hist
+    .map((h, i) => {
+      const e = h && typeof h === "object" ? h : { note: String(h == null ? "" : h) };
+      const amt = e.amount_atoms != null ? e.amount_atoms : e.bond_atoms != null ? e.bond_atoms : e.amount;
+      const fee = e.fee_atoms != null ? e.fee_atoms : e.fee;
+      const stRaw = String(e.state != null ? e.state : e.status != null ? e.status : "").trim();
+      const height = e.confirm_height != null ? e.confirm_height : e.confirmed_height != null ? e.confirmed_height : e.confirmation_height != null ? e.confirmation_height : e.height != null ? e.height : null;
+      const next = e.next_action || e.next || "";
+      const stLab = AUTO_STATE_LABELS[stRaw.toLowerCase()] || (stRaw ? stRaw.replace(/_/g, " ") : "—");
+      const amtTxt = amt != null ? fmtAtomsZ0(amt) : "—";
+      const feeTxt = fee != null ? fmtAtomsZ0(fee) : "—";
+      return `<div class="as-hist-row" data-as-history-index="${i}" data-as-history-state="${esc(stRaw)}">
+        <span class="as-hist-ic">${icon("layers", "sm")}</span>
+        <div class="as-hist-main">
+          <div class="as-hist-t">Bond ${esc(amtTxt)} · fee ${esc(feeTxt)} · state ${esc(stRaw || "—")}${height != null ? " · confirmation height " + esc(fmtN(height)) : ""}</div>
+          <div class="note">${esc(stLab)}${next ? " · Next action: " + esc(String(next)) : ""}</div>
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+/* Staking view card #asCard: auto switch reflection, state label, reason, next action, confirmed
+   count, fee info, pending proposal block, review button and history. */
+function autoStakeCardHtml() {
+  const a = autoStatus();
+  const k = autoStateKey(a);
+  const label = AUTO_STATE_LABELS[k] || "Off";
+  const autoOn = a.auto === true;
+  const needs = autoNeedsApproval(a);
+  const pending = a.pending && typeof a.pending === "object" ? a.pending : null;
+  const pv = autoPlanView(null, null);
+  const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  const thresholdAtoms = a.threshold_atoms != null && isFinite(Number(a.threshold_atoms)) ? Number(a.threshold_atoms) : 11000000000;
+  const conf = autoConfirmedCount(a);
+  const reason = String(a.message || a.reason || "").trim() || "—";
+  const next = String(a.next_action || "").trim() || "—";
+  const feeInfo = "Fee: " + fmtAtomsZ0(pv.feeAtoms) + " · Fee limit: " + fmtAtomsZ0(pv.maxFeeAtoms) + " · Bond size: " + fmtAtomsZ0(bondAtoms) + " · Trigger threshold: " + fmtAtomsZ0(thresholdAtoms);
+  const pendingHtml = pending || needs
+    ? `<div class="as-pending" id="asPending">
+        <div class="don-label">Pending bond proposal</div>
+        <div class="rows tight">
+          ${krow("Bond amount", esc(fmtAtomsZ0(bondAtoms)))}
+          ${krow("Owner", "This wallet")}
+          ${krow("Fee", esc(fmtAtomsZ0(pv.feeAtoms)))}
+          ${krow("Total fee limit", esc(fmtAtomsZ0(pv.maxFeeAtoms)))}
+          ${krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms)))}
+          ${krow("Preparation", pv.prepRequired ? "Same-wallet preparation required (moves " + esc(fmtAtomsZ0(bondAtoms)) + " into one note for this wallet only — no external payment)" : "Not required")}
+        </div>
+        ${pv.disclosure ? `<div class="note mt8">${esc(pv.disclosure)}</div>` : ""}
+        <div class="note mt8">Nothing is signed while spending is locked. A fresh authentication is required for each bond.</div>
+      </div>`
+    : "";
+  return `<div class="card mt16" id="asCard">
+    <div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Automatic Staking</h2><span class="sp"></span><span class="chip ${autoStateTone(k)}" id="asState">${esc(label)}</span><span class="as-lock" id="spendLockState">${esc(spendLockStateText())}</span><span class="hero-eye-text" id="eyeStateText" role="status">${esc(eyeStateTextNow())}</span></div>
+    <div class="lrow wrap">
+      <div class="lr-ic neutral">${icon("layers")}</div>
+      <div class="lr-main">
+        <div class="lr-t">Automatic staking — ${esc(fmtAtomsZ0(bondAtoms))} bond at ${esc(fmtAtomsZ0(thresholdAtoms))} confirmed spendable</div>
+        <div class="lr-s">While spending is locked a proposal is queued and you approve it with fresh authentication; nothing is signed while locked.</div>
+      </div>
+      <div class="lr-right"><span class="switch as-ro ${autoOn ? "on" : ""}" id="asAutoSwitch" role="switch" aria-checked="${autoOn}" aria-readonly="true" aria-label="Automatic staking ${autoOn ? "on" : "off"}" title="Automatic staking is ${autoOn ? "on" : "off"} — change it in Settings → Staking automation"></span></div>
+    </div>
+    <div class="rows tight mt12">
+      ${krow("Reason", `<span id="asReason">${esc(reason)}</span>`)}
+      ${krow("Next action", `<span id="asNext">${esc(next)}</span>`)}
+      ${krow("Confirmed", `<span id="asConfirmedCount">Confirmed new bonds: ${esc(String(conf))}</span>`)}
+      ${krow("Fees", `<span id="asFeeInfo">${esc(feeInfo)}</span>`)}
+    </div>
+    ${needs ? `<div class="banner warn mt12" id="asApprovalBanner">${icon("alert")}<div class="bn-body"><b>Approval required</b> — a bond proposal is waiting. Nothing is signed while spending is locked; approve it with fresh authentication. <button type="button" class="btn btn-primary btn-sm" id="asReviewBtn" onclick="openAutoStakeModal()">${icon("layers")}Review bond proposal</button></div></div>` : ""}
+    ${pendingHtml}
+    <div class="mt12"><div class="don-label">Automatic bond history</div><div id="asHistory" class="as-hist">${autoHistoryHtml(a)}</div></div>
+    <div class="note mt8">Background signing is not available: while spending is locked every bond needs your approval with fresh authentication. Disabling automatic staking stops new signatures immediately. The wallet relocks after each bond. Fails closed on restore, recovery or identity change; never makes ordinary sends.</div>
+  </div>`;
+}
+/* Settings → Staking automation card #autoStakeCard. */
+function autoStakeSettingsCardHtml() {
+  const a = autoStatus();
+  const k = autoStateKey(a);
+  const autoOn = a.auto === true;
+  const needs = autoNeedsApproval(a);
+  const termRaw = String(a.term || (autoOn || a.term_approved === true ? "open" : "")).trim();
+  const termApproved = a.term_approved !== false && !!termRaw;
+  const termLabel = termRaw === "open" || termRaw === "" ? "Open-ended" : termRaw;
+  const termTxt = termApproved ? "Approved term: " + termLabel + " (" + (termRaw || "open") + ")" : "Approved term: not approved";
+  const idRaw = a.identity || a.wallet_binding || a.owner_identity || a.binding || a.wallet_fingerprint || a.identity_fingerprint || a.owner_fingerprint || "";
+  const idTxt = typeof idRaw === "string" ? idRaw : idRaw && typeof idRaw === "object" ? String(idRaw.fingerprint || idRaw.id || idRaw.hash || idRaw.binding || "") : "";
+  const idShort = idTxt ? (idTxt.length > 22 ? idTxt.slice(0, 10) + "…" + idTxt.slice(-8) : idTxt) : a.identity_bound === true ? "bound (fingerprint not reported)" : a.identity_bound === false ? "not bound" : "—";
+  const feeNow = a.max_fee_atoms != null && isFinite(Number(a.max_fee_atoms)) ? Number(a.max_fee_atoms) : 0;
+  const feeVal = formOr("as.fee", atomsDecimalText(feeNow) || "0");
+  const bgPerm = "Background signing: not available — every bond needs your approval while spending is locked";
+  const needTxt = String(a.message || a.reason || "").trim() || "a 100 Z0 bond proposal is waiting for your approval.";
+  return `<div class="card mt16" id="autoStakeCard">
+    <div class="card-h"><div class="card-ic">${icon("layers")}</div><h2>Automatic Staking</h2><span class="sp"></span><span class="chip ${autoStateTone(k)}" id="asSettingsState">${esc(AUTO_STATE_LABELS[k] || "Off")}</span></div>
+    <div class="note">When enabled, automatic staking proposes one 100 Z0 bond owned by this wallet whenever confirmed spendable funds reach 110 Z0. Off by default.</div>
+    ${needs ? `<div class="banner warn mt12" id="asApprovalNeeded" role="status">${icon("alert")}<div class="bn-body"><b>Approval required</b> — ${esc(needTxt)} <button type="button" class="btn btn-primary btn-sm" id="asReviewBtnSettings" onclick="openAutoStakeModal()">${icon("layers")}Review bond proposal</button></div></div>` : ""}
+    <div class="lrow wrap mt8">
+      <div class="lr-ic neutral">${icon("layers")}</div>
+      <div class="lr-main"><div class="lr-t">Automatic staking</div><div class="lr-s">100 Z0 bond at 110 Z0 confirmed spendable · fees capped · fresh authentication each time</div></div>
+      <div class="lr-right"><button type="button" class="switch ${autoOn ? "on" : ""}" id="setAutoStake" role="switch" aria-checked="${autoOn}" aria-label="Automatic staking" onclick="toggleAutoStake()"></button></div>
+    </div>
+    <div class="rows tight mt12">
+      ${krow("Term", `<span id="asTerm">${esc(termTxt)}</span>`)}
+      ${krow("Fee limit (Z0)", `<div class="rowf as-inline"><input id="asFeeLimit" class="input as-num" inputmode="decimal" aria-label="Fee limit in Z0" value="${esc(feeVal)}" oninput="S.forms['as.fee']=this.value"><button type="button" class="btn btn-soft btn-sm" id="asFeeSave" onclick="saveAutoFee()">${icon("check")}Save fee limit</button></div>`)}
+    </div>
+    <div class="note mt8" id="asBgPerm">${esc(bgPerm)}</div>
+    <div class="rows tight mt8">
+      ${krow("Approved wallet binding", `<span class="mono tiny" id="asIdentity" title="${esc(idTxt || "no wallet binding reported")}">${esc(idShort)}</span>`)}
+    </div>
+    <div class="rowf mt12"><button type="button" class="btn btn-ghost" id="asRevoke" onclick="revokeAutoStake()" ${autoOn || a.authorised === true ? "" : "disabled"}>${icon("x")}Revoke automatic staking</button></div>
+    <div class="note mt8" id="asHelp">Automatic staking never signs while spending is locked: it queues a proposal and you approve it with fresh authentication. Every bond is exactly 100 Z0 owned by this wallet; confirmed spendable funds of 110 Z0 or more trigger one proposal at a time. Fees are capped at the fee limit you set, and a fee above the limit or a remainder below 10 Z0 is shown for your explicit approval. Disabling stops new signatures immediately. Automatic staking fails closed on restore, recovery or identity change, and it never makes ordinary sends.</div>
+  </div>`;
+}
+function autoModalState() {
+  if (!S.autoModal || typeof S.autoModal !== "object") {
+    S.autoModal = { preview: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false };
+  }
+  return S.autoModal;
+}
+/* Bond approval modal #asApprovalModal (opened from Staking #asReviewBtn and Settings
+   #asReviewBtnSettings). Nothing is signed while spending is locked: fresh authentication
+   refreshes the preview (POST /api/autostake/approve/prepare) and the owner must then press
+   Confirm & create bond (confirm dialog, then POST /api/autostake/approve/commit). */
+function renderAutoStakeModal() {
+  const m = autoModalState();
+  const pv = autoPlanView(m.preview, { disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  const hasPreview = !!m.preview;
+  const ineligibleReason = hasPreview ? planIneligibleReason(m.preview) : "";
+  const stNow = autoStatus();
+  const stWhy = String(stNow.message || stNow.reason || "").trim();
+  const notApprovalReason = hasPreview && m.approvalRequired !== true ? planReasonText(m.preview) || stWhy || "No bond approval is required right now." : "";
+  const reasonText = ineligibleReason || notApprovalReason;
+  const confirmShown = hasPreview && m.approvalRequired === true;
+  const confirmDisabled = !confirmShown || !!ineligibleReason || m.loading === true;
+  const changedWarn = m.previewChanged || m.changed ? `<div class="banner warn mt8" id="asPreviewChanged" role="status">${icon("alert")}<div class="bn-body">Inputs or fees changed — review the refreshed preview and confirm again</div></div>` : "";
+  const errHtml = m.error ? `<div class="banner bad mt8" id="asModalErr" role="alert">${icon("alert")}<div class="bn-body">${esc(m.error)}</div></div>` : "";
+  const reasonHtml = reasonText ? `<div class="banner warn mt8" id="asPlanReason" role="status">${icon("info")}<div class="bn-body">${esc(reasonText)}</div></div>` : "";
+  const html = `<div id="asApprovalModal">
+    ${modalHead("Approve automatic bond proposal", "layers", "One automatic bond of exactly " + esc(fmtAtomsZ0(bondAtoms)) + " owned by this wallet. Nothing is signed while spending is locked.")}
+    <div class="modal-body">
+      <div class="rows tight">
+        ${krow("Bond amount", `<b id="asPlanBond">${esc(fmtAtomsZ0(bondAtoms))}</b>`)}
+        ${krow("Owner", `<span id="asPlanOwner">This wallet</span>`)}
+        ${krow("Fee", `<span id="asPlanFee">${esc(fmtAtomsZ0(pv.feeAtoms))}</span>`)}
+        ${krow("Total fee limit", `<span id="asPlanMaxFee">${esc(fmtAtomsZ0(pv.maxFeeAtoms))}</span>`)}
+        ${krow("Remaining spendable after", `<span id="asPlanRemaining">${esc(fmtAtomsZ0(pv.remainingAfterAtoms))}</span>`)}
+      </div>
+      ${pv.prepRequired ? `<div class="banner info mt8" id="asPlanPrep">${icon("info")}<div class="bn-body">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.</div></div>` : ""}
+      ${pv.disclosure ? `<div class="banner warn mt8" id="asPlanDisclosure" role="status">${icon("alert")}<div class="bn-body">${esc(pv.disclosure)}</div></div>` : ""}
+      ${changedWarn}
+      ${reasonHtml}
+      ${errHtml}
+      <div class="note mt8" id="asLockNote">${icon("lock", "sm")} Nothing is signed while spending is locked. A fresh authentication is required for each bond.</div>
+      ${m.loading ? `<div class="loading mt8" id="asModalBusy"><span class="spinner"></span>${hasPreview ? "Confirming…" : "Refreshing the bond preview…"}</div>` : ""}
+      ${!hasPreview && !m.loading ? `<div class="note mt8" id="asPreviewHint">Press Approve with fresh authentication to refresh the exact plan, fee and remaining balance. The confirmation button appears after the backend refreshes the preview.</div>` : ""}
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" onclick="closeOverlay()">Close</button>
+      <span class="sp"></span>
+      <button type="button" class="btn btn-soft" id="asApproveBtn" onclick="asApprovePrepare()" ${m.loading ? "disabled" : ""}>${icon("shield-plain")}Approve with fresh authentication</button>
+      ${confirmShown ? `<button type="button" class="btn btn-primary" id="asConfirmBondBtn" onclick="asConfirmBondCommit()" ${confirmDisabled ? "disabled" : ""}>${icon("check")}Confirm &amp; create bond</button>` : ""}
+    </div>
+  </div>`;
+  openOverlay(html, "wide");
+  overlayOnClose = null;
+}
+function openAutoStakeModal() {
+  S.autoModal = { preview: null, intentId: null, previewChanged: false, disclosureText: "", feeDisclosure: false, approvalRequired: false, error: "", loading: false, changed: false };
+  const mine = S.autoModal;
+  renderAutoStakeModal();
+  // Quietly refresh the status so the plan shown before approval is current; never clobber an
+  // approval that started meanwhile (loading) or a preview that already arrived.
+  refreshAuxStatus()
+    .then(() => {
+      if (S.autoModal === mine && !mine.preview && !mine.loading && overlayKind === "dialog" && overlayOpen()) renderAutoStakeModal();
+    })
+    .catch(() => {});
+}
+/* ---- Approval flow: fresh auth -> prepare -> owner confirms -> commit; never signs while locked ---- */
+async function asApprovePrepare() {
+  const m = autoModalState();
+  if (m.loading) return;
+  m.error = "";
+  m.changed = false;
+  m.loading = true;
+  renderAutoStakeModal();
+  const ok = await reauth("Approve the automatic bond proposal: confirm your wallet passphrase to refresh the exact plan and fee.");
+  if (!ok) {
+    m.loading = false;
+    renderAutoStakeModal();
+    return;
+  }
+  await asPrepareRequest(true);
+}
+async function asPrepareRequest(mayReauth) {
+  const m = autoModalState();
+  m.loading = true;
+  m.error = "";
+  renderAutoStakeModal();
+  let res = null;
+  try {
+    res = await postJ("/api/autostake/approve/prepare", {});
+  } catch (e) {
+    const msg = String((e && e.message) || "");
+    if (/reauth required/i.test(msg) && mayReauth) {
+      const ok = await reauth("Confirm your wallet passphrase again to refresh the automatic bond preview.");
+      if (!ok) {
+        m.loading = false;
+        renderAutoStakeModal();
+        return;
+      }
+      return await asPrepareRequest(false);
+    }
+    m.loading = false;
+    m.preview = null;
+    m.approvalRequired = false;
+    m.error = (e && e.code === "http_404") || /Unexpected response|\(404\)|not found/i.test(msg) ? "Not available in this preview" : msg || "Could not prepare the bond preview";
+    renderAutoStakeModal();
+    return;
+  }
+  m.loading = false;
+  const plan = res && res.plan && typeof res.plan === "object" ? res.plan : res && res.preview && typeof res.preview === "object" ? res.preview : null;
+  if (!plan) {
+    m.preview = null;
+    m.approvalRequired = false;
+    m.error = "The bond preview response did not include a plan.";
+    renderAutoStakeModal();
+    return;
+  }
+  m.preview = plan;
+  m.intentId = res && res.intent_id != null ? res.intent_id : null;
+  m.previewChanged = !!(res && res.preview_changed === true);
+  m.changed = false;
+  const disc = res && res.disclosure_text != null ? String(res.disclosure_text) : "";
+  const planDisc = plan && plan.disclosure_text != null ? String(plan.disclosure_text) : "";
+  m.disclosureText = disc || planDisc || m.disclosureText || "";
+  m.feeDisclosure = !!(res && res.fee_disclosure === true) || m.disclosureText !== "";
+  const hasAR = !!(res && Object.prototype.hasOwnProperty.call(res, "approval_required") && res.approval_required != null);
+  m.approvalRequired = hasAR ? res.approval_required === true : !planIneligibleReason(plan);
+  m.error = "";
+  // Refresh the status first so a not-approvable preview can show the backend's refreshed reason.
+  try {
+    await refreshAuxStatus();
+  } catch (e) {}
+  renderAutoStakeModal();
+}
+async function asConfirmBondCommit() {
+  const m = autoModalState();
+  if (m.loading || !m.preview || m.approvalRequired !== true || planIneligibleReason(m.preview)) return;
+  const pv = autoPlanView(m.preview, { disclosure_text: m.disclosureText, fee_disclosure: m.feeDisclosure });
+  const bondAtoms = pv.bondAtoms != null ? pv.bondAtoms : 10000000000;
+  const body = `<p>Create one automatic bond of <b>${esc(fmtAtomsZ0(bondAtoms))}</b> owned by this wallet?</p>
+    <div class="rows tight">
+      ${krow("Bond amount", esc(fmtAtomsZ0(bondAtoms)))}
+      ${krow("Fee", esc(fmtAtomsZ0(pv.feeAtoms)))}
+      ${krow("Total fee limit", esc(fmtAtomsZ0(pv.maxFeeAtoms)))}
+      ${krow("Remaining spendable after", esc(fmtAtomsZ0(pv.remainingAfterAtoms)))}
+    </div>
+    ${pv.prepRequired ? `<p class="note mt8">Same-wallet preparation: moves ${esc(fmtAtomsZ0(bondAtoms))} into one note for this wallet only — no external payment.</p>` : ""}
+    ${pv.disclosure ? `<p class="note mt8">${esc(pv.disclosure)}</p>` : ""}
+    <p class="note mt8">Funds leave spendable balance and are locked in the bond(s); unbonding exits 7 epochs after the request epoch. The wallet relocks after the bond is created.</p>`;
+  const ok = await confirmDlg({ title: "Confirm automatic bond", icon: "layers", danger: true, confirmText: "Confirm & create bond", cancelText: "Cancel", body });
+  if (!ok) {
+    renderAutoStakeModal();
+    return;
+  }
+  m.loading = true;
+  m.error = "";
+  renderAutoStakeModal();
+  const payload = m.feeDisclosure ? { owner_confirmed_fee: true } : {};
+  let res = null;
+  try {
+    res = await postJ("/api/autostake/approve/commit", payload);
+  } catch (e) {
+    const msg = String((e && e.message) || "");
+    m.loading = false;
+    if (/reauth required/i.test(msg)) {
+      // Fresh window expired: authenticate again and retry PREPARE only (never auto-commit).
+      m.preview = null;
+      m.approvalRequired = false;
+      m.previewChanged = false;
+      renderAutoStakeModal();
+      const ok2 = await reauth("Confirm your wallet passphrase again to refresh the automatic bond preview.");
+      if (ok2) return await asPrepareRequest(false);
+      renderAutoStakeModal();
+      return;
+    }
+    if (/changed|no longer eligible|proposal cancelled/i.test(msg)) {
+      // Inputs or fees changed on the backend: a new fresh approval is required; never auto-commit.
+      m.preview = null;
+      m.approvalRequired = false;
+      m.previewChanged = true;
+      m.changed = true;
+      m.error = msg;
+      renderAutoStakeModal();
+      try {
+        await refreshAuxStatus();
+      } catch (e2) {}
+      renderView(false);
+      return;
+    }
+    m.error = (e && e.code === "http_404") || /Unexpected response|\(404\)|not found/i.test(msg) ? "Not available in this preview" : msg || "Could not create the bond";
+    renderAutoStakeModal();
+    return;
+  }
+  m.loading = false;
+  m.preview = null;
+  m.approvalRequired = false;
+  m.previewChanged = false;
+  m.changed = false;
+  m.intentId = res && res.intent_id != null ? res.intent_id : m.intentId;
+  S.autoPendingUntil = Date.now() + 120000;
+  closeOverlay(true);
+  toast("Automatic bond submitted — pending confirmation", "ok", 3600);
+  try {
+    await refreshStatus(true);
+  } catch (e) {}
+  startAutoPoll();
+}
+let autoPollTimer = null;
+function stopAutoPoll() {
+  if (autoPollTimer) {
+    try {
+      clearInterval(autoPollTimer);
+    } catch (e) {}
+    autoPollTimer = null;
+  }
+}
+/* After a confirmed commit, poll /api/autostake/status until the state leaves Pending (confirmed,
+   failed, waiting, off or paused) or the timeout passes, updating the Staking card meanwhile. */
+function startAutoPoll() {
+  stopAutoPoll();
+  const t0 = Date.now();
+  autoPollTimer = setInterval(async () => {
+    if (document.hidden) return;
+    try {
+      await refreshAuxStatus();
+    } catch (e) {}
+    try {
+      renderView(false);
+    } catch (e) {}
+    const k = autoStateKey(autoStatus());
+    if (k === "confirmed" || k === "failed" || k === "waiting" || k === "off" || k === "paused") {
+      stopAutoPoll();
+      try {
+        await refreshStatus(true);
+      } catch (e) {}
+    } else if (Date.now() - t0 > 180000) {
+      stopAutoPoll();
+      try {
+        await refreshStatus(true);
+      } catch (e) {}
+    }
+  }, 1500);
+}
+function toggleAutoStake() {
+  const a = autoStatus();
+  return setAutoStake(!(a.auto === true));
+}
+async function revokeAutoStake() {
+  const a = autoStatus();
+  if (a.auto === true) return setAutoStake(false);
+  if (a.authorised !== true) return;
+  try {
+    await postJ("/api/autostake/disable", {});
+    toast("Automatic staking revoked — no new signatures", "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not revoke automatic staking");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    renderView(true);
+  }
+}
+/* Turning automatic staking on FIRST runs the fresh-auth flow (reauth modal); cancelling reverts
+   the switch and sends nothing. On success POST /api/autostake/enable with the open-ended term
+   and the fee limit from #asFeeLimit (default 0). Turning it off POSTs /api/autostake/disable. */
+async function setAutoStake(on) {
+  on = !!on;
+  const a = autoStatus();
+  const cur = a.auto === true;
+  if (on === cur) return;
+  if (on) {
+    const feeDef = a.max_fee_atoms != null && isFinite(Number(a.max_fee_atoms)) ? atomsDecimalText(a.max_fee_atoms) : "0";
+    const rawFee = S.forms["as.fee"] !== undefined && String(S.forms["as.fee"]).trim() !== "" ? String(S.forms["as.fee"]).trim() : feeDef || "0";
+    const feeAtoms = z0ToAtomsExact(rawFee);
+    if (feeAtoms == null) {
+      toast("Enter a fee limit in Z0 with up to 8 decimals", "bad");
+      return;
+    }
+    const ok = await reauth("Enable automatic staking for this wallet? Confirm your wallet passphrase. A 100 Z0 bond is proposed whenever confirmed spendable funds reach 110 Z0; nothing is ever signed while spending is locked.");
+    if (!ok) {
+      toast("Automatic staking not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return;
+    }
+    try {
+      const payload = { term: "open", max_fee_atoms: feeAtoms, max_fee_z0: atomsDecimalText(feeAtoms) || "0" };
+      await withFresh(() => postJ("/api/autostake/enable", payload), "Enable automatic staking");
+      delete S.forms["as.fee"];
+      toast("Automatic staking enabled — open-ended term, 100 Z0 bonds", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not enable automatic staking");
+    }
+  } else {
+    try {
+      await postJ("/api/autostake/disable", {});
+      toast("Automatic staking disabled — no new bonds will be proposed", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not disable automatic staking");
+    }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+async function saveAutoFee() {
+  const a = autoStatus();
+  const raw = S.forms["as.fee"] !== undefined ? S.forms["as.fee"] : atomsDecimalText(a.max_fee_atoms != null ? a.max_fee_atoms : 0);
+  const atoms = z0ToAtomsExact(raw);
+  if (atoms == null) {
+    toast("Enter a fee limit in Z0 with up to 8 decimals", "bad");
+    return;
+  }
+  const z0 = atomsDecimalText(atoms) || "0";
+  const ok = await reauth("Change the automatic staking fee limit? Confirm your wallet passphrase.");
+  if (!ok) {
+    renderView(true);
+    return;
+  }
+  try {
+    try {
+      await postJ("/api/autostake/fee", { max_fee_atoms: atoms, max_fee_z0: z0 });
+    } catch (e) {
+      const msg = String((e && e.message) || "");
+      // Backends without a separate fee endpoint accept the limit through enable (same term).
+      if (/Unexpected response|\(404\)|http_404|not found/i.test(msg) && a.auto === true) await postJ("/api/autostake/enable", { term: a.term || "open", max_fee_atoms: atoms, max_fee_z0: z0 });
+      else throw e;
+    }
+    delete S.forms["as.fee"];
+    toast("Fee limit saved: " + z0 + " Z0", "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not save the fee limit");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    renderView(true);
+  }
+}
+
+/* ---- Live balances while locked: read-only full view key monitoring (Settings -> Wallet) ---- */
+function watchFallbackFromForm() {
+  const w = watchStatus();
+  const cur = w.fallback_seconds != null && isFinite(Number(w.fallback_seconds)) ? Math.round(Number(w.fallback_seconds)) : 60;
+  const raw = S.forms["watch.fallback"] !== undefined && String(S.forms["watch.fallback"]).trim() !== "" ? String(S.forms["watch.fallback"]).trim() : String(cur);
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!isFinite(n) || n < 30 || n > 600) return null;
+  return Math.round(n);
+}
+function toggleWatch() {
+  return setWatch(!(watchStatus().watch === true));
+}
+/* Enabling (and changing the interval while enabled) requires the fresh-auth flow; cancelling
+   sends nothing and leaves the switch unchanged. Disabling removes access immediately. */
+async function setWatch(on) {
+  on = !!on;
+  const cur = watchStatus().watch === true;
+  if (on === cur) return;
+  if (on) {
+    const secs = watchFallbackFromForm();
+    if (secs == null) {
+      toast("Fallback interval must be between 30 and 600 seconds", "bad");
+      return;
+    }
+    const ok = await reauth("Enable live balances while locked? Confirm your wallet passphrase. Read-only monitoring uses the official full view key and never gets spending keys.");
+    if (!ok) {
+      toast("Live balances not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return;
+    }
+    try {
+      await withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Enable live balances while locked");
+      delete S.forms["watch.fallback"];
+      toast("Live balances while locked enabled", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not enable live balances");
+    }
+  } else {
+    try {
+      await postJ("/api/watch/disable", {});
+      toast("Live balances while locked disabled — monitor access removed", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not disable live balances");
+    }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+async function saveWatchFallback() {
+  const secs = watchFallbackFromForm();
+  if (secs == null) {
+    toast("Fallback interval must be between 30 and 600 seconds", "bad");
+    return;
+  }
+  if (watchStatus().watch !== true) {
+    S.forms["watch.fallback"] = String(secs);
+    toast("Fallback interval saved — it applies when live balances are enabled", "ok");
+    renderView(true);
+    return;
+  }
+  const ok = await reauth("Change the live-balance fallback scan interval? Confirm your wallet passphrase.");
+  if (!ok) {
+    renderView(true);
+    return;
+  }
+  try {
+    await withFresh(() => postJ("/api/watch/enable", { fallback_seconds: secs }), "Change the live-balance fallback interval");
+    delete S.forms["watch.fallback"];
+    toast("Fallback interval saved: " + secs + " seconds", "ok");
+  } catch (e) {
+    toastApiErr(e, "Could not save the fallback interval");
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    renderView(true);
+  }
+}
+function liveBalancesCardHtml() {
+  const w = watchStatus();
+  const on = w.watch === true;
+  const fb = w.fallback_seconds != null && isFinite(Number(w.fallback_seconds)) ? Math.round(Number(w.fallback_seconds)) : 60;
+  const fbVal = formOr("watch.fallback", String(fb));
+  const snap = balanceSnapshot();
+  const stLine = on ? snap.stateLabel + " · " + snap.indicatorText + (snap.statusText ? " — " + snap.statusText : "") : "Off — balances come from the unlocked wallet session only (cached snapshot while locked).";
+  return `<div class="card mt16" id="liveBalancesCard">
+    <div class="card-h"><div class="card-ic blue">${icon("eye")}</div><h2>Live balances while locked</h2><span class="sp"></span><span class="chip ${snap.tone}" id="watchStateChip">${esc(snap.stateLabel)}</span></div>
+    <div class="lrow wrap">
+      <div class="lr-ic neutral">${icon("eye")}</div>
+      <div class="lr-main"><div class="lr-t">Live balances while locked (read-only full view key)</div><div class="lr-s">Show the exact wallet balance on Overview, Wallet, Staking and Rewards while spending stays locked. Off by default.</div></div>
+      <div class="lr-right"><button type="button" class="switch ${on ? "on" : ""}" id="setWatch" role="switch" aria-checked="${on}" aria-label="Live balances while locked" onclick="toggleWatch()"></button></div>
+    </div>
+    <div class="rows tight mt12">
+      ${krow("Status", `<span id="watchStateText">${esc(stLine)}</span>`)}
+      ${krow("Fallback scan interval (seconds)", `<div class="rowf as-inline"><input id="setWatchFallback" class="input as-num" type="number" min="30" max="600" step="1" inputmode="numeric" aria-label="Fallback scan interval in seconds" value="${esc(fbVal)}" oninput="S.forms['watch.fallback']=this.value"><button type="button" class="btn btn-soft btn-sm" id="setWatchFallbackSave" onclick="saveWatchFallback()">${icon("check")}Save interval</button></div>`)}
+    </div>
+    ${on ? `<div class="rowf mt12"><button type="button" class="btn btn-ghost" id="watchRevoke" onclick="setWatch(false)">${icon("trash")}Revoke live-balance access</button></div>` : ""}
+    <div class="note mt8" id="watchHelp">Uses the official full view key capability, read-only: no spending keys are created or used, no spending RPC is called and there is no public RPC fallback. The view material is sealed with the device Keystore and kept out of exports, logs and notifications; opting out removes access. Live (green) only with a healthy synced node and a fresh canonical full-view scan; yellow means catching up or cached; red means failed or disconnected. The same snapshot is shown consistently on Overview, Wallet, Staking and Rewards, and the eye stays closed while spending is locked.</div>
+  </div>`;
+}
+
+/* ---- Wallet notifications (Settings -> Alerts) ---- */
+const ALERT_KIND_TITLES = {
+  deposit: "New deposit",
+  mining_mature: "Mining reward matured",
+  staking_mature: "Staking reward matured",
+  bond_confirmed: "Bond created",
+  bond_failed: "Automatic bond failed",
+  monitor_failed: "Balance monitoring interrupted",
+  mining_reward_matured: "Mining reward matured",
+  staking_reward_matured: "Staking reward matured",
+  bondconfirmed: "Bond created",
+  bondfailed: "Automatic bond failed",
+  monitorfailed: "Balance monitoring interrupted",
+  miningrewardmatured: "Mining reward matured",
+  stakingrewardmatured: "Staking reward matured",
+};
+function alertEntryTitle(e) {
+  if (typeof e === "string") return e;
+  if (!e || typeof e !== "object") return "Wallet alert";
+  if (e.title != null && String(e.title).trim()) return String(e.title);
+  if (e.label != null && String(e.label).trim()) return String(e.label);
+  const k = String(e.kind || e.type || e.event || "").toLowerCase();
+  return ALERT_KIND_TITLES[k] || (k ? k.replace(/_/g, " ") : "Wallet alert");
+}
+function alertEntryTime(e) {
+  if (!e || typeof e !== "object") return null;
+  const t = e.at != null ? e.at : e.time != null ? e.time : e.ts != null ? e.ts : e.unix != null ? e.unix : e.timestamp != null ? e.timestamp : null;
+  const n = snapNum(t);
+  return n != null && n > 0 ? n : null;
+}
+function alertsHistoryDedup(list) {
+  const out = [];
+  const seen = {};
+  (Array.isArray(list) ? list : []).forEach((e) => {
+    const title = alertEntryTitle(e);
+    const time = alertEntryTime(e);
+    const key = e && typeof e === "object" && e.id != null ? "id:" + String(e.id) : "k:" + String((e && (e.kind || e.type || e.event)) || "") + "|" + title + "|" + String(time == null ? "" : time);
+    if (seen[key]) return;
+    seen[key] = true;
+    out.push({ title: title, time: time });
+  });
+  return out;
+}
+/* Wallet notifications card: #setAlerts switch, #alertsBlocked when system notifications are
+   denied, deduplicated #alertsHistory and the private-by-default note. The switch deliberately
+   does not use the legacy .switch class so the existing three dashboard alert toggles above stay
+   the only .switch controls on this page. */
+function walletAlertsCardHtml() {
+  const al = alertsStatus();
+  const on = al.notifications === true;
+  const blocked = al.permission === "denied" || al.system_blocked === true;
+  const hist = alertsHistoryDedup(al.history);
+  const rows = hist.length
+    ? hist
+        .map((h) => `<div class="lrow"><div class="lr-ic neutral">${icon("bell")}</div><div class="lr-main"><div class="lr-t">${esc(h.title)}</div><div class="lr-s">${h.time != null ? esc(fmtDateTime(h.time)) : "time not reported"}</div></div></div>`)
+        .join("")
+    : `<div class="empty">${icon("bell")}<b>No wallet alerts yet</b><span>Deposits, matured rewards, automatic bond results and monitor failures appear here.</span></div>`;
+  return `<div class="card mt16" id="alertsCard">
+    <div class="card-h"><div class="card-ic violet">${icon("bell")}</div><h2>Wallet Notifications</h2><span class="sp"></span>${blocked ? "" : `<span class="chip ${on ? "ok" : "neutral"}" id="alertsStateChip">${on ? "On" : "Off"}</span>`}</div>
+    <div class="lrow wrap">
+      <div class="lr-ic neutral">${icon("bell")}</div>
+      <div class="lr-main"><div class="lr-t">Wallet notifications</div><div class="lr-s">Deposits, matured mining/staking rewards, automatic bond confirmed/failed and monitor failures. Off by default.</div></div>
+      <div class="lr-right"><button type="button" class="aswitch ${on ? "on" : ""}" id="setAlerts" role="switch" aria-checked="${on}" aria-label="Wallet notifications" onclick="toggleWalletAlerts()"></button></div>
+    </div>
+    ${blocked ? `<div class="banner warn mt12" id="alertsBlocked" role="status">${icon("alert")}<div class="bn-body">System notifications are blocked — alerts stay in the in-app history.</div></div>` : ""}
+    <div class="note mt8">Amounts, addresses and identifiers are hidden on the Android lock screen by default. Notifications never include private keys, view keys, passphrases or transaction secrets.</div>
+    <div class="mt12"><div class="don-label">In-app alert history${hist.length ? " (" + hist.length + ")" : ""}</div><div id="alertsHistory" class="list">${rows}</div></div>
+  </div>`;
+}
+function toggleWalletAlerts() {
+  return setWalletAlerts(!(alertsStatus().notifications === true));
+}
+async function setWalletAlerts(on) {
+  on = !!on;
+  const cur = alertsStatus().notifications === true;
+  if (on === cur) return;
+  if (on) {
+    const ok = await reauth("Enable wallet notifications? Confirm your wallet passphrase. Alerts are generic and hide amounts, addresses and identifiers on the lock screen.");
+    if (!ok) {
+      toast("Wallet notifications not enabled — confirmation cancelled", "info");
+      renderView(true);
+      return;
+    }
+    try {
+      if (nativeHas("requestNotifications")) Z0Native.requestNotifications();
+    } catch (e) {}
+    try {
+      await withFresh(() => postJ("/api/alerts/settings", { notifications: true }), "Enable wallet notifications");
+      toast("Wallet notifications enabled", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not enable wallet notifications");
+    }
+  } else {
+    try {
+      await postJ("/api/alerts/settings", { notifications: false });
+      toast("Wallet notifications disabled", "ok");
+    } catch (e) {
+      toastApiErr(e, "Could not disable wallet notifications");
+    }
+  }
+  try {
+    await refreshStatus(true);
+  } catch (e) {
+    try {
+      await refreshAuxStatus();
+    } catch (e2) {}
+    renderView(true);
+  }
+}
+
+/* ---- Storage Saver forecast contract section (#saverForecastV2) ----
+   Contract values come from status.storage_saver.forecast.contract (preferred), then
+   status.storage_saver.contract, then the /api/storage/forecast endpoint response. When none is
+   present the section is not rendered (older backends keep the existing card unchanged). */
+function fcContractOf(st) {
+  const sources = [];
+  if (st && typeof st === "object" && st.storage_saver && typeof st.storage_saver === "object") sources.push(st.storage_saver);
+  if (S.status && S.status.storage_saver && typeof S.status.storage_saver === "object") sources.push(S.status.storage_saver);
+  const looksLikeContract = (o) => !!o && typeof o === "object" && (o.measured_gb_day !== undefined || o.free_after_gb !== undefined || o.model_label !== undefined || o.projected_30d_gb !== undefined || o.days_to_eligibility !== undefined);
+  for (const ss of sources) {
+    const f = ss.forecast && typeof ss.forecast === "object" ? ss.forecast : null;
+    if (f && f.contract && typeof f.contract === "object") return f.contract;
+    if (ss.contract && typeof ss.contract === "object") return ss.contract;
+    if (looksLikeContract(f)) return f;
+  }
+  const top = S.status && S.status.contract && typeof S.status.contract === "object" ? S.status.contract : null;
+  if (looksLikeContract(top)) return top;
+  const g = S.storageForecast;
+  if (g && typeof g === "object") {
+    if (g.contract && typeof g.contract === "object") return g.contract;
+    const gf = g.forecast && typeof g.forecast === "object" ? g.forecast : null;
+    if (gf && gf.contract && typeof gf.contract === "object") return gf.contract;
+    if (looksLikeContract(gf)) return gf;
+    if (looksLikeContract(g)) return g;
+  }
+  return null;
+}
+/* Two-decimal contract string ("6.63") or null; numbers are formatted to two decimals. */
+function fcv2Fmt(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return isFinite(v) ? v.toFixed(2) : null;
+  const t = String(v).trim();
+  if (!/^-?\d+(\.\d+)?$/.test(t)) return null;
+  const n = Number(t);
+  return isFinite(n) ? n.toFixed(2) : null;
+}
+function fcv2Int(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return isFinite(n) ? Math.trunc(n) : null;
+}
+function fcv2Group(n) {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+function saverForecastV2Html(st) {
+  const c = fcContractOf(st);
+  if (!c) return "";
+  const phase = c.phase != null && String(c.phase).trim() !== "" ? String(c.phase) : null;
+  const measured = fcv2Fmt(c.measured_gb_day);
+  const elig = fcv2Int(c.eligibility);
+  const rem = fcv2Int(c.remaining_blocks);
+  const days = fcv2Fmt(c.days_to_eligibility);
+  const extra = fcv2Fmt(c.extra_gb);
+  const freeAfter = fcv2Fmt(c.free_after_gb);
+  const modelLabel = c.model_label != null && String(c.model_label).trim() !== "" ? String(c.model_label) : null;
+  const projMb = fcv2Fmt(c.projected_mb_day);
+  const proj30 = fcv2Fmt(c.projected_30d_gb);
+  const reserveWarn = c.reserve_warning === true;
+  const reclaimWarn = c.reclaim_warning === true;
+  const logical = fcv2Fmt(c.logical_gb_day);
+  const reserveHtml = reserveWarn ? `<div class="banner warn mt8" id="fcReserveWarn" role="status">${icon("alert")}<div class="bn-body">Reserve first: projected free space would fall below the stop reserve.</div></div>` : "";
+  const reclaimHtml = reclaimWarn ? `<div class="banner bad mt8" id="fcReclaimWarn" role="status">${icon("alert")}<div class="bn-body">Reclamation not effective: allocated space is still rising after failed passes — eligibility is not reclamation.</div></div>` : "";
+  const disp = (x) => (x == null ? "—" : x);
+  // Measured (physical allocation) is shown once and never substituted by a model value.
+  const measuredLine = measured != null ? measured + " GB/day" : "Insufficient samples";
+  let logicalText = "—";
+  if (logical != null) logicalText = logical + " GB/day";
+  else if (S.status && S.status.storage && typeof saverGrowthLogical === "function") {
+    try {
+      const lg = saverGrowthLogical(S.status.storage);
+      if (lg && lg.text) logicalText = String(lg.text);
+    } catch (e) {}
+  }
+  const stg = S.status && S.status.storage && typeof S.status.storage === "object" ? S.status.storage : null;
+  const reclaimTxt = c.reclaimed_gb != null && fcv2Fmt(c.reclaimed_gb) != null ? fcv2Fmt(c.reclaimed_gb) + " GB" : stg && stg.reclaimed_bytes != null ? fmtBytes(stg.reclaimed_bytes) : "—";
+  const projectionLine = projMb != null ? projMb + " MB/day" : proj30 != null ? proj30 + " GB over 30 days" : "Insufficient samples";
+  return `<section id="saverForecastV2" class="fcv2" aria-label="Storage forecast verification">
+    <div class="don-label">Storage forecast — measured vs projected</div>
+    <div class="fcv2-grid">
+      <div class="fcv2-row" id="fcPhase">Phase: ${esc(disp(phase))}</div>
+      <div class="fcv2-row" id="fcMeasured">Measured physical growth: ${esc(measured != null ? measured + " GB/day" : "—")}</div>
+      <div class="fcv2-row" id="fcEligible">First eligible block: ${esc(elig != null ? fcv2Group(elig) : "—")}</div>
+      <div class="fcv2-row" id="fcRemaining">Blocks to eligibility: ${esc(rem != null ? String(rem) : "—")}</div>
+      <div class="fcv2-row" id="fcDays">Time to eligibility: ${esc(days != null ? days + " days" : "—")}</div>
+      <div class="fcv2-row" id="fcExtra">Additional growth before eligibility: ${esc(extra != null ? extra + " GB" : "—")}</div>
+      <div class="fcv2-row" id="fcFreeAfter">Free space after growth: ${esc(freeAfter != null ? freeAfter + " GB" : "—")}</div>
+      <div class="fcv2-row" id="fcModel">Model: ${esc(disp(modelLabel))}</div>
+      ${projMb != null ? `<div class="fcv2-row" id="fcProjMb">Projected rate: ${esc(projMb)} MB/day</div>` : ""}
+      <div class="fcv2-row" id="fcProj30">30-day projection: ${esc(proj30 != null ? proj30 + " GB" : "—")}</div>
+    </div>
+    ${reserveHtml}${reclaimHtml}
+    <div class="fcv2-lines">
+      <div id="fcLineMeasured">Measured (physical allocation): ${esc(measuredLine)}</div>
+      <div id="fcLineLogical">Logical growth (not physical): ${esc(logicalText)}</div>
+      <div id="fcLineReclaim">Actual reclamation (reported/punched separate): ${esc(reclaimTxt)}${reclaimWarn ? " — not effective" : ""}</div>
+      <div id="fcLineProjection">Projection (conditional model — not measured): ${esc(projectionLine)}</div>
+    </div>
+  </section>`;
+}
+
+/* ------------------------------------------------------------------------------------------------
    21. Alerts, polling, boot
    ------------------------------------------------------------------------------------------------ */
 function checkAlerts(st) {
@@ -10068,6 +11458,20 @@ function boot() {
     walletEyeDebug,
     stopPolling,
     startPolling,
+    // v3.2.0: snapshot, automatic staking and notification helpers (read-only accessors).
+    balanceSnapshot,
+    fmtAtomsZ0,
+    openAutoStakeModal,
+    refreshAuxStatus,
+    get watchStatus() {
+      return watchStatus();
+    },
+    get autoStake() {
+      return autoStatus();
+    },
+    get alertsStatus() {
+      return alertsStatus();
+    },
   };
   // clock tick every 15 s (keeps the topbar clock fresh without re-rendering)
   setInterval(() => {

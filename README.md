@@ -7,7 +7,7 @@
 Run a full Z0 node on an Android phone or tablet without leaving a PC on. Start in **Voting-only** mode or choose **Full local wallet** to manage payments, bonds and rewards. You can check sync, storage and background services from the same dashboard. No root required.
 
 > [!NOTE]
-> **The latest published stable release is v3.1.0.** The download and update instructions on this page point to the published [v3.1.0 release](https://github.com/gabara88/gabara-z0-android/releases/tag/v3.1.0) until v3.2.0 is published. **v3.2.0 is a local candidate — not yet released, tagged or downloadable.** Its upcoming features are shown below with synthetic fixture screenshots: guided recovery for a voting history from another device, a truthful Storage Saver retention phase and forecast, five themes (Original Dark, Original Light, Eclipse, Nineveh and Kyoto) and embedded core Z0 v3.0.2. Draft release notes: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md).
+> **The latest published stable release is v3.1.0.** The download and update instructions on this page point to the published [v3.1.0 release](https://github.com/gabara88/gabara-z0-android/releases/tag/v3.1.0) until v3.2.0 is published. **v3.2.0 is a local candidate — not yet released, tagged or downloadable.** Its upcoming features are shown below with synthetic fixture screenshots: guided recovery for a voting history from another device, a truthful Storage Saver retention phase and forecast, five themes (Original Dark, Original Light, Eclipse, Nineveh and Kyoto), embedded core Z0 v3.0.2, and the additional release-checks scope — **Automatic Staking in owner-approval mode**, **live balances while locked** (read-only full view key, opt-in), **private wallet alerts** and the **Storage Saver forecast contract view**. Some of that additional scope is deliberately limited or not yet wired on Android; read [What's new in v3.2.0 (draft)](#whats-new-in-v320-draft) and [Known limitations](#known-limitations) before relying on it. Draft release notes: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md).
 
 > [!WARNING]
 > **Experimental community software — use with caution.** Gabara Z0 is an independently developed Android application created by a Z0 enthusiast. It is unaffiliated with the official Z0 development team and is not an official Z0 release. It has been tested on the developer's own devices; compatibility, stability and security cannot be guaranteed across all devices. Start with an empty test wallet. Keep your recovery words offline and verify your backup before updating. Never run two voters with the same identity. Use at your own risk. Feedback, improvements, contributions and forks are welcome.
@@ -39,7 +39,7 @@ See [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md) for the full no
 
 ## What's new in v3.2.0 (draft)
 
-> **Draft — not published or downloadable.** These are the features of the local v3.2.0 candidate on branch `feat/v3.2.0`: app **3.2.0 (versionCode 36)** with embedded core **Z0 v3.0.2**. Every image on this page is a synthetic fixture capture with fictional demo data — no real wallet, address, key, balance, token or device identifier. Draft notes: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md).
+> **Draft — not published or downloadable.** These are the features of the local v3.2.0 candidate on branch `feat/v3.2.0`: app **3.2.0 (versionCode 36)** with embedded core **Z0 v3.0.2**. Every image on this page is a synthetic fixture capture with fictional demo data — no real wallet, address, key, balance, token or device identifier. The additional release-checks scope (Automatic Staking in approval mode, live balances while locked, private wallet alerts and the Storage Saver forecast contract view) is integrated into the dashboard and styled through the five themes; screenshots of the new cards have **not** been captured yet. Draft notes: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md).
 
 ### Five themes: Original Dark, Original Light, Eclipse, Nineveh and Kyoto
 
@@ -85,6 +85,39 @@ The Storage screen now derives a **retention phase** from the running node polic
 [![Node & Storage → Storage in the filling phase: truthful summary, retention phase chip, time to the stop reserve headline, forecast tiles and expandable details](docs/images/gabara/storage-saver.png)](docs/images/gabara/storage-saver.png)
 
 *Synthetic filling-phase fixture in the screenshot: tip 57,793, depth 20,160, first full-proof record 53,001, free 75.0 GB, reserve 5.37 GB, 6.63 GB/day measured over 355 min and 0 B prune-reported → eligible at tip 73,161 (15,368 blocks ≈ 5.34 days); the fill adds ≈ 35.4 GB leaving ≈ 39.6 GB free; the post-fill rate is not yet measurable and the constant-rate figure is labelled as a scenario only.* See **[docs/PRUNING.md](docs/PRUNING.md)**.
+
+**Forecast verification (additional scope).** The Storage and Pruning screens also show the `#saverForecastV2` verification section, fed by `GET /api/storage/forecast` (`forecast::contract_eval`): phase, measured physical growth, first eligible block (`first_full + depth`), blocks and time to eligibility, additional growth before eligibility, free space after that growth, the labelled projected model rate and 30-day projection, reserve and ineffective-reclamation warnings, and separate measured, logical, reclaimed and projection lines. All rates are exact two-decimal decimal strings; the model is never substituted for a measurement; `unconditional_days_left` and `assumes_reclaimed` are always `false`. For the synthetic owner fixture the numbers reconcile as: 6.63 GB/day fill trend, eligibility 73,161, from 57,793 → 15,368 blocks / 5.34 days / 35.38 GB extra growth / 39.62 GB free; projected model 219.15 MB/day and 6.57 GB/30 days; capped model 104.00 MB/day and 3.12 GB/30 days. The 209 MiB/day model (= 219.15 MB/day), the pre-cap recalculation (≈ 196–211 MB/day) and the capped model (≈ 104 MB/day) are separate estimates, and the fill trend is **not** a monthly forecast. Physical reclamation is verified only by the existing Linux hole-punch tests; on-device physical measurement on Android remains unverified.
+
+### Automatic Staking — owner-approval mode (additional scope)
+
+**Settings → Staking automation → Automatic Staking** (`#autoStakeCard`) and **Staking & Voting → Overview → Automatic Staking** (`#asCard`) add an opt-in card that proposes a **100 Z0 bond** when confirmed spendable funds reach **110 Z0**. It is deliberately **approval mode**: the wallet never signs while spending is locked.
+
+- **Off by default for each wallet.** Enabling needs the fresh-authentication window and binds the authorisation to this wallet's stable identity; it fails closed after a restore, wallet journal recovery or identity change. The fee limit defaults to **0** and is capped at 10 Z0.
+- **Exact amounts.** The trigger and the bond use exact integer atoms (110 Z0 = 11,000,000,000 atoms; 100 Z0 = 10,000,000,000 atoms). Immature, bonded, pending, reserved and otherwise unavailable notes are excluded once. Rounded text, incoming-only scans and cached snapshots never authorise a bond.
+- **Fees and preparation.** The fee limit defaults to **0** (cap 10 Z0). The engine's policy (fee above the cap, or a nonzero fee at exactly 110 Z0 leaving less than 10 Z0, requires explicit owner disclosure/confirmation; the denomination is never changed to absorb a fee) is implemented and host-tested. In this approval build the executable plan is fixed at **exactly one 100 Z0 bond, fee 0, no preparation payment**: a request field cannot choose a `send_fee`, and same-wallet preparation is refused by the prepare/commit routes (an exact prepared note, confirmed by the read-only dry run reporting `dry run: nothing created` with no preparation wording, is required). The engine can only ever plan a same-wallet self-payment in the synthetic tests — never an external destination, ordinary send, new beneficiary or limit change.
+- **While locked it only queues.** A durable proposal is stored once and shown as **Approval required**. After fresh authentication the preview is refreshed (read-only dry run) and the owner confirms; if inputs, fees, term, identity or the chain tip changed, fresh authentication and confirmation are required again.
+- **Execution.** A confirmed plan runs only while the wallet is unlocked with the fresh-authentication window, through the normal dashboard job path with the official `z0-wallet stake --amount 100 --max-bonds 1` (zero fee, no `send_fee`, no preparation); the wallet relocks afterwards. A durable intent is saved before the signer starts; lost responses, service death or reboot reconcile the original transaction and never replace it on timeout (confirmation requires exactly one new 100 Z0 bond index versus the pre-commit baseline; ambiguous multiple new bonds stay Pending). History shows amount, fee, state, confirmation height and next action. **Revoke** is immediate and stops new signatures.
+
+> [!IMPORTANT]
+> **Limitation — no automatic signing while locked.** Unattended bond-only signing while spending is locked is **not supported** by the native wallet today (creating a bond needs the owner keys, restricted attestation keys cannot spend, and `z0-wallet-rpc` has no bond method or scoped capability). `background_permission` and `locked_capability` are always `false`, restricted mode stays disabled, and **every bond requires per-bond owner approval**. A locked bond-only capability needs a new key design and an independent security review, which is not part of this candidate. Details: [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md), [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/SECURITY.md](docs/SECURITY.md).
+
+### Live balances while locked — read-only full view key (additional scope)
+
+**Settings → Wallet security → Live balances while locked** (`#liveBalancesCard`) is an opt-in, read-only monitor designed around the official **full view key** capability (`z0-wallet export-view-key --full`; watch-only wallet, no spending keys, no spending RPC and no public RPC fallback). It defaults to **off**, enabling and changing the fallback interval (default 60 s, 30–600 s) require fresh authentication, and **Revoke** is immediate.
+
+- **What a full view can and cannot supply.** A full view gives exact spendable through nullifiers, immature funds, incoming deposits and mining rewards. An incoming-only view is only an upper bound and is reported **Unavailable**. Bonds and staking claim rewards come from separately verified read-only sources or are marked unavailable; pending change and pending outgoing stay separate from confirmed funds, and reward counters are subsets that are never added twice.
+- **One snapshot across the app.** Overview, Wallet, Rewards and the Staking card show the same snapshot with exact decimal amounts, the balance state (**Live**, **Stale**, **Unavailable**, **Cached**), a text and colour indicator — **Green — Live** (healthy synced node and a fresh canonical scan), **Yellow — Catching up or cached**, **Red — Failed or disconnected** — and the source of each field. A fresh partial scan never turns stale totals green. The eye stays closed while spending is locked, disconnected, unknown or backgrounded.
+- **Sealing.** `ViewVault.java` wraps the view material with an AndroidKeyStore AES-256-GCM key (`gabara_z0_watch_v1`) in `run/watch.sealed`; it is never exported, logged or notified, and is wiped on opt-out or identity change. The dashboard never receives the view key through its API.
+
+> [!IMPORTANT]
+> **Limitation — Android scanner not wired (release blocker for device use).** The state machine, routes, snapshot cards and sealing class are implemented and host-tested, but the Android background scanner that would export/enrol the full view key, run the isolated watch-only `z0-wallet-rpc` and write `run/watch.snapshot.json` is **not wired in this candidate**. Without a built snapshot the dashboard shows **Unavailable** (red) — "read-only scanner is not running (no full-view snapshot yet)" — and never falls back to a public RPC or a stale/incoming-only scan to show fresh numbers. Keystore round-trip, screenshot/lock-screen state and Doze catch-up on Android are device-unverified.
+
+### Private wallet alerts (additional scope)
+
+**Settings → Alerts → Wallet notifications** (`#setAlerts`) adds opt-in private alerts for deposits, matured mining and staking rewards, automatic bond creation, bond failures and monitoring interruptions. The policy (`dashboard/src/alerts.rs`, `WalletAlertsPolicy.java`) and the Android channel class (`WalletAlerts.java`, channel `z0-wallet-alerts`, `IMPORTANCE_DEFAULT`, `VISIBILITY_SECRET`) keep lock-screen text generic — no amounts, addresses, txids, heights or identifiers — deduplicate replayed events, never count lifecycle restarts, and fall back gracefully to the in-app history when system notifications are blocked (`#alertsBlocked`, `#alertsHistory`). Enabling needs fresh authentication; disabling is immediate.
+
+> [!IMPORTANT]
+> **Limitation — delivery not wired.** End-to-end delivery from dashboard events to Android system notifications (polling/posting) is **not wired in this candidate**. The policy, channel class and Settings card exist and are host-tested/compile-checked, but a queued bond proposal or a deposit is not guaranteed to raise an Android system notification. Device notification behaviour is device-unverified.
 
 ### Embedded core Z0 v3.0.2
 
@@ -154,10 +187,10 @@ Every screenshot on this page is a synthetic demo captured from the fixture serv
 
 | Section | What you can do |
 | --- | --- |
-| **Overview** | Verified holdings, node sync, staking daemon, voting readiness and storage health at a glance, plus recent activity and network/epoch cards. |
-| **Wallet** | Send and receive Z0, review transactions and check the last wallet scan. |
-| **Staking & Voting** | Review bonds, preview a stake, request an exit, pair a voter and check key registration. |
-| **Rewards** | Review staking rewards separately from payments and mining receipts. Check claimable rewards where supported. |
+| **Overview** | Verified holdings, node sync, staking daemon, voting readiness and storage health at a glance, plus recent activity and network/epoch cards; the shared v3.2.0 wallet balance snapshot (exact amounts, Live/Stale/Unavailable/Cached state and text indicator). |
+| **Wallet** | Send and receive Z0, review transactions and check the last wallet scan; the v3.2.0 balance snapshot with exact spendable, immature, bonded, total, pending change/out, bond count, rewards and per-field sources, plus Settings → Wallet security → Live balances while locked (opt-in; scanner not wired in this candidate). |
+| **Staking & Voting** | Review bonds, preview a stake, request an exit, pair a voter and check key registration; the v3.2.0 Automatic Staking card (approval-mode 100 Z0 bond proposal, fresh-auth approval, history) and the shared balance snapshot. |
+| **Rewards** | Review staking rewards separately from payments and mining receipts. Check claimable rewards where supported; the shared v3.2.0 balance snapshot (reward counters are subsets and are not added twice). |
 | **Mining** | Configure optional CPU pool mining, worker count, charging and temperature limits. Mining starts disabled. |
 | **Node & Storage** | Check peers, block age, sync progress and physical disk usage. |
 | **System** | Inspect service status, resource charts, device compatibility and diagnostic logs. |
@@ -183,6 +216,8 @@ After a core update the first start migrates the bundled files and reopens the s
 **Staking & Voting** has four sub-tabs: **Overview** (composition donut for active, pending, unbonding and exited bonds, epoch and attestation window, the staking daemon card, voting-readiness checklist), **My Bonds** (bond cards with id, amount, activation epoch, status, claims, missed and estimated reward; unbond, withdraw and recover), **Voting** and **Network** (stake, finality, period keys and weekly schedule). Stakes are previewed and confirmed; an unbond exit takes 8 epochs on mainnet.
 
 **Start automatic attestations** launches the official `z0-wallet staking-daemon` with restricted signing. It attests and claims for every active bond in each epoch window and registers weekly/per-period voting keys, while only the staking keystore key stays in memory — see [Can I lock my wallet and keep staking?](#can-i-lock-my-wallet-and-keep-staking).
+
+In the v3.2.0 draft, **Automatic Staking** (Settings → Staking automation, and the Automatic Staking card in Staking & Voting → Overview) is an additional opt-in that proposes one 100 Z0 bond when confirmed spendable reaches 110 Z0. It **never signs while spending is locked**: it queues one durable proposal shown as **Approval required**, and after fresh authentication and a refreshed preview the owner confirms the bond, which is then created through the normal wallet job while unlocked. Automatic attestations and Automatic Staking are separate features — see [Automatic Staking](#automatic-staking--owner-approval-mode-additional-scope).
 
 In the v3.2.0 draft, if the wallet or voter voting history was written on another device, the daemon stops and **Wallet** / **Staking & Voting** show **Automatic attestations stopped** with a guided **Review recovery** path that keeps the original journal byte-for-byte — see [Guided recovery](#guided-recovery-for-a-voting-history-from-another-device) and [docs/RECOVERY.md §5c](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320).
 
@@ -221,6 +256,8 @@ v3.1.0 tightens these controls further: wallet auto-lock tied to user actions, K
 
 The v3.2.0 draft adds guided vote-journal recovery without adding a network listener or privilege: the probe (`vote-journal-status`) is read-only and emits no host hash, installation id, chain id or path; the three new dashboard routes (`POST /api/wallet/vote-journal/{status,prepare,recover}`) sit behind the same loopback session cookie and CSRF token as every other wallet route; recovery requires the device credential, a fresh wallet passphrase for the wallet journal, the owner's confirmation that the previous signer is stopped with automatic restart mechanisms retired, a current verified backup (`run/backup.last.json` — relative paths and digests only, no secrets), stopped writers (the helper also holds the journal's `flock`) and a digest match with the exact bytes the owner reviewed. The helper never edits a host binding, copies a machine id, bypasses registration, drops a record, lowers a floor, overwrites `.old`, rewrites a wallet file or holds spending keys; it signs nothing. The five themes are local procedural artwork with no fetch, storage or timer access, and the Eclipse eye stays decorative and opens only for a confirmed unlocked spending session. See [docs/SECURITY.md](docs/SECURITY.md) and [docs/RECOVERY.md §5c](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320).
 
+The v3.2.0 additional scope adds no new listener, Android permission or signing authority. All 15 new routes (`/api/autostake/*`, `/api/watch/*`, `/api/alerts/*`, `/api/storage/forecast`) sit behind the same loopback session cookie and CSRF token; enabling Automatic Staking or live balances, changing their limits and preparing/committing a bond require the fresh-authentication window, while revoking/cancelling is always allowed and needs no fresh authentication. Automatic Staking never signs while spending is locked (`background_permission` and `locked_capability` are always `false`; restricted mode stays disabled) and the approval path executes only through the normal wallet job after a fresh unlock. Live balances are read-only: the view key never crosses the HTTP API, the Keystore-sealed `run/watch.sealed` is never exported/logged/notified, and there is no public RPC fallback. Wallet alerts carry generic lock-screen text with no amounts, addresses or identifiers. The per-installation files `run/autostake.json`, `run/watch.json`, `run/watch.snapshot.json`, `run/alerts.json` and `run/wallet.identity` are excluded from backups, and authorisations fail closed after restore, recovery or an identity change. The new cards use the existing theme tokens so all five themes apply. See [docs/SECURITY.md](docs/SECURITY.md).
+
 ### Backup and recovery
 
 - **Back up before updating.** Export an app backup in **Settings → Backup & recovery** and make sure your 24 recovery words are offline. Follow the [recovery guide](docs/RECOVERY.md) for wallet backups, the voter key and signing history. Never delete, reset or roll back a signing journal to get past a refusal.
@@ -240,7 +277,7 @@ The v3.2.0 draft adds guided vote-journal recovery without adding a network list
 
 The eye shows the **spending lock**. Check **Staking & Voting** separately for the staking service and voter status, especially after installing an update or restarting the app. Keep the node synced and [allow background operation](docs/MANUFACTURER_GUIDES.md).
 
-**Automatic attestations do not create new bonds.** To stake more Z0, preview the amount and fee, then confirm the transaction yourself.
+**Automatic attestations do not create new bonds.** To stake more Z0, preview the amount and fee, then confirm the transaction yourself. In the v3.2.0 draft, **Automatic Staking** is a separate optional feature (Settings → Staking automation): when confirmed spendable reaches 110 Z0 it proposes one 100 Z0 bond, but it never signs while spending is locked — you must authenticate freshly and confirm the refreshed preview before the bond is created through the normal wallet job. See [Automatic Staking](#automatic-staking--owner-approval-mode-additional-scope).
 
 <details>
 <summary><strong>Automatic attestations have their own status</strong></summary>
@@ -290,7 +327,12 @@ The official Z0 v3.0.0 release reclaims digest-record space on Linux, macOS and 
 
 ## Known limitations
 
-- **v3.2.0 is a draft.** The v3.2.0 candidate on branch `feat/v3.2.0` (app 3.2.0, versionCode 36, embedded core Z0 v3.0.2) is not published, tagged or downloadable, and the v3.2.0 screenshots on this page are synthetic fixture captures of the draft UI. Android WebView rendering of the three illustrated themes and the guided-recovery flow on a real device remain device acceptance; the published stable release is v3.1.0.
+- **v3.2.0 is a draft.** The v3.2.0 candidate on branch `feat/v3.2.0` (app 3.2.0, versionCode 36, embedded core Z0 v3.0.2) is not published, tagged or downloadable, and the v3.2.0 screenshots on this page are synthetic fixture captures of the draft UI. Android WebView rendering of the three illustrated themes and the guided-recovery flow on a real device remain device acceptance; the published stable release is v3.1.0. The additional-scope cards (Automatic Staking, live balances, wallet alerts, forecast verification) are styled through the five themes but no screenshots of them have been captured yet.
+- **Automatic Staking is approval mode only.** Unattended bond-only signing while spending is locked is **not supported** by the native wallet today (the owner keys are needed to create a bond; restricted attestation keys cannot spend; `z0-wallet-rpc` has no bond method or scoped capability). `background_permission` and `locked_capability` are always `false`, restricted mode stays disabled, and every bond needs per-bond fresh owner authentication and confirmation. The acceptance evidence for the bond cases is approval-mode (owner-confirmed), not locked signing. Implementing a locked bond-only capability needs a new key/relation design and an independent security review; it is not done.
+- **Live balances while locked — Android scanner not wired.** The read-only full-view state machine, routes, snapshot cards and Keystore sealing class (`ViewVault.java`) exist and are host-tested/compile-checked, but the Android background scanner that would export/enrol the view key, run the isolated watch-only `z0-wallet-rpc` and write `run/watch.snapshot.json` is **not wired in this candidate**. Without a built snapshot the dashboard shows **Unavailable** (red) "read-only scanner is not running"; no fresh balances are shown and there is no public RPC fallback. Keystore round-trip, lock-screen/screenshot state and Doze catch-up on Android are device-unverified. This is a release blocker for device use of the feature.
+- **Wallet alerts — delivery not wired.** The private alert policy, the Android notification channel class (`WalletAlerts.java`, `WalletAlertsPolicy.java`) and the Settings → Alerts card exist and are host-tested/compile-checked, but end-to-end delivery from dashboard events to Android system notifications (polling/posting) is **not wired in this candidate**; device notification behaviour is device-unverified.
+- **Storage Saver verification.** The forecast contract view (`GET /api/storage/forecast`, `#saverForecastV2`) is host-tested against the synthetic owner fixture. Physical reclamation on Android is verified only by the existing Linux hole-punch tests; on-device physical measurement remains unverified. The 6.63 GB/day figure is a filling-phase fixture trend, not a monthly forecast; the 209 MiB/day model (= 219.15 MB/day), the pre-cap recalculation (≈ 196–211 MB/day) and the capped model (≈ 104 MB/day) are separate estimates.
+- **Acceptance harness is test-only.** The v3.2.0 release-checks adapter and drivers under `tests/acceptance/` run a synthetic offline chain with synthetic wallets and are never part of the APK or the production dashboard. The adapter core is verified at API/runtime level against the owner's 62 approval-mode cases (0 mismatches against the comparator contract at that level); the browser-driven real-UI acceptance run (`tests/acceptance/run_acceptance.sh` / `acceptance.js` against the test-only `ACC_MODE=1` fixture server), its evidence under `tests/acceptance/out/` by default, the comparator outcome and the final candidate commit/APK hash are recorded in the final engineering report. Real native dev-chain bond broadcast and Android device runs were not executed against this candidate.
 - **Device coverage.** Compatibility beyond the reference device (a Samsung Galaxy Tab A11+, ARM64, Android 16) is untested; 32-bit ARM devices and x86 emulators are not supported. Help fill in [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) with your results.
 - **Storage.** Proof pruning is irreversible; old proofs cannot be restored by disabling Storage Saver. The chain database must stay in app-private internal storage — moving it to microSD or USB is not implemented. Storage estimates are model projections when not measured and are labelled as such.
 - **Mining.** The optional miner is off by default, pool-only, and pauses on thermal or battery limits; solo mining is not supported on Android.
@@ -308,6 +350,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 | Learn the controls | [User guide](docs/USER_GUIDE.md) · [Feature list](docs/FEATURE_INVENTORY.md) |
 | Diagnose a problem | [Troubleshooting](docs/TROUBLESHOOTING.md) · [Wallet and voter recovery](docs/RECOVERY.md) · [Guided vote-journal recovery (§5c)](docs/RECOVERY.md#5c-guided-recovery-when-a-voting-history-belongs-to-another-device-v320) · [Database recovery](docs/DATABASE_RECOVERY.md) |
 | Review the upcoming v3.2.0 draft | [v3.2.0 draft release notes](docs/RELEASE_NOTES-v3.2.0.md) · [Five themes](docs/USER_GUIDE.md) · [Truthful Storage Saver](docs/PRUNING.md) · [Security model](docs/SECURITY.md) |
+| Review the v3.2.0 additional scope | [Release notes — limitations](docs/RELEASE_NOTES-v3.2.0.md#what-is-not-enabled--unverified-in-this-candidate) · [User guide](docs/USER_GUIDE.md#v320-additional-scope--automatic-staking-live-balances-alerts-and-forecast-verification) · [API routes](docs/API.md#http-route-inventory) · [Acceptance harness](tests/acceptance/README.md) |
 | Understand the design | [Architecture](docs/ARCHITECTURE.md) · [Security model](docs/SECURITY.md) · [Storage rules](docs/PRUNING.md) |
 | Follow development | [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/gabara88/gabara-z0-android/releases) |
 
@@ -318,8 +361,8 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 |---|---|
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | requirements, install, first run, 24/7 operation, backups, updates (incl. upgrade from v3.0.3 to v3.1.0) |
 | [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) | toolchain, build steps, patches, signing (incl. release builds), reproducible build, tests, privacy scan |
-| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | dashboard sections, native startup screen, five themes (v3.2.0 draft), wallet/staking/voting/rewards/mining, Storage Saver, configuration files |
-| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — retention profiles, eligibility, hole-punch backend, statements cache, automatic activation, retention phase and forecast (v3.2.0 draft), measured results and projections, the one-way caveat |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | dashboard sections, native startup screen, five themes (v3.2.0 draft), v3.2.0 automatic staking / live balances / alerts / forecast verification, wallet/staking/voting/rewards/mining, Storage Saver, configuration files |
+| [docs/PRUNING.md](docs/PRUNING.md) | Gabara Storage Saver — retention profiles, eligibility, hole-punch backend, statements cache, automatic activation, retention phase and forecast (v3.2.0 draft), forecast verification contract, measured results and projections, the one-way caveat |
 | [docs/MIGRATION_V3.md](docs/MIGRATION_V3.md) | v3.0.0 upgrade: upstream pins, safe asset/config migration, first replay, legacy storage settings, tablet steps, known limitations and coverage |
 | [docs/RELEASE_NOTES-v3.2.0.md](docs/RELEASE_NOTES-v3.2.0.md) | v3.2.0 draft release notes (local candidate on `feat/v3.2.0` — not published, linked or downloadable yet) |
 | [docs/RELEASE_NOTES-v3.1.0.md](docs/RELEASE_NOTES-v3.1.0.md) | v3.1.0 release notes (remediation; also the GitHub release text) |
@@ -330,7 +373,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 | [docs/SECURITY.md](docs/SECURITY.md) | threat model, key handling, dashboard/API security, permissions, secrets layout, privacy and release hygiene |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, supervision, data layout, wallet bridge, Storage Saver backend, telemetry |
 | [docs/API.md](docs/API.md) | dashboard HTTP routes and native bridge reference |
-| [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety, guided vote-journal recovery (§5c, v3.2.0 draft) |
+| [docs/RECOVERY.md](docs/RECOVERY.md) | backup/restore, wallet recovery, voter key/journal safety, guided vote-journal recovery (§5c, v3.2.0 draft), v3.2.0 opt-in authorisations after restore/recovery/identity change (§5d) |
 | [docs/DATABASE_RECOVERY.md](docs/DATABASE_RECOVERY.md) | safe copies, replay/recovery, prune journal |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | common problems and fixes |
 | [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) | honest device compatibility status |
@@ -342,6 +385,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/MIGRATION_V3.md#known-limitatio
 | [SECURITY.md](SECURITY.md) | how to report vulnerabilities |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ground rules and where changes go |
 | [tests/ui/README.md](tests/ui/README.md) | UI/API test harness |
+| [tests/acceptance/README.md](tests/acceptance/README.md) | v3.2.0 release-checks acceptance harness (test-only synthetic adapter, approval-mode self-test driver, owner comparator usage) |
 
 </details>
 
@@ -372,9 +416,12 @@ app/                 Android app: manifest, res/ (adaptive launcher icon, AppThe
                      libs/ (ZXing core 3.5.3 + licenses, checksums), assets/network/ (official
                      mainnet network bundle: genesis.json, payment-suites, stake-suites, epoch-roots)
 dashboard/           z0-dashboard (Rust std + qrcodegen): main.rs (HTTP API, status, Storage Saver
-                     backend), wallet.rs, insights.rs, forecast.rs (v3.2.0 retention forecast),
-                     vote_journal.rs (v3.2.0 guided recovery), sha256.rs, ui.html, ui.css, ui.js,
-                     ui_icons.svg, gabara-wallet-eye.js, ui_logo.jpg
+                     backend, v3.2.0 additional-scope routes), wallet.rs, insights.rs, forecast.rs
+                     (v3.2.0 retention forecast + contract view), autobond.rs (v3.2.0 automatic
+                     staking approval engine), viewwatch.rs (v3.2.0 live-balances state machine),
+                     alerts.rs (v3.2.0 wallet alert policy), vote_journal.rs (v3.2.0 guided
+                     recovery), sha256.rs, ui.html, ui.css, ui.js, ui_icons.svg,
+                     gabara-wallet-eye.js, ui_logo.jpg
 dashboard/updater/   z0-updater: upstream release checker + --app app-update check
 native/              pristine upstream snapshots: z0 v3.0.2 (commit 634501b; v3.1.0 shipped
                      v3.0.1 db20455), z0-Miner v1.0.0, z0-Wallet v3.0.1 (desktop reference),
@@ -408,6 +455,12 @@ tests/ui/            UI harness: fixture server + fictitious fixtures, 666-step 
                      capture_v310.ps1, capture_rc11.ps1, capture_screens.ps1, capture_eye_gif.ps1;
                      captures are git-ignored; only the small curated set on this page is
                      published; see tests/ui/README.md)
+tests/acceptance/    v3.2.0 release-checks acceptance harness (test-only, synthetic chain):
+                     acc_adapter.rs (includes the production autobond/viewwatch/alerts/forecast
+                     modules via #[path]), acc_selftest.rs (62 approval-mode cases headless),
+                     acceptance.js + run_acceptance.sh/.ps1 (real-UI run via the test-only
+                     ACC_MODE=1 fixture server, evidence under tests/acceptance/out/), generated
+                     acc_selftest_out.json; never compiled into the APK; see its README.md
 tests/punchtest/     standalone hole-punch filesystem test tool (Rust + libc)
 tests/locktest/      Rust file-lock probe (historical)
 docs/                installation, build, user, architecture, API, pruning, security, recovery,
@@ -425,19 +478,33 @@ assets/              project icon
 ## Testing and privacy scan
 
 ```bash
-(cd dashboard && cargo test --release --locked)          # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
+(cd dashboard && cargo test --release --locked)          # 299 tests on Windows for the v3.2.0 additional scope (the v3.1.0 line was 131 on Windows / 135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)  # 13 tests
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks (= 1075)
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 1696 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, +320 WalletAlertsPolicy)
 bash tests/host/test_android_hardening.sh                          # 1566 Android source-contract checks
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests)
 bash tests/host/test_v220_updater_compat.sh                        # 44 checks (frozen v2.2.0 snapshots)
 bash tests/host/run_native_tests.sh [--node-tests]                  # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy (--node-tests adds the z0-node statements/pruning/epoch-root suites; the ~66k-block bond-exit test is #[ignore]d)
 bash tests/host/check_docs_links.sh                                 # README/docs relative links, images and anchors
+# v3.2.0 acceptance harness (test-only, synthetic chain, --edition 2021 required):
+rustc --edition 2021 tests/acceptance/acc_selftest.rs -o tests/acceptance/acc_selftest.exe
+#   then: tests/acceptance/acc_selftest.exe --inputs <package>/inputs-approval.json [--oracle contract_approval.json]
+# real-UI acceptance run (test-only fixture server ACC_MODE=1 + headless Chrome + evidence):
+bash tests/acceptance/run_acceptance.sh --apk <candidate.apk> --commit <full-git-commit>
 bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ```
 
-The UI self-test (666 steps, checked-in [selftest-report.json](tests/ui/selftest-report.json): 666 passed, 0 failed), API smoke test (392 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 97 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The miner parent-watch patch on `native/z0-Miner` carries its own `parent_watch` unit tests and integration tests on Windows (including a forced-kill supervisor runtime test) in the patched crate — see [CHANGELOG.md](CHANGELOG.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not. The curated v3.2.0 set (five themes, guided recovery, truthful Storage Saver) is regenerated with `tests/ui/capture_v320.ps1` against the v3.2.0 fixture server after checking the fixture's app/core identity; the README banner is composed locally from those synthetic captures.
+The v3.2.0 additional-scope modules add 45 tests in `dashboard/src/autobond.rs`, 49 in
+`viewwatch.rs`, 13 in `alerts.rs` and 4 contract tests in `forecast.rs` (18 total), included in
+the 298-test dashboard suite; the Java total includes `WalletAlertsPolicyTest` (320 checks) and
+`VoteJournalRecoveryTest` (276). The acceptance harness under `tests/acceptance/` drives the
+owner's 62 approval-mode scenarios against a synthetic offline chain (test-only; see
+[tests/acceptance/README.md](tests/acceptance/README.md)); its adapter core is verified at
+API/runtime level against the comparator contract, and the verified real-UI run result, evidence
+path and final candidate commit/APK hash are recorded in the final engineering report.
+
+The UI self-test (666 steps, checked-in [selftest-report.json](tests/ui/selftest-report.json): 666 passed, 0 failed; unchanged — it has no new steps for the additional-scope cards), API smoke test (392 checks) and isolated update simulation (`tests/ui/update_sim_test.sh`, 97 checks with the real updater and simulated newer releases) run against fixtures with fictitious wallets and a fictional demo device; see [tests/ui/README.md](tests/ui/README.md). The fixture server embeds the production `forecast.rs` module and must be built with `rustc --edition 2021`. The miner parent-watch patch on `native/z0-Miner` carries its own `parent_watch` unit tests and integration tests on Windows (including a forced-kill supervisor runtime test) in the patched crate — see [CHANGELOG.md](CHANGELOG.md). The screenshot/layout capture scripts are local-only: they write into a git-ignored `screenshots/` folder. Only the small curated set of app screens shown on this page is published in the repository; the full capture set is not. The curated v3.2.0 set (five themes, guided recovery, truthful Storage Saver) is regenerated with `tests/ui/capture_v320.ps1` against the v3.2.0 fixture server after checking the fixture's app/core identity; the README banner is composed locally from those synthetic captures.
 
 Privacy scan status at the v3.1.0 release: the default clean-tree scan reports **93 checks / 0 hits**; the terms-list scan with the freshly built ARM64 binaries and the release APK reports **108 checks / 0 hits**. The published images under [docs/images/gabara/](docs/images/gabara/) are fixture captures with synthetic demo data — fictional wallets, addresses, balances, tokens and a fictional demo device only; their PNG/WebP files carry no descriptive metadata (including the locally composed v3.2.0 banner and the theme, recovery and Storage Saver screenshots).
 

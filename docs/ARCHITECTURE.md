@@ -782,3 +782,52 @@ behaviour after such a bump is unverified. `scripts/build_apk.sh` prints the bad
   with the wallet state mutex released; the throttle/lockout is re-evaluated after the sleep
   before comparing, so concurrent requests cannot bypass it). Request bodies are capped (16 KiB
   for `/login`, 2 MiB otherwise) and JSON nesting is bounded at 64 containers.
+
+## v3.2.0 additional scope (release-checks backend wiring)
+
+- **Automatic staking — approval mode only.** `dashboard/src/autobond.rs` is wired into
+  `main.rs` (`/api/autostake/*`, persisted state `run/autostake.json`). Unattended bond-only
+  signing while spending is locked is **not** supported: the owner ML-DSA-87 spending keys are
+  sealed by the passphrase, the restricted attestation keystore key cannot spend and
+  `z0-wallet-rpc` has no bond method or scoped capability, so no locked signer exists and
+  restricted mode stays disabled. While locked, the engine evaluates conservative inputs (a
+  watch-Live full-view snapshot, or only an unlocked wallet with a synced node, zero lag, no
+  sync error and the balance at the current node tip; a locked wallet without a live snapshot is
+  never fresh) and queues **one** durable proposal (`Approval required`) when confirmed
+  spendable ≥ 110 Z0. The threshold uses confirmed spendable only (≥ 110 Z0 triggers; the bond
+  is always exactly 100 Z0 with a zero-fee plan, the fee limit is capped at 10 Z0, and the
+  remainder and fee disclosure rules are unchanged).
+  After owner fresh authentication and an unlocked wallet, `approve/prepare` refreshes the plan
+  with a read-only `stake --dry-run` preview and records the prepared flags; `approve/commit`
+  rebuilds the inputs, refuses with `inputs changed; fresh authentication and confirmation
+  required` if the digest (spendable, fee limit, term, wallet identity or chain tip) changed,
+  persists the durable Submitting intent **before** starting the normal wallet stake job
+  (`stake --amount 100 --max-bonds 1`, zero fee; `send_fee` and preparation refused), and relocks the wallet when the
+  job ends. A job exit never confirms a bond: success moves the intent to Pending and `status`
+  / `reconcile` mark it Confirmed only when the cached `bonds` list, fetched at/after the
+  approval, shows more exact 100 Z0 bonds than the baseline recorded at commit. Failures before
+  broadcast are marked Failed; ambiguous failures become Unknown and are never replaced.
+  Authorisations are bound to the stable wallet identity (SHA-256 prefix of the public v2 wallet
+  header salt, persisted to `run/wallet.identity` on first unlock; cleared on create/restore
+  and after a completed wallet journal recovery, which also pauses automatic staking until
+  re-authorised) and fail closed on mismatch, restore pending, recovery or a corrupt state file.
+- **Live locked-wallet balances (read-only, full view key).** `dashboard/src/viewwatch.rs` is
+  wired into `/api/watch/*` and the additive `status.watch` object (`run/watch.json` settings,
+  `run/watch.snapshot.json` device snapshot interface documented in `main.rs`). The dashboard
+  never receives the view key through the HTTP API and never signs or spends in this path; the
+  Android read-only scanner + Keystore-sealed view material (`ViewVault`) own the secret. The
+  status machine exposes Live/Stale/Unavailable/Cached, Green/Yellow/Red indicators, eye rules
+  (open only when Live, spending unlocked, screen unlocked, foreground), exact integer atoms
+  with per-field provenance, and fails closed on identity mismatch (disabled copy; the sealed
+  file is not touched by the dashboard). Enabling/changing the interval requires the fresh-auth
+  window; disabling is immediate.
+- **Wallet alert policy.** `dashboard/src/alerts.rs` provides the pure private-by-default policy
+  (generic lock-screen text, dedupe, permission-denied in-app history); `/api/alerts/status`
+  and `/api/alerts/settings` persist settings and history in `run/alerts.json` and return the
+  history only as generic public title/body per kind (redacted; no amounts, addresses, txids or
+  identifiers). Enabling notifications requires the fresh-auth window; disabling is immediate.
+- **Storage Saver contract view.** `/api/storage/forecast` and
+  `status.storage_saver.forecast.contract` are mapped by `forecast::contract_eval` from the same
+  forecast inputs `/api/status` evaluates (measured physical allocation only in the measured
+  estimate state, exact 2-decimal strings, separate conditional projection, never substituted
+  for a measurement, no unconditional days left). Existing Storage Saver fields are unchanged.

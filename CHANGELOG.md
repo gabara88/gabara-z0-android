@@ -9,6 +9,150 @@ progression mentioned in older entries below was superseded by the v3.0.0 releas
 
 ## [3.2.0] — local candidate, not published (branch `feat/v3.2.0`)
 
+- **Automatic Staking — owner-approval mode (release-checks additional scope; backend + UI + tests).**
+  New pure-std engine `dashboard/src/autobond.rs` (45 unit tests) and routes `GET /api/autostake/status`,
+  `POST /api/autostake/{enable,fee,disable,approve/prepare,approve/commit,cancel,reconcile}` (state
+  `run/autostake.json`, 0600; a corrupt file is kept as `run/autostake.json.corrupt` and fails closed).
+  Opt-in by default off per wallet; enabling and changing the fee limit require the fresh-auth
+  window and bind the authorisation to the stable wallet identity (`run/wallet.identity`, a
+  SHA-256 prefix of the wallet's public v2 header salt written on first unlock); fails closed on
+  restore pending, wallet journal recovery, identity mismatch or missing/corrupt state. Exact
+  integer atoms: trigger confirmed spendable ≥ 110 Z0 (11,000,000,000 atoms), exactly one 100 Z0
+  bond (10,000,000,000 atoms) owned by the wallet; immature/bonded/pending/reserved notes
+  excluded once; fee cap default 0 and capped at 10 Z0; `fee > max_fee` or a nonzero fee leaving
+  < 10 Z0 is an explicit disclosure requiring owner confirmation; the production
+  prepare/commit routes execute only an exact prepared note with the fixed 100 Z0 zero-fee plan
+  and refuse `send_fee`/`allow_preparation` request fields (same-wallet self-preparation is
+  covered by the engine/acceptance tests only — no verified fee preview exists in this approval
+  build); no ordinary sends, beneficiaries or limit changes. **While spending is locked it never signs or submits**: it
+  queues one durable proposal shown as **Approval required**; after fresh authentication the
+  preview is refreshed with a read-only stake dry-run (`approve/prepare`) and the owner must
+  confirm (`approve/commit`); changed inputs/fees/term/identity/tip require fresh authentication
+  and confirmation again (`inputs changed; fresh authentication and confirmation required`).
+  Approval mode executes only through the normal dashboard wallet job path with the official
+  `z0-wallet stake --amount 100 --max-bonds 1` (zero fee; `send_fee` refused) while
+  unlocked with the fresh-auth window, then relocks; a durable Submitting intent is persisted
+  before the signer (with a starting job marker so status polls never resolve it to Unknown
+  while the job starts); a job exit never confirms a bond (only exactly one new exact 100 Z0
+  bond index versus the pre-commit baseline in a cached bonds list fetched at/after approval
+  does; ambiguous multiple new bonds stay Pending); lost response/service death/reboot reconciles the
+  original transaction (`/reconcile`, foreign txids refused) and never replaces on timeout; one
+  pending bond at a time; history has amount, fee, state, confirmation height and next action;
+  disabling is immediate, needs no fresh auth, stops new signatures and keeps only broadcast
+  intents for reconciliation. No consensus change, no locked signer. UI: Settings → Staking
+  automation card `#autoStakeCard` (switch `#setAutoStake`, fee limit `#asFeeLimit`, background
+  permission line always "not available — every bond needs your approval while spending is
+  locked", revoke `#asRevoke`, approval banner `#asApprovalNeeded`), Staking & Voting →
+  Overview `#asCard` (`#asState` Off/Waiting/Paused/Approval required/Pending/Confirmed/Failed,
+  `#asReason`, `#asNext`, `#asConfirmedCount`, `#asHistory`, `#asReviewBtn`), approval modal
+  `#asApprovalModal` (`#asApproveBtn`, refreshed preview, `#asConfirmBondBtn`). **Disclosed
+  limitation:** unattended bond-only signing while spending is locked is **not supported** by the
+  native wallet today (bond creation needs the owner keys; restricted attestation keys cannot
+  spend; `z0-wallet-rpc` has no bond method or scoped capability); `background_permission` and
+  `locked_capability` are always false, restricted mode stays disabled and every bond needs
+  per-bond owner approval. A locked bond-only capability needs a new key/relation design and an
+  independent security review, which is not done.
+- **Live balances while locked — read-only full view key state machine, routes, snapshot cards and
+  Android sealing class (additional scope; opt-in; scanner NOT wired).** New pure-std
+  `dashboard/src/viewwatch.rs` (49 unit tests) and routes `GET /api/watch/status`,
+  `POST /api/watch/{enable,fallback,disable}` plus the additive `status.watch` object (settings
+  `run/watch.json`, 0600; device snapshot interface `run/watch.snapshot.json`; the view key is
+  never accepted through the HTTP API). Default off; enabling and changing the fallback interval
+  (default 60 s, clamped 30–600 s) require fresh authentication and bind to the wallet identity;
+  disabling is immediate, wipes the snapshot and records `secret_accessible:false`; identity
+  mismatch fails closed. Official full view key capability only (`z0-wallet export-view-key
+  --full`, watch-only wallet, no spending keys, no spending RPC, no public RPC fallback):
+  exact spendable via nullifiers, immature, incoming deposits/mining rewards; incoming-only is
+  an upper bound → Unavailable; bonds and staking claim rewards come from separately verified
+  read-only sources or are marked unavailable; pending change/outgoing kept separate; reward
+  counters are subsets, never added twice. One consistent snapshot across Overview
+  (`#ovSnapshot`/`#ovSpendableExact`/`#ovTotalExact`/`#ovBalanceState`/`#ovIndicator`), Wallet
+  (`#wSnapshot`, exact spendable/immature/bonded/total, pending change/out, bond count, deposits,
+  mining/staking rewards, scan/node heights, `#wStatusText`, field provenance) and Rewards
+  (`#rwSnapshot`); text + colour states **Green — Live**, **Yellow — Catching up or cached**,
+  **Red — Failed or disconnected**; balance state Live/Stale/Unavailable/Cached; a fresh partial
+  scan never turns stale totals green; spending-lock text `#spendLockState` and eye text
+  `#eyeStateText` keep the eye closed while spending is locked/disconnected/unknown/backgrounded.
+  Android `ViewVault.java`: AndroidKeyStore AES-256-GCM wrapping key alias `gabara_z0_watch_v1`,
+  sealed `run/watch.sealed` (`w1:` nonce+ciphertext, atomic 0600 write), never exported/logged/
+  notified (not in the `BackupZip` allowlist), `wipe()` on opt-out/identity change, `open()` fails
+  closed on missing/corrupt/tampered/invalidated material; compile-checked. **Disclosed
+  limitation (release blocker for device use):** the Android background scanner that would
+  export/enrol the full view key through the Keystore-sealed vault, run the isolated watch-only
+  `z0-wallet-rpc` and write `run/watch.snapshot.json` is **not wired in this candidate**;
+  without a built snapshot the dashboard reports Unavailable (red) "read-only scanner is not
+  running (no full-view snapshot yet)" and `enable` returns `scanner_ready:false` with a notice;
+  screenshot/lock-screen state, Doze catch-up and the Keystore round-trip on Android are
+  device-unverified.
+- **Private wallet alerts (policy + Android channel class + routes + Settings card; delivery NOT
+  wired).** `dashboard/src/alerts.rs` (13 unit tests) implements the private-by-default policy
+  for `deposit`, `mining_mature`, `staking_mature`, `bond_confirmed`, `bond_failed` and
+  `monitor_failed`: generic lock-screen text without amounts, addresses, txids, heights or
+  identifiers, dedupe of replayed event IDs, lifecycle markers (`restart`, `replay_same_events`)
+  not counted as alerts, permission-denied graceful in-app history. Routes `GET
+  /api/alerts/status` and `POST /api/alerts/settings` persist settings and the redacted history
+  in `run/alerts.json` (0600; history returned only as generic public title/body per kind);
+  enabling notifications needs the fresh-auth window, disabling is immediate. Android
+  `WalletAlertsPolicy.java` (pure Java, 320 host checks in `WalletAlertsPolicyTest`) and
+  `WalletAlerts.java` (NotificationChannel `z0-wallet-alerts`, `IMPORTANCE_DEFAULT`,
+  `VISIBILITY_SECRET` lock-screen visibility, POST_NOTIFICATIONS check, best-effort posting that
+  never throws; `NodeService` creates the channel at service start; compile-checked). UI:
+  Settings → Alerts card (`#setAlerts` "Wallet notifications", `#alertsBlocked` when system
+  notifications are blocked, deduplicated `#alertsHistory`). **Disclosed limitation:** end-to-end
+  delivery from dashboard events to Android system notifications (polling/posting) is **not
+  wired in this candidate**; device notification behaviour is device-unverified.
+- **Storage Saver forecast verification contract view.** `forecast.rs` adds `contract_eval` /
+  `ContractView` (`GET /api/storage/forecast`, also `status.storage_saver.forecast.contract`) with
+  exact two-decimal decimal strings: `phase`, `measured_gb_day`, `logical_gb_day`, `eligibility`
+  (`first_full + depth`), `remaining_blocks`, `days_to_eligibility`, `extra_gb`, `free_after_gb`,
+  `model_label` ("projected"), `projected_mb_day`, `projected_30d_gb`, `reserve_warning`,
+  `reclaim_warning`, `cutoff` (`tip − depth`), `unconditional_days_left` (always false),
+  `assumes_reclaimed` (always false), `eligible_now`, `substituted_model_for_measurement`
+  (always false). Measured physical allocated growth is kept separate from logical growth, actual
+  reclamation, prune-log counters and conditional projections; the model is never substituted
+  for a measurement; insufficient samples give null values and "Insufficient samples". Owner
+  fixture regression: 6.63 GB/day fill trend, eligibility 73,161, from 57,793 → 15,368 blocks /
+  5.34 days / 35.38 GB extra / 39.62 GB free; model 219.15 MB/day and 6.57 GB/30d; capped model
+  104.00 MB/day and 3.12 GB/30d. The earlier 209 MiB/day model (= 219.15 MB/day), the pre-cap
+  recalculation (≈ 196–211 MB/day) and the capped model (≈ 104 MB/day) are separate estimates;
+  the fill trend is not a monthly forecast. UI `#saverForecastV2` on Storage/Pruning (`#fcPhase`,
+  `#fcMeasured`, `#fcEligible`, `#fcRemaining`, `#fcDays`, `#fcExtra`, `#fcFreeAfter`, `#fcModel`,
+  `#fcProjMb`, `#fcProj30`, `#fcReserveWarn`, `#fcReclaimWarn`, separate measured/logical/
+  reclaimed/projection lines). `forecast.rs` 18 tests incl. 4 new contract tests
+  (`contract_fill_and_boundaries`, `contract_profiles_and_specials`,
+  `contract_models_are_not_measurements`, `contract_json_has_all_fields`). Physical reclamation
+  is verified only by the existing Linux hole-punch tests; on-device physical measurement on
+  Android remains unverified.
+- **Acceptance harness (test-only) and verification for the additional scope.**
+  `tests/acceptance/acc_adapter.rs` includes the production `autobond`/`viewwatch`/`alerts`/
+  `forecast` modules via `#[path]` unchanged and drives a synthetic offline chain/ledger over the
+  owner's release-checks package; `tests/acceptance/acc_selftest.rs` drives all **62
+  approval-mode cases** headlessly, writes `tests/acceptance/acc_selftest_out.json` and compares
+  api/runtime values with the comparator contract via `--oracle`. The real-UI side is
+  `tests/acceptance/acceptance.js` (injected by `tests/ui/fixture_server.rs` only when it is
+  started with `ACC_MODE=1` and the page is opened with `?acceptance=1`; test-only `/__acc/*`
+  routes and `/acceptance.js` are absent otherwise), driven by
+  `tests/acceptance/run_acceptance.sh` / `run_acceptance.ps1` in headless Chrome: it operates the
+  real production UI controls for the 62 cases, reads UI values from the visible DOM, records
+  real API JSON and adapter runtime facts, and writes per-case `api.json`/`ui.txt`/`runtime.json`
+  plus `observations.json` and `acceptance-report.json` under the evidence directory (default
+  `tests/acceptance/out/`); `ACC_CHECK_PY` optionally runs the owner's `check.py --mode approval
+  check` inside WSL. Documented in the new `tests/acceptance/README.md` (build with
+  `rustc --edition 2021`, `check.py --mode approval`, evidence format, synthetic-chain nature,
+  test-only and never in the APK). Adapter core verified with 0 mismatches at API/runtime level;
+  the verified real-UI acceptance run result, evidence path, and the final candidate commit/APK
+  hash are recorded in the final engineering report (no claims here). Counts on the working
+  tree: dashboard Rust **299 passed / 0 failed** (12 new route tests; `cargo build --release`
+  OK), Java host tests **1696 passed / 0 failed** (incl. `WalletAlertsPolicyTest` 320),
+  `api_smoke` 392/0, app Java compile clean, 666-step UI self-test unchanged at 666/666/0 (no new
+  steps for the additional-scope cards; new cards are styled via the five-theme tokens, no
+  screenshots captured yet), hardening contract **1566** checks passed (route pins updated to 62
+  rows / 60 arms). Docs updated in this scope: `README.md`,
+  `CHANGELOG.md`, `docs/RELEASE_NOTES-v3.2.0.md`, `docs/USER_GUIDE.md`,
+  `docs/FEATURE_INVENTORY.md`, `docs/SECURITY.md`, `docs/RECOVERY.md`, `docs/INSTALLATION.md`,
+  `docs/TROUBLESHOOTING.md`, `docs/PRUNING.md`, `docs/BUILD_GUIDE.md`, `tests/ui/README.md` and
+  the new `tests/acceptance/README.md` (`docs/API.md` and `docs/ARCHITECTURE.md` were updated
+  with the backend wiring).
 - **Release preparation, deterministic checkouts and GitHub front page (local).** Version bumped to **3.2.0 (versionCode 36)** — coordinated with the owner-approved private v3.1.1 hotfix (versionCode 35) so a hotfixed tablet can later upgrade normally; manifest, fixture status, selftest/docs/hardening pins updated. New `.gitattributes`: `* text=auto eol=lf` with binaries never converted and the network manifest/legacy list, `app/assets/network/**`, build/test scripts and patches pinned to LF; the two CRLF-stored files (`app/AndroidManifest.xml`, `native/z0-Wallet/examples/e2e_live.rs`) were renormalized. Clean Windows default (`autocrlf=true`), Windows LF and Linux checkouts now produce byte-identical `app/assets/network-manifest.txt` (`82fe9269…73d3`), `network-legacy.txt`, `scripts/build_android.sh`, `AndroidManifest.xml` and `README.md` (evidence `LF_CHECKOUT_VERIFICATION.md`); checksum verification unchanged; 13 hardening pins added (hardening 1553 → 1566). README front page prepared for v3.2.0 while the public download still points at the published stable v3.1.0 (banner-v3.2.0.png, five-theme gallery + phone/tablet shots, refreshed Appearance picker, recovery banner/review and filling-phase Storage Saver screenshots, all fixture-server synthetic data and metadata-clean; donation details and "Made by Gabara" unchanged; `tests/ui/capture_v320.ps1` with fixture identity gate on the assigned port range). Guided-recovery Review: the "Current backup" status text is now itself a keyboard-reachable button opening the Export app backup dialog (live tablet finding: taps on the status text beside the small button did nothing); selftest assertion strengthened, 666/666 on the identity-verified fixture (port 18143 / DevTools 9343).
 
 - **Guided recovery for a vote journal made on another device (native helper + dashboard +

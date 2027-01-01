@@ -51,6 +51,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[allow(dead_code)]
 mod forecast;
 
+// v3.2.0 release-checks acceptance harness (TEST-ONLY synthetic-chain adapter; the adapter
+// includes the frozen production modules autobond/viewwatch/alerts/forecast). It is only
+// reachable when the server is started with ACC_MODE=1; every other run is unchanged.
+#[path = "../acceptance/acc_adapter.rs"]
+#[allow(dead_code)]
+mod acc;
+
 const CSRF: &str = "fixture-csrf-0123456789abcdef0123456789";
 
 const UI_HTML: &str = include_str!("../../dashboard/src/ui.html");
@@ -59,6 +66,7 @@ const UI_JS: &str = include_str!("../../dashboard/src/ui.js");
 const UI_EYE: &str = include_str!("../../dashboard/src/gabara-wallet-eye.js");
 const UI_ICONS: &str = include_str!("../../dashboard/src/ui_icons.svg");
 const SELFTEST_JS: &str = include_str!("selftest.js");
+const ACCEPTANCE_JS: &str = include_str!("../acceptance/acceptance.js");
 
 const STATUS_BASE: &str = include_str!("fixtures/status.json");
 const HISTORY_JSON: &str = include_str!("fixtures/history.json");
@@ -2574,14 +2582,290 @@ fn respond_bytes(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let _ = s.flush();
 }
 
+// ---------------------------------------------------------------------------------------------
+// v3.2.0 release-checks acceptance harness (TEST-ONLY; active only when ACC_MODE=1).
+// Routes below are guarded by acc_on() so non-acceptance runs (selftest, screenshots) behave
+// exactly as before. The synthetic adapter never touches live keys, wallets, devices or network.
+// ---------------------------------------------------------------------------------------------
+
+fn acc_on() -> bool {
+    matches!(std::env::var("ACC_MODE"), Ok(v) if v == "1")
+}
+fn acc_env(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(v) => {
+            let t = v.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        Err(_) => None,
+    }
+}
+fn acc_evidence_dir() -> String {
+    acc_env("ACC_EVIDENCE_DIR").unwrap_or_else(|| "tests/acceptance/out".to_string())
+}
+fn acc_safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+fn acc_write_atomic(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {}", e))?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let tmp = path.with_file_name(format!(".{}.tmp-{}", file_name, std::process::id()));
+    std::fs::write(&tmp, content.as_bytes()).map_err(|e| format!("write tmp: {}", e))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename: {}", e)
+    })
+}
+fn acc_num_text(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{}", v)
+    }
+}
+fn acc_autostake_params(body: &str) -> Vec<(String, String)> {
+    let mut p: Vec<(String, String)> = Vec::new();
+    if let Some(t) = jstr_field(body, "term") {
+        p.push(("term".to_string(), t));
+    }
+    if let Some(v) = jnum_field(body, "max_fee_atoms") {
+        p.push(("max_fee_atoms".to_string(), acc_num_text(v)));
+    } else if let Some(v) = jstr_field(body, "max_fee_atoms") {
+        p.push(("max_fee_atoms".to_string(), v));
+    }
+    if let Some(v) = jstr_field(body, "max_fee_z0") {
+        p.push(("max_fee_z0".to_string(), v));
+    } else if let Some(v) = jnum_field(body, "max_fee_z0") {
+        p.push(("max_fee_z0".to_string(), acc_num_text(v)));
+    }
+    p
+}
+fn acc_fallback_params(body: &str) -> Vec<(String, String)> {
+    let mut p: Vec<(String, String)> = Vec::new();
+    for k in ["fallback_seconds", "fallback"] {
+        if let Some(v) = jnum_field(body, k) {
+            p.push((k.to_string(), acc_num_text(v)));
+            break;
+        }
+        if let Some(v) = jstr_field(body, k) {
+            p.push((k.to_string(), v));
+            break;
+        }
+    }
+    p
+}
+fn acc_alerts_params(body: &str) -> Vec<(String, String)> {
+    let mut p: Vec<(String, String)> = Vec::new();
+    if let Some(b) = jbool_field(body, "notifications") {
+        p.push(("notifications".to_string(), if b { "true".to_string() } else { "false".to_string() }));
+    } else if let Some(v) = jstr_field(body, "notifications") {
+        p.push(("notifications".to_string(), v));
+    }
+    p
+}
+fn acc_meta_json() -> String {
+    format!(
+        "{{\"package\":\"com.gabara.z0node\",\"version\":\"3.2.0\",\"versionCode\":36,\"apk_sha256\":{},\"commit\":{},\"mode\":\"approval\",\"synth_passphrase\":{},\"versions\":\"62\"}}",
+        jstr(&acc_env("ACC_APK_SHA256").unwrap_or_default().to_ascii_lowercase()),
+        jstr(&acc_env("ACC_COMMIT").unwrap_or_default().to_ascii_lowercase()),
+        jstr(acc::SYNTH_PASSPHRASE),
+    )
+}
+/// Acceptance-mode `/api/status`: the fixture status with the wallet's `unlocked` flag reflecting
+/// the adapter's spending lock (only when a scenario is seeded and reports locked spending). The
+/// non-acceptance status payload is byte-identical to before.
+fn acc_status_json(st: &Arc<Mutex<St>>) -> String {
+    let mut base = status_json(&st.lock().unwrap());
+    let patch = acc::status_patch_json();
+    if patch.contains("\"spending_locked\":true") && !patch.contains("\"error\"") {
+        if let Some(w) = base.find("\"wallet\":{") {
+            if let Some(rel) = base[w..].find("\"unlocked\":true") {
+                let pos = w + rel;
+                base.replace_range(pos..pos + "\"unlocked\":true".len(), "\"unlocked\":false");
+            }
+        }
+    }
+    base
+}
+fn acc_form_pairs(form: &HashMap<String, String>, skip: &[&str]) -> Vec<(String, String)> {
+    let mut keys: Vec<&String> = form.keys().filter(|k| !skip.iter().any(|s| *s == k.as_str())).collect();
+    keys.sort();
+    keys.into_iter().map(|k| (k.clone(), form[k].clone())).collect()
+}
+
 fn handle(st: &Arc<Mutex<St>>, ui: &str, mut s: TcpStream) {
     let Some((method, path, query, body)) = read_req(&mut s) else { return };
     let q = parse_query(&query);
     match (method.as_str(), path.as_str()) {
+        // ---- v3.2.0 release-checks acceptance harness routes (TEST-ONLY; ACC_MODE=1 only) ----
+        ("GET", "/acceptance.js") if acc_on() => respond(&mut s, "200 OK", "application/javascript; charset=utf-8", ACCEPTANCE_JS),
+        ("GET", "/__acc/inputs") if acc_on() => match acc_env("ACC_INPUTS").and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(raw) => respond(&mut s, "200 OK", "application/json; charset=utf-8", &raw),
+            None => respond(&mut s, "404 Not Found", "application/json", "{\"error\":\"inputs file not configured or missing\"}"),
+        },
+        ("GET", "/__acc/meta") if acc_on() => respond(&mut s, "200 OK", "application/json", &acc_meta_json()),
+        ("POST", "/__acc/seed") if acc_on() => {
+            let form = parse_query(&body);
+            let case = form.get("case").cloned().unwrap_or_default();
+            let params = acc_form_pairs(&form, &["case"]);
+            let out = acc::seed(&case, &params);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/__acc/event") if acc_on() => {
+            let form = parse_query(&body);
+            let ev = form.get("event").cloned().unwrap_or_default();
+            let out = acc::event(&ev);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/__acc/restart") if acc_on() => {
+            let form = parse_query(&body);
+            let mode = form
+                .get("mode")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "state".to_string());
+            let out = acc::restart(&mode);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/__acc/runtime") if acc_on() => {
+            let out = acc::runtime_json();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/__acc/evidence") if acc_on() => {
+            let form = parse_query(&body);
+            let case = form.get("case").cloned().unwrap_or_default();
+            let name = form.get("name").cloned().unwrap_or_default();
+            let content = form.get("content").cloned().unwrap_or_default();
+            if !acc_safe_name(&case) || !acc_safe_name(&name) {
+                respond(&mut s, "400 Bad Request", "application/json", "{\"error\":\"invalid case or evidence name\"}");
+            } else {
+                let path = std::path::Path::new(&acc_evidence_dir()).join(&case).join(&name);
+                match acc_write_atomic(&path, &content) {
+                    Ok(_) => {
+                        let rel = format!("{}/{}", case, name);
+                        respond(&mut s, "200 OK", "application/json", &format!("{{\"ok\":true,\"path\":{}}}", jstr(&rel)));
+                    }
+                    Err(e) => respond(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}", jstr(&e))),
+                }
+            }
+        }
+        ("POST", "/__acc/observations") if acc_on() => {
+            let form = parse_query(&body);
+            let content = form.get("content").cloned().unwrap_or_default();
+            let path = std::path::Path::new(&acc_evidence_dir()).join("observations.json");
+            match acc_write_atomic(&path, &content) {
+                Ok(_) => respond(&mut s, "200 OK", "application/json", "{\"ok\":true}"),
+                Err(e) => respond(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}", jstr(&e))),
+            }
+        }
+        ("POST", "/__acc/report") if acc_on() => {
+            let form = parse_query(&body);
+            let content = form.get("content").cloned().unwrap_or_default();
+            let path = std::path::Path::new(&acc_evidence_dir()).join("acceptance-report.json");
+            match acc_write_atomic(&path, &content) {
+                Ok(_) => respond(&mut s, "200 OK", "application/json", "{\"ok\":true}"),
+                Err(e) => respond(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}", jstr(&e))),
+            }
+        }
+        ("POST", "/api/auth/fresh") if acc_on() => {
+            let pass = jstr_field(&body, "passphrase").unwrap_or_default();
+            let out = acc::auth_fresh(&pass);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/auth/cancel") if acc_on() => {
+            let out = acc::auth_cancel();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/autostake/status") if acc_on() => {
+            let out = acc::autostake_status();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/enable") if acc_on() => {
+            let pairs = acc_autostake_params(&body);
+            let out = acc::autostake_enable(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/fee") if acc_on() => {
+            let pairs = acc_autostake_params(&body);
+            let out = acc::autostake_fee(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/disable") if acc_on() => {
+            let out = acc::autostake_disable();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/approve/prepare") if acc_on() => {
+            let out = acc::autostake_prepare();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/approve/commit") if acc_on() => {
+            let confirmed = jbool_field(&body, "owner_confirmed_fee").unwrap_or(false);
+            let out = acc::autostake_commit(confirmed);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/cancel") if acc_on() => {
+            let out = acc::autostake_cancel();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/autostake/reconcile") if acc_on() => {
+            let out = acc::autostake_reconcile();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/watch/status") if acc_on() => {
+            let out = acc::watch_status();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/watch/enable") if acc_on() => {
+            let pairs = acc_fallback_params(&body);
+            let out = acc::watch_enable(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/watch/fallback") if acc_on() => {
+            let pairs = acc_fallback_params(&body);
+            let out = acc::watch_fallback(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/watch/disable") if acc_on() => {
+            let out = acc::watch_disable();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/alerts/status") if acc_on() => {
+            let out = acc::alerts_status();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("POST", "/api/alerts/settings") if acc_on() => {
+            let pairs = acc_alerts_params(&body);
+            let out = acc::alerts_settings(&pairs);
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/storage/forecast") if acc_on() => {
+            let out = acc::storage_forecast();
+            respond(&mut s, "200 OK", "application/json", &out);
+        }
+        ("GET", "/api/status") if acc_on() => {
+            let j = acc_status_json(st);
+            respond(&mut s, "200 OK", "application/json", &j);
+        }
+        // ---- end acceptance harness routes ----
         ("GET", "/") => {
             let mut page = ui.to_string();
             if q.contains_key("selftest") {
                 page = page.replace("</body>", "<script src=\"/selftest.js\"></script></body>");
+            }
+            if acc_on() && q.contains_key("acceptance") {
+                page = page.replace("</body>", "<script src=\"/acceptance.js\"></script></body>");
             }
             respond(&mut s, "200 OK", "text/html; charset=utf-8", &page);
         }
@@ -3544,6 +3828,19 @@ fn compose_ui() -> String {
 
 fn main() {
     let port: u16 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(18120);
+    if acc_on() {
+        let rd = acc_env("ACC_RUN_DIR").unwrap_or_else(|| "tests/acceptance/run".to_string());
+        let abs = if std::path::Path::new(&rd).is_absolute() {
+            rd
+        } else {
+            match std::env::current_dir() {
+                Ok(c) => c.join(&rd).to_string_lossy().to_string(),
+                Err(_) => rd,
+            }
+        };
+        acc::set_run_dir(&abs);
+        eprintln!("acceptance mode: run dir {}", acc::run_dir_path());
+    }
     let ui = Arc::new(compose_ui());
     let st = Arc::new(Mutex::new(St::new()));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind fixture server");

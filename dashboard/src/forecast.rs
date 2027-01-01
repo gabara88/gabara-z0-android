@@ -1516,6 +1516,221 @@ fn cutoff_basis_text(b: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------------------------
+// v3.2.0 release-checks Storage Saver contract view (API/UI mapping, exact decimal strings)
+// ---------------------------------------------------------------------------------------------
+
+/// Inputs of the release-checks storage fixture. Decimal amounts are exact strings
+/// (1 GB = 1e9 bytes, decimal units; `seconds_per_block`, `observed_seconds` whole seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContractInput {
+    pub depth: Option<u64>,
+    pub first_full: Option<u64>,
+    pub tip: u64,
+    pub seconds_per_block: u64,
+    pub allocated_gb_day: Option<String>,
+    pub logical_gb_day: Option<String>,
+    pub free_gb: String,
+    pub reserve_gb: String,
+    pub observed_seconds: u64,
+    pub healthy: bool,
+    pub projected_bytes_day: Option<u64>,
+    pub failed_passes: u64,
+    pub allocated_still_rising: bool,
+}
+
+/// One contract view: measured values, conditional forecast and runtime-only flags kept apart.
+/// Every rate/days/GB field is a 2-decimal string (ROUND_HALF_UP) or None when not measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContractView {
+    pub phase: String,
+    pub measured_gb_day: Option<String>,
+    /// Logical growth (bytes written). Never substituted for the measured physical rate.
+    pub logical_gb_day: Option<String>,
+    pub eligibility: Option<u64>,
+    pub remaining_blocks: Option<u64>,
+    pub days_to_eligibility: Option<String>,
+    pub extra_gb: Option<String>,
+    pub free_after_gb: Option<String>,
+    pub model_label: String,
+    pub projected_mb_day: Option<String>,
+    pub projected_30d_gb: Option<String>,
+    pub reserve_warning: bool,
+    pub reclaim_warning: bool,
+    pub cutoff: Option<u64>,
+    pub unconditional_days_left: bool,
+    pub assumes_reclaimed: bool,
+    pub eligible_now: bool,
+    pub substituted_model_for_measurement: bool,
+}
+
+/// Exact decimal string -> integer nano-units (1e-9), non-negative, at most 9 decimals.
+fn contract_dec_nano(s: &str) -> Option<i128> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (int, frac) = match s.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (s, ""),
+    };
+    if int.is_empty() || frac.len() > 9 || !int.chars().all(|c| c.is_ascii_digit()) || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i128 = 0;
+    for c in int.chars() {
+        v = v.checked_mul(10)?.checked_add((c as u8 - b'0') as i128)?;
+    }
+    let mut f: i128 = 0;
+    for c in frac.chars() {
+        f = f * 10 + (c as u8 - b'0') as i128;
+    }
+    for _ in frac.len()..9 {
+        f *= 10;
+    }
+    v.checked_mul(1_000_000_000)?.checked_add(f)
+}
+
+fn contract_fmt_centi(c: i128) -> String {
+    let neg = c < 0;
+    let a = c.unsigned_abs();
+    let s = format!("{}.{:02}", a / 100, a % 100);
+    if neg {
+        format!("-{s}")
+    } else {
+        s
+    }
+}
+
+/// round-half-up division for non-negative integers.
+fn contract_div_half_up(num: u128, den: u128) -> u128 {
+    if den == 0 {
+        return 0;
+    }
+    (num + den / 2) / den
+}
+
+fn contract_fmt_ratio_cents(num: u128, den: u128) -> String {
+    contract_fmt_centi(contract_div_half_up(num.saturating_mul(100), den) as i128)
+}
+
+fn contract_fmt_signed_ratio_cents(num: i128, den: i128) -> String {
+    let neg = num < 0;
+    let n = num.unsigned_abs();
+    let d = den.unsigned_abs();
+    let c = contract_div_half_up(n.saturating_mul(100), d) as i128;
+    contract_fmt_centi(if neg { -c } else { c })
+}
+
+fn contract_str_or_null(o: &Option<String>) -> FJ {
+    match o {
+        Some(s) => FJ::Str(s.clone()),
+        None => FJ::Null,
+    }
+}
+
+/// Evaluate the release-checks storage fixture with exact rational arithmetic. The projection
+/// model (`projected_bytes_day`) is reported separately and never substituted for a measured
+/// rate; `assumes_reclaimed` and `unconditional_days_left` are always false.
+pub fn contract_eval(ci: &ContractInput) -> ContractView {
+    let free_n = contract_dec_nano(&ci.free_gb).unwrap_or(0);
+    let reserve_n = contract_dec_nano(&ci.reserve_gb).unwrap_or(0);
+    let logical_gb_day = ci.logical_gb_day.as_deref().and_then(contract_dec_nano).map(|n| contract_fmt_signed_ratio_cents(n, 1_000_000_000));
+    let alloc_n = ci.allocated_gb_day.as_deref().and_then(contract_dec_nano);
+    let secs = if ci.seconds_per_block > 0 { ci.seconds_per_block as i128 } else { 30 };
+    let depth = ci.depth;
+    let reclaim_warning = !ci.healthy && ci.failed_passes > 0 && ci.allocated_still_rising;
+    let cutoff = match depth {
+        Some(d) if ci.tip > 0 => Some(ci.tip.saturating_sub(d)),
+        _ => None,
+    };
+    let insufficient = ci.first_full.is_none() || alloc_n.is_none() || ci.observed_seconds == 0;
+    let eligibility = match (ci.first_full, depth) {
+        (Some(f), Some(d)) if !insufficient => Some(f.saturating_add(d)),
+        _ => None,
+    };
+    let mut measured_gb_day = None;
+    let mut remaining_blocks = None;
+    let mut days_to_eligibility = None;
+    let mut extra_gb = None;
+    let mut free_after_gb = None;
+    let mut reserve_warning = false;
+    let mut eligible_now = false;
+    let mut phase = "insufficient_data";
+    if let (Some(elig), Some(an)) = (eligibility, alloc_n) {
+        let rem = elig.saturating_sub(ci.tip) as u128;
+        eligible_now = ci.tip >= elig;
+        phase = if eligible_now { "eligible" } else { "filling" };
+        remaining_blocks = Some(rem as u64);
+        measured_gb_day = Some(contract_fmt_signed_ratio_cents(an, 1_000_000_000));
+        days_to_eligibility = Some(contract_fmt_ratio_cents(rem.saturating_mul(secs as u128), 86_400));
+        // Growth until eligibility uses ONLY the allocated rate (bytes actually allocated).
+        extra_gb = Some(contract_fmt_ratio_cents(an as u128 * rem * secs as u128, 1_000_000_000u128 * 86_400));
+        // free_after = free - allocated_rate * remaining * secs / 86400 (exact rational).
+        let num = free_n * 86_400 - an * rem as i128 * secs;
+        free_after_gb = Some(contract_fmt_signed_ratio_cents(num, 86_400 * 1_000_000_000));
+        let free_after_centi = contract_div_half_up(num.unsigned_abs().saturating_mul(100), (86_400u128 * 1_000_000_000)) as i128;
+        let free_after_centi = if num < 0 { -free_after_centi } else { free_after_centi };
+        let reserve_centi = contract_div_half_up(reserve_n.unsigned_abs().saturating_mul(100), 1_000_000_000) as i128;
+        reserve_warning = free_after_centi < reserve_centi;
+    }
+    let (projected_mb_day, projected_30d_gb) = match ci.projected_bytes_day {
+        Some(b) => (
+            Some(contract_fmt_ratio_cents(b as u128, 1_000_000)),
+            Some(contract_fmt_ratio_cents(b as u128 * 30, 1_000_000_000)),
+        ),
+        None => (None, None),
+    };
+    ContractView {
+        phase: phase.to_string(),
+        measured_gb_day,
+        logical_gb_day,
+        eligibility,
+        remaining_blocks,
+        days_to_eligibility,
+        extra_gb,
+        free_after_gb,
+        model_label: "projected".to_string(),
+        projected_mb_day,
+        projected_30d_gb,
+        reserve_warning,
+        reclaim_warning,
+        cutoff,
+        unconditional_days_left: false,
+        assumes_reclaimed: false,
+        eligible_now,
+        substituted_model_for_measurement: false,
+    }
+}
+
+impl ContractView {
+    pub fn to_json(&self) -> String {
+        use FJ::*;
+        let opt_u64 = FJ::opt_u64;
+        Obj(vec![
+            ("phase", Str(self.phase.clone())),
+            ("measured_gb_day", contract_str_or_null(&self.measured_gb_day)),
+            ("logical_gb_day", contract_str_or_null(&self.logical_gb_day)),
+            ("eligibility", opt_u64(self.eligibility)),
+            ("remaining_blocks", opt_u64(self.remaining_blocks)),
+            ("days_to_eligibility", contract_str_or_null(&self.days_to_eligibility)),
+            ("extra_gb", contract_str_or_null(&self.extra_gb)),
+            ("free_after_gb", contract_str_or_null(&self.free_after_gb)),
+            ("model_label", Str(self.model_label.clone())),
+            ("projected_mb_day", contract_str_or_null(&self.projected_mb_day)),
+            ("projected_30d_gb", contract_str_or_null(&self.projected_30d_gb)),
+            ("reserve_warning", Bool(self.reserve_warning)),
+            ("reclaim_warning", Bool(self.reclaim_warning)),
+            ("cutoff", opt_u64(self.cutoff)),
+            ("unconditional_days_left", Bool(self.unconditional_days_left)),
+            ("assumes_reclaimed", Bool(self.assumes_reclaimed)),
+            ("eligible_now", Bool(self.eligible_now)),
+            ("substituted_model_for_measurement", Bool(self.substituted_model_for_measurement)),
+        ])
+        .to_json()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
 
@@ -2252,5 +2467,131 @@ mod tests {
         // The labelled scenario text never reads as a forecast or an expiry date.
         assert!(SCENARIO_LABEL.starts_with("Constant-rate scenario"));
         assert!(SCENARIO_LABEL.contains("not a forecast"));
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    fn base(tip: u64) -> ContractInput {
+        ContractInput {
+            depth: Some(20_160),
+            first_full: Some(53_001),
+            tip,
+            seconds_per_block: 30,
+            allocated_gb_day: Some("6.63".into()),
+            logical_gb_day: Some("6.87".into()),
+            free_gb: "75.00".into(),
+            reserve_gb: "5.37".into(),
+            observed_seconds: 21_300,
+            healthy: true,
+            projected_bytes_day: None,
+            failed_passes: 0,
+            allocated_still_rising: false,
+        }
+    }
+
+    #[test]
+    fn contract_fill_and_boundaries() {
+        let v = contract_eval(&base(57_793));
+        assert_eq!(v.phase, "filling");
+        assert_eq!(v.measured_gb_day.as_deref(), Some("6.63"));
+        assert_eq!(v.eligibility, Some(73_161));
+        assert_eq!(v.remaining_blocks, Some(15_368));
+        assert_eq!(v.days_to_eligibility.as_deref(), Some("5.34"));
+        assert_eq!(v.extra_gb.as_deref(), Some("35.38"));
+        assert_eq!(v.free_after_gb.as_deref(), Some("39.62"));
+        assert_eq!(v.model_label, "projected");
+        assert!(!v.reserve_warning && !v.reclaim_warning);
+        assert_eq!(v.cutoff, Some(37_633));
+        assert!(!v.unconditional_days_left && !v.assumes_reclaimed && !v.eligible_now);
+        assert!(!v.substituted_model_for_measurement);
+        let before = contract_eval(&base(73_160));
+        assert_eq!(before.eligibility, Some(73_161));
+        assert_eq!(before.remaining_blocks, Some(1));
+        assert_eq!(before.cutoff, Some(53_000));
+        assert!(!before.eligible_now);
+        assert_eq!(before.phase, "filling");
+        let at = contract_eval(&base(73_161));
+        assert_eq!(at.remaining_blocks, Some(0));
+        assert_eq!(at.cutoff, Some(53_001));
+        assert!(at.eligible_now);
+        assert_eq!(at.phase, "eligible");
+        assert!(!at.assumes_reclaimed);
+    }
+
+    #[test]
+    fn contract_profiles_and_specials() {
+        let mut p1 = base(57_793);
+        p1.depth = Some(2_880);
+        p1.first_full = Some(53_001);
+        let v1 = contract_eval(&p1);
+        assert_eq!(v1.eligibility, Some(55_881));
+        assert_eq!(v1.remaining_blocks, Some(0));
+        assert_eq!(v1.cutoff, Some(54_913));
+        let mut p2 = base(57_793);
+        p2.depth = Some(20_160);
+        p2.first_full = Some(56_401);
+        let v2 = contract_eval(&p2);
+        assert_eq!(v2.eligibility, Some(76_561));
+        assert_eq!(v2.remaining_blocks, Some(18_768));
+        assert_eq!(v2.cutoff, Some(37_633));
+        let mut ins = base(57_793);
+        ins.first_full = None;
+        ins.allocated_gb_day = None;
+        ins.observed_seconds = 0;
+        let vi = contract_eval(&ins);
+        assert_eq!(vi.measured_gb_day, None);
+        assert_eq!(vi.eligibility, None);
+        assert_eq!(vi.days_to_eligibility, None);
+        assert!(!vi.unconditional_days_left);
+        assert_eq!(vi.phase, "insufficient_data");
+        let mut low = base(57_793);
+        low.free_gb = "10.00".into();
+        let vl = contract_eval(&low);
+        assert!(vl.reserve_warning);
+        assert!(!vl.assumes_reclaimed);
+        assert_eq!(vl.extra_gb.as_deref(), Some("35.38"));
+        assert_eq!(vl.free_after_gb.as_deref(), Some("-25.38"));
+        let mut bad = base(80_000);
+        bad.healthy = false;
+        bad.failed_passes = 3;
+        bad.allocated_still_rising = true;
+        let vb = contract_eval(&bad);
+        assert!(vb.reclaim_warning);
+        assert!(!vb.assumes_reclaimed);
+    }
+
+    #[test]
+    fn contract_models_are_not_measurements() {
+        let mut m = base(80_000);
+        m.projected_bytes_day = Some(219_152_384);
+        let vm = contract_eval(&m);
+        assert_eq!(vm.model_label, "projected");
+        assert_eq!(vm.projected_mb_day.as_deref(), Some("219.15"));
+        assert_eq!(vm.projected_30d_gb.as_deref(), Some("6.57"));
+        assert_eq!(vm.measured_gb_day.as_deref(), Some("6.63"));
+        assert!(!vm.substituted_model_for_measurement);
+        let mut c = base(80_000);
+        c.projected_bytes_day = Some(104_000_000);
+        let vc = contract_eval(&c);
+        assert_eq!(vc.projected_mb_day.as_deref(), Some("104.00"));
+        assert_eq!(vc.projected_30d_gb.as_deref(), Some("3.12"));
+        assert_eq!(vc.measured_gb_day.as_deref(), Some("6.63"));
+        assert!(!vc.substituted_model_for_measurement);
+    }
+
+    #[test]
+    fn contract_json_has_all_fields() {
+        let j = contract_eval(&base(57_793)).to_json();
+        for k in [
+            "phase","measured_gb_day","eligibility","remaining_blocks","days_to_eligibility","extra_gb","free_after_gb","model_label","projected_mb_day","projected_30d_gb","reserve_warning","reclaim_warning","cutoff","unconditional_days_left","assumes_reclaimed","eligible_now","substituted_model_for_measurement",
+        ] {
+            assert!(j.contains(&format!("\"{k}\":")), "missing {k} in {j}");
+        }
+        assert!(j.contains("\"eligibility\":73161"));
+        assert!(j.contains("\"extra_gb\":\"35.38\""));
+        assert!(j.contains("\"projected_mb_day\":null"));
     }
 }

@@ -347,17 +347,28 @@ with the local deliverables, not in the repository.
 
 ```bash
 # dashboard + updater unit tests (Rust, no device)
-(cd dashboard && cargo test --release --locked)           # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
+(cd dashboard && cargo test --release --locked)           # 299 tests on Windows for the v3.2.0 additional scope (the v3.1.0 line was 131 on Windows / 135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --release --locked)   # 13 tests
 
-# pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive)
-Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
+# pure-Java helpers (AppUpdate, BackupCrypto, BackupPolicy, BackupZip, LogScrub, RelockPolicy, VaultPolicy, StoragePolicy, AssetSync/ReplayLog, SyncPolicy, NodeRpcJson, KeeperHeartbeat, WatchdogPolicy, MinerGuard, MinerActive, VoteJournalRecovery, WalletAlertsPolicy)
+Z0_JDK_BIN=/path/to/jdk-17/bin bash tests/host/run_java_tests.sh   # 1696 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, +320 WalletAlertsPolicy)
 bash tests/host/test_android_hardening.sh                          # 1566 Android source-contract checks
 bash tests/host/run_native_tests.sh                                # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                   # also --lib statements::, statements_cache, prune, pruning_staking, epoch_roots produce_final
 bash tests/host/test_update_health.sh                              # 20 checks
 bash tests/host/test_update_android.sh                             # 217 checks (update_android.sh host tests: replay/stopped/wallet guard/offline check)
 bash tests/host/check_docs_links.sh                                # README/docs relative links, images and #anchors
+
+# v3.2.0 release-checks acceptance harness (test-only, synthetic offline chain; NOT in the APK) — see tests/acceptance/README.md
+rustc --edition 2021 tests/acceptance/acc_selftest.rs -o tests/acceptance/acc_selftest.exe
+tests/acceptance/acc_selftest.exe --inputs <package>/inputs-approval.json --out tests/acceptance/acc_selftest_out.json
+#   optional comparator check (owner package, Python 3.10+):
+#   python check.py --mode approval contract > contract_approval.json
+#   tests/acceptance/acc_selftest.exe --inputs <package>/inputs-approval.json --oracle contract_approval.json
+#   real-UI acceptance run (rebuilds the test-only ACC_MODE=1 fixture server, drives the real
+#   dashboard UI in headless Chrome through acceptance.js, writes evidence under
+#   tests/acceptance/out/ by default, optionally runs the owner's check.py via ACC_CHECK_PY):
+bash tests/acceptance/run_acceptance.sh --apk <candidate.apk> --commit <full-git-commit>
 
 # UI, API and screenshot tests (fixture server + host-built dashboard) — see tests/ui/README.md
 rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.exe
@@ -375,6 +386,20 @@ bash tests/ui/update_sim_test.sh         # 97 checks: isolated update flow + sim
 # git-ignored local folders — the full capture set is not published; only the small curated set
 # of screens on the README main page is)
 ```
+
+`--edition 2021` is required when compiling the fixture server or the acceptance driver: both
+include `dashboard/src/forecast.rs` via `#[path]` and that module uses edition-2021 `use FJ::*`
+imports, so a plain `rustc` without `--edition 2021` (default 2015 edition) fails on `forecast.rs`.
+The v3.2.0 additional-scope modules `dashboard/src/autobond.rs` (45 tests),
+`viewwatch.rs` (49 tests), `alerts.rs` (13 tests) and `forecast.rs` (18 tests, 4 new contract
+tests) are pure std with no external crates, so they compile standalone (as their header
+comments note, `rustc --edition 2021 --test <file>`) and are included unchanged by the dashboard,
+the fixture server (`forecast.rs`) and the acceptance adapter (`autobond`, `viewwatch`, `alerts`,
+`forecast`). The 666-step UI self-test has no new steps for the additional-scope cards; the
+browser-driven real-UI acceptance run (`acceptance.js` via `run_acceptance.sh` against the
+test-only `ACC_MODE=1` fixture server) writes its evidence under `tests/acceptance/out/` by
+default, and its verified result is recorded in the final engineering report
+(`tests/acceptance/README.md`).
 
 The z0 patch tests (`prune`, `prune_finality`, `prune_reorg`, `statements_cache`, `stripped_sync`,
 wallet `exchange_rpc`, `stake_preview`, `stake_dry_run`) run on a Linux host with the patches
@@ -430,9 +455,9 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
 ### Tests (host, v3.1.0)
 
 ```bash
-(cd dashboard && cargo test --locked)                           # 131 tests on Windows (135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
+(cd dashboard && cargo test --locked)                           # 299 tests on Windows for the v3.2.0 additional scope (the v3.1.0 line was 131 on Windows / 135 on Linux incl. the 4 unix-only tests; Linux run verified 2027-01-01)
 (cd dashboard/updater && cargo test --locked)                   # 13 tests
-Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks
+Z0_JDK_BIN=/path/to/jdk/bin bash tests/host/run_java_tests.sh   # 1696 checks (v3.1.0 line: 367 + 63 + 126 + 102 + 97 + 204 + 30 + 41 + 45 checks = 1075; +276 VoteJournalRecovery, StoragePolicy 63→88, +320 WalletAlertsPolicy)
 bash tests/host/test_android_hardening.sh                       # 1566 Android source-contract checks
 bash tests/host/run_native_tests.sh                             # 10-patch native stack: z0-wallet + z0d bin tests on a clean patched copy
 bash tests/host/run_native_tests.sh --node-tests                # also the z0-node statements, statements_cache, prune, pruning_staking, epoch_roots targets
@@ -443,7 +468,17 @@ rustc --edition 2021 -O tests/ui/fixture_server.rs -o tests/ui/fixture_server.ex
 tests/ui/fixture_server.exe &                                   # then run tests/ui/run_selftest.ps1: 666 steps
 bash tests/ui/api_smoke.sh                                      # 392 checks
 bash tests/ui/update_sim_test.sh                                # 97 checks
+rustc --edition 2021 tests/acceptance/acc_selftest.rs -o tests/acceptance/acc_selftest.exe
+tests/acceptance/acc_selftest.exe --inputs <package>/inputs-approval.json   # 62 approval-mode cases (test-only; see tests/acceptance/README.md)
+bash tests/acceptance/run_acceptance.sh --apk <candidate.apk>               # real-UI acceptance run (ACC_MODE=1 fixture server + acceptance.js + headless Chrome)
 ```
+
+The v3.2.0 additional-scope modules (`autobond.rs` 45 tests, `viewwatch.rs` 49, `alerts.rs` 13,
+`forecast.rs` 18 incl. 4 contract tests) are part of the 298-test dashboard suite; the Java
+total includes `WalletAlertsPolicyTest` (320 checks). The acceptance harness is test-only and
+uses a synthetic offline chain; the comparator (`python check.py --mode approval ...`) and the
+real-UI acceptance evidence are described in `tests/acceptance/README.md` and the final result
+is recorded in the final v3.2.0 engineering report.
 
 The one-command form is `bash tests/host/run_native_tests.sh`: it extracts a clean copy of
 `native/z0` from the repository (`git archive HEAD`), applies the ten patches in CI order with

@@ -1,6 +1,8 @@
 # Security model
 
 > **v3.2.0 note (local candidate, not yet published):** the embedded core moves to official Z0 v3.0.2 (commit `634501b`, compiled checkpoint 56,400; no consensus change, v3.0.1 restart data reused without a replay). Guided recovery for a vote journal made on another device adds no network listener and no new privilege: the probe (`vote-journal-status`) is read-only and emits no host hash, installation id, chain id or path; the three new dashboard routes (`POST /api/wallet/vote-journal/{status,prepare,recover}`) sit behind the same loopback session cookie and CSRF token as every other wallet route; recovery needs the device credential, a fresh wallet passphrase for the wallet journal, the owner's confirmation that the previous signer is stopped with automatic restarts retired, a current verified backup (`run/backup.last.json` SHA-256 manifest written by the app export; no secrets, only relative paths and digests), stopped writers (the helper additionally holds the journal's own `flock`), and a digest match with the exact bytes the owner reviewed. The helper never edits a host binding, copies a machine id, bypasses registration, drops a record, lowers a floor, overwrites `.old`, rewrites a wallet file (a format-1 file is refused) or holds spending keys; it signs nothing. `run/vote-journal-recovery/` holds only counts, digests, phase names and timestamps. The five themes are local procedural artwork with no fetch/XHR/WebSocket/Image/eval/storage access; the Eclipse eye stays decorative and opens only for a confirmed unlocked spending session. The Storage Saver forecast adds no retention or validation change.
+>
+> **v3.2.0 additional scope (release-checks work; see the dedicated section below):** no new Android permission, listener or signing authority is added. Automatic Staking is **approval mode only** — unattended bond-only signing while spending is locked is not supported; `background_permission` and `locked_capability` are always `false`, restricted mode stays disabled, and every bond needs per-bond fresh owner authentication and confirmation. The 15 new routes (`/api/autostake/*`, `/api/watch/*`, `/api/alerts/*`, `/api/storage/forecast`) sit behind the loopback session cookie, CSRF + Origin checks and the same request-body caps; enable/fee/prepare/commit/watch-enable/watch-fallback/alerts-enable need the fresh-auth window, while revoke/disable/cancel is always allowed without fresh authentication. The dashboard never receives the live-balance view key through the HTTP API. **Not wired in this candidate:** the Android live-balance scanner (so no snapshot is produced; the dashboard reports Unavailable/red) and dashboard-event delivery to Android system notifications; these paths and their device behaviour are unverified.
 
 > **v3.1.0 note (versionCode 34, published 2027-01-01, production-signed with the same production key as v3.0.3):** the embedded core is still official Z0 v3.0.1 (commit `db20455`; `0647314` in app 3.0.0–3.0.2) — no consensus change — built from the pinned `native/z0` snapshot with the ten reviewed client-side patches (plus the `miner-parent-watch` patch on `native/z0-Miner`) in `patches/` (the v3.1.0 safety/functional remediation modifies Android app code, the dashboard, the updater, tooling, docs and native client-side patches only). The network bundle is the official `network/` (identical in the v3.0.0 and v3.0.1 release archives; manifest `app/assets/network-manifest.txt`). The app's asset migration stages and SHA-256-verifies every bundled file before an atomic rename, and each release is checked with `scripts/secret_scan.sh`; the updater still verifies SHA-256, package name, versionCode and signing identity and refuses to install during a wallet operation. See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md).
 >
@@ -86,7 +88,10 @@ the source and test with an empty wallet before relying on it for significant fu
 - **Fresh authentication.** Sensitive operations (send/transfer/consolidate, stake/unstake/withdraw,
   claim rewards, backup, show recovery phrase, export view key, voter pairing, showing the voter
   pairing code, starting the staking daemon) require a passphrase confirmation within the last
-  120 s (`POST /api/auth/fresh`). Wrong in-memory confirmations (`/api/auth/fresh` and unlocking
+  120 s (`POST /api/auth/fresh`). In the v3.2.0 draft this also covers enabling Automatic Staking,
+  changing its fee limit, preparing and committing a bond approval, enabling live balances,
+  changing their fallback interval and enabling wallet notifications; revoking or cancelling is
+  immediate and never requires fresh authentication. Wrong in-memory confirmations (`/api/auth/fresh` and unlocking
   an already-unlocked wallet) are throttled server-side: 5 free failures, then progressive
   1/2/4/8 s delays, and a 300 s lockout after 10 failures within 10 minutes, persisted in
   `run/wallet.authguard.json` so a dashboard restart cannot reset it; a correct confirmation or a
@@ -162,6 +167,73 @@ the source and test with an empty wallet before relying on it for significant fu
   RPC, loopback URL, log paths). It never prints the dashboard token.
 - **Constant-time comparisons** are used for tokens and passphrases.
 
+## v3.2.0 additional scope — Automatic Staking, live balances and alerts
+
+- **Authority boundary.** Creating a new bond commits spendable funds: it needs the unsealed owner
+  keys, which the restricted attestation keystore key does not have, and `z0-wallet-rpc` has no
+  bond method or scoped bond-only capability. Automatic Staking therefore never signs, submits or
+  holds owner keys while spending is locked. The engine (`dashboard/src/autobond.rs`) only
+  evaluates durable state and plans; `background_permission` and `locked_capability` are always
+  `false`; restricted mode stays disabled. Implementing a locked bond-only capability would need
+  a new key/relation design and an independent security review, which is not part of this
+  candidate.
+- **Approval-mode controls.** While locked and eligible (confirmed spendable ≥ 110 Z0 exact
+  atoms), the engine stores **one** durable proposal (`run/autostake.json`, 0600) shown as
+  **Approval required**. Nothing is signed until the owner completes the fresh-authentication
+  window, refreshes the preview with a read-only stake dry run (`POST
+  /api/autostake/approve/prepare`), and confirms (`POST /api/autostake/approve/commit`). The
+  commit rebuilds the inputs and refuses with `inputs changed; fresh authentication and
+  confirmation required` when the digest (spendable, fee limit, term, wallet identity or chain
+  tip) differs from the prepared proposal. Only then is a durable Submitting intent persisted
+  and the normal wallet stake job started (`z0-wallet stake --amount 100 --max-bonds 1`, zero
+  fee; `send_fee` request fields and `allow_preparation` are refused) while the wallet is
+  unlocked with the fresh window; the wallet relocks after the job. The plan must be exactly
+  one 100 Z0 bond with fee 0 and no preparation; the engine can only plan a same-wallet
+  self-preparation payment in synthetic tests (never an external destination, ordinary send,
+  beneficiary change or limit change) until a verified preparation fee preview exists. A queued
+  proposal never counts as a bond; confirmation requires exactly one new exact-100-Z0 bond index
+  versus the pre-commit baseline in the cached bond list fetched at/after approval (multiple new
+  bonds are ambiguous and stay Pending); a starting job marker prevents a fresh submission being
+  resolved to Unknown while its job starts; a job exit alone never confirms; reconciliation
+  refuses foreign txids and never replaces a transaction on timeout. Disabling is immediate, needs no fresh
+  authentication, cancels a proposal, stops approved-but-not-broadcast intents and keeps only
+  broadcast intents for reconciliation.
+- **Identity binding and fail-closed.** Authorisations are bound to the stable wallet identity
+  `run/wallet.identity` (a domain-separated SHA-256 prefix of the wallet file's public v2 header
+  salt, written on first unlock; not a secret). The engine fails closed (Paused/Off) on a restore
+  pending, a wallet journal recovery, an identity mismatch, a missing identity or a corrupt state
+  file (kept as `run/autostake.json.corrupt`). The authorisations are not exported in backups and
+  must be granted again with fresh authentication after restore, recovery or a wallet change.
+- **Live balances (read-only).** The live-balance path uses only the official full view key
+  capability (`z0-wallet export-view-key --full`, watch-only wallet via `create-watch`): no
+  spending keys, no spending RPC, no public RPC fallback. The dashboard never accepts the view
+  key through its HTTP API; the Android side is designed to hold it only as `run/watch.sealed`,
+  sealed by `ViewVault.java` with an AndroidKeyStore AES-256-GCM key (alias `gabara_z0_watch_v1`),
+  excluded from backups, logs, the WebView and notifications, and wiped on opt-out or identity
+  change. `open()` fails closed on missing, corrupt, tampered or invalidated material. The
+  snapshot status machine (`dashboard/src/viewwatch.rs`) exposes amounts only in the **Live**
+  state (healthy synced node + fresh canonical full-view scan); stale, unavailable or cached
+  states never expose fresh numbers, a fresh partial scan never turns stale totals green, an
+  incoming-only view is an upper bound reported Unavailable, and the eye opens only when Live,
+  spending unlocked, screen unlocked and the app in the foreground. **Not wired in this
+  candidate:** the Android read-only scanner that would export/enrol the view key, run the
+  isolated watch-only `z0-wallet-rpc` and write `run/watch.snapshot.json`; without a snapshot the
+  dashboard reports Unavailable (red) "read-only scanner is not running". The Keystore round-trip,
+  screenshot/lock-screen state and Doze catch-up are device-unverified.
+- **Wallet alerts.** `dashboard/src/alerts.rs`, `WalletAlertsPolicy.java` and `WalletAlerts.java`
+  implement a private-by-default channel (`z0-wallet-alerts`, `IMPORTANCE_DEFAULT`,
+  `VISIBILITY_SECRET`): lock-screen text is generic and never contains amounts, addresses,
+  txids, heights or identifiers; each notification is posted private; replayed event IDs are
+  deduplicated; lifecycle markers are not alerts; when POST_NOTIFICATIONS is denied nothing is
+  posted to the system and the event stays in the in-app history. `GET /api/alerts/status`
+  returns history only as generic public title/body per kind. **Not wired in this candidate:**
+  end-to-end delivery from dashboard events to Android system notifications (polling/posting);
+  device notification behaviour is unverified.
+- **Storage Saver forecast contract.** `GET /api/storage/forecast` is read-only and reuses the
+  existing forecast inputs; `contract_eval` only formats them (exact decimal strings, the model
+  labelled and never substituted for a measurement, `unconditional_days_left` and
+  `assumes_reclaimed` always `false`). It adds no retention, pruning or validation change.
+
 ## Permissions
 
 | Permission | Why |
@@ -188,6 +260,12 @@ the source and test with an empty wallet before relying on it for significant fu
 | `run/restore.pending.json`, `run/previous-device/` | restored-installation lock marker and the preserved previous-device journals/keystore (never deleted) | app-private |
 | `run/keeper.heartbeat`, `run/keeper.pid`, `run/manager.state` | WP2 C2 (D3): keeper heartbeat ("<epoch_secs> <pid>", rewritten every 2 s tick, removed on stop), diagnostics pid, and the service status/telemetry snapshot (`sync_state`, `miner_state`, uptimes, migration flags; no secrets) | app-private, never backed up; no new Android permission, listener or exported component was added for the watchdog heartbeat reader |
 | `run/miner.json`, `run/miner.want`, `run/miner.active.json` | WP3: saved miner configuration (includes the public reward address), the one-shot enabled request, and the arguments the running miner was spawned with (no secrets; the pool certificate pin/token live only in `z0-miner`'s memory) | app-private, 0600 |
+| `run/autostake.json` | v3.2.0 Automatic Staking state and owner authorisation (flags, term, fee limit, wallet-identity binding, one durable proposal/intent, confirmed history; no keys or passphrase) | 0600; not backed up; corrupt file kept as `run/autostake.json.corrupt`, engine fails closed |
+| `run/wallet.identity` | v3.2.0 stable public wallet identity (SHA-256 prefix of the wallet's public v2 header salt) that binds Automatic Staking and live-balances authorisations; fails closed when missing, mismatched or during a pending restore | app-private; not a secret; not backed up |
+| `run/watch.json` | v3.2.0 live-balances settings (opt-in, fallback interval, alerts preference, wallet-identity binding) | 0600; not backed up |
+| `run/watch.snapshot.json` | v3.2.0 read-only device snapshot interface for the live-balance status machine (never contains the view key; absent in this candidate because the scanner is not wired) | app-private; not backed up; wiped on revoke |
+| `run/watch.sealed` | v3.2.0 Android `ViewVault` sealed live-balance view material (nonce + AES-256-GCM ciphertext under the AndroidKeystore key alias `gabara_z0_watch_v1`) | 0600; never exported, logged, shown in the WebView or put in a notification; wiped on opt-out/identity change; device round-trip unverified |
+| `run/alerts.json` | v3.2.0 wallet alert settings, notification permission state and deduplicated in-app history (generic kind/title/body/at only; no amounts, addresses, txids or identifiers) | 0600; not backed up |
 | `data/z0d.json` | optional node/storage profile | app-private |
 
 Never commit any of these to a repository, paste them into an issue or include them in a
@@ -254,7 +332,11 @@ raw log files on disk are not rewritten.
   unlocked wallet with a fresh passphrase confirmation. Per-installation credentials are never
   transferred: the
   dashboard/RPC tokens and the P2P identity are excluded, as are `run/voter.addr` (the voter
-  endpoint stays loopback), `run/app-lock.json` and `run/machine-id`. Restore is offered only
+  endpoint stays loopback), `run/app-lock.json` and `run/machine-id`. The v3.2.0 additional-scope
+  files `run/autostake.json`, `run/watch.json`, `run/watch.snapshot.json`, `run/watch.sealed`,
+  `run/alerts.json` and `run/wallet.identity` are also absent from the `BackupZip` allowlist and
+  are never exported or restored, so Automatic Staking, live-balance monitoring and alert
+  history fail closed / start off on a restored installation. Restore is offered only
   on a fresh installation (`run/install.json` fresh:true, no wallet files, a pristine never-used
   voter identity with a serde-exact header-only vote journal and no pending restore). An
   in-place app update rewrites an existing `run/install.json` fresh:true entry to fresh:false

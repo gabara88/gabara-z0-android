@@ -1,6 +1,6 @@
 # Recovery Guide
 
-> **v3.2.0 note (local candidate, not yet published):** guided recovery for a vote journal made on another device — the **Automatic attestations stopped** banner on Wallet and Staking & Voting, **Review recovery** / **View redacted details** / **Cancel**, the verified-current-backup record `run/backup.last.json` written by every app export, and the history-preserving migration that keeps the original journal byte-for-byte as `<journal>.old` and binds a new installation to this device (section 5c below). The embedded core moves to official Z0 v3.0.2 (compiled checkpoint 56,400, reads v3.0.1 restart data without a replay). See `docs/RELEASE_NOTES-v3.2.0.md`.
+> **v3.2.0 note (local candidate, not yet published):** guided recovery for a vote journal made on another device — the **Automatic attestations stopped** banner on Wallet and Staking & Voting, **Review recovery** / **View redacted details** / **Cancel**, the verified-current-backup record `run/backup.last.json` written by every app export, and the history-preserving migration that keeps the original journal byte-for-byte as `<journal>.old` and binds a new installation to this device (section 5c below). The embedded core moves to official Z0 v3.0.2 (compiled checkpoint 56,400, reads v3.0.1 restart data without a replay). The v3.2.0 additional-scope opt-ins (Automatic Staking, live balances, wallet notifications) are off by default, are not exported in backups, and fail closed after restore, recovery or a wallet identity change until re-authorised with fresh authentication (section 5d below). See `docs/RELEASE_NOTES-v3.2.0.md`.
 >
 > **v3.1.0 note (versionCode 34, published 2027-01-01, production-signed):** the backup export and restore flow is stricter. Export needs a passphrase of at least 12 characters, the confirmed device credential (Keyguard) and — for a full-mode signing wallet — an unlocked wallet with a fresh passphrase confirmation; the archive leaves out the dashboard/RPC tokens, the P2P identity, `run/voter.addr`, `run/app-lock.json` and `run/machine-id`. Restore is offered on a fresh installation only, refuses an existing/used voter identity, stops the services first, quarantines the restored journals, staking keystore and pairing under `run/previous-device/restore-<stamp>/`, stays signing-locked until the owner confirms activation with the device credential, and only then carries the previous vote journals to `votes.old` / `z0-wallet.votes.old` (never deleting or rolling back a live journal; a damaged or other-chain `.old` makes the voter refuse to start). A restored installation cannot sign until recovery is verified. See [RELEASE_NOTES-v3.1.0.md](RELEASE_NOTES-v3.1.0.md) and the backup sections in [SECURITY.md](SECURITY.md).
 >
@@ -351,6 +351,39 @@ exits 0 only on success. Codes include `not_host_mismatch`, `missing`, `damaged`
 `wallet_upgrade_required`, `node_unavailable`, `chain_mismatch`, `node_not_synced` and `io`.
 `run/vote-journal-recovery/` holds only counts, digests, phase names and timestamps; it is not
 part of any backup.
+
+## 5d. v3.2.0 opt-in authorisations after restore, recovery or an identity change
+
+The v3.2.0 additional-scope features are **off by default** and bind their authorisation to the
+wallet's stable identity (`run/wallet.identity`, a SHA-256 prefix of the wallet's public v2
+header salt written on first unlock). They fail closed when the wallet is restored, recovered or
+replaced:
+
+- **Automatic Staking** (Settings → Staking automation) pauses / fails closed when a restore is
+  pending, after a completed wallet journal recovery, when the wallet identity differs from the
+  one recorded with the authorisation, or when `run/wallet.identity` is missing or unreadable. A
+  corrupt `run/autostake.json` is kept as `run/autostake.json.corrupt` and the engine starts
+  failed-closed. Re-enable it with fresh authentication and a new owner decision — a queued or
+  partially executed proposal is never treated as a bond. Disabling/revoking is immediate and
+  needs no fresh authentication; broadcast intents are kept only for reconciliation.
+- **Live balances while locked** (Settings → Wallet security) fail closed on an identity mismatch
+  or missing identity; revoking wipes `run/watch.snapshot.json` and records
+  `secret_accessible:false`. On Android `ViewVault.wipe()` deletes `run/watch.sealed` and its
+  Keystore key alias on opt-out or identity change, and `open()` returns nothing for missing,
+  corrupt, tampered or invalidated material. (In this candidate the Android scanner that would
+  create the snapshot is not wired, so the dashboard reports Unavailable/red; the view key is
+  never exported.)
+- **Wallet notifications** (Settings → Alerts) start off after a restore or on a new
+  installation; the in-app alert history is per installation.
+- **Backups never carry these files.** `run/autostake.json`, `run/watch.json`,
+  `run/watch.snapshot.json`, `run/watch.sealed`, `run/alerts.json` and `run/wallet.identity` are
+  not in the `BackupZip` allowlist: export omits them, restore never writes them, and the
+  features simply start off / fail closed until the owner opts in again. That is intentional —
+  a restored or moved installation must not inherit a spending authorisation or view material
+  from another device.
+- **Nothing else changes for recovery:** the guided vote-journal recovery (§5c) and the
+  v3.1.0 backup/restore/activation flow (§5b) are unchanged, and the v3.2.0 candidate keeps the
+  guided recovery from the private v3.1.1 hotfix (versionCode 36 > 35).
 
 ## 5a. Wallet backup, restore and recovery (v2.1.0-rc1; UI updated in v2.2.0-rc1)
 

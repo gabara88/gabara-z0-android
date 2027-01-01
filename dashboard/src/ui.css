@@ -967,3 +967,55 @@ body.reduce-anim *,body.reduce-anim *::before,body.reduce-anim *::after{animatio
 /* v3.2.0: the Current backup status text is clickable (same action as Export app backup) */
 .vj-export-tap{cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;border-radius:4px}
 .vj-export-tap:hover,.vj-export-tap:focus-visible{text-decoration:underline solid}
+
+/* ---------- v3.2.0 additional scope: live balance snapshot, automatic staking, wallet
+   notifications and the storage forecast verification section. All colours come from the
+   existing theme tokens (dark, light, eclipse, nineveh, kyoto) — no hard-coded colours. ---------- */
+.snap-card{padding:14px 16px}
+.snap-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px 12px;margin-top:4px}
+.snap-item{display:flex;flex-direction:column;gap:1px;padding:7px 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface-2);min-width:0}
+.snap-k{font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.snap-v{font-size:13.5px;font-weight:650;color:var(--fg);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.snap-ind{font-size:12px;font-weight:600;white-space:normal;line-height:1.35}
+.snap-card .card-h{flex-wrap:wrap;row-gap:6px}
+.as-lock{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:var(--r-pill);border:1px solid var(--line-strong);background:var(--surface-2);color:var(--fg-2);font-size:12px;font-weight:600;white-space:nowrap;line-height:1.3}
+.hero-eye-text{margin-top:4px;font-size:12px;font-weight:600;color:var(--fg-2)}
+.card-h .hero-eye-text{margin-top:0}
+.hero-eye-text::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--mut);margin-right:6px;vertical-align:1px}
+#walletLockStrip{align-items:center}
+.snap-sources{margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)}
+.snap-src-k{font-size:11.5px;font-weight:600;color:var(--mut);margin-bottom:4px}
+.snap-sources ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.snap-sources li{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;flex-wrap:wrap}
+.snap-src-f{font-family:var(--mono);font-size:11.5px;color:var(--fg-2);overflow-wrap:anywhere}
+.as-inline{gap:8px;flex-wrap:nowrap}
+.as-num{max-width:120px;min-height:36px;padding:6px 10px}
+.as-ro{cursor:default;pointer-events:none}
+.aswitch{position:relative;width:42px;height:24px;border-radius:999px;background:var(--surface-3);border:1px solid var(--line-strong);cursor:pointer;flex:0 0 auto;padding:0;transition:background .15s}
+.aswitch::before{content:"";position:absolute;inset:-8px;border-radius:999px}
+.aswitch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:var(--fg-2);transition:transform .16s,background .16s}
+.aswitch.on{background:var(--tint-em);border-color:var(--emerald)}
+.aswitch.on::after{transform:translateX(18px);background:var(--emerald)}
+.as-hist{display:flex;flex-direction:column;gap:6px}
+.as-hist-row{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface-2)}
+.as-hist-ic{color:var(--mut);display:inline-flex;margin-top:1px}
+.as-hist-main{min-width:0}
+.as-hist-t{font-size:12.5px;font-weight:600;color:var(--fg);overflow-wrap:anywhere}
+.as-pending{margin-top:10px;padding:10px 12px;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--surface-2)}
+.as-pending .krow .kk{max-width:48%}
+.fcv2{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--surface-2)}
+.fcv2-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px 14px;margin-top:6px}
+.fcv2-row{font-size:12.5px;color:var(--fg);overflow-wrap:anywhere}
+.fcv2-lines{margin-top:8px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--fg-2)}
+.fcv2 .banner{font-size:12.5px}
+@media (max-width:640px){
+  .snap-card{padding:12px}
+  .snap-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .as-inline{flex-wrap:wrap}
+  .fcv2-grid{grid-template-columns:minmax(0,1fr)}
+  .as-pending .krow{flex-wrap:wrap}
+  .as-pending .krow .kk{max-width:100%}
+  .as-switch,.aswitch{width:46px;height:28px}
+  .aswitch::after{width:22px;height:22px}
+  .aswitch.on::after{transform:translateX(18px)}
+}
