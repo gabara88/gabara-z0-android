@@ -1,7 +1,7 @@
 # Gabara Z0 Android v3.2.0 — release notes (local candidate, not published)
 
 > **Status: local candidate on branch `feat/v3.2.0`; nothing pushed, tagged, published or
-> installed.** Target: app **3.2.0 (versionCode 35)**, package `com.gabara.z0node`, embedded core
+> installed.** Target: app **3.2.0 (versionCode 36)**, package `com.gabara.z0node`, embedded core
 > **Z0 v3.0.2** (upstream commit `634501b2083c47bebe2b03067f4345696a4d50fe`) with the ten
 > client-side patches plus `miner-parent-watch` on z0-Miner v1.0.0 — no consensus change. Public
 > downloads, the release tag and the published v3.1.0 records remain untouched until the owner

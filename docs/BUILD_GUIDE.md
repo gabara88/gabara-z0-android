@@ -8,7 +8,7 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 
 | Output | Source | Notes |
 |---|---|---|
-| `z0d` | `native/z0` (official z0 v3.0.1, commit `db20455`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) + `patches/android-log-privacy.patch` | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys; `--epoch-roots` refused unless the policy is archive mode) and bounded statements cache (background `statements-compact` thread every 10 s off the node lock, non-fatal startup compaction; companion `patches/android-statements-cache.md`); the `--voter` start line keeps the pairing code out of z0d's log when `Z0_NO_PAIRING_CODE_LOG=1` (fingerprint only; the authenticated dashboard flow and the pairing file still show the code); `z0d version` reports `3.0.1 (gdb20455)` |
+| `z0d` | `native/z0` (official z0 v3.0.2, commit `634501b`) + `patches/android-v3-storage.patch` + `patches/android-statements-cache.patch` (+ `patches/android-v3-storage-tests.patch` for the tests) + `patches/android-log-privacy.patch` | node with the Android hole-punch pruning backend (whole file-system blocks, probe gate, released-byte counting, legacy config keys; `--epoch-roots` refused unless the policy is archive mode) and bounded statements cache (background `statements-compact` thread every 10 s off the node lock, non-fatal startup compaction; companion `patches/android-statements-cache.md`); the `--voter` start line keeps the pairing code out of z0d's log when `Z0_NO_PAIRING_CODE_LOG=1` (fingerprint only; the authenticated dashboard flow and the pairing file still show the code); `z0d version` reports `3.0.2 (g634501b)` |
 | `z0-voter`, `z0-wallet`, `z0-wallet-rpc` | `native/z0` (z0-wallet crate v3.0.1) + `patches/android-lock-fallbacks.patch` + `patches/android-journal-safety.patch`; `z0-wallet-rpc` also gets `patches/upstream-wallet-rpc-owner-binder.patch`, `z0-wallet` gets `patches/upstream-wallet-dry-run-safety.patch`, both get `patches/upstream-wallet-rpc-flush-save.patch` (explicit `refresh` saves unconditionally) and `patches/upstream-wallet-claim-binding-pairing.patch` (WP3 F022: the staking daemon loads the paired voter's keys at start / before every step and uses the voter's weekly key for the first claim binding) | finality voter, wallet CLI, hot-wallet JSON-RPC; journal host binding (`Z0_MACHINE_ID`), `ever_issued` voter marker, atomic staking journal with restore barrier |
 | `z0-miner` | `native/z0-Miner` (Apache-2.0, CPU only) + `patches/miner-parent-watch.patch` | optional pool miner, off by default. With `Z0_MINER_PARENT_WATCH=1` (set by `NodeService` only for `z0-miner`; argv unchanged) the miner records its parent pid at startup and stops itself (exit code 0, `logs/miner.log` line `parent process exited; miner stopping`) within ~1–2 s after the app process that started it dies (crash / OOM); without the variable (manual / host runs) it is unchanged. Companion `patches/miner-parent-watch.md` (F090) |
 | `z0-dashboard` | `dashboard/` (Rust std + `qrcodegen = "=1.8.0"`) | loopback HTTP server, JSON status, composed UI (`ui.html` + `ui.css` + `ui_icons.svg` + `gabara-wallet-eye.js` + `ui.js`, all bundled locally). `Z0_BUILD_VERSION` is embedded as a fallback for `run/app-version`; default `3.1.0` |
@@ -16,8 +16,8 @@ mainnet network bundle `app/assets/network/` and the ZXing jar `app/libs/` are i
 | `sa2-prover`, `pa2-prover` | `native/z0/circuits/*/pqzk` | stake/payment proving backends (bundled; mainnet binding) |
 | APK | `app/` + the nine binaries in `app/assets/bin/` + `bin/SHA256SUMS` + `bin/core-version.txt` + `config/installed-releases.json` + `app/assets/network/` + `app/assets/network-manifest.txt` + `app/assets/network-legacy.txt` + `app/libs/zxing-core-3.5.3.jar` + `app/res/` | `dist/apk/z0node.apk` (debug) or `dist/apk/z0node-release.apk` (`Z0_RELEASE=1`) |
 
-`native/` holds pristine upstream snapshots (z0 v3.0.1 at commit
-`db20455d3322b3f36a1eb6140b8a008297058d2a`, z0-Miner v1.0.0, z0-Wallet v3.0.1 desktop
+`native/` holds pristine upstream snapshots (z0 v3.0.2 at commit
+`634501b2083c47bebe2b03067f4345696a4d50fe`, z0-Miner v1.0.0, z0-Wallet v3.0.1 desktop
 reference, z0-Voter docs-only snapshot). Do not edit them; put local changes in `patches/`.
 `scripts/build_android.sh` applies the patches to `native/z0` (ten-patch stack) and the
 `miner-parent-watch` patch to `native/z0-Miner` automatically (idempotent, same `apply_patch`
@@ -112,9 +112,9 @@ bash scripts/build_android.sh
 
 Environment overrides: `ANDROID_NDK_HOME`, `ANDROID_API` (default 26 — the NDK API level the
 native binaries link against; the APK itself is minSdk 28 / Android 9), `RUSTUP_TOOLCHAIN`
-(default 1.96.0), `Z0_BUILD_VERSION` (default `3.1.0`), `Z0D_GIT_DESCRIBE` (default
-`gdb20455`, the upstream commit the `z0d` build reports in `z0d version` and
-`getinfo`), `Z0_CORE_VERSION` (default `3.0.1 (gdb20455)`, written to
+(default 1.96.0), `Z0_BUILD_VERSION` (default `3.2.0`), `Z0D_GIT_DESCRIBE` (default
+`g634501b`, the upstream commit the `z0d` build reports in `z0d version` and
+`getinfo`), `Z0_CORE_VERSION` (default `3.0.2 (g634501b)`, written to
 `app/assets/bin/core-version.txt`), `CARGO_HOME`/`RUSTUP_HOME` as usual.
 Cargo fetches crates from crates.io into the normal cargo cache; the `Cargo.lock` files pin
 versions.
@@ -220,12 +220,12 @@ commit, patch stack and toolchain. Record all of these with the output hashes.
 **Inputs to record**
 
 - Commit: the `v3.1.0` release tag commit being built (v3.1.0 remediation; `git rev-parse HEAD`).
-- `Z0_BUILD_VERSION=3.1.0` (embedded as the dashboard's `run/app-version` fallback; also the
-  default in `scripts/build_android.sh` since v3.1.0).
-- `Z0D_GIT_DESCRIBE=gdb20455` (the upstream z0 v3.0.1 commit `z0d version` / `getinfo` report;
+- `Z0_BUILD_VERSION=3.2.0` (embedded as the dashboard's `run/app-version` fallback; also the
+  default in `scripts/build_android.sh` since v3.2.0).
+- `Z0D_GIT_DESCRIBE=g634501b` (the upstream z0 v3.0.2 commit `z0d version` / `getinfo` report;
   never this repository's own git describe).
-- `Z0_CORE_VERSION` default `3.0.1 (gdb20455)` (written to `app/assets/bin/core-version.txt`).
-- Manifest version: `app/AndroidManifest.xml` `versionName 3.1.0`, `versionCode 34`,
+- `Z0_CORE_VERSION` default `3.0.2 (g634501b)` (written to `app/assets/bin/core-version.txt`).
+- Manifest version: `app/AndroidManifest.xml` `versionName 3.2.0`, `versionCode 36`,
   `minSdkVersion 28`, `targetSdkVersion 28`.
 
 **Toolchain versions**
@@ -277,8 +277,8 @@ present.
 # in a clean checkout (or copy) of the branch; native/z0 is pristine at HEAD
 export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
 export RUSTUP_TOOLCHAIN=1.96.0
-export Z0_BUILD_VERSION=3.1.0
-export Z0D_GIT_DESCRIBE=gdb20455
+export Z0_BUILD_VERSION=3.2.0
+export Z0D_GIT_DESCRIBE=g634501b
 export PATH="$HOME/.cargo/bin:$PATH"
 export Z0_JDK_BIN=/path/to/jdk-17/bin
 export Z0_BUILD_TOOLS_DIR=/path/to/build-tools/37.0.0
@@ -415,7 +415,7 @@ bash scripts/secret_scan.sh --all-files --terms /path/to/private-terms.txt
   official Z0 release; it is not generated by this build.
 - A clean build from a fresh checkout produces the same binaries up to the embedded toolchain
   metadata; the dashboard embeds `Z0_BUILD_VERSION`, and `z0d` embeds `Z0D_GIT_DESCRIBE`
-  (pinned to the upstream commit — `gdb20455` for v3.0.1; without the override `z0-node/build.rs`
+  (pinned to the upstream commit — `g634501b` for v3.0.2; without the override `z0-node/build.rs`
   would record this repository's own git describe, which is unrelated).
 - `scripts/build_apk.sh` regenerates `app/assets/bin/SHA256SUMS` (nine binaries +
   `installed-releases.json` + `core-version.txt`), verifies `app/assets/network/` against

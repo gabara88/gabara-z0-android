@@ -153,7 +153,7 @@
     step("shell: 8 primary sections in sidebar", qa("#sideNav .side-link").length === 8, qa("#sideNav .side-link").length);
     step("shell: 8 bottom navigation items", qa("#bottomNav .bn-item").length === 8, qa("#bottomNav .bn-item").length);
     step("shell: topbar shows node online + wallet chip", /Node online/.test(txt("#topbar")) && /Wallet unlocked/.test(txt("#topbar")), txt("#topbar"));
-    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.1\.0 \(34\)/.test(txt("#sideFoot")) && /core 3\.0\.1 \(gdb20455\)/.test(txt("#sideFoot")), txt("#sideFoot"));
+    step("shell: sidebar footer shows height and version", /Height\s*47,611/.test(txt("#sideFoot")) && /3\.2\.0 \(36\)/.test(txt("#sideFoot")) && /core 3\.0\.2 \(g634501b\)/.test(txt("#sideFoot")), txt("#sideFoot"));
     await until(() => S.bonds && S.bonds.count === 5, 7000);
     await until(() => S.history && S.history.points && S.history.points.length > 50, 6000);
     step("bonds: parsed 5 fixture bonds (500 total, 300 active, 200 pending)", S.bonds && S.bonds.count === 5 && S.bonds.total === 500e8 && S.bonds.active === 300e8 && S.bonds.pending === 200e8, S.bonds ? JSON.stringify({ c: S.bonds.count, t: S.bonds.total, a: S.bonds.active, p: S.bonds.pending }) : "no bonds");
@@ -1590,7 +1590,7 @@
     sub("Overview");
     await sleep(250);
     const rb0 = txt(q("#view [data-core-replay]"));
-    step("replay: replay banner shows the reported percentage (37%) and the running core version", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(rb0) && /z0d log/.test(rb0) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rb0) && /last checkpoint/.test(rb0) && /Proofs already verified are not checked again/.test(rb0) && !/3\.0\.0 core/.test(rb0) && !/validates every stored block/.test(rb0) && !/after the upgrade/.test(rb0) && !/First replay after the core update/.test(rb0), rb0.slice(0, 280));
+    step("replay: replay banner shows the reported percentage (37%) and the running core version", !!q("#view [data-core-replay]") && /Replaying saved blocks — 37%/.test(rb0) && /z0d log/.test(rb0) && /The z0 3\.0\.2 \(g634501b\) core/.test(rb0) && /last checkpoint/.test(rb0) && /Proofs already verified are not checked again/.test(rb0) && !/3\.0\.0 core/.test(rb0) && !/validates every stored block/.test(rb0) && !/after the upgrade/.test(rb0) && !/First replay after the core update/.test(rb0), rb0.slice(0, 280));
     sub("Storage");
     await sleep(200);
     step("replay: during the replay the forecast shows 'Paused or blocked — replaying' and growth stays Calculating after synchronisation", /Calculating after synchronisation/.test(txt(q("#view [data-saver-growth]"))) && q("#view [data-storage-saver]").getAttribute("data-saver-phase") === "paused_blocked" && /Paused or blocked — replaying/.test(txt(q("#view [data-saver-phase-chip]"))) && txt(q("#view [data-saver-headline]")) === "No forecast", txt(q("#view [data-saver-growth]")));
@@ -1785,14 +1785,14 @@
     await sleep(250);
     let rpBanner = q("#view [data-core-replay]");
     let rpTxt = txt(rpBanner);
-    step("replay: a plain replay says Replaying saved blocks, not first replay after update", !!rpBanner && !rpBanner.hasAttribute("data-replay-kind") && /Replaying saved blocks — 37%/.test(rpTxt) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rpTxt) && /last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && !/First replay after the core update/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 260));
+    step("replay: a plain replay says Replaying saved blocks, not first replay after update", !!rpBanner && !rpBanner.hasAttribute("data-replay-kind") && /Replaying saved blocks — 37%/.test(rpTxt) && /The z0 3\.0\.2 \(g634501b\) core/.test(rpTxt) && /last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && !/First replay after the core update/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 260));
     const ovReplayTile = txt(qa("#view .stats .stat")[0]);
     step("replay: Overview Node Sync tile shows Replaying saved blocks during the replay", /Replaying saved blocks/.test(ovReplayTile) && !/Synchronized/.test(ovReplayTile), ovReplayTile.slice(0, 160));
     await setState("full", "&replay=37&replaykind=first&sync=replaying");
     await sleep(250);
     rpBanner = q("#view [data-core-replay]");
     rpTxt = txt(rpBanner);
-    step("replay: first replay after the core update uses the marker and version", !!q("#view [data-core-replay][data-replay-kind='first_after_update']") && /First replay after the core update — 37%/.test(rpTxt) && /The z0 3\.0\.1 \(gdb20455\) core/.test(rpTxt) && /reopening the stored chain from the last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && /proofs already verified/i.test(rpTxt) && !/once/.test(rpTxt) && !/upgrade/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 280));
+    step("replay: first replay after the core update uses the marker and version", !!q("#view [data-core-replay][data-replay-kind='first_after_update']") && /First replay after the core update — 37%/.test(rpTxt) && /The z0 3\.0\.2 \(g634501b\) core/.test(rpTxt) && /reopening the stored chain from the last checkpoint/.test(rpTxt) && /not checked again/.test(rpTxt) && /proofs already verified/i.test(rpTxt) && !/once/.test(rpTxt) && !/upgrade/.test(rpTxt) && !/3\.0\.0/.test(rpTxt), rpTxt.slice(0, 280));
     await setState("full", "&sync=base");
     // ---------------------------------------------------------------- WP2 C2: watchdog, keeper, CPU, miner, migration
     // C2 (D3, F043/F014/F030/F059/F082): the keeper watchdog is a tri-state from the heartbeat
@@ -2271,7 +2271,7 @@
     sub("Updates");
     await sleep(500);
     let upv = txt("#view");
-    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.1\.0 \(34\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
+    step("settings/updates: Gabara app updates card shows installed version and 'Update source not configured'", /Gabara App Updates/.test(upv) && /3\.2\.0 \(36\)/.test(upv) && /Update source not configured/.test(upv) && /Update source not configured\./.test(upv) && /No update check|no update check is made/.test(upv) && /gabara88\/gabara-z0-android/.test(upv));
     step("settings/updates: official z0 upstream releases kept separate", /Official z0 Upstream Releases/.test(upv) && /Separate from app updates/.test(upv) && /z0-Network\/z0/.test(upv) && !/Update available/.test(txt(q("#view .card:last-of-type"))));
     await reset();
     setVal("upd.src", "https://github.com/gabara88/gabara-z0-android");
@@ -3154,7 +3154,7 @@
     z.openTab("settings", "advanced");
     await sleep(260);
     const wp3Adv = txt("#view");
-    step("WP3 F054: Settings -> Advanced names the official release APK with the current app version (no stale 'v2.2.0 APK')", /the official release APK \(app 3\.1\.0 \(34\)\) is non-debuggable/.test(wp3Adv) && !/v2\.2\.0 APK/.test(wp3Adv), "");
+    step("WP3 F054: Settings -> Advanced names the official release APK with the current app version (no stale 'v2.2.0 APK')", /the official release APK \(app 3\.2\.0 \(36\)\) is non-debuggable/.test(wp3Adv) && !/v2\.2\.0 APK/.test(wp3Adv), "");
     const wp3H = (el) => (el ? Math.round(el.getBoundingClientRect().height) : 0);
     const wp3SubBtn = q("#view .subtab");
     const wp3LinkBtn = q("#view .link-btn");

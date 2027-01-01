@@ -1785,7 +1785,7 @@ has "$AR" 'core-version' "ARCHITECTURE data layout lists run/core-version (F115)
 has "$AR" 'z0d.json.before-v3' "ARCHITECTURE data layout lists run/z0d.json.before-v3 (F115)"
 has "$AR" 'network-superseded-v2' "ARCHITECTURE data layout lists data/network-superseded-v2 (F115)"
 has "$AR" 'POST /api/storage/profile' "ARCHITECTURE documents POST /api/storage/profile (F048/F115)"
-has "$AR" '"app_version":"3.1.0 (34)"' "ARCHITECTURE sample status is the current app version (F103/F115)"
+has "$AR" '"app_version":"3.2.0 (36)"' "ARCHITECTURE sample status is the current app version (F103/F115)"
 lacks "$AR" '"app_version":"2.2.0 (29)"' "ARCHITECTURE sample status no longer shows 2.2.0 (29)"
 has "$AR" 'writes this stock retention profile' "ARCHITECTURE documents the v3 stock-profile OFF behaviour (F048)"
 lacks "$AR" 'switch OFF removes the three keys' "ARCHITECTURE no longer says OFF removes the three prune keys (F048)"

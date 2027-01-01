@@ -53,7 +53,7 @@
 #
 # Inputs:  native/z0, native/z0-Miner (pristine upstream sources), dashboard/, patches/
 # Output:  dist/android-arm64/<binary> + SHA256SUMS
-# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 3.1.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
+# Env:     Z0_BUILD_VERSION (embedded in the dashboard, default 3.2.0), ANDROID_NDK_HOME, RUSTUP_TOOLCHAIN
 # Privacy: scripts/android_env.sh remaps the builder's home/profile paths out of every binary
 #          (--remap-path-prefix + clang -ffile-prefix-map); this script also strips symbols,
 #          debug sections and .comment, then refuses to finish if any personal path string
@@ -71,7 +71,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=android_env.sh
 . "$ROOT/scripts/android_env.sh"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10 CARGO_HTTP_MULTIPLEXING=false
-Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-3.1.0}"
+Z0_BUILD_VERSION="${Z0_BUILD_VERSION:-3.2.0}"
 # Embedded core version: the upstream commit this snapshot came from (z0 v3.0.2, commit
 # 634501b). Without this, z0-node/build.rs would run `git describe` in this checkout and print
 # an unrelated tag of this repository in `z0d version` / getinfo.

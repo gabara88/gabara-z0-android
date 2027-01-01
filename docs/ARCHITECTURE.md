@@ -369,7 +369,7 @@ The dashboard's status builder combines its own reads with `manager.state` (beca
 appends one full status JSON object per minute to `logs/soak.jsonl` (rotated at 5 MB):
 
 ```json
-{"now":…, "app_version":"3.1.0 (34)", "upstream_z0_version":"v3.0.1", "keeper_alive":true,
+{"now":…, "app_version":"3.2.0 (36)", "upstream_z0_version":"v3.0.2", "keeper_alive":true,
  "node":{…,"height":…,"peers":{…},"uptime_secs":…,"rpc_ok":true,…},
  "voter":{…,"uptime_secs":…,"votes_reported":…},
  "finality":{…}, "system":{"cpu_percent":…,"mem_available_kb":…,"battery_level":…,
