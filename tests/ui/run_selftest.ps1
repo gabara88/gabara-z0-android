@@ -85,6 +85,11 @@ try {
       Write-Output "FAILED STEPS:"
       $j.steps | Where-Object { -not $_.ok } | Select-Object -First 40 | ForEach-Object { Write-Output ("  - " + $_.name + " :: " + $_.detail) }
     }
+    if (-not $j.ok -or $j.failed -gt 0 -or $j.passed -ne $j.total -or ($j.passed + $j.failed) -ne $j.total) {
+      Write-Output ("SELFTEST GATE FAILED: ok={0} total={1} passed={2} failed={3}" -f $j.ok, $j.total, $j.passed, $j.failed)
+      exit 1
+    }
+    Write-Output ("SELFTEST GATE OK: ok={0} total={1} passed={2} failed={3}" -f $j.ok, $j.total, $j.passed, $j.failed)
   } else {
     $title = Eval "document.title"
     $viewLen = Eval "var v=document.getElementById('view'); v ? v.innerText.length : -1"

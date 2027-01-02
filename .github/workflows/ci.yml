@@ -149,7 +149,7 @@ jobs:
           fi
           mkdir -p logs
           pwsh -NoProfile -File tests/ui/run_selftest.ps1 -Chrome "$CHROME" -OutFile logs/selftest-ci.json -TimeoutSec 600
-          grep -q '"ok":true' logs/selftest-ci.json
+          pwsh -NoProfile -Command '$j = Get-Content -Raw logs/selftest-ci.json | ConvertFrom-Json; if (-not $j.ok -or $j.failed -ne 0 -or $j.passed -ne $j.total -or ($j.passed + $j.failed) -ne $j.total) { Write-Output ("UI self-test gate FAILED: ok={0} total={1} passed={2} failed={3}" -f $j.ok, $j.total, $j.passed, $j.failed); exit 1 }; Write-Output ("UI self-test gate OK: ok={0} total={1} passed={2} failed={3}" -f $j.ok, $j.total, $j.passed, $j.failed)'
 
   # z0-wallet's Android lock code is cfg(unix): on the Linux host the os_lock and stake_journal
   # test binaries compile and run the exact flock(2) path the Android build uses. Separate job so

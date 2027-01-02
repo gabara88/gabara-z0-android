@@ -3360,7 +3360,11 @@
     for (let i = 0; i < 60 && !(await actions()).some((x) => x === "miner_config" || x === "miner_config:rejected"); i++) await sleep(50);
     const wp3UpperActs = await actions();
     const wp3CfgStored = await api("/api/miner/config");
-    step("WP3 F033 fix: an all-upper reward address (Receive QR form) is accepted and stored in canonical lower case (z0-miner's z01 prefix check is case-sensitive)", /^z01/.test(wp3AddrLower) && wp3AddrLower === wp3AddrLower.toLowerCase() && wp3UpperActs.includes("miner_config") && !wp3UpperActs.includes("miner_config:rejected") && wp3CfgStored.address === wp3AddrLower && /Miner configuration saved/.test(txt("#toasts")), JSON.stringify({ sent: wp3AddrLower.toUpperCase().slice(0, 8), stored: String(wp3CfgStored.address || "").slice(0, 8), len: String(wp3CfgStored.address || "").length, acts: wp3UpperActs }));
+    // The fixture records `miner_config` server-side before the client finishes refreshStatus() and
+    // shows its toast; poll for the toast text instead of checking once and racing the render.
+    const wp3UpperToastOk = await until(() => /Miner configuration saved/.test(txt("#toasts")), 3000);
+    const wp3UpperToast = txt("#toasts");
+    step("WP3 F033 fix: an all-upper reward address (Receive QR form) is accepted and stored in canonical lower case (z0-miner's z01 prefix check is case-sensitive)", /^z01/.test(wp3AddrLower) && wp3AddrLower === wp3AddrLower.toLowerCase() && wp3UpperActs.includes("miner_config") && !wp3UpperActs.includes("miner_config:rejected") && wp3CfgStored.address === wp3AddrLower && wp3UpperToastOk, JSON.stringify({ sent: wp3AddrLower.toUpperCase().slice(0, 8), stored: String(wp3CfgStored.address || "").slice(0, 8), len: String(wp3CfgStored.address || "").length, acts: wp3UpperActs, toast: wp3UpperToast.slice(0, 120) }));
     await reset();
     setVal("mc.addr", String((S.status.miner.active || S.status.miner.config || {}).address || ""));
     setVal("mc.workers", "2");
